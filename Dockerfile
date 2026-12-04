@@ -2,6 +2,7 @@ FROM mcr.microsoft.com/dotnet/sdk:10.0 AS onemedia-build
 WORKDIR /probe
 COPY tools/onemedia/ ./
 RUN dotnet publish OneMediaProbe.csproj -c Release -o /out
+RUN cp /root/.nuget/packages/recursiveai.onemedia/*/LICENSE-* /out/
 
 FROM mcr.microsoft.com/dotnet/runtime:10.0 AS onemedia-runtime
 
