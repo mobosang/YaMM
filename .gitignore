@@ -16,6 +16,8 @@ dist/
 *.session-*
 *.log
 backups/
+tools/onemedia/bin/
+tools/onemedia/obj/
 .env.*
 !.env.example
 *.pem

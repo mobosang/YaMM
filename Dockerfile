@@ -1,11 +1,21 @@
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS onemedia-build
+WORKDIR /probe
+COPY tools/onemedia/ ./
+RUN dotnet publish OneMediaProbe.csproj -c Release -o /out
+
+FROM mcr.microsoft.com/dotnet/runtime:10.0 AS onemedia-runtime
+
 FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 DATA_DIR=/data TZ=Asia/Shanghai
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt && useradd --uid 1000 --create-home app && mkdir /data && chown app:app /data
 COPY app ./app
+COPY scripts/nova_cd2_compat.py ./nova_cd2_compat.py
+COPY --from=onemedia-runtime /usr/share/dotnet /opt/onemedia/dotnet
+COPY --from=onemedia-build /out /opt/onemedia/probe
 USER app
 VOLUME ["/data"]
-EXPOSE 8080 8081 8082
+EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz')"
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080", "--no-access-log"]

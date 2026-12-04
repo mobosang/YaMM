@@ -1,0 +1,864 @@
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import sqlite3
+import tempfile
+import time
+from collections import Counter
+from contextlib import suppress
+from pathlib import Path, PurePosixPath
+from typing import Literal
+from urllib.parse import urlsplit
+
+import httpx
+from pydantic import BaseModel, Field
+
+from .cd2 import CD2, DriveError, drive_path, path_segment
+from .organizer import VIDEO_EXTENSIONS
+from .organizer_lookup import LookupError
+from .organizer_rules import Review
+from .om_cache import MAX_ASSET_BYTES, OMCache
+from .strm_metadata import Probe, StrmMetadata, mediainfo
+
+
+log = logging.getLogger(__name__)
+SECRET_FIELDS = ('push_token', 'emby_token')
+FLAG_FIELDS = ('EnableRealtimeMonitor', 'EnableChapterImageExtraction', 'ExtractChapterImagesDuringLibraryScan',
+               'EnableMarkerDetection', 'EnableMarkerDetectionDuringLibraryScan')
+
+
+class StrmSettings(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    profile_id: int = Field(1, ge=1)
+    source: str = Field(max_length=4096)
+    mount: str = Field(max_length=4096)
+    output: str = Field(max_length=4096)
+    mode: Literal['manual', 'poll', 'push'] = 'manual'
+    poll_minutes: int = Field(30, ge=1, le=1440)
+    push_delay: int = Field(30, ge=1, le=600)
+    push_token: str = Field('', max_length=8192)
+    probe: bool = Field(False, strict=True)
+    probe_mib: int = Field(5, ge=1, le=128)
+    emby_notify: bool = Field(False, strict=True)
+    notify_target: Literal['emby', 'novaemby'] = 'emby'
+    emby_url: str = Field('', max_length=2048)
+    emby_token: str = Field('', max_length=8192)
+    emby_root: str = Field('', max_length=4096)
+    emby_delay: int = Field(10, ge=0, le=600)
+
+
+def under(path, base):
+    return path == base or path.startswith(base + '/')
+
+
+def checksum(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+class Exports:
+    def __init__(self, root):
+        self.root = root
+
+    def file(self, rel):
+        parts = tuple(path_segment(part) for part in rel.split('/'))
+        path = self.root.joinpath(*parts)
+        if path.resolve() != path:
+            raise Review('本地输出路径包含符号链接')
+        if self.root.is_dir():
+            device = self.root.stat().st_dev
+            ancestor = path
+            while ancestor != self.root:
+                try:
+                    target_device = ancestor.stat().st_dev
+                except FileNotFoundError:
+                    ancestor = ancestor.parent
+                    continue
+                if target_device != device:
+                    raise Review('本地输出路径跨越了挂载点')
+                break
+        return path
+
+    def mkdir(self, directory):
+        if directory.is_dir():
+            return
+        if directory != self.root:
+            self.mkdir(directory.parent)
+        try:
+            directory.mkdir()
+        except FileExistsError:
+            if directory.is_dir():
+                return
+            raise
+        directory.chmod(0o755)
+
+    def write(self, rel, content, *, expected=None, shared=False):
+        path = self.file(rel)
+        next_hash = hashlib.sha256(content).hexdigest()
+        if path.exists():
+            if not path.is_file():
+                raise Review('本地输出位置被同名目录占用')
+            if shared:
+                return None
+            if path.stat().st_size > 8 * 1024 * 1024:
+                raise Review('本地同名文件不属于本次生成')
+            old_hash = checksum(path)
+            if old_hash == next_hash:
+                return expected
+            if old_hash != expected:
+                raise Review('本地同名文件已有其他内容，请核对输出目录')
+        self.mkdir(path.parent)
+        fd, temp = tempfile.mkstemp(prefix='.sbtg-strm-', dir=path.parent)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(content)
+                # Let Emby read the completed sidecars through the shared local mount.
+                os.chmod(temp, 0o644)
+            if expected and path.exists():
+                os.replace(temp, path)
+            else:
+                os.link(temp, path)
+        finally:
+            with suppress(FileNotFoundError):
+                os.unlink(temp)
+        return next_hash
+
+    def remove(self, rel, expected):
+        path = self.file(rel)
+        if path.is_file() and path.stat().st_size <= 8 * 1024 * 1024 and checksum(path) == expected:
+            path.unlink()
+            return True
+        return False
+
+
+class Strm:
+    def __init__(self, store, organizer, root, output_mounts=(), om_directory=None):
+        self.store, self.organizer = store, organizer
+        self.root = Path(root).resolve()
+        self.output_roots = tuple(dict.fromkeys([self.root, *(Path(p).resolve() for p in output_mounts)]))
+        index = os.environ.get('STRM_NOVA_SERIES_INDEX')
+        self.nova_index = Path(index) if index else None
+        self.om = None
+        if om_directory is not None:
+            try:
+                self.om = OMCache(om_directory)
+            except (OSError, sqlite3.Error):
+                log.warning('Unable to open OM cache', exc_info=True)
+        self.probe = Probe()
+        self.http = httpx.AsyncClient(timeout=15, trust_env=False)
+        self.running = None
+        self.plan_running = None
+        self.next_full = {}
+        self.pending = {}
+        self.watchers = {}
+        self.connections = {}
+
+    def plans(self):
+        return {r['id']: json.loads(r['settings']) for r in self.store.rows('SELECT * FROM strm_plans ORDER BY id')}
+
+    def plan(self, plan_id):
+        rows = self.store.rows('SELECT settings FROM strm_plans WHERE id=?', (plan_id,))
+        if not rows:
+            raise ValueError('STRM 方案不存在')
+        return json.loads(rows[0]['settings'])
+
+    def output_path(self, value):
+        path = Path(value)
+        return path if path.is_absolute() else self.root / path
+
+    def local_output(self, value):
+        value = value.strip()
+        if not value or '\x00' in value or value == '.':
+            raise ValueError('请选择本地输出目录')
+        path = self.output_path(value)
+        base = max((p for p in self.output_roots if path.is_relative_to(p)), key=lambda p: len(p.parts), default=None)
+        if base is None:
+            raise ValueError('输出目录须位于应用挂载的本地 STRM 目录中')
+        if base != self.root and not base.is_dir():
+            raise ValueError('本地 STRM 挂载目录不可访问')
+        relative = path.relative_to(base)
+        try:
+            if base.resolve() != base:
+                raise Review('本地输出路径包含符号链接')
+            return base, Exports(base).file(relative.as_posix()) if relative.parts else base
+        except (OSError, Review, RuntimeError) as error:
+            message = str(error) if isinstance(error, Review) else '本地输出目录不可访问'
+            raise ValueError(message) from None
+
+    def output_folders(self, value=None):
+        def folder(path, name):
+            writable_at = path.parent if path == self.root and not path.exists() else path
+            return {'name': name, 'path': path.as_posix(), 'writable': os.access(writable_at, os.W_OK | os.X_OK)}
+
+        if value is None:
+            return {'path': None, 'parent': None, 'folders': [
+                folder(p, p.as_posix()) for p in self.output_roots if p == self.root or p.is_dir()]}
+        if not Path(value).is_absolute():
+            raise ValueError('请从本地 STRM 挂载目录开始浏览')
+        base, path = self.local_output(value)
+        result = folder(path, path.name)
+        result['parent'] = path.parent.as_posix() if path != base else None
+        result['folders'] = []
+        if path == self.root and not path.exists():
+            return result
+        try:
+            device = path.stat().st_dev
+            for child in sorted(path.iterdir(), key=lambda p: (p.name.casefold(), p.name)):
+                try:
+                    if (not child.is_symlink() and child.is_dir() and child.stat().st_dev == device
+                            and os.access(child, os.R_OK | os.X_OK)):
+                        result['folders'].append(folder(child, child.name))
+                except OSError:
+                    continue
+        except OSError:
+            raise ValueError('容器无法浏览这个本地目录') from None
+        return result
+
+    def save(self, settings, plan_id=None):
+        current = self.plan(plan_id) if plan_id is not None else {}
+        if self.plan_running == plan_id and plan_id is not None:
+            raise ValueError('生成任务运行中，请完成后修改方案')
+        config = settings.model_dump()
+        config['name'] = config['name'].strip()
+        if not config['name']:
+            raise ValueError('请填写 STRM 方案名称')
+        for key in ('source', 'mount'):
+            config[key] = drive_path(config[key])
+        base, output_path = self.local_output(config['output'])
+        config['output'] = (output_path.relative_to(base).as_posix() if base == self.root and output_path != base
+                            else output_path.as_posix())
+        if output_path.exists() and not output_path.is_dir():
+            raise ValueError('本地输出路径被文件占用')
+        for i, other in self.plans().items():
+            existing = self.output_path(other['output'])
+            if i != plan_id and (output_path.is_relative_to(existing) or existing.is_relative_to(output_path)):
+                raise ValueError('本地输出目录与其他 STRM 方案重叠')
+        if (current and any(config[k] != current[k] for k in ('profile_id', 'source', 'output'))
+                and self.store.rows('SELECT 1 FROM strm_items WHERE plan_id=? LIMIT 1', (plan_id,))):
+            raise ValueError('已有生成记录，请为其他来源或输出新建方案')
+        drive = self.organizer.config(config['profile_id'])
+        if not drive['cd2_url'] or not drive['cd2_token'] or not self.organizer.recognition_config()['tmdb_token']:
+            raise ValueError('请先配置对应的 CD2 访问和共享 TMDB 凭据')
+        for key in SECRET_FIELDS:
+            config[key] = config[key].strip() or current.get(key, '')
+            if any(ord(char) < 32 for char in config[key]):
+                raise ValueError('API 令牌包含无效字符')
+        config['emby_url'] = config['emby_url'].strip().rstrip('/')
+        if config['emby_url']:
+            url = urlsplit(config['emby_url'])
+            if (url.scheme not in ('http', 'https') or not url.hostname or url.username or url.password or url.port == 0
+                    or url.query or url.fragment or any(ord(char) <= 32 for char in config['emby_url'])):
+                raise ValueError('媒体库服务地址格式错误')
+            if config['notify_target'] == 'novaemby':
+                config['emby_url'] = config['emby_url'].removesuffix('/emby')
+            elif not url.path.endswith('/emby'):
+                config['emby_url'] += '/emby'
+        config['emby_root'] = drive_path(config['emby_root']) if config['emby_root'].strip() else ''
+        if config['emby_notify']:
+            if not (config['emby_url'] and config['emby_token'] and config['emby_root']):
+                raise ValueError('通知媒体库需要填写服务地址、令牌和容器内 STRM 路径')
+            if (current.get('emby_token') and not settings.emby_token.strip()
+                    and (current.get('notify_target', 'emby'), current.get('emby_url'))
+                    != (config['notify_target'], config['emby_url'])):
+                raise ValueError('媒体库服务已切换，请重新填写 API 令牌')
+            if config['notify_target'] == 'novaemby':
+                try:
+                    index = self.nova_index_dir()
+                except (Review, OSError, RuntimeError):
+                    raise ValueError('NovaEmby 剧名索引未挂载或不可写') from None
+                if index.is_relative_to(output_path) or output_path.is_relative_to(index):
+                    raise ValueError('NovaEmby 剧名索引须使用独立的本地挂载目录')
+            elif not config['probe']:
+                raise ValueError('通知 Emby 需要启用媒体流 JSON')
+            if under(config['emby_root'], config['mount']) or under(config['mount'], config['emby_root']):
+                raise ValueError('媒体库通知路径必须对应本地 STRM 输出目录')
+        if plan_id is None:
+            plan_id = self.store.execute('INSERT INTO strm_plans(settings) VALUES (?)',
+                                         (json.dumps(config, ensure_ascii=False),)).lastrowid
+        else:
+            self.store.execute('UPDATE strm_plans SET settings=? WHERE id=?',
+                               (json.dumps(config, ensure_ascii=False), plan_id))
+            if (config['notify_target'] != current.get('notify_target', 'emby')
+                    or any(config[k] != current[k] for k in ('emby_notify', 'emby_url', 'emby_token', 'emby_root', 'mount'))):
+                self.store.execute("""UPDATE strm_items SET notice_due=NULL,notice_status='配置已变化，已取消'
+                    WHERE plan_id=? AND notice_due IS NOT NULL""", (plan_id,))
+        if config['mode'] != 'manual':
+            self.next_full[plan_id] = 0
+        else:
+            self.pending.pop(plan_id, None)
+        return plan_id
+
+    def status(self, plan_id=None, page=1):
+        profiles = self.organizer.profiles()
+        plans = self.plans()
+        summary = [{'id': i, 'name': c['name'], 'mode': c['mode'], 'source': c['source'], 'output': c['output'],
+                    'output_path': self.output_path(c['output']).as_posix(),
+                    'connection': self.connections.get(i, ''), 'running': i == self.plan_running}
+                   for i, c in plans.items()]
+        public = {'root': str(self.root), 'probe_available': self.probe.available(),
+                  'profiles': [{'id': p['id'], 'name': p['name'], 'archive': p['archive']} for p in profiles],
+                  'plans': summary}
+        if plan_id is not None:
+            config = self.plan(plan_id)
+            settings = {k: v for k, v in config.items() if k not in SECRET_FIELDS}
+            settings['output_path'] = self.output_path(config['output']).as_posix()
+            settings.update({k + '_saved': bool(config[k]) for k in SECRET_FIELDS})
+            public.update(settings=settings, runs=self.store.rows(
+                'SELECT * FROM strm_runs WHERE plan_id=? ORDER BY id DESC LIMIT 10', (plan_id,)),
+                items=self.store.rows('''SELECT source,state,probe_status,probe_bytes,om_status,notice_status,message,updated
+                    FROM strm_items WHERE plan_id=? ORDER BY updated DESC,source LIMIT 25 OFFSET ?''',
+                                      (plan_id, (page - 1) * 25)),
+                total=self.store.rows('SELECT COUNT(*) n FROM strm_items WHERE plan_id=?', (plan_id,))[0]['n'])
+        return public
+
+    def drive(self, config, push=False):
+        base = self.organizer.config(config['profile_id'])
+        return CD2(base['cd2_url'], (config['push_token'] if push else '') or base['cd2_token'])
+
+    async def walk(self, drive, entry):
+        stack = [entry]
+        while stack:
+            item = stack.pop()
+            if item.directory:
+                for child in reversed(await drive.children(item.path)):
+                    if str(PurePosixPath(child.path).parent) != item.path:
+                        raise DriveError('CD2 目录条目越界')
+                    stack.append(child)
+            elif PurePosixPath(item.path).suffix.lower() in VIDEO_EXTENSIONS:
+                yield item
+
+    async def preview(self, plan_id):
+        config = self.plan(plan_id)
+        _, output = self.local_output(config['output'])
+        paths = []
+        async with self.drive(config) as drive:
+            root = await drive.stat(config['source'])
+            if not root or not root.directory:
+                raise DriveError('CD2 归档目录不可读取')
+            async for item in self.walk(drive, root):
+                rel = item.path[len(config['source']) + 1:]
+                paths.append({'path': config['mount'] + '/' + rel,
+                              'output': (output / Path(rel).with_suffix('.strm')).as_posix()})
+                if len(paths) == 20:
+                    break
+        return {'items': paths}
+
+    def start(self, plan_id, trigger='manual', paths=()):
+        if self.running and not self.running.done():
+            raise ValueError('已有 STRM 方案正在生成')
+        config = self.plan(plan_id)
+        run_id = self.store.execute("INSERT INTO strm_runs(plan_id,trigger,state,started) VALUES (?,?,'running',?)",
+                                    (plan_id, trigger, time.time())).lastrowid
+        self.plan_running = plan_id
+        self.running = asyncio.create_task(self.scan(plan_id, config, run_id, paths))
+        return run_id
+
+    def update(self, plan_id, source, **fields):
+        values = {**fields, 'updated': time.time()}
+        self.store.execute('UPDATE strm_items SET ' + ','.join(k + '=?' for k in values) + ' WHERE plan_id=? AND source=?',
+                           (*values.values(), plan_id, source))
+
+    def catalog_for(self, config, entry, rel, metadata):
+        recorded = self.store.rows("""SELECT plan FROM organizer_files WHERE profile_id=? AND destination=?
+            AND file_id=? AND size=? AND state='done' ORDER BY id DESC LIMIT 1""",
+                                   (config['profile_id'], entry.path, entry.id, entry.size))
+        fid = json.loads(recorded[0]['plan']).get('tmdb') if recorded else None
+        return metadata.identify(rel, fid, config['source'])
+
+    def om_key(self, entry, catalog):
+        if self.om is not None and entry.optical_hash and entry.size > 0:
+            return (*entry.optical_hash, entry.size, catalog.key)
+        return None
+
+    def om_assets(self, key):
+        if key is None:
+            return None
+        try:
+            manifest = self.om.lookup(key)
+            return self.om.read(manifest) if manifest else None
+        except (OSError, sqlite3.Error, ValueError, TypeError):
+            log.warning('Unable to read OM cache entry', exc_info=True)
+            return None
+
+    def cache_exports(self, key, pointer, exports, locations, owned):
+        assets = {}
+        try:
+            for role, relative in locations.items():
+                expected = owned.get(relative)
+                if role in ('nfo', 'mediainfo') and not expected:
+                    continue
+                path = exports.file(relative)
+                if not path.is_file() or path.stat().st_size > MAX_ASSET_BYTES:
+                    continue
+                with path.open('rb') as stream:
+                    value = stream.read(MAX_ASSET_BYTES + 1)
+                if expected and hashlib.sha256(value).hexdigest() != expected:
+                    continue
+                assets[role] = value
+            return self.om.put(key, PurePosixPath(pointer).name, assets)
+        except (OSError, Review, sqlite3.Error, ValueError):
+            log.warning('Unable to save OM cache entry', exc_info=True)
+            return False
+
+    def seed_existing(self, key, pointer, exports, locations, owned):
+        try:
+            manifest = self.om.lookup(key)
+            if manifest and ('mediainfo' in manifest or locations['mediainfo'] not in owned):
+                return False
+        except (sqlite3.Error, ValueError):
+            log.warning('Unable to check OM cache during backfill', exc_info=True)
+            return False
+        return self.cache_exports(key, pointer, exports, locations, owned)
+
+    async def read_media(self, run_id, drive, entry, limit, counts):
+        read_id = self.store.execute('''INSERT INTO strm_onemedia_reads(run_id,cd2_address,source,started)
+            VALUES (?,?,?,?)''', (run_id, drive.address, entry.path, time.time())).lastrowid
+        measured = None
+        try:
+            result = await self.probe.read(drive, entry, limit)
+            measured = result.get('bytes')
+            return result
+        finally:
+            self.store.execute('UPDATE strm_onemedia_reads SET finished=?,bytes=? WHERE id=?',
+                               (time.time(), measured, read_id))
+            counts['probe_bytes'] += measured or 0
+            counts['probe_unknown'] += int(measured is None)
+
+    async def generate(self, plan_id, config, drive, metadata, exports, entry, counts, run_id):
+        source = entry.path
+        rel = PurePosixPath(source[len(config['source']) + 1:])
+        pointer = str(rel.with_suffix('.strm'))
+        probe_file = str(rel.with_name(rel.stem + '-mediainfo.json'))
+        destination = config['mount'] + '/' + rel.as_posix()
+        fingerprint = json.dumps(entry.fingerprint)
+        self.store.execute('INSERT OR IGNORE INTO strm_items(plan_id,source,updated) VALUES (?,?,?)',
+                           (plan_id, source, time.time()))
+        row = self.store.rows('SELECT * FROM strm_items WHERE plan_id=? AND source=?', (plan_id, source))[0]
+        owned = json.loads(row['artifacts'])
+        previous_probe = json.loads(row['probe_result'] or '{}')
+        probe_key = json.dumps([entry.fingerprint, config['probe_mib'], self.probe.available()])
+        optical_hash = json.dumps(entry.optical_hash) if entry.optical_hash else ''
+        hash_changed = bool(row['om_hash'] and optical_hash and row['om_hash'] != optical_hash)
+        same_probe = not hash_changed and (row['probe_key'] == probe_key or
+                      row['probe_status'] == 'ready' and json.loads(row['probe_key'])[0] == list(entry.fingerprint))
+        same = row['fingerprint'] == fingerprint and not hash_changed
+        try:
+            if (row['state'] == 'done' and same and (same_probe or not config['probe'])
+                    and all(exports.file(path).is_file() for path in owned)
+                    and exports.file(pointer).read_bytes() == (destination + '\n').encode()):
+                if optical_hash and self.om is not None and not row['om_status']:
+                    try:
+                        catalog = self.catalog_for(config, entry, rel, metadata)
+                        key = self.om_key(entry, catalog)
+                        seeded = key and self.seed_existing(key, pointer, exports, catalog.locations(rel), owned)
+                        self.update(plan_id, source, om_hash=optical_hash, om_status='stored' if seeded else 'known')
+                    except (Review, ValueError):
+                        pass
+                counts['unchanged'] += 1
+                return
+            if row['state'] == 'review' and same and time.time() - row['updated'] < 300:
+                counts['issues'] += 1
+                return
+            # Check name collisions before starting any video reads.
+            path = exports.file(pointer)
+            if path.exists():
+                if not path.is_file() or path.stat().st_size > 16384:
+                    raise Review('本地同名 STRM 无法核对')
+                old_pointer = path.read_bytes()
+                if old_pointer != (destination + '\n').encode() and hashlib.sha256(old_pointer).hexdigest() != owned.get(pointer):
+                    raise Review('已存在指向其他视频的同名 STRM')
+            catalog = self.catalog_for(config, entry, rel, metadata)
+            locations = catalog.locations(rel)
+            key = self.om_key(entry, catalog)
+            assets = self.om_assets(key)
+            cached = assets is not None
+            cached_probe = cached and 'mediainfo' in assets
+            if not cached:
+                video_nfo, show_nfo, artwork = await metadata.describe(rel, catalog)
+                assets = {'nfo': video_nfo}
+                if show_nfo:
+                    assets['tvshow'] = show_nfo
+                for role, options in artwork.items():
+                    if options[1] and not exports.file(locations[role]).is_file():
+                        content = await metadata.image(*options)
+                        if content:
+                            assets[role] = content
+            data = assets.get('mediainfo')
+            if cached_probe:
+                self.update(plan_id, source, probe_key=probe_key, probe_status='ready', probe_result='', probe_bytes=0)
+            elif config['probe']:
+                if same_probe and row['probe_status'] in ('reading', 'interrupted'):
+                    result = {'state': 'interrupted', 'bytes': None}
+                elif same_probe and previous_probe:
+                    result = previous_probe
+                else:
+                    self.update(plan_id, source, probe_key=probe_key, probe_status='reading', probe_bytes=None, probe_result='')
+                    result = await self.read_media(run_id, drive, entry, config['probe_mib'], counts)
+                data = mediainfo(result, entry.size) if result.get('state') == 'ok' else None
+                probe_state = ('ready' if data else 'incomplete') if result.get('state') == 'ok' else result.get('state', 'failed')
+                self.update(plan_id, source, probe_key=probe_key, probe_status=probe_state,
+                            probe_result=json.dumps(result), probe_bytes=result.get('bytes'))
+            check = await drive.stat(source)
+            if (not check or check.fingerprint != entry.fingerprint
+                    or (entry.optical_hash and check.optical_hash and check.optical_hash != entry.optical_hash)):
+                raise Review('CD2 文件在生成期间发生变化')
+
+            def write(relname, content):
+                sha = exports.write(relname, content, expected=owned.get(relname))
+                if sha:
+                    owned[relname] = sha
+                    self.update(plan_id, source, artifacts=json.dumps(owned, ensure_ascii=False))
+
+            for role, relative in locations.items():
+                if role in ('nfo', 'still') and role in assets:
+                    write(relative, assets[role])
+                if role not in ('nfo', 'still', 'mediainfo') and role in assets:
+                    exports.write(relative, assets[role], shared=True)
+            if data:
+                write(probe_file, data)
+            elif not same and probe_file in owned:
+                if not exports.remove(probe_file, owned[probe_file]) and exports.file(probe_file).exists():
+                    raise Review('本地媒体信息已被修改，请核对后再同步')
+                del owned[probe_file]
+            if not config['probe'] and not cached_probe and not same:
+                self.update(plan_id, source, probe_key='', probe_status='', probe_result='', probe_bytes=None)
+            existed = path.is_file()
+            write(pointer, (destination + '\n').encode())
+            om_status = ''
+            if key:
+                if cached:
+                    with suppress(sqlite3.Error):
+                        self.om.hit(key)
+                    counts['om_hits'] += 1
+                    om_status = 'hit' if cached_probe else 'partial'
+                if not cached or (data and not cached_probe):
+                    saved = self.cache_exports(key, pointer, exports, locations, owned)
+                    if not cached:
+                        om_status = 'stored' if saved else 'unavailable'
+            nova = config.get('notify_target') == 'novaemby'
+            show = str(catalog.artwork_dir) if nova and catalog.episodes else ''
+            notify = config['emby_notify'] and (bool(show) if nova else data is not None and probe_file in owned)
+            notice_status = '等待通知' if notify else ''
+            if config['emby_notify'] and not notify and not nova:
+                notice_status = '缺少有效媒体流 JSON，已跳过'
+            self.update(plan_id, source, fingerprint=fingerprint, artifacts=json.dumps(owned, ensure_ascii=False),
+                        state='done', message='', om_hash=optical_hash, om_status=om_status,
+                        notice_type='Modified' if existed else 'Created',
+                        notice_path=show,
+                        notice_due=time.time() + config['emby_delay'] if notify else None,
+                        notice_status=notice_status)
+            counts['generated'] += 1
+        except (DriveError, LookupError, Review, ValueError, OSError) as error:
+            self.update(plan_id, source, state='review',
+                        message='本地写入或校验失败' if isinstance(error, OSError) else str(error),
+                        notice_due=None)
+            counts['issues'] += 1
+
+    async def prune(self, plan_id, config, drive, exports, root, scope, seen, counts):
+        prefix = scope + '/'
+        known = self.store.rows("""SELECT source,artifacts,notice_status FROM strm_items WHERE plan_id=? AND state!='removed'
+            AND (source=? OR substr(source,1,?)=?)""", (plan_id, scope, len(prefix), prefix))
+        if not any(row['source'] not in seen and row['artifacts'] != '{}' for row in known):
+            return
+        check_root = await drive.stat(config['source'])
+        if not check_root or check_root.fingerprint[0] != root.fingerprint[0] or check_root.account != root.account:
+            raise DriveError('CD2 归档目录已变化，本地文件保留')
+        for row in known:
+            source = row['source']
+            artifacts = json.loads(row['artifacts'])
+            if not artifacts or source in seen or await drive.stat(source):
+                continue
+            pointer = next((name for name in artifacts if name.endswith('.strm')), None)
+            removed_pointer = False
+            conflict = False
+            for path, sha in artifacts.items():
+                removed = exports.remove(path, sha)
+                if removed and path == pointer:
+                    removed_pointer = True
+                if not removed and exports.file(path).exists():
+                    conflict = True
+            notify = removed_pointer and config['emby_notify'] and row['notice_status'] == 'Emby 已接收通知'
+            self.update(plan_id, source, artifacts='{}', state='removed', notice_type='Deleted', notice_path='',
+                        notice_due=time.time() + config['emby_delay'] if notify else None,
+                        notice_status='等待通知' if notify else '', message='本地有手动改过的文件，已保留' if conflict else '')
+            counts['removed'] += int(removed_pointer)
+
+    async def scan(self, plan_id, config, run_id, paths):
+        started = time.time()
+        metadata = StrmMetadata(self.http, self.organizer.recognition_config(), self.store, config['profile_id'])
+        counts = Counter()
+        state, message, directory_bytes = 'done', '', 0
+        try:
+            base, directory = self.local_output(config['output'])
+            Exports(base).mkdir(directory)
+            if not os.access(directory, os.W_OK | os.X_OK):
+                raise Review('容器没有本地输出目录的写入权限')
+            exports = Exports(directory)
+            async with self.drive(config) as drive:
+                root = await drive.stat(config['source'])
+                if not root or not root.directory:
+                    raise DriveError('CD2 归档目录不可读取，本地文件保留')
+                identity = json.dumps([root.id, root.account])
+                self.store.execute("UPDATE strm_plans SET source_identity=? WHERE id=? AND source_identity=''",
+                                   (identity, plan_id))
+                bound = self.store.rows('SELECT source_identity FROM strm_plans WHERE id=?', (plan_id,))[0]['source_identity']
+                if identity != bound:
+                    raise DriveError('CD2 归档目录身份已变化，本地文件保留')
+                for scope in paths or [config['source']]:
+                    node = root if scope == root.path else await drive.stat(scope)
+                    seen = set()
+                    if node:
+                        async for entry in self.walk(drive, node):
+                            seen.add(entry.path)
+                            await self.generate(plan_id, config, drive, metadata, exports, entry, counts, run_id)
+                    await self.prune(plan_id, config, drive, exports, root, scope, seen, counts)
+                directory_bytes = drive.directory_bytes
+        except asyncio.CancelledError:
+            state = 'interrupted'
+            raise
+        except (DriveError, Review, ValueError, OSError) as error:
+            state = 'failed'
+            message = '本地输出目录不可访问' if isinstance(error, OSError) else str(error)
+        except Exception:
+            log.exception('STRM plan %d failed', plan_id)
+            state, message = 'failed', '运行发生错误，请查看服务日志'
+        finally:
+            self.store.execute('''UPDATE strm_runs SET finished=?,state=?,message=?,generated=?,unchanged=?,
+                removed=?,issues=?,probe_bytes=?,probe_unknown=?,om_hits=?,directory_bytes=? WHERE id=?''',
+                               (time.time(), state, message, counts['generated'], counts['unchanged'], counts['removed'],
+                                counts['issues'], counts['probe_bytes'], counts['probe_unknown'], counts['om_hits'],
+                                directory_bytes, run_id))
+            if not paths:
+                self.next_full[plan_id] = max(started + config['poll_minutes'] * 60, time.time() + 10)
+            self.plan_running = None
+
+    def queue(self, plan_id, source, change, delay):
+        paths = self.pending.setdefault(plan_id, {})
+        for path in (change.path, change.newPath):
+            if path and under(path.rstrip('/'), source):
+                try:
+                    path = drive_path(path)
+                except ValueError:
+                    continue
+                if change.isDirectory or PurePosixPath(path).suffix.lower() in VIDEO_EXTENSIONS:
+                    paths[path] = time.time() + delay
+        if len(paths) > 500:
+            self.pending[plan_id] = {source: time.time() + delay}
+
+    async def listen(self, plan_id, config):
+        while True:
+            self.connections[plan_id] = '连接 CD2，等待消息'
+            try:
+                async with self.drive(config, push=True) as cd2:
+                    async for change in cd2.changes():
+                        self.connections[plan_id] = 'CD2 消息已接通'
+                        if change is not None:
+                            self.queue(plan_id, config['source'], change, config['push_delay'])
+                self.connections[plan_id] = 'CD2 消息已断开，使用定时补扫'
+            except (DriveError, ValueError) as error:
+                self.connections[plan_id] = str(error) + '，使用定时补扫'
+            await asyncio.sleep(30)
+
+    @staticmethod
+    def emby_library(libraries, path):
+        matches = []
+        for library in libraries:
+            for root in library.get('Locations', []):
+                if isinstance(root, str) and under(path, root.rstrip('/')):
+                    matches.append((len(root), library))
+        if not matches:
+            return 'Emby 中找不到该 STRM 路径对应的媒体库'
+        library = max(matches, key=lambda result: result[0])[1]
+        opt = library.get('LibraryOptions') or {}
+        if any(opt.get(flag) is not False for flag in FLAG_FIELDS):
+            return 'Emby 实时监控、章节截图或片头检测尚未全部关闭'
+        types = {'movies': {'Movie'}, 'tvshows': {'Series', 'Season', 'Episode'}}.get(library.get('CollectionType'))
+        if any(any('capture' in str(fetcher).lower() for fetcher in row.get('ImageFetchers', []))
+               for row in opt.get('TypeOptions', []) if types is None or row.get('Type') in types):
+            return 'Emby 媒体库仍启用了视频截图提供器'
+        return ''
+
+    def nova_index_dir(self):
+        index = self.nova_index
+        if (index is None or not index.is_absolute() or not index.is_dir() or index.resolve() != index
+                or not os.access(index, os.W_OK | os.X_OK)):
+            raise Review('NovaEmby 剧名索引未挂载或不可写')
+        return index
+
+    @staticmethod
+    def nova_alias(index, aliases, target):
+        if target in aliases:
+            return aliases[target]
+        name = PurePosixPath(target).name
+        for alias in (name, 'series-' + hashlib.sha256(target.encode()).hexdigest()):
+            path = index / alias
+            try:
+                path.symlink_to(target, target_is_directory=True)
+            except FileExistsError:
+                if not path.is_symlink() or os.readlink(path) != target:
+                    continue
+            aliases[target] = path.as_posix()
+            return aliases[target]
+        raise Review('NovaEmby 剧名索引有同名冲突')
+
+    async def notify_nova(self, plan_id, config, items):
+        headers = {'X-Emby-Token': config['emby_token']}
+        endpoint = config['emby_url'] + '/api/v1/admin/libraries'
+        ready = []
+        retry = None
+        try:
+            index = self.nova_index_dir()
+            _, directory = self.local_output(config['output'])
+            exports = Exports(directory)
+            response = await self.http.get(endpoint, headers=headers)
+            if not response.is_success:
+                retry = 30 if response.status_code in (409, 429) or response.status_code >= 500 else None
+                raise LookupError(f'NovaEmby 媒体库读取失败（HTTP {response.status_code}）')
+            libraries = response.json()
+            if not isinstance(libraries, dict) or not isinstance(libraries.get('items'), list):
+                raise Review('NovaEmby 媒体库接口响应格式不受支持')
+            libraries = [lib for lib in libraries['items'] if isinstance(lib, dict) and lib.get('type') == 'tvshows'
+                         and isinstance(lib.get('paths'), list) and index.as_posix() in lib['paths']]
+            if len(libraries) != 1:
+                raise Review('NovaEmby 找不到唯一的剧名索引媒体库')
+            library = libraries[0]
+            options = library.get('options') or {}
+            if (not isinstance(options, dict) or options.get('metadataMode') != 'readonly'
+                    or options.get('scanRepair')):
+                raise Review('NovaEmby 媒体库需使用只读模式并关闭扫描修复')
+            library_id = str(library['id'])
+            if not library_id.isascii() or not library_id.isdecimal():
+                raise Review('NovaEmby 媒体库编号无效')
+            if self.plan(plan_id) != config:
+                return
+            aliases = {}
+            for entry in sorted(index.iterdir()):
+                if entry.is_symlink():
+                    with suppress(FileNotFoundError):
+                        aliases.setdefault(os.readlink(entry), entry.as_posix())
+            for row in items:
+                try:
+                    show = PurePosixPath(row['notice_path'])
+                    relative = PurePosixPath(row['source'][len(config['source']) + 1:])
+                    if (not show.parts or show == relative or not relative.is_relative_to(show)
+                            or not exports.file(str(show / 'tvshow.nfo')).is_file()
+                            or not exports.file(str(relative.with_suffix('.strm'))).is_file()):
+                        raise Review('剧集的 STRM 或 tvshow.nfo 不完整')
+                    alias = self.nova_alias(index, aliases, config['emby_root'] + '/' + str(show))
+                    ready.append((row, alias))
+                except Review as error:
+                    self.notice_done(plan_id, row, str(error))
+            if not ready:
+                return
+            response = await self.http.post(f'{endpoint}/{library_id}/scan', headers=headers, params={'mode': 'full'},
+                                            json={'paths': sorted({path for _, path in ready})})
+            if not response.is_success:
+                retry = 3 if response.status_code == 409 else (
+                    30 if response.status_code == 429 or response.status_code >= 500 else None)
+                raise LookupError(f'NovaEmby 剧集刷新失败（HTTP {response.status_code}）')
+            for row, _ in ready:
+                self.notice_done(plan_id, row, 'NovaEmby 已接收剧集刷新')
+        except (OSError, httpx.HTTPError, LookupError, ValueError, KeyError, TypeError, RuntimeError, Review) as error:
+            if isinstance(error, (OSError, httpx.HTTPError)):
+                retry = 30
+            message = str(error) if isinstance(error, (LookupError, Review)) else 'NovaEmby 剧集刷新未确认'
+            next_due = time.time() + retry if retry else None
+            for row in items:
+                self.notice_done(plan_id, row, message + ('，稍后重试' if retry else ''), next_due)
+
+    async def notify(self, plan_id, config):
+        items = self.store.rows('''SELECT source,artifacts,notice_type,notice_due,notice_path FROM strm_items
+            WHERE plan_id=? AND notice_due<=? ORDER BY notice_due LIMIT 25''', (plan_id, time.time()))
+        if not items or not config['emby_notify']:
+            return
+        if config.get('notify_target') == 'novaemby':
+            await self.notify_nova(plan_id, config, items)
+            return
+        url = config['emby_url']
+        headers = {'X-Emby-Token': config['emby_token']}
+        ready = []
+        try:
+            response = await self.http.get(url + '/Library/VirtualFolders/Query', headers=headers)
+            if not response.is_success:
+                raise LookupError(f'Emby 媒体库配置读取失败（HTTP {response.status_code}）')
+            library = response.json()['Items']
+            for row in items:
+                relative = PurePosixPath(row['source'][len(config['source']) + 1:])
+                path = config['emby_root'] + '/' + str(relative.with_suffix('.strm'))
+                reason = self.emby_library(library, path)
+                if not reason and row['notice_type'] != 'Deleted':
+                    owned = json.loads(row['artifacts'])
+                    sidecar = str(relative.with_name(relative.stem + '-mediainfo.json'))
+                    _, directory = self.local_output(config['output'])
+                    exports = Exports(directory)
+                    file = exports.file(sidecar)
+                    if not file.is_file() or file.stat().st_size > 8 * 1024 * 1024 or checksum(file) != owned.get(sidecar):
+                        reason = '有效媒体流 JSON 已变化，已跳过通知'
+                if reason:
+                    self.notice_done(plan_id, row, reason)
+                else:
+                    ready.append((row, {'Path': path, 'UpdateType': row['notice_type']}))
+            if ready and self.plan(plan_id) == config:
+                response = await self.http.post(url + '/Library/Media/Updated', headers=headers,
+                                                json={'Updates': [update for _, update in ready]})
+                if not response.is_success:
+                    raise LookupError(f'Emby 通知失败（HTTP {response.status_code}）')
+                for row, _ in ready:
+                    self.notice_done(plan_id, row, 'Emby 已接收通知')
+        except (OSError, httpx.HTTPError, LookupError, ValueError, KeyError, TypeError, Review) as error:
+            message = str(error) if isinstance(error, (LookupError, Review)) else 'Emby 通知未确认，请核对服务与路径'
+            for row in items:
+                self.notice_done(plan_id, row, message)
+
+    def notice_done(self, plan_id, row, message, next_due=None):
+        self.store.execute('UPDATE strm_items SET notice_due=?,notice_status=? WHERE plan_id=? AND source=? AND notice_due=?',
+                           (next_due, message, plan_id, row['source'], row['notice_due']))
+
+    async def run(self):
+        try:
+            while True:
+                plans = self.plans()
+                for plan_id, config in plans.items():
+                    watcher, old = self.watchers.get(plan_id, (None, None))
+                    if watcher and (config != old or config['mode'] != 'push'):
+                        watcher.cancel()
+                        await asyncio.gather(watcher, return_exceptions=True)
+                        del self.watchers[plan_id]
+                        self.connections.pop(plan_id, None)
+                        watcher = None
+                    if config['mode'] == 'push' and not watcher:
+                        self.watchers[plan_id] = (asyncio.create_task(self.listen(plan_id, config)), config)
+                    if self.plan_running is not None and config.get('notify_target') != 'novaemby':
+                        continue
+                    await self.notify(plan_id, config)
+                    if self.plan_running is not None or config['mode'] == 'manual':
+                        continue
+                    paths = self.pending.get(plan_id, {})
+                    now = time.time()
+                    if now >= self.next_full.get(plan_id, 0):
+                        for path in [p for p, due in paths.items() if due <= now]:
+                            del paths[path]
+                        self.start(plan_id, 'poll')
+                    else:
+                        ready = sorted((p for p, due in paths.items() if due <= now), key=len)
+                        if ready:
+                            scopes = []
+                            for path in ready:
+                                if not any(under(path, parent) for parent in scopes):
+                                    scopes.append(path)
+                            self.start(plan_id, 'push', scopes)
+                            for path in ready:
+                                del paths[path]
+                await asyncio.sleep(1)
+        finally:
+            tasks = [task for task, _ in self.watchers.values()]
+            if self.running:
+                tasks.append(self.running)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await self.http.aclose()
+            if self.om is not None:
+                self.om.close()

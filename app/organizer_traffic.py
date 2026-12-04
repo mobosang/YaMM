@@ -1,0 +1,199 @@
+import asyncio
+from calendar import monthrange
+from datetime import datetime, timedelta
+import hashlib
+import logging
+import math
+import re
+import time
+
+from pydantic import BaseModel, Field
+
+from .cd2 import CD2, DriveError, drive_path
+from .store import TRANSFER_DAY_TIMEZONE
+
+
+SAMPLE_SECONDS = 5
+PROBE_PROCESS = re.compile(r'(?:^|[/\\(])(?:ffprobe|mediainfo)(?:\.exe)?(?=\)|\s|$)', re.I)
+logger = logging.getLogger(__name__)
+
+
+class TrafficSettings(BaseModel):
+    enabled: bool = Field(default=False, strict=True)
+    profile_id: int = Field(default=1, ge=1, strict=True)
+    monitor_token: str | None = Field(default=None, max_length=8192)
+    cloud_path: str = Field(default='/光鸭云盘', max_length=4096)
+    reset_time: str = Field(default='00:00', pattern=r'^(?:[01][0-9]|2[0-3]):[0-5][0-9]$')
+    reset_day: int = Field(default=1, ge=1, le=31, strict=True)
+
+
+def traffic_periods(now, config):
+    current = datetime.fromtimestamp(now, TRANSFER_DAY_TIMEZONE)
+    hour, minute = (int(value) for value in config['reset_time'].split(':'))
+    today = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if today > current:
+        today -= timedelta(days=1)
+
+    def monthly(first):
+        day = min(config['reset_day'], monthrange(first.year, first.month)[1])
+        return first.replace(day=day)
+
+    first = current.replace(day=1, hour=hour, minute=minute, second=0, microsecond=0)
+    if monthly(first) > current:
+        first = (first - timedelta(days=1)).replace(day=1)
+    next_month = (first + timedelta(days=32)).replace(day=1)
+    return {'day': (today.timestamp(), (today + timedelta(days=1)).timestamp()),
+            'month': (monthly(first).timestamp(), monthly(next_month).timestamp())}
+
+
+def download_rates(items, root):
+    total = probe = 0.0
+    for item in items:
+        if item.filePath != root and not item.filePath.startswith(root + '/'):
+            continue
+        speed = item.bytesPerSecond
+        if not math.isfinite(speed) or speed <= 0:
+            continue
+        total += speed
+        if item.process and all(PROBE_PROCESS.search(process) for process in item.process):
+            probe += speed
+    return total, probe
+
+
+class OrganizerTraffic:
+    def __init__(self, store, organizer, drive=CD2):
+        self.store, self.organizer, self.drive = store, organizer, drive
+        self.wake = asyncio.Event()
+        self.source = None
+        self.previous = None
+        self.current = None
+        self.error = ''
+
+    def config(self):
+        return {**TrafficSettings().model_dump(), **self.store.get('organizer_traffic', {})}
+
+    def save(self, values):
+        config = {**self.config(), **{k: v for k, v in values.items() if v is not None}}
+        config['cloud_path'] = drive_path(config['cloud_path'])
+        profile = self.organizer.config(config['profile_id'])
+        if 'monitor_token' in values and values['monitor_token'] is not None:
+            config['monitor_token'] = self.organizer.token(config['monitor_token'])
+            config['monitor_address'] = profile['cd2_url']
+        address, token, _ = self.target(config)
+        if config['enabled'] and not (address and token):
+            raise ValueError('请先在所选整理方案保存 CD2 地址和令牌')
+        if self.config() != config:
+            self.store.set('organizer_traffic', config)
+            self.wake.set()
+
+    def target(self, config):
+        profile = self.organizer.config(config['profile_id'])
+        address = profile['cd2_url']
+        monitor = config['monitor_token'] if address == config.get('monitor_address') else None
+        return address, monitor or profile['cd2_token'], config['cloud_path']
+
+    @staticmethod
+    def key(address, root):
+        return hashlib.sha256((address + '\n' + root).encode()).hexdigest()
+
+    def record(self, source, now, rates):
+        previous = self.previous
+        self.previous = (now, rates)
+        if previous is None:
+            return
+        start, old = previous
+        if not 0 < now - start <= 3 * SAMPLE_SECONDS:
+            return
+        average, probes = ((old[i] + rates[i]) / 2 for i in range(2))
+        with self.store.db:
+            while start < now:
+                minute = int(start // 60) * 60
+                stop = min(now, minute + 60)
+                duration = stop - start
+                self.store.db.execute('''INSERT INTO organizer_cd2_traffic VALUES (?,?,?,?,?)
+                    ON CONFLICT(source,minute) DO UPDATE SET bytes=bytes+excluded.bytes,
+                    probe_bytes=probe_bytes+excluded.probe_bytes,sampled_seconds=sampled_seconds+excluded.sampled_seconds''',
+                    (source, minute, average * duration, probes * duration, duration))
+                start = stop
+
+    async def wait(self):
+        try:
+            await asyncio.wait_for(self.wake.wait(), timeout=SAMPLE_SECONDS)
+        except TimeoutError:
+            pass
+        finally:
+            self.wake.clear()
+
+    async def run(self):
+        while True:
+            config = self.config()
+            address, token, root = self.target(config)
+            self.source, self.current, self.previous, self.error = None, None, None, ''
+            if not config['enabled'] or not address or not token:
+                await self.wait()
+                continue
+            source = self.key(address, root)
+            async with self.drive(address, token) as drive:
+                while True:
+                    live = self.config()
+                    if not live['enabled'] or self.target(live) != (address, token, root):
+                        break
+                    self.source = source
+                    try:
+                        rates = download_rates(await drive.downloads(), root)
+                        seen = time.time()
+                        self.record(source, seen, rates)
+                        self.current = (seen, *rates)
+                        self.error = ''
+                    except DriveError as error:
+                        self.previous, self.current = None, None
+                        self.error = str(error)
+                    except Exception:
+                        self.previous, self.current = None, None
+                        self.error = 'CD2 流量采样失败'
+                        logger.exception('CD2 traffic sample failed')
+                    await self.wait()
+
+    def onemedia_usage(self, address, root, start, end):
+        prefix = root + '/'
+        # Older runs recorded one total at completion. New per-read rows replace that total.
+        return self.store.rows('''
+            SELECT COALESCE(SUM(bytes),0) AS onemedia_bytes, COALESCE(SUM(unknown),0) AS onemedia_unknown
+            FROM (
+              SELECT COALESCE(bytes,0) AS bytes, bytes IS NULL AS unknown
+              FROM strm_onemedia_reads
+              WHERE cd2_address=? AND finished>=? AND finished<?
+                AND (source=? OR substr(source,1,?)=?)
+              UNION ALL
+              SELECT r.probe_bytes, r.probe_unknown
+              FROM strm_runs r
+              JOIN strm_plans p ON p.id=r.plan_id
+              JOIN organizer_profiles o ON o.id=json_extract(p.settings,'$.profile_id')
+              WHERE (r.probe_bytes>0 OR r.probe_unknown>0) AND r.finished>=? AND r.finished<?
+                AND json_extract(o.settings,'$.cd2_url')=?
+                AND (json_extract(p.settings,'$.source')=?
+                  OR substr(json_extract(p.settings,'$.source'),1,?)=?)
+                AND NOT EXISTS (SELECT 1 FROM strm_onemedia_reads a WHERE a.run_id=r.id)
+            )
+        ''', (address, start, end, root, len(prefix), prefix, start, end, address, root, len(prefix), prefix))[0]
+
+    def status(self):
+        config = self.config()
+        address, token, root = self.target(config)
+        source = self.key(address, root)
+        now = time.time()
+        periods = {}
+        for label, (start, end) in traffic_periods(now, config).items():
+            totals = self.store.rows('''SELECT SUM(bytes) AS bytes,SUM(probe_bytes) AS probe_bytes,
+                COALESCE(SUM(sampled_seconds),0) AS seconds FROM organizer_cd2_traffic
+                WHERE source=? AND minute>=? AND minute<?''', (source, start, end))[0]
+            directory = self.store.rows('''SELECT SUM(cd2_metadata_bytes) AS bytes FROM organizer_runs
+                WHERE finished>=? AND finished<?''', (start, end))[0]['bytes']
+            onemedia = self.onemedia_usage(address, root, start, end)
+            periods[label] = {**totals, **onemedia, 'starts': start, 'resets': end, 'directory_bytes': directory}
+        current = self.current if config['enabled'] and source == self.source else None
+        error = self.error if config['enabled'] and source == self.source else ''
+        public = {key: value for key, value in config.items() if key not in ('monitor_token', 'monitor_address')}
+        public['monitor_token_set'] = address == config.get('monitor_address') and bool(config['monitor_token'])
+        return {'settings': public, 'periods': periods, 'current': current, 'error': error,
+                'configured': bool(address and token), 'sample_seconds': SAMPLE_SECONDS}

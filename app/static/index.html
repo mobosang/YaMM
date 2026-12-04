@@ -1,10 +1,10 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TG → 光鸭 · 自动转存</title><link rel="stylesheet" href="/static/style.css"><script defer src="/static/app.js"></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TG → 光鸭 · 自动转存</title><link rel="stylesheet" href="/static/style.css"><script defer src="/static/app.js"></script><script defer src="/static/organizer.js"></script><script defer src="/static/strm.js"></script></head>
 <body>
 <header><div><span class="eyebrow">LOCAL · UNRAID</span><h1>TG <span>→</span> 光鸭</h1><p>把关注的分享，收进自己的云盘。</p></div><span class="badge">仅监听新消息</span></header>
 <div class="app-shell">
-<aside class="sidebar"><nav aria-label="功能导航"><a id="nav-overview" href="#overview" aria-controls="page-overview" aria-current="page">概览</a><a id="nav-telegram" href="#telegram" aria-controls="page-telegram">Telegram</a><a id="nav-cloud" href="#cloud" aria-controls="page-cloud">光鸭云盘</a><a id="nav-sources" href="#sources" aria-controls="page-sources">监听来源</a><a id="nav-jobs" href="#jobs" aria-controls="page-jobs">转存记录</a><a id="nav-cleanup" href="#cleanup" aria-controls="page-cleanup">自动清理</a><a id="nav-media" href="#media" aria-controls="page-media">302 播放</a></nav></aside>
+<aside class="sidebar"><nav aria-label="功能导航"><a id="nav-overview" href="#overview" aria-controls="page-overview" aria-current="page">概览</a><a id="nav-telegram" href="#telegram" aria-controls="page-telegram">Telegram</a><a id="nav-cloud" href="#cloud" aria-controls="page-cloud">光鸭云盘</a><a id="nav-sources" href="#sources" aria-controls="page-sources">监听来源</a><a id="nav-jobs" href="#jobs" aria-controls="page-jobs">转存记录</a><a id="nav-organizer" href="#organizer" aria-controls="page-organizer">自动整理</a><a id="nav-strm" href="#strm" aria-controls="page-strm">STRM 生成</a><a id="nav-cleanup" href="#cleanup" aria-controls="page-cleanup">自动清理</a><a id="nav-media" href="#media" aria-controls="page-media">直链缓存</a></nav></aside>
 <main id="page-content" tabindex="-1">
 <div id="notice" role="status" hidden></div>
 <div id="page-overview"><section class="card"><h2>概览</h2><p class="hint">从左侧选择功能，点击待处理或需要处理的数量可查看对应记录。</p>
@@ -37,22 +37,243 @@
 <section class="card"><h2>删除配置</h2><form id="cleanup-delay-form" class="actions"><label>自动清理等待时间（分钟）<input id="cleanup-delay" type="number" min="5" max="600" step="1" value="60" required></label><button>保存等待时间</button></form><p class="hint" id="cleanup-delay-current"></p><p class="hint">范围 5～600 分钟，默认 60 分钟。优先从转存成功时间计算，历史记录无成功时间时从任务创建时间计算。修改会影响尚未提交删除的任务。</p><form id="cleanup-interval-form" class="actions"><label>删除处理间隔（秒）<input id="cleanup-interval" type="number" min="5" max="600" step="1" value="30" required></label><button>保存删除间隔</button></form><p class="hint" id="cleanup-interval-current"></p><p class="hint">范围 5～600 秒，默认 30 秒。每轮核对、提交删除或查询进度后，至少等待此间隔再处理下一轮；实际时间还受目录读取、云端回执和网络耗时影响。只控制自动清理，不改变手动清空，也不突破云盘请求限速。</p><div class="actions"><button id="open-clear" class="danger">一键清空转存目录</button></div><p class="hint">手动清空不受等待时间限制。将预览中的全部文件、文件夹及其内部内容移入回收站，包括手动放入的资源；保留选定目录本身。</p><p id="clear-status" role="status"></p></section>
 </div><div id="page-media" hidden>
 <section class="card" id="media-section">
-<div class="section-head"><h2>Emby · 光鸭 302 播放</h2><span id="media-state" class="status">未启用</span></div>
-<p class="hint">保留 MediaTidy 整理及现有 STRM。客户端改连下面的播放入口后，匹配光鸭路径的原画请求直达云盘；其他资源、字幕和转码交给上游。可将现有 MediaTidy 反代地址设为上游，保留其他网盘的播放链路。</p>
-<form id="media-form"><label class="media-toggle"><input id="media-enabled" type="checkbox">启用光鸭 302</label><div class="media-fields"><label>Emby / MediaTidy 上游地址<input id="media-upstream" type="url" placeholder="http://emby.example:8096" maxlength="2048" autocomplete="off"></label><label>Emby 中的光鸭挂载路径<input id="media-prefix" placeholder="/CloudNAS/CloudDrive/光鸭云盘" maxlength="4096" autocomplete="off"></label><label>光鸭内对应目录<input id="media-cloud-prefix" value="/" placeholder="/" maxlength="4096" autocomplete="off"></label></div><button>保存播放配置</button></form>
-<label>客户端播放入口<input id="media-address" readonly aria-describedby="media-hint"></label><p id="media-hint" class="hint">配置后使用原 Emby 账号登录。此入口不提供管理页面。</p>
-<p id="media-last" class="hint" role="status"></p><p id="media-error" class="error" role="status"></p>
-<div class="section-head media-cache-head"><h3>附加播放入口</h3><span id="media-secondary-state" class="status">未启用</span></div>
-<p class="hint">为另一套 Emby 反代增加光鸭直链，独立保存上游和路径映射。两个入口共享光鸭登录与下面的缓存；用户鉴权及其他请求分别交给各自上游。</p>
-<form id="media-secondary-form"><label class="media-toggle"><input id="media-secondary-enabled" type="checkbox">启用附加入口</label><div class="media-fields"><label>另一套 Emby 反代地址<input id="media-secondary-upstream" type="url" placeholder="http://proxy.example:8096" maxlength="2048" autocomplete="off"></label><label>该上游中的光鸭挂载路径<input id="media-secondary-prefix" placeholder="/CloudNAS/CloudDrive/光鸭云盘" maxlength="4096" autocomplete="off"></label><label>光鸭内对应目录<input id="media-secondary-cloud-prefix" value="/" maxlength="4096" autocomplete="off"></label></div><button>保存附加入口配置</button></form>
-<label>附加入口客户端地址<input id="media-secondary-address" readonly aria-describedby="media-secondary-hint"></label><p id="media-secondary-hint" class="hint"></p><p id="media-secondary-last" class="hint" role="status"></p><p id="media-secondary-error" class="error" role="status"></p>
-<div class="section-head media-cache-head"><h3>直链缓存 · 随链接到期</h3><div class="actions"><button id="refresh-media-cache" class="secondary">刷新缓存列表</button><button id="clear-media-cache" class="secondary">清空直链缓存</button></div></div>
-<p class="hint">有效缓存可供不同 Emby 用户复用，每次播放仍检查用户权限。直链和记录按光鸭返回的有效期同步到期，提前保留 5 秒安全余量；下次访问列表或缓存时移除到期记录，仅在下次播放时重新取链。命中次数包含 GET、HEAD 和拖动请求，不代表人数。</p>
+<div class="section-head"><h2>光鸭直链缓存</h2><div class="actions"><button id="refresh-media-cache" class="secondary">刷新缓存列表</button><button id="clear-media-cache" class="secondary">清空直链缓存</button></div></div>
+<p class="hint">NovaEmby 播放时取得的光鸭直链可复用 5 分钟，之后在下次播放时重新取链。命中次数统计取链请求。</p>
 <p id="media-cache-summary" class="hint" role="status"></p>
-<div class="table-wrap"><table id="media-cache-table"><thead><tr><th>资源 / 光鸭路径</th><th>获取时间</th><th>缓存及记录到期时间</th><th>命中次数</th><th>最近使用</th></tr></thead><tbody id="media-cache-items"></tbody></table></div>
+<div class="table-wrap"><table id="media-cache-table"><thead><tr><th>资源 / 光鸭路径</th><th>获取时间</th><th>缓存到期时间</th><th>命中次数</th><th>最近使用</th></tr></thead><tbody id="media-cache-items"></tbody></table></div>
 <nav class="pagination" aria-label="直链缓存分页"><span id="media-cache-page" aria-live="polite">第 1 / 1 页</span><button id="media-cache-prev" class="secondary" disabled>上一页缓存</button><button id="media-cache-next" class="secondary" disabled>下一页缓存</button></nav>
-<p class="hint">链接提前失效时，可清空直链缓存后重新播放；这不会删除云盘文件或影响已开始的 CDN 连接。光鸭文件移动或删除后需要更新媒体库；请勿让自动清理删除仍需播放的文件。所有入口仅向可信局域网开放。</p>
+<p class="hint">如果文件已更换或链接提前失效，可以清空缓存后重新播放。</p>
 </section>
+</div>
+<div id="page-strm" hidden>
+  <section class="card">
+    <div class="section-head"><h2>STRM 生成</h2><button id="strm-add" type="button">新增方案</button></div>
+    <p class="hint">监听或定时检查 CD2 归档目录，在本地生成 STRM、NFO 和 TMDB 图片。</p>
+    <p id="strm-root" class="hint"></p><p id="strm-error" class="error" role="status" hidden></p>
+    <div class="table-wrap"><table><thead><tr><th>方案 / 目录</th><th>同步状态</th><th>操作</th></tr></thead><tbody id="strm-plans"></tbody></table></div>
+  </section>
+  <section id="strm-preview-card" class="card" hidden>
+    <h2>路径预览</h2><p class="hint">最多 20 条。仅读取 CD2 目录和文件属性。</p>
+    <div class="table-wrap"><table><thead><tr><th>本地输出文件</th><th>写入 STRM 的原片路径</th></tr></thead><tbody id="strm-preview-items"></tbody></table></div>
+  </section>
+  <section id="strm-history-card" class="card" hidden>
+    <div class="section-head"><h2 id="strm-history-title">生成记录</h2><button id="strm-reload" class="secondary" type="button">刷新记录</button></div>
+    <p id="strm-run" class="hint" role="status"></p>
+    <div class="table-wrap"><table><thead><tr><th>CD2 文件</th><th>生成结果</th><th>OneMedia 读取</th><th>Emby 通知</th></tr></thead>
+      <tbody id="strm-items"></tbody></table></div>
+    <nav class="pagination" aria-label="STRM 生成记录分页"><span id="strm-pagination"></span><button id="strm-prev" class="secondary" type="button">上一页</button><button id="strm-next" class="secondary" type="button">下一页</button></nav>
+  </section>
+  <section class="card">
+    <details id="strm-om">
+      <summary>OM 缓存库</summary>
+      <form id="strm-om-search">
+        <div class="media-fields">
+          <label>媒体资源名称<input name="name" placeholder="例如 蜘蛛侠" maxlength="256"></label>
+          <label>TMDB 号<input name="tmdb_id" type="number" min="1" max="2147483647" step="1" placeholder="例如 969681"></label>
+          <label>SHA‑1<input name="sha1" placeholder="40 位文件哈希" maxlength="40" pattern="[0-9A-Fa-f]{40}" spellcheck="false" autocomplete="off"></label>
+          <div class="actions">
+            <button type="submit">查询</button>
+            <button id="strm-om-clear" class="secondary" type="button">清除条件</button>
+          </div>
+        </div>
+      </form>
+      <p id="strm-om-status" class="hint" role="status"></p>
+      <div class="table-wrap"><table><thead><tr><th>资源 / 版本</th><th>TMDB 号</th><th>光鸭文件哈希</th><th>缓存内容</th><th>命中次数</th></tr></thead>
+        <tbody id="strm-om-items"></tbody></table></div>
+      <nav class="pagination" aria-label="OM 缓存分页">
+        <button id="strm-om-prev" class="secondary" type="button">上一页</button>
+        <button id="strm-om-next" class="secondary" type="button">下一页</button>
+        <button id="strm-om-refresh" class="secondary" type="button">刷新</button>
+      </nav>
+    </details>
+  </section>
+  <dialog id="strm-editor">
+    <div class="section-head"><h2 id="strm-editor-title">新增 STRM 方案</h2><button id="strm-close" class="secondary" type="button">取消</button></div>
+    <form id="strm-form" class="organizer-form">
+      <div class="media-fields">
+        <label>方案名<input name="name" maxlength="100" required></label>
+        <label>CD2 连接<select name="profile_id" required></select></label>
+        <label>源目录（CD2）<input name="source" required placeholder="/光鸭云盘/Media"></label>
+        <div>
+          <label for="strm-output">输出目录（本地）</label>
+          <div class="strm-output-control">
+            <input id="strm-output" name="output" required placeholder="/app/strm/1" maxlength="4096" aria-describedby="strm-output-access">
+            <button id="strm-browse-output" class="secondary" type="button">浏览</button>
+          </div>
+          <small id="strm-output-access" role="status"></small>
+        </div>
+        <label>写入 STRM 的原片路径前缀<input name="mount" required placeholder="/CloudNAS/CloudDrive/光鸭云盘/Media"></label>
+        <label>同步模式<select name="mode"><option value="manual">手动生成</option><option value="push">CD2 消息监听 + 定时补扫</option><option value="poll">定时扫描</option></select></label>
+      </div>
+      <p class="hint">STRM、NFO、媒体信息 JSON 和图片都写到选定的本地输出目录。原片路径前缀用于生成 STRM 里的播放地址。</p>
+      <div class="media-fields">
+        <label>补扫间隔（分钟）<input name="poll_minutes" type="number" value="30" min="1" max="1440" required></label>
+        <label>收到 CD2 消息后等待（秒）<input name="push_delay" type="number" value="30" min="1" max="600" required></label>
+        <label>CD2 推送令牌<input name="push_token" type="password" autocomplete="new-password" placeholder="留空沿用 CD2 连接的令牌"></label>
+      </div>
+      <p class="hint">消息监听需要 CD2 的「推送消息」权限。订阅中断时仍按间隔补扫。</p>
+      <h3>视频媒体信息</h3>
+      <label class="media-toggle"><input name="probe" type="checkbox">使用 OneMedia 生成媒体流 JSON</label>
+      <label>单文件读取上限（MiB）<input name="probe_mib" type="number" value="5" min="1" max="128" required></label>
+      <p class="hint">默认关闭。启用后仅分段读取视频头部或容器索引。FF 和原片截图不参与生成。</p>
+      <h3>媒体库更新</h3>
+      <label class="media-toggle"><input name="emby_notify" type="checkbox">生成后通知媒体库</label>
+      <div class="media-fields">
+        <label>媒体库服务<select name="notify_target"><option value="emby">Emby</option><option value="novaemby">NovaEmby</option></select></label>
+        <label>服务地址<input name="emby_url" type="url" placeholder="http://novaemby:8098"></label>
+        <label>API 令牌<input name="emby_token" type="password" autocomplete="new-password"></label>
+        <label>STRM 输出目录在媒体库容器中的路径<input name="emby_root" placeholder="/sbtg2cloud-strm"></label>
+        <label>通知延迟（秒）<input name="emby_delay" type="number" value="10" min="0" max="600" required></label>
+      </div>
+      <p class="hint">NovaEmby 会更新本地剧名索引并只刷新对应剧集，目标必须是只读库。Emby 通知仍需生成媒体流 JSON 并关闭实时监控、截图和片头检测。</p>
+      <p id="strm-editor-error" class="error" role="status" hidden></p><button id="strm-save">保存方案</button>
+    </form>
+  </dialog>
+  <dialog id="strm-output-picker" aria-labelledby="strm-output-heading">
+    <div class="section-head"><h2 id="strm-output-heading">选择本地输出目录</h2><button id="strm-output-close" class="secondary" type="button">取消</button></div>
+    <p id="strm-output-path" class="hint" role="status"></p>
+    <p id="strm-output-error" class="error" role="status" hidden></p>
+    <div id="strm-output-list"></div>
+    <div class="actions">
+      <button id="strm-output-up" class="secondary" type="button" disabled>上一级</button>
+      <button id="strm-output-select" type="button" disabled>选择此目录</button>
+    </div>
+  </dialog>
+</div>
+<div id="page-organizer" hidden>
+<nav id="organizer-nav" class="organizer-nav" aria-label="自动整理栏目">
+  <button type="button" class="secondary" data-organizer-tab="profiles" aria-current="page">整理方案</button>
+  <button type="button" class="secondary" data-organizer-tab="records">整理记录</button>
+  <button type="button" class="secondary" data-organizer-tab="logs">自动整理日志</button>
+  <button type="button" class="secondary" data-organizer-tab="calls">识别调用记录</button>
+  <button type="button" class="secondary" data-organizer-tab="tmdb">TMDB 设置</button>
+  <button type="button" class="secondary" data-organizer-tab="ai">AI 设置</button>
+  <button type="button" class="secondary" data-organizer-tab="traffic">流量统计</button>
+  <button type="button" class="secondary" data-organizer-tab="rules">规则订阅</button>
+</nav>
+<p id="organizer-error" class="error" role="status" hidden></p>
+<div data-organizer-panel="profiles">
+  <section class="card">
+    <div class="section-head"><h2>整理方案</h2><button id="organizer-add" type="button">新增方案</button></div>
+    <div id="organizer-profiles"></div>
+  </section>
+  <section id="organizer-preview-card" class="card" hidden>
+    <h2 id="organizer-preview-title">整理预览</h2><p class="hint">预览已保存方案中的前 10 个视频。</p>
+    <div class="table-wrap"><table><thead><tr><th>来源</th><th>归档与淘汰路径</th><th>结果</th></tr></thead><tbody id="organizer-preview-items"></tbody></table></div>
+  </section>
+</div>
+<section class="card" data-organizer-panel="records" hidden>
+  <div class="section-head"><h2>整理记录</h2><label class="job-filter">整理方案<select data-organizer-picker></select></label></div>
+  <div class="table-wrap"><table><thead><tr><th>来源</th><th>归档与淘汰路径</th><th>进度</th></tr></thead><tbody id="organizer-items"></tbody></table></div>
+  <nav class="pagination" aria-label="整理记录分页"><span id="organizer-page" aria-live="polite"></span><button id="organizer-prev" class="secondary">上一页</button><button id="organizer-next" class="secondary">下一页</button></nav>
+</section>
+<section class="card" data-organizer-panel="logs" hidden>
+  <div class="section-head"><h2>自动整理日志</h2><label class="job-filter">整理方案<select data-organizer-picker></select></label></div>
+  <div class="actions"><button id="organizer-stop-current" type="button" class="secondary" disabled>停止当前任务</button></div>
+  <div class="table-wrap"><table><thead><tr><th>任务</th><th>状态</th><th>结果</th><th>操作</th></tr></thead><tbody id="organizer-runs"></tbody></table></div>
+  <nav class="pagination" aria-label="整理任务分页"><span id="organizer-run-page"></span><button id="organizer-run-prev" class="secondary">上一页</button><button id="organizer-run-next" class="secondary">下一页</button></nav>
+  <section id="organizer-retirement-status" class="organizer-events" hidden>
+    <h3>淘汰计划清理</h3><p id="organizer-retirement-summary" class="hint" role="status"></p>
+  </section>
+  <section id="organizer-events" class="organizer-events" hidden>
+    <div class="section-head"><h3 id="organizer-log-heading">任务详情</h3><button id="organizer-run-calls" type="button" class="secondary">查看本次调用</button></div>
+    <ol id="organizer-log-lines" class="organizer-log-lines"></ol>
+    <nav class="pagination" aria-label="整理日志分页"><span id="organizer-event-page"></span><button id="organizer-event-prev" class="secondary">较新</button><button id="organizer-event-next" class="secondary">较早</button></nav>
+  </section>
+</section>
+<section class="card" data-organizer-panel="calls" hidden>
+  <div class="section-head"><h2>识别调用记录</h2>
+    <div class="actions">
+      <label class="job-filter">接口<select id="organizer-call-provider"><option value="">全部接口</option><option value="tmdb">TMDB</option><option value="ai">AI</option></select></label>
+      <label class="job-filter">整理方案<select id="organizer-call-profile"><option value="">全部方案</option></select></label>
+    </div>
+  </div>
+  <div class="actions" id="organizer-call-scope" hidden><span id="organizer-call-run" class="status"></span><button id="organizer-call-all" type="button" class="secondary">查看全部任务</button></div>
+  <p class="hint">从此版本开始记录实际发出的请求，包含只读预览和正式整理。</p>
+  <div class="table-wrap"><table><thead><tr><th>调用时间</th><th>接口</th><th>文件 / 来源</th><th>结果</th><th>用时</th></tr></thead><tbody id="organizer-calls"></tbody></table></div>
+  <nav class="pagination" aria-label="识别调用分页"><span id="organizer-call-page" aria-live="polite"></span><button id="organizer-call-prev" class="secondary" disabled>上一页</button><button id="organizer-call-next" class="secondary" disabled>下一页</button></nav>
+</section>
+<section class="card" data-organizer-panel="tmdb" hidden>
+  <div class="section-head"><h2>TMDB 设置</h2><button id="organizer-tmdb-calls" type="button" class="secondary">查看 TMDB 调用</button></div>
+  <p class="hint">所有整理方案共用这个凭据核对作品及季集。</p>
+  <form id="organizer-tmdb-form" class="organizer-form">
+    <label>TMDB API Key 或访问令牌<input name="tmdb_token" type="password" autocomplete="new-password" maxlength="8192"></label>
+    <button type="submit">保存 TMDB 设置</button>
+  </form>
+</section>
+<section class="card" data-organizer-panel="ai" hidden>
+  <div class="section-head"><h2>AI 设置</h2><button id="organizer-ai-calls" type="button" class="secondary">查看 AI 调用</button></div>
+  <p class="hint">当规则无法唯一识别时，各方案可用 AI 提取文件名线索，再交给 TMDB 核对。留空地址可关闭 AI 辅助。</p>
+  <form id="organizer-ai-form" class="organizer-form">
+    <div class="media-fields">
+      <label>AI Chat Completions 地址<input name="ai_url" type="url" placeholder="https://example.com/v1/chat/completions" maxlength="2048"></label>
+      <label>AI 模型<input name="ai_model" maxlength="200"></label>
+      <label>AI API Key<input name="ai_token" type="password" autocomplete="new-password" maxlength="8192"></label>
+    </div>
+    <button type="submit">保存 AI 设置</button>
+  </form>
+</section>
+<section class="card" data-organizer-panel="traffic" hidden>
+  <div class="section-head"><h2>光鸭读取流量</h2><span id="organizer-traffic-state" class="status">采样已暂停</span></div>
+  <p class="hint" id="organizer-traffic-sample"></p>
+  <p class="error" id="organizer-traffic-error" role="status" hidden></p>
+  <div id="organizer-traffic-periods" class="organizer-traffic-periods"></div>
+  <p class="hint">光鸭读取量由 CD2 下载任务速度采样估算。短读、停机时段和播放器直连 CDN 的流量可能未计入。整理目录回复按实际收到的字节统计。</p>
+  <form id="organizer-traffic-form" class="organizer-form">
+    <label class="media-toggle"><input name="enabled" type="checkbox">采样 CD2 光鸭下载任务</label>
+    <div class="media-fields">
+      <label>采样连接<select name="profile_id"></select></label>
+      <label>监控 API 令牌<input name="monitor_token" type="password" autocomplete="new-password" maxlength="8192"></label>
+      <label>光鸭路径前缀<input name="cloud_path" value="/光鸭云盘" maxlength="4096" required></label>
+      <label>每日清零时间<input name="reset_time" type="time" value="00:00" required></label>
+      <label>每月清零日<input name="reset_day" type="number" min="1" max="31" step="1" value="1" required></label>
+    </div>
+    <p class="hint">监控令牌需要 CD2 的任务查看权限。按北京时间切换统计周期，月份不足所选日期时取当月最后一天。</p>
+    <button type="submit">保存流量设置</button>
+  </form>
+</section>
+<section class="card" data-organizer-panel="rules" hidden>
+  <div class="section-head"><h2>MediaTidy 规则</h2><button id="organizer-sync" class="secondary">同步订阅</button></div>
+  <ul id="organizer-sources" class="organizer-sources"></ul>
+  <label for="organizer-rule-file">导入 effective-rules.yaml</label>
+  <div class="actions"><input id="organizer-rule-file" type="file" accept=".yaml,.yml,text/yaml"><button id="organizer-import" class="secondary">应用本地规则</button></div>
+  <p id="organizer-rule-status" class="hint" role="status"></p>
+</section>
+<dialog id="organizer-editor" aria-labelledby="organizer-editor-heading">
+  <h2 id="organizer-editor-heading">整理方案</h2>
+  <form id="organizer-form" class="organizer-form">
+    <label>方案名称<input name="name" maxlength="100" required autofocus></label>
+    <label id="organizer-enable" class="media-toggle"><input name="enabled" type="checkbox">启用定时整理</label>
+    <div class="media-fields">
+      <label>CD2 地址<input name="cd2_url" type="url" placeholder="http://192.168.1.100:19798" maxlength="2048" autocomplete="off"></label>
+      <label>CD2 API 令牌<input name="cd2_token" type="password" autocomplete="new-password" maxlength="8192"></label>
+      <label>待整理目录<input name="source" placeholder="/光鸭云盘/待整理" maxlength="4096"></label>
+      <label>归档目录<input name="archive" placeholder="/光鸭云盘/Media" maxlength="4096"></label>
+      <label>命名规则<select name="naming"><option value="standard">标准命名</option></select></label>
+      <label>洗版评分规则<select name="quality"><option value="balanced">均衡评分</option></select></label>
+      <label>扫描间隔（分钟）<input name="minutes" type="number" min="1" max="1440" step="1" value="5" required></label>
+    </div>
+    <label class="media-toggle"><input name="rename" type="checkbox">按命名规则重命名视频</label>
+    <label class="media-toggle"><input name="auto_sync" type="checkbox" checked>启用整理后每 6 小时同步订阅</label>
+    <label class="media-toggle"><input name="wash" type="checkbox">启用洗版</label>
+    <label>淘汰目录<input name="retired" placeholder="/光鸭云盘/洗版淘汰" maxlength="4096"></label>
+    <p class="hint">输入 CD2 中显示的完整路径。洗版确认新版本归档后，才移动旧版本。</p>
+    <details>
+      <summary>淘汰计划清理</summary>
+      <label id="organizer-retirement-enable" class="media-toggle"><input name="retired_cleanup" type="checkbox">启用计划清理</label>
+      <div class="media-fields">
+        <label>每日清理时间（北京时间）<input name="retired_cleanup_time" type="time" value="03:00" required></label>
+        <label>淘汰后保留天数<input name="retired_keep_days" type="number" min="0" max="365" step="1" value="7" required></label>
+      </div>
+      <p class="hint">到期后，通过当前登录的光鸭账号将本方案已登记的淘汰文件移入回收站。淘汰目录保留。</p>
+    </details>
+    <details><summary>分类模板</summary>
+      <label>MediaTidy 分类 YAML<textarea name="categories" rows="7" placeholder="movie:&#10;  电影: {}&#10;tv:&#10;  电视剧: {}" spellcheck="false"></textarea></label>
+    </details>
+    <p id="organizer-editor-error" class="error" role="alert" hidden></p>
+    <div class="actions"><button type="submit">保存方案</button><button id="organizer-editor-close" class="secondary" type="button">取消</button></div>
+  </form>
+</dialog>
 </div>
 <footer>文件在光鸭云端转存。本管理页未设置访问密码，仅向可信局域网开放。</footer>
 </main>

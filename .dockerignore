@@ -5,3 +5,5 @@ data
 .research
 .env
 tests
+tools/onemedia/bin
+tools/onemedia/obj

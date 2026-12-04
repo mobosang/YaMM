@@ -131,8 +131,9 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(options['auto_reconnect'])
                     self.assertEqual(options['connection_retries'], 1)
                     self.assertEqual(tg.state, 'connected')
-                    self.assertEqual([type(call.args[1]) for call in client.add_event_handler.call_args_list],
-                                     [events.NewMessage, events.MessageEdited])
+                    handlers = [call.args[1] for call in client.add_event_handler.call_args_list]
+                    self.assertEqual([type(handler) for handler in handlers], [events.NewMessage, events.MessageEdited])
+                    self.assertTrue(all(not handler.incoming and not handler.outgoing for handler in handlers))
                     client.sign_in.assert_not_called()
 
     async def test_telegram_does_not_inherit_http_proxy(self):

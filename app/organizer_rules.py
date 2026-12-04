@@ -1,0 +1,478 @@
+import math
+import re
+import unicodedata
+from dataclasses import dataclass, replace
+from posixpath import basename, splitext
+
+import yaml
+
+from .cd2 import path_segment
+
+
+RULE_URLS = tuple('https://raw.githubusercontent.com/MuRongYun8/-/refs/heads/master/' + name for name in (
+    'full_rules.yaml', 'naming-rules.yaml', 'quality-rules.yaml', 'tmdb_override',
+))
+RULE_FAMILIES = {
+    'mr', 'mp', 'groups', 'streaming', 'region', 'naming', 'quality', 'tmdb_override', 'tmdb_blacklist',
+}
+RULE_SIZE = 512_000
+TMDB_TAG = re.compile(r'[\[{](?:tmdbid|tmdb)[-=: ]+(\d+)[\]}]', re.I)
+YEAR = re.compile(r'(?<!\w)(18[8-9]\d|19\d\d|20[0-4]\d)(?!\w)')
+SEASON_EPISODE = re.compile(
+    r'(?<![a-z0-9])S(\d{1,3})[ ._-]*E(\d{1,4})(?:[ ._]*(?:E|[-~]E?)(\d{1,4}))?(?!\d)', re.I)
+SEASON = re.compile(r'(?:\bSeason[ ._-]*|\bS)(\d{1,3})(?!\d)|第\s*(\d{1,3})\s*季', re.I)
+EPISODE = re.compile(r'第\s*(\d{1,4})\s*[集话話]|(?<![a-z0-9])(?:EP|E)[ ._-]*(\d{1,4})(?!\d)', re.I)
+RELEASE = re.compile(r'(?:^|[ ._\[(\-])(?:\d{3,4}[pi]|4K|UHD|WEB[ ._-]*DL|Blu[ ._-]*Ray|Remux|HEVC|AV1|[Hx]\.26[456])\b', re.I)
+TEMPLATE = re.compile(r'\{\{\s*([A-Za-z]\w*)\s*\}\}')
+
+
+class Review(Exception):
+    """A file needs a decision before the organizer can move it."""
+
+
+@dataclass(frozen=True)
+class Clues:
+    title: str = ''
+    year: int | None = None
+    kind: str = ''
+    tmdb: int | None = None
+    season: int | None = None
+    episodes: tuple[int, ...] = ()
+
+
+def name_key(value):
+    return ''.join(c for c in unicodedata.normalize('NFKC', value).casefold() if c.isalnum())
+
+
+def episode_range(start, end):
+    if not 1 <= start <= end <= 9999:
+        raise Review('集号范围不明确')
+    return tuple(range(start, end + 1))
+
+
+def parse_name(stem, parent=''):
+    stem = unicodedata.normalize('NFKC', stem)
+    parent = unicodedata.normalize('NFKC', parent)
+    clean = TMDB_TAG.sub('', stem).strip(' ._-')
+    sxe = SEASON_EPISODE.search(clean)
+    ep = EPISODE.search(clean)
+    season = None
+    episodes = ()
+    if sxe:
+        season, start = (int(v) for v in sxe.groups()[:2])
+        episodes = episode_range(start, int(sxe[3]) if sxe[3] else start)
+    else:
+        season_match = SEASON.search(parent)
+        if ep:
+            season = int(season_match[1] or season_match[2]) if season_match else 1
+            episodes = (int(ep[1] or ep[2]),)
+    year_match = next((m for m in YEAR.finditer(clean) if m.start() > 0), None)
+    end = min((m.start() for m in (year_match, sxe, RELEASE.search(clean), ep) if m), default=len(clean))
+    title = re.sub(r'[._]+', ' ', clean[:end]).strip(' ()-[]')
+    if not title or name_key(title).isdigit():
+        parent_clean = TMDB_TAG.sub('', parent)
+        parent_year = next((m for m in YEAR.finditer(parent_clean) if m.start() > 0), None)
+        if not SEASON.fullmatch(parent_clean.strip()):
+            title = re.sub(r'[._]+', ' ', parent_clean[:parent_year.start()] if parent_year else parent_clean).strip(' ()-[]')
+            year_match = year_match or parent_year
+    ids = {int(value) for value in TMDB_TAG.findall(stem + '/' + parent)}
+    if len(ids) > 1:
+        raise Review('文件名和目录给出了不同的 TMDB 编号')
+    return Clues(title, int(year_match[0]) if year_match else None, 'tv' if episodes else '', next(iter(ids), None), season, episodes)
+
+
+def decode_rules(text, allowed=RULE_FAMILIES):
+    if len(text.encode('utf-8')) > RULE_SIZE:
+        raise ValueError('规则文件超过 512 KB')
+    try:
+        document = yaml.safe_load(text)
+    except yaml.YAMLError:
+        raise ValueError('规则 YAML 无法解析') from None
+    if not isinstance(document, dict) or not document or document.keys() - allowed:
+        raise ValueError('YAML 包含无法识别的 MediaTidy 规则类型')
+    if any(not isinstance(records, list) for records in document.values()):
+        raise ValueError('MediaTidy 规则类型下应为列表')
+    return document
+
+
+CATEGORY_FIELDS = {
+    'genre_ids', 'original_language', 'origin_country', 'production_countries',
+    'production_companies', 'networks', 'keyword_ids', 'keywords', 'year',
+    'tmdb_id', 'title', 'original_title', 'status',
+    'include_keywords', 'filename_keywords', 'series_keywords', 'series_actors', 'series_directors',
+    'vote_average', 'release_year', 'file_extension', 'resolution', 'hdr', 'dynamic_range',
+}
+
+
+def category_field(key):
+    return key.lstrip('?!-').rstrip('?')
+
+
+def category_rules(text):
+    if not text.strip():
+        return {'movie': [('电影', [])], 'tv': [('电视剧', [])]}
+    if len(text.encode('utf-8')) > RULE_SIZE:
+        raise ValueError('分类规则超过 512 KB')
+    loader = yaml.SafeLoader(text)
+    try:
+        node = loader.get_single_node()
+        if not isinstance(node, yaml.MappingNode):
+            raise ValueError('分类 YAML 须为 movie / tv 目录规则')
+        result = {'movie': [], 'tv': []}
+        for kind_node, tree in node.value:
+            kind = loader.construct_object(kind_node)
+            if kind not in result or not isinstance(tree, yaml.MappingNode):
+                raise ValueError('分类 YAML 须为 movie / tv 目录规则')
+            for path_node, fields in tree.value:
+                path = loader.construct_object(path_node)
+                if not isinstance(path, str):
+                    raise ValueError('分类目录应为文字路径')
+                for part in path.split('/'):
+                    path_segment(part)
+                if isinstance(fields, yaml.MappingNode):
+                    conditions = [(str(loader.construct_object(k)), loader.construct_object(v, deep=True))
+                                  for k, v in fields.value]
+                elif loader.construct_object(fields, deep=True) is None:
+                    conditions = []
+                else:
+                    raise ValueError('分类规则条件须为映射或空值')
+                for key, tokens in conditions:
+                    if category_field(key) not in CATEGORY_FIELDS or not isinstance(tokens, (str, int, float, list)):
+                        raise ValueError(f'当前无法处理分类条件 {key}')
+                result[kind].append((path, conditions))
+        return result
+    except yaml.YAMLError:
+        raise ValueError('分类 YAML 无法解析') from None
+    finally:
+        loader.dispose()
+
+
+def meets(actual, wanted, contains=False):
+    tokens = wanted if isinstance(wanted, list) else str(wanted).replace('，', ',').split(',')
+    present = {str(value).strip().casefold() for value in actual}
+    include = set()
+    require = set()
+    exclude = set()
+    for raw in tokens:
+        token = str(raw).strip().casefold()
+        if token.startswith(('-', '!')):
+            exclude.add(token[1:])
+        elif token.startswith(('+', '&')):
+            require.add(token[1:])
+        elif token:
+            include.add(token)
+    def matches(term):
+        return any(term in value for value in present) if contains else term in present
+
+    return not any(map(matches, exclude)) and all(map(matches, require)) and (not include or any(map(matches, include)))
+
+
+def in_ranges(actual, wanted):
+    if not actual or not isinstance(actual[0], (int, float)):
+        return False
+    intervals = wanted if isinstance(wanted, list) else str(wanted).replace('，', ',').split(',')
+    for interval in intervals:
+        start, separator, end = str(interval).strip().partition('-')
+        try:
+            lower = float(start) if start else -math.inf
+            upper = float(end) if end else math.inf if separator else lower
+        except ValueError:
+            continue
+        if lower <= actual[0] <= upper:
+            return True
+    return False
+
+
+def safe_name(value):
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', ' ', str(value))
+    name = ' '.join(name.split()).strip(' .')
+    path_segment(name)
+    if len(name.encode('utf-8')) > 255:
+        raise Review('命名规则生成的名称过长')
+    return name
+
+
+def filename_quality(filename, rules):
+    stem, extension = splitext(filename)
+    value = unicodedata.normalize('NFKC', stem)
+
+    def label(choices):
+        return next((name for pattern, name in choices
+                     if re.search(r'(?<![a-z0-9])(?:' + pattern + r')(?![a-z0-9])', value, re.I)), '')
+
+    resolution = label([(r'4320p|8K', '4320p'), (r'2160p|4K', '2160p')] +
+                       [(r, r) for r in ('1080p', '1080i', '720p', '576p', '480p', '360p')])
+    source = label([(r'UHD[ ._-]*Blu[ ._-]*Ray', 'UHD BluRay'), (r'Blu[ ._-]*Ray|BDRip', 'BluRay'),
+                    (r'WEB[ ._-]*DL', 'WEB-DL'), (r'WEB[ ._-]*Rip', 'WEBRip'), (r'WEB', 'WEB')] +
+                   [(r, r) for r in ('HDTV', 'DVDRip', 'DVD', 'SDTV', 'CAM')])
+    if label([(r'Remux', 'Remux')]):
+        source = 'Remux+' + (source if source in ('UHD BluRay', 'BluRay') else 'BD')
+    video = label([(r'(?:[Hx][ ._-]*)?265|HEVC', 'H.265'), (r'(?:[Hx][ ._-]*)?264|AVC', 'H.264'),
+                   (r'AV1', 'AV1'), (r'VP9', 'VP9'), (r'MPEG[ ._-]*2', 'MPEG-2'),
+                   (r'MPEG[ ._-]*4', 'MPEG-4'), ('Xvid', 'Xvid'), ('DivX', 'DivX')])
+    audio = label([
+        (r'DTS[ :._-]*X', 'DTS:X'), (r'(?:Dolby[ ._-]*)?TrueHD.{0,32}?Atmos', 'TrueHD Dolby Atmos'),
+        (r'DTS[ ._-]*HD[ ._-]*MA', 'DTS-HD MA'), (r'TrueHD', 'Dolby TrueHD'),
+        (r'DTS[ ._-]*HD', 'DTS-HD'), (r'(?:DDP|E[ ._-]*AC[ ._-]*3|Dolby[ ._-]*Digital[ ._-]*Plus)(?:[257]\.[01])?.{0,20}?Atmos', 'Dolby Digital Plus Atmos'),
+        (r'DDP(?:[257]\.[01])?|E[ ._-]*AC[ ._-]*3|Dolby[ ._-]*Digital[ ._-]*Plus', 'Dolby Digital Plus'),
+        (r'DTS', 'DTS'), (r'AC[ ._-]*3|DD(?:[257]\.[01])?|Dolby[ ._-]*Digital', 'Dolby Digital'),
+    ] + [(r, r) for r in ('FLAC', 'Opus', 'AAC', 'MP3', 'PCM')])
+    hdr = label([(rf'(?:DV|DoVi|Dolby[ ._-]*Vision)[ ._-]*P(?:rofile[ ._-]*)?{p}', f'Dolby Vision P{p}') for p in (7, 8, 5)] +
+                [(r'Dolby[ ._-]*Vision|DoVi|DV', 'Dolby Vision'), (r'HDR10\+|HDR10Plus', 'HDR10+')] +
+                [(r, r) for r in ('HDR10', 'HLG', 'HDR', 'SDR')])
+    depth = label([(rf'{d}[ ._-]*bit', f'{d}-bit') for d in (12, 10, 8)])
+    rate = re.search(r'(?<!\d)(\d{2,3}(?:\.\d+)?)\s*fps\b', value, re.I)
+    channels = re.search(r'(?<!\d)([257]\.[01])(?!\d)', value)
+    return {
+        'resolution': resolution, 'source': source, 'video_codec': video, 'audio_codec': audio,
+        'hdr': hdr, 'color_depth': depth, 'frame_rate': rate[0] if rate else '', 'file_extension': extension[1:].lower(),
+        'videoFormat': resolution, 'videoCodec': video, 'audioCodec': audio, 'dynamicRange': hdr,
+        'audioProfile': 'Atmos' if 'Atmos' in audio else '',
+        'colorDepth': depth, 'frameRate': rate[0] if rate else '', 'audioChannels': channels[1] if channels else '',
+        'edition': label([(r'Director.?s[ ._-]*Cut', "Director's Cut"), (r'Extended', 'Extended'),
+                          (r'Theatrical', 'Theatrical'), (r'Unrated', 'Unrated'), (r'IMAX', 'IMAX')]),
+        'releaseGroup': rules.labels(value, 'groups'), 'streamingService': rules.labels(value, 'streaming'),
+        'region': rules.labels(value, 'region'),
+    }
+
+
+@dataclass(frozen=True)
+class Quality:
+    accepted: bool
+    score: float | None
+    reason: str
+
+
+class Rules:
+    def __init__(self, remote, local, categories):
+        self.data = {}
+        for text in [*remote, local]:
+            if text:
+                self.data.update(decode_rules(text))
+        self.categories = category_rules(categories)
+        try:
+            self.regex = [(re.compile(rule['pattern']), rule) for rule in self.data.get('mr', [])]
+            self.naming = {rule['id']: rule for rule in self.data.get('naming', [])}
+            self.quality = {rule['id']: rule for rule in self.data.get('quality', [])}
+            self.overrides = {(r['media_type'], int(r['tmdb_id'])): r for r in self.data.get('tmdb_override', [])}
+            self.blacklist = {(r['media_type'], int(r['tmdb_id'])) for r in self.data.get('tmdb_blacklist', [])}
+            for family in ('mp', 'groups', 'streaming', 'region'):
+                for rule in self.data.get(family, []):
+                    if family == 'mp':
+                        if not isinstance(rule['tmdb'], int) or any(not isinstance(rule[k]['season'], int)
+                            or len(rule[k]['ep']) != 2 or not all(isinstance(n, int) for n in rule[k]['ep'])
+                            for k in ('from', 'to')):
+                            raise ValueError('季集映射格式无效')
+                    elif not isinstance(rule, (dict, str)):
+                        raise ValueError('标签字典格式无效')
+        except (TypeError, AttributeError, KeyError, re.error):
+            raise ValueError('MediaTidy 规则条目格式不正确') from None
+
+    def name_rules(self, stem, parent=''):
+        binding = {}
+        for pattern, rule in self.regex:
+            match = pattern.search(stem)
+            if not match:
+                continue
+            if rule.get('bind'):
+                for key, raw in rule['bind'].items():
+                    if isinstance(raw, str) and re.fullmatch(r'\$\d+', raw):
+                        index = int(raw[1:])
+                        raw = match[index] if index <= len(match.groups()) else None
+                    if raw is None:
+                        continue
+                    value = raw if key == 'media' else int(raw)
+                    if key in binding and binding[key] != value:
+                        raise Review('多条识别规则给出了不同的归档身份')
+                    binding[key] = value
+            if 'replace' in rule or rule.get('action') == 'remove':
+                def substitution(match):
+                    return re.sub(r'\$\{?(\d+)\}?', lambda ref: match[int(ref[1])] or ''
+                                  if int(ref[1]) <= len(match.groups()) else '', rule.get('replace', ''))
+                stem = pattern.sub(substitution, stem)
+        clues = parse_name(stem, parent)
+        if clues.tmdb and binding.get('tmdb') and binding['tmdb'] != clues.tmdb:
+            raise Review('文件标注的 TMDB 编号与固定识别规则冲突')
+        return replace(clues, tmdb=binding.get('tmdb', clues.tmdb), kind=binding.get('media', clues.kind),
+                       season=binding.get('season', clues.season),
+                       episodes=(binding['episode'],) if 'episode' in binding else clues.episodes)
+
+    def remap(self, clues):
+        def mapped(number):
+            matches = []
+            for rule in self.data.get('mp', []):
+                start, dest = rule['from'], rule['to']
+                if rule['tmdb'] == clues.tmdb and start['season'] == clues.season and start['ep'][0] <= number <= start['ep'][1]:
+                    matches.append((rule.get('to_tmdb', clues.tmdb), dest['season'], dest['ep'][0] + number - start['ep'][0]))
+            if len(set(matches)) > 1:
+                raise Review('同一集命中了冲突的季集映射')
+            return matches[0] if matches else (clues.tmdb, clues.season, number)
+
+        targets = [mapped(episode) for episode in clues.episodes]
+        if not targets:
+            return clues
+        tmdb, season = targets[0][:2]
+        episodes = tuple(row[2] for row in targets)
+        if any(row[:2] != (tmdb, season) for row in targets) or episodes != tuple(range(episodes[0], episodes[-1]+1)):
+            raise Review('连集映射后跨越不同作品、季或不连续集号')
+        return replace(clues, tmdb=tmdb, season=season, episodes=episodes)
+
+    def labels(self, name, family):
+        for rule in self.data.get(family, []):
+            label = rule if isinstance(rule, str) else rule['name']
+            keywords = [rule] if isinstance(rule, str) else rule['keywords']
+            if any(re.search(r'(?<![a-zA-Z0-9])' + re.escape(str(word)) + r'(?![a-zA-Z0-9])', name, re.I)
+                   for word in keywords):
+                return label
+        return ''
+
+    def category(self, kind, media, filename='', facts=None):
+        facts = facts or {}
+        keywords = media.get('keywords') or {}
+        if isinstance(keywords, dict):
+            keywords = keywords.get('keywords', keywords.get('results', []))
+        credits = media.get('credits') or {}
+        series = (media.get('belongs_to_collection') or {}).get('name') if kind == 'movie' else media.get('name')
+        data = {
+            'genre_ids': [g['id'] for g in (media.get('genres') or [])],
+            'keyword_ids': [g['id'] for g in keywords if isinstance(g, dict) and 'id' in g],
+            'include_keywords': [g.get('name', '') if isinstance(g, dict) else g for g in keywords],
+            'keywords': [media['title']], 'filename_keywords': [filename],
+            'series_keywords': [series] if series else [],
+            'series_actors': [person.get('name', '') for person in (credits.get('cast') or [])],
+            'series_directors': [person.get('name', '') for person in (credits.get('crew') or []) if person.get('job') == 'Director'],
+            'original_language': [media.get('original_language', '')],
+            'origin_country': media.get('origin_country') or [],
+            'production_countries': [x['iso_3166_1'] for x in (media.get('production_countries') or [])],
+            'production_companies': [v for x in (media.get('production_companies') or []) for v in (x.get('id'), x.get('name'))],
+            'networks': [v for x in (media.get('networks') or []) for v in (x.get('id'), x.get('name'))],
+            'year': [media['year']], 'release_year': [media['year']], 'vote_average': [media.get('vote_average')],
+            'file_extension': [facts.get('file_extension', '')], 'resolution': [facts.get('resolution', '')],
+            'hdr': [facts.get('hdr', '')], 'dynamic_range': [facts.get('hdr', '')],
+            'tmdb_id': [media['id']], 'title': [media['title']],
+            'original_title': [media['original_title']], 'status': [media.get('status', '')],
+        }
+        for path, fields in self.categories[kind]:
+            required, optional, series_checks = [], [], []
+            for key, value in fields:
+                field = category_field(key)
+                if field in ('year', 'release_year', 'vote_average'):
+                    match = in_ranges(data[field], value)
+                else:
+                    substring = field in ('keywords', 'filename_keywords') or field.startswith('series_')
+                    match = meets(data[field], value, contains=substring)
+                checked = match != key.lstrip('?').startswith(('!', '-'))
+                if field.startswith('series_'):
+                    series_checks.append(checked)
+                elif key.startswith('?') or key.endswith('?'):
+                    optional.append(checked)
+                else:
+                    required.append(checked)
+            if all(required) and (not optional or any(optional)) and (required or optional or not series_checks or any(series_checks)):
+                return path
+        raise Review('TMDB 资料未命中分类模板')
+
+    def destination(self, rule_id, kind, media, clues, filename, facts, rename=False):
+        if rule_id not in self.naming:
+            raise Review('请选择已同步的 MediaTidy 命名规则')
+        rule = self.naming[rule_id][kind]
+        season = clues.season
+        episode = clues.episodes[0] if clues.episodes else None
+        season_ep = f'S{season:02d}E{episode:02d}' if season is not None and episode is not None else ''
+        if len(clues.episodes) > 1:
+            season_ep += f'-E{clues.episodes[-1]:02d}'
+        values = dict(facts, title=media['title'], originalTitle=media['original_title'], tmdbid=media['id'],
+                      year=media['year'], mediaType=kind, fileExt=splitext(filename)[1][1:],
+                      season=season if season is not None else '', episode=episode if episode is not None else '',
+                      season02=f'{season:02d}' if season is not None else '',
+                      episode02=f'{episode:02d}' if episode is not None else '', seasonEpisode=season_ep)
+        if values.get('source', '').startswith('Remux+'):
+            source = values['source'].removeprefix('Remux+')
+            values['source'] = 'BluRay Remux' if source == 'BD' else source + ' Remux'
+        if values.get('audioCodec') in ('TrueHD Dolby Atmos', 'DTS-HD MA') and values.get('audioChannels'):
+            values['audioCodec'] += ' ' + values['audioChannels']
+
+        def render(template):
+            if any(key.startswith('probe') for key in TEMPLATE.findall(template)):
+                raise Review('命名规则需要视频探测字段')
+            return safe_name(TEMPLATE.sub(lambda m: re.sub(r'[\\/:]', ' ', str(values.get(m[1], ''))), template))
+
+        folders = '/'.join(render(part) for part in rule['folder'].split('/'))
+        category = self.category(kind, media, filename, facts)
+        return category + '/' + folders, render(rule['file']) if rename else filename, category
+
+    def quality_rule(self, rule_id):
+        rule = self.quality.get(rule_id)
+        if not rule:
+            raise Review('请选择已同步的 MediaTidy 评分规则')
+        return rule
+
+    @staticmethod
+    def version(rule, facts):
+        version = rule.get('version') or {}
+        if not version.get('enabled'):
+            return ()
+        slots = version.get('slots', [])
+        if slots:
+            for index, slot in enumerate(slots):
+                if all(facts.get(k) and meets([facts[k]], test) for k, test in slot['match'].items()):
+                    return (index,)
+            if version.get('unmatched', 'best') == 'skip':
+                return None
+            return (-1,)
+        dimensions = version.get('dimensions') or []
+        if any(not facts.get(key) for key in dimensions):
+            raise Review('版本规则要求的分辨率或动态范围未知')
+        return tuple(facts[key] for key in dimensions)
+
+    @staticmethod
+    def eligible(rule, facts):
+        excluded = rule.get('exclude') or {}
+        fields = {'resolutions': 'resolution', 'codecs': 'video_codec', 'hdr_types': 'hdr'}
+        if any(values and key not in fields for key, values in excluded.items()):
+            raise Review('这条评分规则含需要进一步核对的排除条件')
+        return not any(facts.get(field) in (excluded.get(key) or []) for key, field in fields.items())
+
+    @classmethod
+    def compare(cls, rule, candidate, resident):
+        if rule.get('source_extract_metadata') or rule.get('dest_extract_metadata'):
+            raise Review('所选 MediaTidy 评分规则需要源或目标媒体探测')
+        for key, spec in rule.get('scoring', {}).items():
+            if spec.get('enabled') and (key in ('bitrate', 'video_bitrate', 'subtitle')
+                    or any(spec.get(a) is not None for a in ('required', 'min_tracks', 'max_tracks', 'preferred_tracks'))
+                    or any(isinstance(x, dict) and 'value' not in x for x in (spec.get('priority') or []))):
+                raise Review(f'评分维度 {key} 需要轨道或码率信息')
+        new_ok, old_ok = cls.eligible(rule, candidate), cls.eligible(rule, resident)
+        if not new_ok or not old_ok:
+            accepted = new_ok and not old_ok
+            return Quality(accepted, None, '新版本通过排除规则' if accepted else '新版本未通过排除规则')
+
+        points = [0.0, 0.0]
+        compared = 0
+        for field, spec in rule.get('scoring', {}).items():
+            if not spec.get('enabled'):
+                continue
+            weight = float(spec.get('weight', 0))
+            priorities = spec.get('priority') or []
+            if field == 'file_size':
+                values = [10 * min(1, math.log1p(f['file_size'] / 1_000_000_000) / math.log1p(50))
+                          if f.get('file_size') else None for f in (candidate, resident)]
+            else:
+                steps = {}
+                for index, item in enumerate(priorities):
+                    value = item['value'] if isinstance(item, dict) else item
+                    score = float(item['score']) if isinstance(item, dict) else 10 - 9 * index / max(1, len(priorities)-1)
+                    steps[str(value).casefold()] = score
+                fallback = 'Unknown' if field == 'source' else ''
+                values = [steps.get(str(f.get(field) or fallback).casefold()) for f in (candidate, resident)]
+            if None in values and spec.get('unknown_policy', 'ignore') != 'zero':
+                continue
+            compared += 1
+            for index, score in enumerate(values):
+                points[index] += weight * (score if score is not None else 0)
+        if not compared:
+            raise Review('当前文件名缺少可比较的评分字段')
+        delta = round(points[0] - points[1], 6)
+        minimum = float(rule.get('min_score_diff', 0.1))
+        accepted = delta > 0 and delta >= minimum
+        return Quality(accepted, delta, f'新 {points[0]:.2f} / 旧 {points[1]:.2f} · 最低分差 {minimum:g}')

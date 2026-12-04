@@ -1,0 +1,209 @@
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import tempfile
+import time
+import unicodedata
+from contextlib import suppress
+from pathlib import Path, PurePosixPath
+from xml.etree import ElementTree
+
+
+MAX_ASSET_BYTES = 8 * 1024 * 1024
+ROLES = frozenset(('nfo', 'mediainfo', 'tvshow', 'poster', 'fanart', 'logo', 'still'))
+SHA1 = re.compile(r'[0-9a-f]{40}')
+ENTRY_SCHEMA = '''
+CREATE TABLE om_entries (
+  sha1 TEXT PRIMARY KEY COLLATE NOCASE CHECK(length(sha1)=40 AND lower(sha1) NOT GLOB '*[^0-9a-f]*'),
+  hash_type INTEGER NOT NULL, size INTEGER NOT NULL, identity TEXT NOT NULL,
+  tmdb_id INTEGER, media_name TEXT NOT NULL, search_name TEXT NOT NULL,
+  strm_name TEXT NOT NULL, assets TEXT NOT NULL, created REAL NOT NULL, last_used REAL, hits INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID
+'''
+
+
+def normalize_name(value):
+    return unicodedata.normalize('NFKC', value).casefold()
+
+
+def entry_labels(identity, strm_name, nfo):
+    try:
+        tmdb_id = json.loads(identity)[1]
+    except (ValueError, TypeError, IndexError, KeyError):
+        tmdb_id = None
+    if type(tmdb_id) is not int or not 0 < tmdb_id <= 2_147_483_647:
+        tmdb_id = None
+    title = original = show = ''
+    if nfo:
+        try:
+            root = ElementTree.fromstring(nfo)
+            title = root.findtext('title', '').strip()
+            original = root.findtext('originaltitle', '').strip()
+            show = root.findtext('showtitle', '').strip()
+        except ElementTree.ParseError:
+            pass
+    name = ' · '.join(dict.fromkeys(filter(None, (show, title)))) or PurePosixPath(strm_name).stem
+    return tmdb_id, name, normalize_name(' '.join((name, original, strm_name)))
+
+
+class OMCache:
+    """Local archive of path-independent media sidecars and shared artwork."""
+
+    def __init__(self, directory):
+        root = Path(directory)
+        root.mkdir(parents=True, exist_ok=True)
+        self.blobs = root / 'assets'
+        self.db = sqlite3.connect(root / 'index.sqlite3')
+        self.db.row_factory = sqlite3.Row
+        try:
+            self.db.execute('PRAGMA journal_mode=WAL')
+            self.db.execute('PRAGMA synchronous=NORMAL')
+            with self.db:
+                self.db.execute('BEGIN IMMEDIATE')
+                columns = self.db.execute('PRAGMA table_info(om_entries)').fetchall()
+                if not columns:
+                    self.db.execute(ENTRY_SCHEMA)
+                elif [col['name'] for col in columns if col['pk']] != ['sha1']:
+                    self.migrate_sha1_index()
+                self.db.execute('CREATE INDEX IF NOT EXISTS om_entries_recent ON om_entries(created DESC)')
+                self.db.execute('CREATE INDEX IF NOT EXISTS om_entries_tmdb ON om_entries(tmdb_id,created DESC)')
+        except Exception:
+            self.db.close()
+            raise
+
+    def migrate_sha1_index(self):
+        self.db.execute('ALTER TABLE om_entries RENAME TO om_entries_legacy')
+        self.db.execute(ENTRY_SCHEMA)
+        # Prefer a complete entry when older versions indexed one digest under multiple TMDB matches.
+        rows = self.db.execute('''SELECT * FROM om_entries_legacy
+            ORDER BY (instr(assets, '"mediainfo"') > 0) DESC, COALESCE(last_used,created) DESC, created DESC,
+                     sha1, hash_type, size, identity''')
+        for row in rows:
+            sha1 = row['sha1'].strip().lower()
+            if self.db.execute('SELECT 1 FROM om_entries WHERE sha1=?', (sha1,)).fetchone():
+                self.db.execute('''UPDATE om_entries SET hits=hits+?,
+                    last_used=NULLIF(MAX(COALESCE(last_used,0),COALESCE(?,0)),0)
+                    WHERE sha1=? AND hash_type=? AND size=?''',
+                                (row['hits'], row['last_used'], sha1, row['hash_type'], row['size']))
+                continue
+            manifest = json.loads(row['assets'])
+            nfo = self.read_blob(manifest.get('nfo')) if isinstance(manifest, dict) else None
+            labels = entry_labels(row['identity'], row['strm_name'], nfo)
+            self.db.execute('''INSERT INTO om_entries
+                (sha1,hash_type,size,identity,tmdb_id,media_name,search_name,strm_name,assets,created,last_used,hits)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)''',
+                            (sha1, row['hash_type'], row['size'], row['identity'], *labels,
+                             row['strm_name'], row['assets'], row['created'], row['last_used'], row['hits']))
+        self.db.execute('DROP TABLE om_entries_legacy')
+
+    def close(self):
+        self.db.close()
+
+    def lookup(self, key):
+        row = self.db.execute('SELECT assets FROM om_entries WHERE hash_type=? AND sha1=? AND size=? AND identity=?', key).fetchone()
+        return json.loads(row['assets']) if row else None
+
+    def read(self, manifest):
+        if not isinstance(manifest, dict):
+            return None
+        assets = {}
+        for role, digest in manifest.items():
+            if role not in ROLES:
+                return None
+            data = self.read_blob(digest)
+            if data is None:
+                return None
+            assets[role] = data
+        return assets if 'nfo' in assets else None
+
+    def read_blob(self, digest):
+        if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+            return None
+        path = self.blobs / digest[:2] / digest
+        try:
+            with path.open('rb') as stream:
+                data = stream.read(MAX_ASSET_BYTES + 1)
+        except FileNotFoundError:
+            return None
+        if data and len(data) <= MAX_ASSET_BYTES and hashlib.sha256(data).hexdigest() == digest:
+            return data
+        return None
+
+    def put(self, key, strm_name, assets):
+        hash_type, sha1, size, identity = key
+        sha1 = sha1.strip().lower()
+        if not SHA1.fullmatch(sha1):
+            raise ValueError('SHA‑1 须为 40 位十六进制字符')
+        manifest = {}
+        for role, data in assets.items():
+            if role in ROLES and data and len(data) <= MAX_ASSET_BYTES:
+                manifest[role] = self.put_blob(data)
+        if 'nfo' not in manifest:
+            return False
+        labels = entry_labels(identity, strm_name, assets['nfo'])
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            if 'mediainfo' not in manifest:
+                previous = self.db.execute('SELECT assets FROM om_entries WHERE sha1=? AND hash_type=? AND size=?',
+                                           (sha1, hash_type, size)).fetchone()
+                preserved = json.loads(previous['assets']).get('mediainfo') if previous else None
+                if self.read_blob(preserved):
+                    manifest['mediainfo'] = preserved
+            changed = self.db.execute('''INSERT INTO om_entries
+                (sha1,hash_type,size,identity,tmdb_id,media_name,search_name,strm_name,assets,created)
+                VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(sha1) DO UPDATE SET
+                identity=excluded.identity,tmdb_id=excluded.tmdb_id,media_name=excluded.media_name,
+                search_name=excluded.search_name,strm_name=excluded.strm_name,assets=excluded.assets
+                WHERE om_entries.hash_type=excluded.hash_type AND om_entries.size=excluded.size''',
+                                      (sha1, hash_type, size, identity, *labels, strm_name,
+                                       json.dumps(manifest, separators=(',', ':')), time.time())).rowcount
+        return bool(changed)
+
+    def put_blob(self, data):
+        digest = hashlib.sha256(data).hexdigest()
+        path = self.blobs / digest[:2] / digest
+        if path.is_file() and path.stat().st_size == len(data) and path.read_bytes() == data:
+            return digest
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp = tempfile.mkstemp(prefix='.om-', dir=path.parent)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(data)
+            os.replace(temp, path)
+        finally:
+            with suppress(FileNotFoundError):
+                os.unlink(temp)
+        return digest
+
+    def hit(self, key):
+        with self.db:
+            self.db.execute('''UPDATE om_entries SET hits=hits+1,last_used=?
+                WHERE hash_type=? AND sha1=? AND size=? AND identity=?''', (time.time(), *key))
+
+    def page(self, page, *, tmdb_id=None, sha1='', name=''):
+        terms, values = [], []
+        if tmdb_id is not None:
+            terms.append('tmdb_id=?')
+            values.append(tmdb_id)
+        if sha1 := sha1.strip().lower():
+            if not SHA1.fullmatch(sha1):
+                raise ValueError('SHA‑1 须为 40 位十六进制字符')
+            terms.append('sha1=?')
+            values.append(sha1)
+        if name := normalize_name(name.strip()):
+            terms.append('instr(search_name,?)>0')
+            values.append(name)
+        where = ' WHERE ' + ' AND '.join(terms) if terms else ''
+        total, hits = self.db.execute('SELECT COUNT(*),COALESCE(SUM(hits),0) FROM om_entries' + where, values).fetchone()
+        pages = max(1, (total + 24) // 25)
+        page = min(page, pages)
+        rows = self.db.execute('''SELECT hash_type,sha1,size,tmdb_id,media_name,strm_name,assets,created,last_used,hits
+            FROM om_entries''' + where + ' ORDER BY created DESC,sha1 LIMIT 25 OFFSET ?', (*values, (page - 1) * 25))
+        items = []
+        for row in rows:
+            item = dict(row)
+            item['assets'] = sorted(json.loads(item['assets']))
+            items.append(item)
+        return {'total': total, 'hits': hits, 'items': items, 'page': page, 'pages': pages}

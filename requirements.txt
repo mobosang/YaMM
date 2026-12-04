@@ -5,4 +5,6 @@ Telethon==1.40.0
 PySocks==1.7.1
 qrcode==8.2
 pillow==11.2.1
-websockets==15.0.1
+grpcio==1.78.2
+protobuf==6.33.6
+PyYAML==6.0.3

@@ -25,14 +25,72 @@ class Store:
         CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS daily_transfer_usage (
           day TEXT PRIMARY KEY, used_bytes INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS media_links (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,owner TEXT NOT NULL,path TEXT NOT NULL,
-          file_id TEXT NOT NULL,url TEXT NOT NULL,created REAL NOT NULL,expires_at REAL NOT NULL,
-          retained_until REAL NOT NULL,hits INTEGER NOT NULL DEFAULT 0,last_used REAL NOT NULL,
-          UNIQUE(owner,path));
+        CREATE TABLE IF NOT EXISTS organizer_files (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, source TEXT NOT NULL,
+          profile_id INTEGER NOT NULL DEFAULT 1,
+          file_id TEXT NOT NULL, size INTEGER NOT NULL, modified TEXT NOT NULL,
+          state TEXT NOT NULL DEFAULT 'waiting', destination TEXT NOT NULL DEFAULT '',
+          plan TEXT NOT NULL DEFAULT '', cursor INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '',
+          created REAL NOT NULL, updated REAL NOT NULL, UNIQUE(scope,source,file_id,size,modified));
+        CREATE INDEX IF NOT EXISTS organizer_in_progress ON organizer_files(scope,state,id);
+        CREATE INDEX IF NOT EXISTS organizer_history ON organizer_files(updated DESC,id DESC);
+        CREATE TABLE IF NOT EXISTS organizer_profiles (
+          id INTEGER PRIMARY KEY, name TEXT NOT NULL, settings TEXT NOT NULL, next_scan REAL);
+        CREATE TABLE IF NOT EXISTS organizer_runs (
+          id INTEGER PRIMARY KEY, profile_id INTEGER NOT NULL, trigger TEXT NOT NULL, state TEXT NOT NULL,
+          created REAL NOT NULL, started REAL, finished REAL, message TEXT NOT NULL DEFAULT '', cd2_metadata_bytes INTEGER);
+        CREATE INDEX IF NOT EXISTS organizer_run_history ON organizer_runs(profile_id,id DESC);
+        CREATE UNIQUE INDEX IF NOT EXISTS organizer_run_active ON organizer_runs(profile_id)
+          WHERE state IN ('queued','running','stopping');
+        CREATE TABLE IF NOT EXISTS organizer_events (
+          id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, created REAL NOT NULL,
+          level TEXT NOT NULL, message TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS organizer_event_history ON organizer_events(run_id,id DESC);
+        CREATE TABLE IF NOT EXISTS organizer_lookup_calls (
+          id INTEGER PRIMARY KEY, profile_id INTEGER NOT NULL, run_id INTEGER, preview INTEGER NOT NULL,
+          provider TEXT NOT NULL, operation TEXT NOT NULL, filename TEXT NOT NULL, started REAL NOT NULL,
+          state TEXT NOT NULL DEFAULT 'running', http_status INTEGER, elapsed_ms INTEGER);
+        CREATE INDEX IF NOT EXISTS organizer_call_provider ON organizer_lookup_calls(provider,id DESC);
+        CREATE INDEX IF NOT EXISTS organizer_call_profile ON organizer_lookup_calls(profile_id,id DESC);
+        CREATE INDEX IF NOT EXISTS organizer_call_run ON organizer_lookup_calls(run_id,id DESC);
+        CREATE TABLE IF NOT EXISTS strm_plans (
+          id INTEGER PRIMARY KEY, settings TEXT NOT NULL, source_identity TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS strm_runs (
+          id INTEGER PRIMARY KEY, plan_id INTEGER NOT NULL, trigger TEXT NOT NULL, state TEXT NOT NULL,
+          started REAL NOT NULL, finished REAL, message TEXT NOT NULL DEFAULT '',
+          generated INTEGER NOT NULL DEFAULT 0, unchanged INTEGER NOT NULL DEFAULT 0,
+          removed INTEGER NOT NULL DEFAULT 0, issues INTEGER NOT NULL DEFAULT 0,
+          probe_bytes INTEGER NOT NULL DEFAULT 0, probe_unknown INTEGER NOT NULL DEFAULT 0,
+          om_hits INTEGER NOT NULL DEFAULT 0,
+          directory_bytes INTEGER NOT NULL DEFAULT 0);
+        CREATE INDEX IF NOT EXISTS strm_run_history ON strm_runs(plan_id,id DESC);
+        CREATE TABLE IF NOT EXISTS strm_onemedia_reads (
+          id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, cd2_address TEXT NOT NULL, source TEXT NOT NULL,
+          started REAL NOT NULL, finished REAL, bytes INTEGER);
+        CREATE INDEX IF NOT EXISTS strm_onemedia_period ON strm_onemedia_reads(cd2_address,finished);
+        CREATE INDEX IF NOT EXISTS strm_onemedia_run ON strm_onemedia_reads(run_id);
+        CREATE TABLE IF NOT EXISTS strm_items (
+          plan_id INTEGER NOT NULL, source TEXT NOT NULL, fingerprint TEXT NOT NULL DEFAULT '',
+          artifacts TEXT NOT NULL DEFAULT '{}', state TEXT NOT NULL DEFAULT 'waiting',
+          probe_key TEXT NOT NULL DEFAULT '', probe_status TEXT NOT NULL DEFAULT '',
+          probe_result TEXT NOT NULL DEFAULT '', probe_bytes INTEGER,
+          om_hash TEXT NOT NULL DEFAULT '', om_status TEXT NOT NULL DEFAULT '',
+          notice_type TEXT NOT NULL DEFAULT '', notice_due REAL, notice_status TEXT NOT NULL DEFAULT '',
+          notice_path TEXT NOT NULL DEFAULT '',
+          message TEXT NOT NULL DEFAULT '', updated REAL NOT NULL, PRIMARY KEY(plan_id,source));
+        CREATE INDEX IF NOT EXISTS strm_item_history ON strm_items(plan_id,updated DESC);
+        CREATE INDEX IF NOT EXISTS strm_notice_queue ON strm_items(notice_due) WHERE notice_due IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS organizer_cd2_traffic (
+          source TEXT NOT NULL, minute INTEGER NOT NULL, bytes REAL NOT NULL, probe_bytes REAL NOT NULL,
+          sampled_seconds REAL NOT NULL, PRIMARY KEY(source,minute));
+        CREATE TABLE IF NOT EXISTS organizer_retirement_runs (
+          id INTEGER PRIMARY KEY, profile_id INTEGER NOT NULL, retired_root TEXT NOT NULL, cloud_owner TEXT NOT NULL,
+          created REAL NOT NULL, state TEXT NOT NULL, message TEXT NOT NULL, keep_days INTEGER NOT NULL, scheduled_time TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS organizer_retirement_history ON organizer_retirement_runs(profile_id,id DESC);
+        CREATE TABLE IF NOT EXISTS organizer_retirement_schedule (profile_id INTEGER PRIMARY KEY, next_at REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS directory_clears (
           id TEXT PRIMARY KEY,parent_id TEXT NOT NULL,parent_name TEXT NOT NULL,
-          items TEXT NOT NULL,state TEXT NOT NULL,created REAL NOT NULL,error TEXT NOT NULL DEFAULT '');
+          items TEXT NOT NULL,state TEXT NOT NULL,created REAL NOT NULL,error TEXT NOT NULL DEFAULT '',retirement_run_id INTEGER);
         CREATE TABLE IF NOT EXISTS directory_clear_parts (
           clear_id TEXT NOT NULL,part INTEGER NOT NULL,ids TEXT NOT NULL,state TEXT NOT NULL,
           task TEXT NOT NULL DEFAULT '',next_at REAL NOT NULL DEFAULT 0,PRIMARY KEY(clear_id,part));
@@ -48,6 +106,23 @@ class Store:
           next_at REAL NOT NULL DEFAULT 0, remote_task TEXT, error TEXT NOT NULL DEFAULT '',
           created REAL NOT NULL, updated REAL NOT NULL);
         ''')
+        if 'profile_id' not in {row[1] for row in self.db.execute('PRAGMA table_info(organizer_files)')}:
+            self.db.execute('ALTER TABLE organizer_files ADD COLUMN profile_id INTEGER NOT NULL DEFAULT 1')
+        if 'cd2_metadata_bytes' not in {row[1] for row in self.db.execute('PRAGMA table_info(organizer_runs)')}:
+            self.db.execute('ALTER TABLE organizer_runs ADD COLUMN cd2_metadata_bytes INTEGER')
+        strm_run_columns = {row[1] for row in self.db.execute('PRAGMA table_info(strm_runs)')}
+        for name in ('om_hits', 'probe_unknown'):
+            if name not in strm_run_columns:
+                self.db.execute(f'ALTER TABLE strm_runs ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0')
+        self.db.execute('CREATE INDEX IF NOT EXISTS strm_run_probe_period ON strm_runs(finished) WHERE probe_bytes>0 OR probe_unknown>0')
+        strm_columns = {row[1] for row in self.db.execute('PRAGMA table_info(strm_items)')}
+        for name in ('om_hash', 'om_status', 'notice_path'):
+            if name not in strm_columns:
+                self.db.execute(f"ALTER TABLE strm_items ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+        if 'retirement_run_id' not in {row[1] for row in self.db.execute('PRAGMA table_info(directory_clears)')}:
+            self.db.execute('ALTER TABLE directory_clears ADD COLUMN retirement_run_id INTEGER')
+        self.db.execute('CREATE INDEX IF NOT EXISTS directory_clears_retirement ON directory_clears(retirement_run_id)')
+        self.db.execute('CREATE INDEX IF NOT EXISTS organizer_profile_history ON organizer_files(profile_id,updated DESC,id DESC)')
         if 'resource_name' not in {row[1] for row in self.db.execute('PRAGMA table_info(jobs)')}:
             self.db.execute("ALTER TABLE jobs ADD COLUMN resource_name TEXT NOT NULL DEFAULT ''")
         columns = {row[1] for row in self.db.execute('PRAGMA table_info(jobs)')}
@@ -77,10 +152,13 @@ class Store:
         self.db.execute("UPDATE jobs SET status='queued' WHERE status='preparing'")
         self.db.execute("UPDATE directory_clears SET state='uncertain',error='删除提交中断，请核对回收站；不会重发' WHERE id IN (SELECT clear_id FROM directory_clear_parts WHERE state='deleting')")
         self.db.execute("UPDATE directory_clear_parts SET state='uncertain' WHERE state='deleting'")
+        self.db.execute("UPDATE organizer_lookup_calls SET state='interrupted' WHERE state='running'")
+        self.db.execute("UPDATE strm_runs SET state='interrupted' WHERE state='running'")
+        self.db.execute("UPDATE strm_items SET probe_status='interrupted' WHERE probe_status='reading'")
+        self.db.execute('UPDATE strm_onemedia_reads SET finished=started WHERE finished IS NULL')
         if self.get('cloud_token') and not self.get('cloud_cache_owner'):
             self.db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)',
                             ('cloud_cache_owner', json.dumps(secrets.token_hex(16))))
-        self.db.execute('UPDATE media_links SET retained_until=expires_at WHERE retained_until!=expires_at')
         self.db.commit()
 
     def get(self, key, default=None):
@@ -140,44 +218,12 @@ class Store:
         return None
 
     def save_cloud_token(self, value, new_session=False):
-        # Rotate cache ownership atomically with QR login, but preserve it during token refresh.
+        # Retired-file cleanup uses the account identifier to guard against account changes.
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', ('cloud_token', json.dumps(value)))
             if new_session or not self.get('cloud_cache_owner'):
                 self.db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)',
                                 ('cloud_cache_owner', json.dumps(secrets.token_hex(16))))
-            if new_session:
-                self.db.execute('DELETE FROM media_links')
-
-    def media_link(self, owner, path, now):
-        rows = self.rows('''SELECT id,url FROM media_links
-            WHERE owner=? AND path=? AND expires_at>? AND retained_until>?''', (owner, path, now, now))
-        if not rows:
-            return None
-        self.execute('UPDATE media_links SET hits=hits+1,last_used=? WHERE id=?', (now, rows[0]['id']))
-        return rows[0]['url']
-
-    def save_media_link(self, owner, path, file_id, url, created, expires_at):
-        with self.db:
-            self.db.execute('DELETE FROM media_links WHERE expires_at<=?', (created,))
-            self.db.execute('''INSERT INTO media_links(owner,path,file_id,url,created,expires_at,retained_until,last_used)
-                VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(owner,path) DO UPDATE SET
-                file_id=excluded.file_id,url=excluded.url,created=excluded.created,expires_at=excluded.expires_at,
-                retained_until=excluded.retained_until,hits=0,last_used=excluded.last_used''',
-                (owner, path, file_id, url, created, expires_at, expires_at, created))
-
-    def media_cache_page(self, page, page_size=20):
-        now, owner = time.time(), self.get('cloud_cache_owner', '')
-        self.execute('DELETE FROM media_links WHERE expires_at<=?', (now,))
-        stats = self.rows('''SELECT COUNT(*) total,COALESCE(SUM(expires_at>?),0) valid
-            FROM media_links WHERE owner=?''', (now, owner))[0]
-        pages = max(1, (stats['total'] + page_size - 1) // page_size)
-        page = min(page, pages)
-        # Never return the signed URL or cache ownership key through the management API.
-        items = self.rows('''SELECT id,path,created,expires_at,retained_until,hits,last_used,
-            expires_at>? AS usable FROM media_links WHERE owner=? ORDER BY last_used DESC,id DESC LIMIT ? OFFSET ?''',
-            (now, owner, page_size, (page - 1) * page_size))
-        return {**stats, 'items': items, 'page': page, 'pages': pages, 'page_size': page_size}
 
     def rows(self, sql, params=()):
         return [dict(x) for x in self.db.execute(sql, params).fetchall()]
@@ -186,6 +232,21 @@ class Store:
         result = self.db.execute(sql, params)
         self.db.commit()
         return result
+
+    def organizer_calls(self, provider, profile_id, run_id, page):
+        filters = []
+        values = []
+        for column, value in (('provider', provider), ('profile_id', profile_id), ('run_id', run_id)):
+            if value is not None:
+                filters.append('c.' + column + '=?')
+                values.append(value)
+        where = ' WHERE ' + ' AND '.join(filters) if filters else ''
+        total = self.rows('SELECT COUNT(*) AS n FROM organizer_lookup_calls c' + where, values)[0]['n']
+        page = min(page, max(1, (total + 19) // 20))
+        items = self.rows('''SELECT c.*,p.name AS profile_name FROM organizer_lookup_calls c
+            LEFT JOIN organizer_profiles p ON p.id=c.profile_id''' + where + ' ORDER BY c.id DESC LIMIT 20 OFFSET ?',
+                          (*values, (page - 1) * 20))
+        return {'items':items, 'page':page, 'total':total}
 
     def update_job(self, job_id, **fields):
         allowed = {'status', 'attempts', 'next_at', 'remote_task', 'error', 'code', 'resource_name',

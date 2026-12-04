@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import tempfile
 import unittest
@@ -6,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+from telethon import types
 from telethon.errors import FloodWaitError
 
 from app.store import Store
@@ -46,9 +48,47 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         parent.setLevel(logging.WARNING)
         self.assertTrue(LISTENER_LOG.isEnabledFor(logging.INFO))
 
+    async def test_cancelled_history_request_does_not_cancel_listener(self):
+        self.tg.connect_once = AsyncMock(return_value=True)
+        self.tg.client.get_messages = AsyncMock(side_effect=asyncio.CancelledError)
+        with patch('app.telegram.asyncio.sleep', new=AsyncMock(side_effect=[None, RuntimeError('test complete')])):
+            with self.assertRaisesRegex(RuntimeError, 'test complete'):
+                await self.tg.run()
+        self.assertEqual(self.tg.connect_once.await_count, 2)
+        self.assertEqual(self.tg.state, 'disconnected')
+        self.assertIsNone(self.tg.ready_at)
+        self.assertFalse(self.tg.initialized)
+
+    async def test_stopping_listener_cancels_pending_history_request(self):
+        started = asyncio.Event()
+
+        async def blocked(*args, **kwargs):
+            started.set()
+            await asyncio.Future()
+
+        self.tg.connect_once = AsyncMock(return_value=True)
+        self.tg.client.get_messages = AsyncMock(side_effect=blocked)
+        listener = asyncio.create_task(self.tg.run())
+        await asyncio.wait_for(started.wait(), timeout=2)
+        listener.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await listener
+        self.assertEqual(self.tg.connect_once.await_count, 1)
+        self.assertEqual(self.tg.state, 'connected')
+
+    async def test_direct_link_entity_and_inline_button_are_read_from_same_message(self):
+        caption = '🎬 名称 '
+        direct = 'https://www.guangyapan.com/s/direct'
+        post = message(20, 950, 'button')
+        post.raw_text = caption + direct + 'More'
+        post.entities = [types.MessageEntityUrl(len(caption.encode('utf-16-le')) // 2, len(direct))]
+        await self.tg.message(SimpleNamespace(chat_id=5, message=post))
+        self.assertCountEqual(self.store.rows('SELECT share_id FROM jobs'), [
+            {'share_id': 'button'}, {'share_id': 'direct'}])
+
     async def test_live_edit_and_online_check_backfill_once_with_diagnostics(self):
         original = message(21, 950)
-        edited = message(21, 950, 'late', edited=960)
+        edited = message(21, 950, 'late', edited=960, out=True)
         absent_update = message(22, 970, 'missing-event')
         self.tg.client.get_messages = AsyncMock(return_value=[
             original, edited, absent_update, message(23, 975, 'late')])
@@ -64,19 +104,34 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any('id=21 via=live queued=0 duplicate=0' in row for row in audit.output))
         self.assertTrue(any('id=21 via=edit queued=1' in row for row in audit.output))
         self.assertTrue(any('id=22 via=check queued=1' in row for row in audit.output))
-        self.assertEqual(len(audit.output), 4)
+        self.assertEqual(sum('Telegram message ' in row for row in audit.output), 4)
+        self.assertTrue(any('Telegram check completed source=5' in row for row in audit.output))
         self.assertNotIn('guangyapan.com', ' '.join(audit.output))
         self.tg.client.get_messages.assert_awaited_once_with(
             5, limit=CHECK_LIMIT, reverse=True, offset_date=datetime.fromtimestamp(939, timezone.utc))
 
-    async def test_check_filters_before_reconnection_and_outgoing(self):
+    async def test_check_applies_reconnection_boundary_to_both_message_directions(self):
         self.tg.ready_at = 955.4
         self.tg.client.get_messages = AsyncMock(return_value=[
             message(10, 954, 'offline'), message(11, 957, 'out', out=True),
             message(12, 958, 'online')])
         await self.tg.check_recent()
-        self.assertEqual(self.store.rows('SELECT share_id FROM jobs'), [{'share_id': 'online'}])
+        self.assertCountEqual(self.store.rows('SELECT share_id FROM jobs'), [
+            {'share_id': 'out'}, {'share_id': 'online'}])
         self.assertEqual(self.tg.client.get_messages.await_args.kwargs['offset_date'].timestamp(), 954)
+
+    async def test_own_new_share_is_queued_and_reposting_it_is_duplicate(self):
+        first = message(31, 960, 'own-share', out=True)
+        second = message(32, 961, 'own-share', out=True)
+        with self.assertLogs(LISTENER_LOG, level='INFO') as audit:
+            for post in (first, first, second):
+                await self.tg.message(SimpleNamespace(chat_id=5, message=post))
+        jobs = self.store.rows('SELECT id,share_id,message_id FROM jobs')
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual((jobs[0]['share_id'], jobs[0]['message_id']), ('own-share', 31))
+        self.assertEqual(self.store.rows('SELECT job_id,source_id,message_id FROM duplicate_shares'),
+                         [{'job_id': jobs[0]['id'], 'source_id': 5, 'message_id': 32}])
+        self.assertTrue(any('id=32 via=live queued=0 duplicate=1' in line for line in audit.output))
 
     async def test_in_flight_check_cannot_enqueue_after_reconnect_or_source_disable(self):
         async def after_reconnect(*args, **kwargs):

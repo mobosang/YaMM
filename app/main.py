@@ -1,16 +1,20 @@
 import asyncio
 import base64
 import io
+import logging
 import os
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
-from typing import Annotated
+from typing import Annotated, Literal
 
 import httpx
 import qrcode
 from fastapi import FastAPI, HTTPException, Request, Query
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -22,10 +26,19 @@ from .telegram import Telegram
 from .worker import Worker
 from .cleanup import history_preview, queue_history
 from .directory_clear import DirectoryClear
-from .media import MediaProxy, media_settings
+from .cd2 import DriveError
+from .cd2_link_cache import CD2LinkCache
+from .organizer import Organizer, OrganizerRecognition, OrganizerSettings
+from .organizer_retirement import OrganizerRetirement
+from .organizer_rules import RULE_SIZE
+from .organizer_traffic import OrganizerTraffic, TrafficSettings
+from .strm import Strm, StrmSettings
 
 DATA = Path(os.environ.get('DATA_DIR', './data'))
 STATIC = Path(__file__).parent / 'static'
+log = logging.getLogger(__name__)
+for name in ('httpx', 'httpcore'):
+    logging.getLogger(name).setLevel(logging.WARNING)
 
 
 def qr_image(url):
@@ -47,11 +60,20 @@ async def lifespan(app):
     app.state.cloud_qr = {'state': 'idle'}
     app.state.cloud_login_task = None
     app.state.worker = Worker(store, cloud)
-    app.state.media = MediaProxy(store, cloud)
-    app.state.media_secondary = MediaProxy(store, cloud, secondary=True, cache_lock=app.state.media.cache_lock)
-    await app.state.media.start()
-    await app.state.media_secondary.start()
-    tasks = [asyncio.create_task(tg.run()), asyncio.create_task(app.state.worker.run())]
+    app.state.organizer = Organizer(store, cloud.operation_lock)
+    strm_mounts = tuple(filter(None, os.environ.get('STRM_OUTPUT_MOUNTS', '').split(os.pathsep)))
+    app.state.strm = Strm(store, app.state.organizer, os.environ.get('STRM_OUTPUT_ROOT') or DATA / 'strm',
+                         strm_mounts, DATA / 'om-cache')
+    app.state.organizer_traffic = OrganizerTraffic(store, app.state.organizer)
+    app.state.organizer_retirement = OrganizerRetirement(store, cloud, app.state.organizer, app.state.worker.directory_clear)
+    try:
+        app.state.link_cache = CD2LinkCache(DATA / 'nova-link-cache' / 'links.sqlite3')
+    except (OSError, sqlite3.Error) as error:
+        log.warning('CD2 link cache is unavailable (%s)', type(error).__name__)
+        app.state.link_cache = None
+    tasks = [asyncio.create_task(tg.run()), asyncio.create_task(app.state.worker.run()),
+             asyncio.create_task(app.state.organizer.run()), asyncio.create_task(app.state.organizer_traffic.run()),
+             asyncio.create_task(app.state.organizer_retirement.run()), asyncio.create_task(app.state.strm.run())]
     yield
     if app.state.cloud_login_task:
         tasks.append(app.state.cloud_login_task)
@@ -59,7 +81,7 @@ async def lifespan(app):
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
     await tg.close()
-    await asyncio.gather(app.state.media.close(), app.state.media_secondary.close())
+    await app.state.organizer.close()
     await cloud.http.aclose()
     store.db.close()
 
@@ -85,6 +107,7 @@ async def local_api_guard(request: Request, call_next):
 
 
 @app.exception_handler(CloudError)
+@app.exception_handler(DriveError)
 async def cloud_exception(request, error):
     return JSONResponse({'detail': str(error)}, status_code=400)
 
@@ -92,6 +115,13 @@ async def cloud_exception(request, error):
 @app.exception_handler(ValueError)
 async def value_exception(request, error):
     return JSONResponse({'detail': str(error)}, status_code=400)
+
+
+@app.exception_handler(RequestValidationError)
+async def organizer_validation_exception(request, error):
+    if request.url.path.startswith(('/api/organizer', '/api/strm')):
+        return JSONResponse({'detail': '配置格式有误，请检查输入'}, status_code=422)
+    return await request_validation_exception_handler(request, error)
 
 
 @app.exception_handler(httpx.HTTPError)
@@ -127,8 +157,6 @@ async def state():
         'cleanup_queue': {r['cleanup_state']: r['n'] for r in store.rows("""SELECT cleanup_state,COUNT(*) n
             FROM jobs WHERE status='success' AND cleanup_enabled=1 GROUP BY cleanup_state""")},
         'cleanup_progress': store.cleanup_progress(app.state.worker.current_cleanup_id),
-        'media_proxy': app.state.media.status(),
-        'media_proxy_secondary': app.state.media_secondary.status(),
         'directory_clear': app.state.directory_clear.latest(),
         'counts': {r['status']: r['n'] for r in store.rows('SELECT status,COUNT(*) n FROM jobs GROUP BY status')},
     }
@@ -139,47 +167,149 @@ class Credentials(BaseModel):
     api_hash: str = Field(pattern=r'^[a-fA-F0-9]{32}$')
 
 
-class MediaSettings(BaseModel):
-    enabled: bool = Field(strict=True)
-    upstream_url: str = Field(default='', max_length=2048)
-    emby_prefix: str = Field(default='', max_length=4096)
-    cloud_prefix: str = Field(default='/', max_length=4096)
-
-
-def set_media_settings(value, request, proxy):
-    settings = media_settings(value.model_dump())
-    parsed = urlsplit(settings['upstream_url'])
-    if (settings['enabled'] and parsed.hostname in (request.url.hostname, 'localhost', '127.0.0.1', '::1', 'sbtg2cloud')
-        and str(parsed.port or (443 if parsed.scheme == 'https' else 80)) in (
-            str(request.url.port or 80), os.environ.get('EMBY_PROXY_PORT', '12359'),
-            os.environ.get('EMBY_PROXY_LISTEN_PORT', ''), os.environ.get('EMBY_PROXY_SECONDARY_PORT', '12360'),
-            os.environ.get('EMBY_PROXY_SECONDARY_LISTEN_PORT', ''), '8080')):
-        raise HTTPException(400, '上游地址不可指向 sbtg2cloud 自身的管理或播放端口')
-    app.state.store.set(proxy.setting_key, settings)
-    proxy.error = ''
-    return {'ok': True}
-
-
-@app.post('/api/media/settings')
-async def save_media_settings(value: MediaSettings, request: Request):
-    return set_media_settings(value, request, app.state.media)
-
-
-@app.post('/api/media/secondary/settings')
-async def save_secondary_media_settings(value: MediaSettings, request: Request):
-    return set_media_settings(value, request, app.state.media_secondary)
+def link_cache():
+    if app.state.link_cache is None:
+        raise HTTPException(503, '直链缓存暂不可用')
+    return app.state.link_cache
 
 
 @app.get('/api/media/cache')
-async def media_cache(page: int = Query(1, ge=1)):
-    return app.state.store.media_cache_page(page)
+def media_cache(page: int = Query(1, ge=1)):
+    try:
+        return link_cache().page(page)
+    except sqlite3.Error:
+        raise HTTPException(503, '直链缓存暂不可用') from None
+
+
+class OrganizerRuleFile(BaseModel):
+    text: str = Field(max_length=RULE_SIZE)
+
+
+class OrganizerProfileForm(OrganizerSettings):
+    name: str | None = Field(default=None, max_length=100)
+    copy_from: int | None = Field(default=None, ge=1)
+
+
+@app.get('/api/strm')
+async def strm_status(plan_id: int | None = Query(None, ge=1), page: int = Query(1, ge=1, le=1_000_000)):
+    return app.state.strm.status(plan_id, page)
+
+
+@app.post('/api/strm/settings')
+async def strm_save(value: StrmSettings, plan_id: int | None = Query(None, ge=1)):
+    return {'id': app.state.strm.save(value, plan_id)}
+
+
+@app.get('/api/strm/output-folders')
+async def strm_output_folders(path: str | None = Query(None, max_length=4096)):
+    return app.state.strm.output_folders(path)
+
+
+@app.get('/api/strm/om-cache')
+async def strm_om_cache(page: int = Query(1, ge=1, le=1_000_000),
+                        tmdb_id: int | None = Query(None, ge=1, le=2_147_483_647),
+                        sha1: str = Query('', max_length=80), name: str = Query('', max_length=256)):
+    cache = app.state.strm.om
+    if cache is None:
+        return {'total': 0, 'hits': 0, 'items': [], 'page': 1, 'pages': 1, 'available': False}
+    return cache.page(page, tmdb_id=tmdb_id, sha1=sha1, name=name)
+
+
+@app.post('/api/strm/preview')
+async def strm_preview(plan_id: int = Query(..., ge=1)):
+    return await app.state.strm.preview(plan_id)
+
+
+@app.post('/api/strm/run')
+async def strm_run(plan_id: int = Query(..., ge=1)):
+    return {'id': app.state.strm.start(plan_id)}
+
+
+@app.get('/api/organizer')
+async def organizer_status(page: int = Query(1, ge=1, le=1_000_000), profile_id: int = Query(1, ge=1)):
+    return app.state.organizer.status(page, profile_id)
+
+
+@app.post('/api/organizer/profiles')
+async def organizer_create(value: OrganizerProfileForm):
+    return {'id': app.state.organizer.create(value.name or '', value.model_dump(exclude_unset=True), value.copy_from)}
+
+
+@app.post('/api/organizer/settings')
+async def organizer_settings(value: OrganizerProfileForm, profile_id: int = Query(1, ge=1)):
+    app.state.organizer.save(value.model_dump(exclude_unset=True), profile_id, value.name)
+    return {'ok': True}
+
+
+@app.post('/api/organizer/recognition')
+async def organizer_recognition(value: OrganizerRecognition):
+    app.state.organizer.save_recognition(value.model_dump(exclude_unset=True))
+    return {'ok': True}
+
+
+@app.post('/api/organizer/rules/sync')
+async def organizer_sync():
+    await app.state.organizer.sync_rules()
+    return {'ok': True}
+
+
+@app.post('/api/organizer/rules/import')
+async def organizer_import(value: OrganizerRuleFile):
+    app.state.organizer.import_rules(value.text)
+    return {'ok': True}
+
+
+@app.post('/api/organizer/preview')
+async def organizer_preview(profile_id: int = Query(1, ge=1)):
+    return {'items': await app.state.organizer.scan(preview=True, profile_id=profile_id)}
+
+
+@app.post('/api/organizer/run')
+async def organizer_run(profile_id: int = Query(1, ge=1)):
+    return {'run_id': app.state.organizer.start(profile_id)}
+
+
+@app.post('/api/organizer/stop')
+async def organizer_stop(profile_id: int = Query(1, ge=1)):
+    app.state.organizer.stop(profile_id)
+    return {'ok': True}
+
+
+@app.get('/api/organizer/logs')
+async def organizer_logs(profile_id: int = Query(1, ge=1), page: int = Query(1, ge=1, le=1_000_000),
+                         run_id: int | None = Query(None, ge=1), events: int = Query(1, ge=1, le=1_000_000)):
+    return app.state.organizer.logs(profile_id, page, run_id, events)
+
+
+@app.get('/api/organizer/calls')
+async def organizer_calls(provider: Literal['tmdb', 'ai'] | None = None, profile_id: int | None = Query(None, ge=1),
+                          run_id: int | None = Query(None, ge=1), page: int = Query(1, ge=1, le=1_000_000)):
+    return app.state.store.organizer_calls(provider, profile_id, run_id, page)
+
+
+@app.get('/api/organizer/traffic')
+async def organizer_traffic_status():
+    return app.state.organizer_traffic.status()
+
+
+@app.post('/api/organizer/traffic')
+async def organizer_traffic_settings(value: TrafficSettings):
+    app.state.organizer_traffic.save(value.model_dump(exclude_unset=True))
+    return {'ok': True}
+
+
+@app.post('/api/organizer/{job_id}/retry')
+async def organizer_retry(job_id: int, profile_id: int = Query(1, ge=1)):
+    app.state.organizer.retry(job_id, profile_id)
+    return {'ok': True}
 
 
 @app.post('/api/media/cache/clear')
-async def clear_media_cache():
-    async with app.state.media.cache_lock:
-        count = app.state.store.execute('DELETE FROM media_links').rowcount
-        return {'cleared': count}
+def clear_media_cache():
+    try:
+        return {'cleared': link_cache().clear()}
+    except sqlite3.Error:
+        raise HTTPException(503, '直链缓存暂不可用') from None
 
 
 class ShareLimit(BaseModel):

@@ -1,0 +1,622 @@
+import json
+import tempfile
+import time
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from posixpath import basename, dirname
+from unittest.mock import patch
+
+import asyncio
+import grpc
+import httpx
+
+from app import cd2_pb2 as wire
+from app.cd2 import CD2, DriveError, Entry
+from app.organizer import Organizer
+from app.organizer_lookup import LookupError, TMDB
+from app.organizer_rules import Rules, filename_quality
+from app.store import Store
+
+
+RULES = '''
+naming:
+  - id: standard
+    movie:
+      folder: "{{title}} ({{year}}) [tmdbid-{{tmdbid}}]"
+      file: "{{title}} ({{year}}).{{fileExt}}"
+    tv:
+      folder: "{{title}} ({{year}}) [tmdbid-{{tmdbid}}]/Season {{season02}}"
+      file: "{{title}} - {{seasonEpisode}}.{{fileExt}}"
+quality:
+  - id: balanced
+    min_score_diff: 2
+    scoring:
+      resolution: {enabled: true, weight: 10, priority: [2160p, 1080p]}
+    exclude: {resolutions: [480p]}
+mr:
+  - pattern: ^Episode
+    bind: {tmdb: 241, media: tv}
+mp:
+  - tmdb: 241
+    from: {season: 1, ep: [3, 4]}
+    to: {season: 2, ep: [1, 2]}
+tmdb_override:
+  - {media_type: movie, tmdb_id: 18289, title: 哥斯拉vs碧奥兰蒂}
+'''
+LOCAL_RULES = '''
+mr:
+  - pattern: '^第(\\d+)集'
+    bind: {tmdb: 241, media: tv, season: 1, episode: "$1"}
+'''
+SOURCE = '/115open/待整理'
+ARCHIVE = '/115open/Media'
+RETIRED = '/115open/淘汰'
+MOVIE = ARCHIVE + '/电影/哥斯拉vs碧奥兰蒂 (1989) [tmdbid-18289]'
+
+
+class FakeDrive:
+    def __init__(self):
+        self.entries = {p: Entry(p, p + '-folder', True, account='test') for p in ('/115open', SOURCE, ARCHIVE, RETIRED)}
+        self.writes = []
+        self.fail_after = ''
+        self.fail_before = ''
+        self.rejected = ''
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        pass
+
+    def add(self, path, id):
+        self.entries[path] = Entry(path, id, size=9000, modified='stamp')
+
+    def add_folder(self, path):
+        self.entries[path] = Entry(path, path + '-folder', True)
+
+    async def stat(self, path):
+        return self.entries.get(path)
+
+    async def children(self, path, refresh=False):
+        if not (path in self.entries and self.entries[path].directory):
+            raise DriveError('不存在的目录')
+        return [item for p, item in self.entries.items() if dirname(p) == path]
+
+    async def mkdir(self, parent, name):
+        path = parent + '/' + name
+        self.writes.append(('mkdir', path))
+        self.add_folder(path)
+        return True
+
+    def change(self, method, source, dest):
+        self.writes.append((method, source, dest))
+        if source == self.fail_before:
+            raise DriveError('模拟失去回执')
+        if source == self.rejected:
+            return False
+        if dest in self.entries:
+            raise AssertionError('重复提交占用的目标')
+        self.entries[dest] = replace(self.entries.pop(source), path=dest)
+        if source == self.fail_after:
+            raise DriveError('模拟移动后超时')
+        return True
+
+    async def move(self, source, destination):
+        return self.change('move', source, destination + '/' + basename(source))
+
+    async def rename(self, source, name):
+        return self.change('rename', source, dirname(source) + '/' + name)
+
+
+class OrganizerTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.store = Store(Path(self.directory.name))
+        self.addCleanup(self.store.db.close)
+        self.drive = FakeDrive()
+        self.tmdb_calls = []
+        self.tmdb = httpx.AsyncClient(transport=httpx.MockTransport(self.tmdb_route))
+        self.scan = Organizer(self.store, asyncio.Lock(), drive=lambda *_: self.drive, http=self.tmdb)
+        self.addAsyncCleanup(self.scan.close)
+        self.store.set('organizer_remote_rules', {'texts': [RULES], 'at': 1})
+        self.scan.save({'enabled': True, 'cd2_url': 'http://cd2:19798', 'cd2_token': 'private-cd2',
+                        'tmdb_token': 'private-tmdb', 'source': SOURCE, 'archive': ARCHIVE, 'retired': RETIRED})
+
+    def tmdb_route(self, req):
+        self.assertEqual(req.headers.get('Authorization'), 'Bearer private-tmdb')
+        self.tmdb_calls.append(str(req.url))
+        if req.url.path == '/3/movie/18289':
+            return httpx.Response(200, json={'id': 18289, 'title': '哥斯拉对碧奥兰蒂', 'release_date': '1989-01-01'})
+        if req.url.path == '/3/search/movie':
+            return httpx.Response(200, json={'results': [{'id': 18289, 'title': '哥斯拉vs碧奥兰蒂', 'release_date': '1989-01-01'}]})
+        if req.url.path == '/3/search/tv':
+            return httpx.Response(200, json={'results': []})
+        if req.url.path == '/3/tv/241':
+            return httpx.Response(200, json={'id': 241, 'name': '样本剧', 'first_air_date': '2024-01-01'})
+        if req.url.path == '/3/tv/241/season/2':
+            return httpx.Response(200, json={'episodes': [{'episode_number': 1}, {'episode_number': 2}]})
+        return httpx.Response(404)
+
+    async def stabilize(self):
+        await self.scan.scan()
+        self.store.execute("UPDATE organizer_files SET created=0 WHERE state='waiting'")
+        await self.scan.scan()
+
+    async def test_preview_is_read_only_then_scheduled_scan_moves_and_records(self):
+        name = '哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        self.drive.add(SOURCE + '/' + name, 'new')
+        preview = await self.scan.scan(preview=True)
+        self.assertEqual(preview[0]['destination'], MOVIE + '/' + name)
+        self.assertEqual(self.drive.writes, [])
+        self.assertEqual(self.scan.status()['total'], 0)
+        self.assertNotIn('private', str(self.scan.status()))
+        await self.stabilize()
+        self.assertIn(MOVIE + '/' + name, self.drive.entries)
+        self.assertEqual(self.scan.status()['items'][0]['state'], 'done')
+        await self.scan.scan()
+        self.assertEqual([write[0] for write in self.drive.writes].count('move'), 1)
+
+    async def test_local_rules_override_remote_and_verify_remapped_episode(self):
+        self.scan.import_rules(LOCAL_RULES)
+        self.scan.save({'categories': 'movie:\n  电影: {}\ntv:\n  电视剧/入库: {tmdb_id: 241}\n'})
+        self.drive.add(SOURCE + '/第3集 1080p.mkv', 'new')
+        await self.stabilize()
+        self.assertIn(ARCHIVE + '/电视剧/入库/样本剧 (2024) [tmdbid-241]/Season 02/第3集 1080p.mkv', self.drive.entries)
+        self.assertTrue(any('/tv/241/season/2' in path for path in self.tmdb_calls))
+
+    def old_movie(self, name='现存版本 1080p.mkv', folder=MOVIE):
+        self.drive.add_folder(dirname(folder))
+        self.drive.add_folder(folder)
+        path = folder + '/' + name
+        self.drive.add(path, 'old')
+        return path
+
+    async def test_upgrade_moves_new_then_old_into_configured_directory(self):
+        self.scan.save({'wash': True})
+        old = self.old_movie()
+        new = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        self.drive.add(new, 'new')
+        await self.stabilize()
+        motions = [w for w in self.drive.writes if w[0] == 'move']
+        self.assertEqual([m[1] for m in motions], [new, old])
+        self.assertEqual(self.drive.entries[motions[0][2]].id, 'new')
+        self.assertEqual(motions[1][2], RETIRED + '/电影/' + basename(MOVIE) + '/' + basename(old))
+        record = self.scan.status()['items'][0]
+        self.assertEqual(record['state'], 'done')
+        self.assertIn('最低分差', record['message'])
+        self.assertEqual(record['retired'][0]['source'], old)
+
+    async def test_source_uncertainty_is_reconciled_without_resubmission(self):
+        self.scan.save({'wash': True})
+        old = self.old_movie()
+        new = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        self.drive.add(new, 'new')
+        self.drive.fail_after = new
+        await self.stabilize()
+        self.assertIn(old, self.drive.entries)
+        self.assertEqual(self.scan.status()['items'][0]['state'], 'uncertain')
+        await self.scan.scan()
+        self.assertNotIn(old, self.drive.entries)
+        self.assertEqual(self.scan.status()['items'][0]['state'], 'done')
+        self.assertEqual([m[1] for m in self.drive.writes if m[0] == 'move'], [new, old])
+
+    async def test_equal_quality_retires_candidate_and_unconfirmed_upgrade_keeps_resident(self):
+        self.scan.save({'wash': True})
+        old = self.old_movie()
+        candidate = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 1080p.mkv'
+        self.drive.add(candidate, 'same')
+        await self.stabilize()
+        discarded = RETIRED + '/电影/' + basename(MOVIE) + '/' + basename(candidate)
+        record = self.scan.status()['items'][0]
+        self.assertEqual((record['state'], record['destination']), ('retired', discarded))
+        self.assertIn('最低分差', record['message'])
+        self.assertIn(discarded, self.drive.entries)
+        new = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        self.drive.add(new, 'new')
+        self.drive.fail_before = new
+        await self.stabilize()
+        await self.scan.scan()
+        self.assertIn(old, self.drive.entries)
+        self.assertIn(new, self.drive.entries)
+        self.assertEqual([m[1] for m in self.drive.writes if m[0] == 'move'], [candidate, new])
+
+    async def test_previous_slot_rejection_is_reconsidered_and_logged(self):
+        self.scan.save({'wash': True})
+        self.scan.import_rules('''
+quality:
+  - id: balanced
+    name: 杜比视界收藏
+    version:
+      enabled: true
+      unmatched: skip
+      slots:
+        - match: {hdr: [Dolby Vision]}
+''')
+        old = self.old_movie('现存版本 2160p Dolby Vision.mkv')
+        src = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        dest = RETIRED + '/电影/' + basename(MOVIE) + '/' + basename(src)
+        self.drive.add(src, 'new')
+        await self.scan.scan()
+        self.store.execute("UPDATE organizer_files SET state='review',message='候选文件未命中洗版版本槽位',created=0")
+        preview = (await self.scan.scan(preview=True))[0]
+        self.assertTrue(preview['retire_candidate'])
+        self.assertEqual(preview['destination'], dest)
+        self.assertEqual(self.drive.writes, [])
+
+        run_id = self.scan.start(1)
+        await self.scan.execute_run(self.store.rows('SELECT * FROM organizer_runs WHERE id=?', (run_id,))[0])
+        logs = self.scan.logs(1, 1, run_id, 1)
+        self.assertIn('已淘汰 1 个', logs['run']['message'])
+        reason = '洗版未通过 · 杜比视界收藏 · 候选文件未命中洗版版本槽位 · 分辨率 2160p · 动态范围 未知'
+        self.assertTrue(any(event['message'] == f'已淘汰 {src} → {dest} · {reason}' for event in logs['events']))
+        row = self.store.rows('SELECT state,cursor,plan FROM organizer_files')[0]
+        self.assertEqual((row['state'], row['cursor']), ('retired', 1))
+        self.assertTrue(json.loads(row['plan'])['steps'][0]['retire'])
+        self.assertIn(dest, self.drive.entries)
+        self.assertIn(old, self.drive.entries)
+
+    async def test_first_episode_archives_even_with_other_episodes_and_wash_enabled(self):
+        self.scan.save({'wash': True})
+        self.scan.import_rules(LOCAL_RULES + '''
+quality:
+  - id: balanced
+    exclude: {resolutions: [480p]}
+    version:
+      enabled: true
+      unmatched: skip
+      slots:
+        - match: {hdr: [Dolby Vision]}
+''')
+        category = ARCHIVE + '/电视剧'
+        series = category + '/样本剧 (2024) [tmdbid-241]'
+        season = series + '/Season 02'
+        for path in (category, series, season):
+            self.drive.add_folder(path)
+        old = season + '/样本剧 - S02E02.mkv'
+        self.drive.add(old, 'another-episode')
+        name = '第3集 480p.mkv'
+        src, dest = SOURCE + '/' + name, season + '/' + name
+        self.drive.add(src, 'new')
+        await self.scan.scan()
+        self.store.execute("UPDATE organizer_files SET state='review',message='候选文件未命中洗版版本槽位',created=0")
+        preview = (await self.scan.scan(preview=True))[0]
+        self.assertEqual(preview['destination'], dest)
+        self.assertEqual(preview['retired'], [])
+        await self.scan.scan()
+        self.assertEqual(self.scan.status()['items'][0]['state'], 'done')
+        self.assertEqual(self.drive.writes, [('move', src, dest)])
+        self.assertIn(old, self.drive.entries)
+
+    async def test_rejected_new_slot_move_is_reconciled_once(self):
+        self.scan.save({'wash': True})
+        self.scan.import_rules('''
+quality:
+  - id: balanced
+    version: {enabled: true, dimensions: [resolution], max_versions: 1}
+''')
+        old = self.old_movie()
+        src = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        self.drive.add(src, 'new')
+        self.drive.fail_after = src
+        await self.stabilize()
+        self.assertEqual(self.scan.status()['items'][0]['state'], 'uncertain')
+        await self.scan.scan()
+        record = self.scan.status()['items'][0]
+        self.assertEqual(record['state'], 'retired')
+        self.assertIn('版本数量上限', record['message'])
+        self.assertIn(record['destination'], self.drive.entries)
+        self.assertIn(old, self.drive.entries)
+        self.assertEqual([m[1] for m in self.drive.writes if m[0] == 'move'], [src])
+
+    async def test_wash_requiring_media_probe_stays_in_source(self):
+        self.scan.save({'wash': True})
+        self.scan.import_rules('quality:\n  - {id: balanced, source_extract_metadata: true}\n')
+        old = self.old_movie()
+        src = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        self.drive.add(src, 'new')
+        await self.stabilize()
+        record = self.scan.status()['items'][0]
+        self.assertEqual(record['state'], 'review')
+        self.assertIn('媒体探测', record['message'])
+        self.assertIn(old, self.drive.entries)
+        self.assertIn(src, self.drive.entries)
+        self.assertEqual(self.drive.writes, [])
+
+    async def test_unsubmitted_rejection_checks_changed_rule_before_move(self):
+        self.scan.save({'wash': True})
+        self.scan.import_rules('quality:\n  - {id: balanced, exclude: {resolutions: [2160p]}}\n')
+        old = self.old_movie()
+        name = '哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        src = SOURCE + '/' + name
+        self.drive.add(src, 'new')
+        with patch.object(self.scan, 'active_deletion', return_value=True):
+            await self.stabilize()
+        record = self.scan.status()['items'][0]
+        self.assertEqual(record['state'], 'planned')
+        pending = json.loads(self.store.rows('SELECT plan FROM organizer_files')[0]['plan'])
+        self.assertIn('排除条件', pending['message'])
+        self.scan.import_rules('')
+        await self.scan.scan()
+        self.assertEqual(self.scan.status()['items'][0]['state'], 'done')
+        retired_old = RETIRED + '/电影/' + basename(MOVIE) + '/' + basename(old)
+        self.assertEqual([m for m in self.drive.writes if m[0] == 'move'],
+                         [('move', src, MOVIE + '/' + name), ('move', old, retired_old)])
+
+    async def test_unsubmitted_rejection_is_replanned_when_archived_version_disappears(self):
+        self.scan.save({'wash': True})
+        old = self.old_movie()
+        name = '哥斯拉vs碧奥兰蒂 (1989) 480p.mkv'
+        src = SOURCE + '/' + name
+        self.drive.add(src, 'new')
+        with patch.object(self.scan, 'active_deletion', return_value=True):
+            await self.stabilize()
+        self.assertEqual(self.scan.status()['items'][0]['state'], 'planned')
+        del self.drive.entries[old]
+        await self.scan.scan()
+        self.assertEqual(self.scan.status()['items'][0]['state'], 'done')
+        self.assertEqual(self.drive.writes, [('move', src, MOVIE + '/' + name)])
+
+    async def test_same_output_name_stages_new_file_before_retirement(self):
+        self.scan.save({'wash': True, 'rename': True})
+        old = self.old_movie('哥斯拉vs碧奥兰蒂 (1989).mkv')
+        new = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        self.drive.add(new, 'new')
+        rules = self.scan.rules(self.scan.config())
+        old_facts = filename_quality('old.1080p.mkv', rules)
+        original_quality = self.scan.recorded_quality
+        self.scan.recorded_quality = lambda scope, entry: old_facts if entry.id == 'old' else original_quality(scope, entry)
+        await self.stabilize()
+        motions = [w for w in self.drive.writes if w[0] in ('move', 'rename')]
+        self.assertEqual([m[0] for m in motions], ['move', 'move', 'rename'])
+        self.assertEqual(self.drive.entries[old].id, 'new')
+        self.assertEqual(self.scan.status()['items'][0]['state'], 'done')
+
+    async def test_explicit_cd2_rejection_keeps_both_files(self):
+        self.scan.save({'wash': True})
+        old = self.old_movie()
+        new = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        self.drive.add(new, 'new')
+        self.drive.rejected = new
+        await self.stabilize()
+        await self.scan.scan()
+        self.assertEqual([m[1] for m in self.drive.writes if m[0] == 'move'], [new])
+        self.assertIn(old, self.drive.entries)
+        self.assertIn(new, self.drive.entries)
+        entry = self.scan.status()['items'][0]
+        self.assertEqual(entry['state'], 'review')
+        self.assertIn('CD2 拒绝操作', entry['message'])
+
+    def test_quality_uses_the_source_rule_unknown_position(self):
+        rules = self.scan.rules(self.scan.config())
+        priorities = ['BluRay', 'Unknown', 'WEB-DL']
+        rule = {'scoring': {'source': {'enabled': True, 'weight': 2, 'priority': priorities}}}
+        candidate = filename_quality('movie.BluRay.mkv', rules)
+        resident = filename_quality('movie.mkv', rules)
+        result = rules.compare(rule, candidate, resident)
+        self.assertTrue(result.accepted)
+        self.assertEqual(result.score, 9)
+
+    def test_reused_rule_aliases_and_ordered_category_rules(self):
+        rules = Rules([RULES], LOCAL_RULES, '''movie:
+  电影/日本: {origin_country: JP}
+  电影/欧美: {origin_country: US}
+  电影/日本: {original_language: ja}
+tv:
+  电视剧: {}
+''')
+        clues = rules.name_rules('第3集 1080p')
+        self.assertEqual(rules.remap(clues), replace(clues, season=2, episodes=(1,)))
+        tagged = rules.name_rules('样本剧 [tmdbid-241] S01E03.mkv')
+        self.assertEqual((tagged.title, tagged.tmdb, tagged.episodes), ('样本剧', 241, (3,)))
+        media = {'id': 18289, 'title': '电影', 'original_title': 'Original', 'year': 1989, 'original_language': 'ja'}
+        self.assertEqual(rules.category('movie', media), '电影/日本')
+
+    def test_mediatidy_classification_year_and_optional_conditions_are_applied(self):
+        rules = Rules([RULES], '', '''movie:
+  电影/亚洲电影:
+    year: 2019-2099
+    original_language?: ja,ko
+    origin_country?: JP,KR
+  电影/欧美电影/2019年及以后欧美电影:
+    year: 2019-2099
+    original_language?: en,fr
+    origin_country?: US,GB
+  电影/未分类: {}
+''')
+        movie = {'title':'蜘蛛侠：崭新之日', 'original_title':'Spider-Man', 'id':969681,
+                 'year':2026, 'original_language':'en', 'origin_country':[]}
+        self.assertEqual(rules.category('movie', movie), '电影/欧美电影/2019年及以后欧美电影')
+        self.assertEqual(rules.category('movie', {**movie, 'year': 2018}), '电影/未分类')
+
+    async def test_confirmed_previous_file_can_be_organized_again_after_returning(self):
+        name = '哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        src, dst = SOURCE + '/' + name, MOVIE + '/' + name
+        self.drive.add(src, 'same-id')
+        await self.stabilize()
+        self.assertIn(dst, self.drive.entries)
+        self.drive.entries[src] = replace(self.drive.entries.pop(dst), path=src)
+        await self.stabilize()
+        self.assertIn(dst, self.drive.entries)
+        self.assertEqual(self.scan.status()['total'], 2)
+
+    def test_existing_configuration_and_history_migrate_and_can_be_copied(self):
+        original = self.scan.config()
+        self.scan.discover('legacy-scope', Entry(SOURCE + '/旧记录.mkv', 'old', size=1))
+        self.store.set('organizer', original)
+        self.store.execute('DELETE FROM organizer_profiles')
+        self.store.execute("DELETE FROM settings WHERE key='organizer_recognition'")
+        migrated = Organizer(self.store, asyncio.Lock(), http=self.tmdb)
+        self.assertEqual(migrated.config(), original)
+        self.assertEqual(migrated.status()['total'], 1)
+        copy_id = migrated.create('副本', {}, 1)
+        self.assertEqual(migrated.config(copy_id), {**original, 'enabled': False})
+        self.assertEqual(migrated.status(profile_id=copy_id)['total'], 0)
+        with self.assertRaisesRegex(ValueError, '目录.*重叠'):
+            migrated.save({'enabled': True}, copy_id)
+        migrated.save_recognition({'tmdb_token': 'shared-replacement', 'ai_url': 'https://example.com/v1/chat/completions',
+                                   'ai_model': 'test-model', 'ai_token': 'shared-private'})
+        self.assertEqual(migrated.config()['tmdb_token'], migrated.config(copy_id)['tmdb_token'])
+        self.assertNotIn('shared-private', str(migrated.status(profile_id=copy_id)))
+        self.assertNotIn('tmdb_token', migrated.profile(copy_id)['settings'])
+
+    async def start_scheduler(self):
+        self.scan.next_sync = time.time() + 300
+        task = asyncio.create_task(self.scan.run())
+
+        async def shutdown():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        self.addAsyncCleanup(shutdown)
+
+    async def wait_for_run(self, run_id):
+        async def completed():
+            while True:
+                run = self.store.rows('SELECT * FROM organizer_runs WHERE id=?', (run_id,))[0]
+                if run['finished'] is not None:
+                    return run
+                await asyncio.sleep(.01)
+        return await asyncio.wait_for(completed(), 2)
+
+    async def test_manual_start_rechecks_new_files_and_records_run_details(self):
+        candidate = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        self.drive.add(candidate, 'new')
+        await self.start_scheduler()
+        with patch('app.organizer.STABLE_SECONDS', .01):
+            run_id = self.scan.start(1)
+            result = await self.wait_for_run(run_id)
+        self.assertEqual(result['state'], 'done')
+        self.assertIn('已整理 1 个', result['message'])
+        events = self.scan.logs(1, 1, run_id, 1)['events']
+        self.assertTrue(any('等待稳定' in event['message'] for event in events))
+        self.assertTrue(any(candidate in event['message'] and event['message'].startswith('已整理') for event in events))
+        calls = self.store.organizer_calls('tmdb', 1, run_id, 1)['items']
+        self.assertTrue(calls)
+        self.assertTrue(all(call['run_id'] == run_id and not call['preview'] for call in calls))
+        self.assertEqual(self.store.organizer_calls('ai', 1, run_id, 1)['items'], [])
+
+    async def test_preview_records_ai_fallback_and_tmdb_without_credentials(self):
+        self.scan.save_recognition({'ai_url': 'https://model.example/v1/chat/completions', 'ai_model': 'mock', 'ai_token': 'private-ai'})
+        filename = '无法识别的样本 (1989).mkv'
+        self.drive.add(SOURCE + '/' + filename, 'new')
+        original = self.scan.http
+
+        def respond(request):
+            if request.url.host == 'model.example':
+                self.assertEqual(request.headers.get('authorization'), 'Bearer private-ai')
+                return httpx.Response(200, json={'choices': [{'message': {'content':
+                    '{"title":"哥斯拉vs碧奥兰蒂","year":1989,"media_type":"movie"}'}}]})
+            if request.url.params.get('query') == '无法识别的样本':
+                return httpx.Response(200, json={'results': []})
+            return self.tmdb_route(request)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            self.scan.http = client
+            try:
+                preview = await self.scan.scan(preview=True)
+            finally:
+                self.scan.http = original
+        self.assertEqual(preview[0]['tmdb'], 18289)
+        ai = self.store.organizer_calls('ai', 1, None, 1)['items']
+        self.assertEqual([(row['filename'], row['state'], row['http_status'], row['preview']) for row in ai],
+                         [(filename, 'success', 200, 1)])
+        combined = self.store.organizer_calls(None, None, None, 1)
+        self.assertTrue(any(row['state'] == 'no_result' for row in combined['items']))
+        self.assertTrue(all(row['run_id'] is None and row['elapsed_ms'] >= 0 for row in combined['items']))
+        self.assertNotIn('private-', str(combined))
+        self.assertNotIn('https://model.example', str(combined))
+
+    async def test_call_history_counts_transport_requests_and_keeps_timeout_result(self):
+        def respond(request):
+            if request.url.path.endswith('/2'):
+                raise httpx.ReadTimeout('token in exception body', request=request)
+            return httpx.Response(200, json={'id': 1})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            lookup = TMDB(client, self.scan.config(), self.scan.rules(self.scan.config()), store=self.store)
+            await lookup.request('/movie/1', '样本.mkv')
+            await lookup.request('/movie/1', '另一个文件.mkv')
+            with self.assertRaises(LookupError):
+                await lookup.request('/movie/2', '超时样本.mkv')
+
+        calls = self.store.organizer_calls('tmdb', 1, None, 1)['items']
+        self.assertEqual([(row['state'], row['http_status']) for row in calls], [('timeout', None), ('success', 200)])
+        self.assertNotIn('token in exception body', str(calls))
+
+    async def test_stop_waits_for_inflight_move_and_another_profile_still_runs(self):
+        self.scan.save({'wash': True})
+        old = self.old_movie()
+        new = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        self.drive.add(new, 'new')
+        await self.scan.scan()
+        self.store.execute("UPDATE organizer_files SET created=0 WHERE state='waiting'")
+
+        entered, release = asyncio.Event(), asyncio.Event()
+        original_move = self.drive.move
+
+        async def wait_for_receipt(source, folder):
+            if source == new:
+                entered.set()
+                await release.wait()
+            return await original_move(source, folder)
+
+        self.drive.move = wait_for_receipt
+        other_source = '/115open/另一目录'
+        self.drive.add_folder(other_source)
+        second = self.scan.create('另一方案', {'source': other_source}, 1)
+        self.scan.save({'enabled': True}, second)
+        await self.start_scheduler()
+        first_run = self.scan.start(1)
+        await asyncio.wait_for(entered.wait(), 2)
+        cancelled = self.scan.start(second)
+        self.scan.stop(second)
+        self.assertEqual((await self.wait_for_run(cancelled))['state'], 'stopped')
+        self.store.execute('UPDATE organizer_profiles SET next_scan=0 WHERE id=?', (second,))
+        self.scan.stop(1)
+        self.assertEqual(self.scan.status()['profile']['run_state'], 'stopping')
+        release.set()
+        result = await self.wait_for_run(first_run)
+        self.assertEqual(result['state'], 'stopped')
+        self.assertIn(old, self.drive.entries)
+        self.assertNotIn(new, self.drive.entries)
+        self.assertEqual(self.scan.status(profile_id=second)['items'], [])
+        second_run = await asyncio.wait_for(self.next_scheduled_run(second), 2)
+        self.assertEqual((await self.wait_for_run(second_run))['state'], 'done')
+        with self.assertRaisesRegex(ValueError, '不属于'):
+            self.scan.logs(second, 1, first_run, 1)
+        self.assertEqual((await self.wait_for_run(self.scan.start(1)))['state'], 'done')
+        self.assertNotIn(old, self.drive.entries)
+        self.assertEqual([w[1] for w in self.drive.writes if w[0] == 'move'], [new, old])
+
+    async def next_scheduled_run(self, profile_id):
+        while True:
+            rows = self.store.rows("SELECT id FROM organizer_runs WHERE profile_id=? AND trigger='scheduled'", (profile_id,))
+            if rows:
+                return rows[0]['id']
+            await asyncio.sleep(.01)
+
+
+class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_uses_native_rpc_and_skip_on_conflict(self):
+        received = []
+        async def move(request, context):
+            received.append((request, dict(context.invocation_metadata())))
+            return wire.FileOperationResult(success=True)
+        api = grpc.aio.server()
+        api.add_generic_rpc_handlers((grpc.method_handlers_generic_handler('clouddrive.CloudDriveFileSrv', {
+            'MoveFile': grpc.unary_unary_rpc_method_handler(move, request_deserializer=wire.MoveFileRequest.FromString,
+                                                           response_serializer=wire.FileOperationResult.SerializeToString)
+        }),))
+        port = api.add_insecure_port('127.0.0.1:0')
+        await api.start()
+        self.addAsyncCleanup(api.stop, 0)
+        async with CD2(f'http://127.0.0.1:{port}', 'test') as drive:
+            self.assertTrue(await drive.move('/115/a.mkv', '/115/movies'))
+        request, headers = received[0]
+        self.assertEqual((list(request.theFilePaths), request.destPath), (['/115/a.mkv'], '/115/movies'))
+        self.assertEqual(request.conflictPolicy, wire.MoveFileRequest.Skip)
+        self.assertTrue(request.HasField('moveAcrossClouds'))
+        self.assertFalse(request.moveAcrossClouds)
+        self.assertEqual(headers['authorization'], 'Bearer test')

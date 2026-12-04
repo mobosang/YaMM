@@ -5,7 +5,7 @@ import logging
 from collections import OrderedDict
 from datetime import datetime, timezone
 import socks
-from telethon import TelegramClient, events, utils
+from telethon import TelegramClient, events, helpers, types, utils
 from telethon.errors import SessionPasswordNeededError, PasswordHashInvalidError, FloodWaitError
 from .extract import extract, resource_title
 from .proxy import http_proxy, ProxyConfigError
@@ -21,6 +21,25 @@ LISTENER_LOG.setLevel(logging.INFO)  # The playback servers set uvicorn.error to
 CHECK_INTERVAL = 60
 CHECK_WINDOW = 300
 CHECK_LIMIT = 100
+
+
+def message_links(message):
+    text = getattr(message, 'raw_text', '') or ''
+    entities = getattr(message, 'entities', None) or []
+    urls = [entity.url for entity in entities if getattr(entity, 'url', None)]
+    direct = [entity for entity in entities if isinstance(entity, types.MessageEntityUrl)]
+    if direct:
+        urls.extend(utils.get_inner_text(text, direct))
+        # Telegram offsets count UTF-16 units. Keep the exact URL boundaries beside captions.
+        surrogate = helpers.add_surrogate(text)
+        for entity in sorted(direct, key=lambda item: item.offset, reverse=True):
+            start = entity.offset
+            surrogate = surrogate[:start] + ' ' + surrogate[start + entity.length:]
+        text = helpers.del_surrogate(surrogate)
+    markup = getattr(message, 'reply_markup', None)
+    urls.extend(button.url for row in getattr(markup, 'rows', [])
+                for button in row.buttons if getattr(button, 'url', None))
+    return extract(text, urls)
 
 
 def connection_error(error, using_proxy):
@@ -48,6 +67,7 @@ class Telegram:
         self.lock = asyncio.Lock()
         self.last_checked = {}
         self.check_resume_at = 0
+        self.last_check_log = float('-inf')
         self.seen = OrderedDict()
 
     def listening(self):
@@ -67,8 +87,8 @@ class Telegram:
                 self.client = TelegramClient(str(self.directory / 'telegram'), config['api_id'], config['api_hash'],
                                              auto_reconnect=False, connection_retries=1, catch_up=False,
                                              flood_sleep_threshold=0, proxy=proxy, base_logger=TRANSPORT_LOG)
-                self.client.add_event_handler(self.message, events.NewMessage(incoming=True))
-                self.client.add_event_handler(self.edited_message, events.MessageEdited(incoming=True))
+                self.client.add_event_handler(self.message, events.NewMessage())
+                self.client.add_event_handler(self.edited_message, events.MessageEdited())
             connected = self.client.is_connected()
             if connected and self.initialized:
                 return
@@ -101,8 +121,18 @@ class Telegram:
 
     async def run(self):
         while True:
-            if await self.connect_once():
-                await self.check_recent()
+            try:
+                if await self.connect_once():
+                    await self.check_recent()
+            except (Exception, asyncio.CancelledError) as error:
+                # Telethon can cancel an in-flight RPC when its connection closes.
+                if isinstance(error, asyncio.CancelledError) and asyncio.current_task().cancelling():
+                    raise
+                self.ready_at = None
+                self.initialized = False
+                self.state = 'disconnected'
+                self.error = 'Telegram 监听请求中断，10 秒后重新连接'
+                LISTENER_LOG.warning('Telegram listener interrupted error_type=%s', type(error).__name__)
             await asyncio.sleep(10)
 
     async def message(self, event):
@@ -133,6 +163,9 @@ class Telegram:
                 return
             for message in messages:
                 self.receive(chat_id, message, 'check', cutoff)
+            if now - self.last_check_log >= CHECK_WINDOW:
+                self.last_check_log = now
+                LISTENER_LOG.info('Telegram check completed source=%s messages=%d', chat_id, len(messages))
             if len(messages) == CHECK_LIMIT:
                 LISTENER_LOG.warning('Telegram check reached limit source=%s limit=%d', chat_id, CHECK_LIMIT)
         except FloodWaitError as error:
@@ -144,7 +177,7 @@ class Telegram:
     def receive(self, chat_id, message, via, cutoff=0):
         if self.ready_at is None:
             return
-        if not message or getattr(message, 'out', False) or not getattr(message, 'date', None):
+        if not message or not getattr(message, 'date', None):
             return
         sources = self.store.rows('SELECT * FROM sources WHERE id=? AND enabled=1', (chat_id,))
         if not sources:
@@ -153,11 +186,7 @@ class Telegram:
         if message.date.timestamp() < max(int(self.ready_at), source['enabled_at'], cutoff):
             return
         text = getattr(message, 'raw_text', '') or ''
-        urls = [entity.url for entity in getattr(message, 'entities', None) or [] if getattr(entity, 'url', None)]
-        markup = getattr(message, 'reply_markup', None)
-        urls.extend(button.url for row in getattr(markup, 'rows', [])
-                    for button in row.buttons if getattr(button, 'url', None))
-        links = extract(text, urls)
+        links = message_links(message)
         key = (chat_id, message.id)
         version = (getattr(message, 'edit_date', None) or message.date).timestamp()
         signature = (version, tuple(link['share_id'] for link in links))

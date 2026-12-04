@@ -1,0 +1,352 @@
+import asyncio
+import json
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from dataclasses import replace
+from posixpath import dirname
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+from xml.etree import ElementTree as ET
+
+import httpx
+
+from app import cd2_pb2 as cd2_wire
+from app.cd2 import CD2, DriveError, Entry
+from app.store import Store
+from app.strm import FLAG_FIELDS, Strm, StrmSettings
+from app.strm_metadata import MIB, Probe
+
+
+SOURCE = '/光鸭云盘/Media'
+MOUNT = '/CloudNAS/CloudDrive' + SOURCE
+MOVIE = '电影/作品 (2025) [tmdbid-123]'
+FILE = MOVIE + '/作品.1080p.mkv'
+STREAM = str(Path(FILE).with_suffix('.strm').as_posix())
+
+
+class FakeDrive:
+    address = 'http://cd2:19798'
+    directory_bytes = 123
+
+    def __init__(self):
+        self.records = {path: Entry(path, path, directory=True)
+                        for path in (SOURCE, SOURCE + '/电影', SOURCE + '/' + MOVIE)}
+        self.records[SOURCE + '/' + FILE] = Entry(SOURCE + '/' + FILE, 'file-id', size=100_000, modified='1')
+        self.download_link = AsyncMock()
+        self.fail_list = False
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        pass
+
+    async def stat(self, path):
+        return self.records.get(path)
+
+    async def children(self, path):
+        if self.fail_list:
+            raise DriveError('listing failed')
+        return [entry for entry in self.records.values() if dirname(entry.path) == path]
+
+
+class StrmTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.shared = self.root / 'library'
+        self.shared.mkdir()
+        self.store = Store(self.root)
+        self.addCleanup(self.store.db.close)
+        org = SimpleNamespace(config=lambda _: {'cd2_url': 'http://cd2:19798', 'cd2_token': 'a-secret'},
+                              recognition_config=lambda: {'tmdb_token': 'tmdb-secret'},
+                              profiles=lambda: [{'id': 1, 'name': 'CD2', 'archive': SOURCE}])
+        self.strm = Strm(self.store, org, self.root / 'strm', (self.shared,), self.root / 'om-cache')
+        self.addCleanup(self.strm.om.close)
+        await self.strm.http.aclose()
+        self.drive = FakeDrive()
+        self.strm.drive = lambda *a: self.drive
+        self.requests = []
+        self.emby_safe = False
+        self.nova_readonly = False
+        self.nova_response = 202
+        self.strm.http = httpx.AsyncClient(transport=httpx.MockTransport(self.upstream))
+        self.addAsyncCleanup(self.strm.http.aclose)
+        self.settings = StrmSettings(name='测试', source=SOURCE, mount=MOUNT, output='isolated')
+        self.plan = self.strm.save(self.settings)
+        self.out = self.root / 'strm/isolated'
+
+    def upstream(self, request):
+        self.requests.append(request)
+        path = request.url.path
+        if path == '/3/movie/123':
+            return httpx.Response(200, json={'id': 123, 'title': '君 & 剑', 'release_date': '2025-07-01', 'poster_path': '/p.jpg',
+                                            'backdrop_path': '/b.jpg', 'images': {'logos': [{'file_path': '/l.png'}]}})
+        if request.url.host == 'image.tmdb.org':
+            return httpx.Response(200, content=b'\x89PNG\r\n\x1a\nlogo' if path.endswith('.png') else b'\xff\xd8\xffimage')
+        if path == '/emby/Library/VirtualFolders/Query':
+            opts = {key: False for key in FLAG_FIELDS}
+            opts['EnableRealtimeMonitor'] = not self.emby_safe
+            return httpx.Response(200, json={'Items': [{'LibraryOptions': opts, 'Locations': ['/new/电影']}]})
+        if path == '/emby/Library/Media/Updated':
+            return httpx.Response(204)
+        if path == '/api/v1/admin/libraries':
+            mode = 'readonly' if self.nova_readonly else 'normal'
+            return httpx.Response(200, json={'items': [{
+                'id': '42', 'type': 'tvshows', 'paths': [self.strm.nova_index.as_posix()],
+                'options': {'metadataMode': mode, 'scanRepair': False}
+            }]})
+        if path == '/api/v1/admin/libraries/42/scan':
+            return httpx.Response(self.nova_response)
+        return httpx.Response(404)
+
+    async def scan(self, paths=()):
+        run_id = self.strm.start(self.plan, paths=paths)
+        await self.strm.running
+        return self.store.rows('SELECT * FROM strm_runs WHERE id=?', (run_id,))[0]
+
+    async def test_preview_generation_and_incremental_scan_without_video_requests(self):
+        preview = await self.strm.preview(self.plan)
+        self.assertEqual(preview['items'][0]['path'], MOUNT + '/' + FILE)
+        self.assertEqual(preview['items'][0]['output'], (self.out / STREAM).as_posix())
+        self.assertFalse(self.out.exists())
+        self.assertEqual(self.requests, [])
+        run = await self.scan()
+        self.assertEqual((run['state'], run['generated'], run['probe_bytes']), ('done', 1, 0))
+        self.assertEqual((self.out / STREAM).read_bytes(), (MOUNT + '/' + FILE + '\n').encode())
+        self.assertEqual(ET.parse((self.out / STREAM).with_suffix('.nfo')).getroot().findtext('title'), '君 & 剑')
+        self.assertEqual({file.name for file in (self.out / MOVIE).iterdir()},
+                         {'作品.1080p.strm', '作品.1080p.nfo', 'poster.jpg', 'fanart.jpg', 'clearlogo.png'})
+        count = len(self.requests)
+        self.assertEqual((await self.scan())['unchanged'], 1)
+        self.assertEqual(len(self.requests), count)
+        self.drive.download_link.assert_not_called()
+
+    async def test_local_output_picker_and_generation_in_mounted_directory(self):
+        library = self.shared / '1'
+        library.mkdir()
+        (self.shared / 'notes.txt').write_text('fixture')
+        roots = self.strm.output_folders()['folders']
+        self.assertIn(self.shared.as_posix(), {row['path'] for row in roots})
+        listing = self.strm.output_folders(self.shared.as_posix())
+        self.assertEqual([row['name'] for row in listing['folders']], ['1'])
+        self.assertIsNone(listing['parent'])
+        self.assertEqual(self.strm.output_folders(library.as_posix())['parent'], self.shared.as_posix())
+        self.plan = self.strm.save(self.settings.model_copy(update={'output': library.as_posix()}))
+        result = await self.scan()
+        self.assertEqual((result['state'], result['generated']), ('done', 1))
+        self.assertTrue((library / STREAM).is_file())
+        self.assertFalse(self.out.exists())
+
+    async def test_existing_relative_output_and_escape_rejection(self):
+        await self.scan()
+        equivalent = self.settings.model_copy(update={'output': self.out.as_posix()})
+        self.assertEqual(self.strm.save(equivalent, self.plan), self.plan)
+        self.assertEqual(self.strm.plan(self.plan)['output'], 'isolated')
+        with self.assertRaisesRegex(ValueError, '重叠'):
+            self.strm.save(equivalent)
+        with self.assertRaises(ValueError):
+            self.strm.output_folders(self.root.as_posix())
+        escaped = self.shared.as_posix() + '/../state.sqlite3'
+        with self.assertRaises(ValueError):
+            self.strm.output_folders(escaped)
+        with self.assertRaises(ValueError):
+            self.strm.save(self.settings.model_copy(update={'output': escaped}))
+        with self.assertRaises(ValueError):
+            self.strm.save(self.settings.model_copy(update={'output': '/CloudNAS/CloudDrive/光鸭云盘'}))
+        symlink = self.shared / 'shortcut'
+        try:
+            symlink.symlink_to(self.root, target_is_directory=True)
+        except OSError:
+            return
+        self.assertEqual(self.strm.output_folders(self.shared.as_posix())['folders'], [])
+        with self.assertRaisesRegex(ValueError, '符号链接'):
+            self.strm.output_folders(symlink.as_posix())
+
+    async def test_read_only_folder_can_be_selected_and_blocks_generation_before_network(self):
+        library = self.shared / '1'
+        library.mkdir()
+        self.plan = self.strm.save(self.settings.model_copy(update={'output': library.as_posix(), 'probe': True}))
+        access = os.access
+        with patch('app.strm.os.access', side_effect=lambda path, mode: (
+                False if Path(path) == library and mode & os.W_OK else access(path, mode))):
+            self.assertFalse(self.strm.output_folders(library.as_posix())['writable'])
+            run = await self.scan()
+        self.assertEqual(run['state'], 'failed')
+        self.assertIn('写入权限', run['message'])
+        self.assertFalse(list(library.iterdir()))
+        self.assertFalse(self.requests)
+        self.drive.download_link.assert_not_called()
+
+    async def test_prune_checks_source_and_preserves_modified_local_files(self):
+        await self.scan()
+        sidecar = (self.out / STREAM).with_suffix('.nfo')
+        sidecar.write_bytes(b'user changes')
+        del self.drive.records[SOURCE + '/' + FILE]
+        self.drive.fail_list = True
+        self.assertEqual((await self.scan())['state'], 'failed')
+        self.assertTrue((self.out / STREAM).exists())
+        self.drive.fail_list = False
+        self.assertEqual((await self.scan(paths=(SOURCE + '/' + FILE,)))['removed'], 1)
+        self.assertFalse((self.out / STREAM).exists())
+        self.assertEqual(sidecar.read_bytes(), b'user changes')
+
+    async def test_notify_is_targeted_and_waits_for_verified_json_and_library_settings(self):
+        self.strm.probe = SimpleNamespace(available=lambda: True, read=AsyncMock(return_value={
+            'state': 'ok', 'bytes': 32768, 'container': {'Name': 'matroska'}, 'ticks': 100_000_000,
+            'tracks': [{'type': 'Video', 'codec': 'h265', 'width': 1920, 'height': 1080},
+                       {'type': 'Audio', 'codec': 'aac', 'channels': 2}]}))
+        config = self.settings.model_copy(update={'probe': True, 'emby_notify': True, 'emby_delay': 0,
+                                                  'emby_url': 'http://emby:8096', 'emby_token': 'test-key', 'emby_root': '/new'})
+        self.strm.save(config, self.plan)
+        run = await self.scan()
+        self.assertEqual(run['probe_bytes'], 32768)
+        self.assertEqual(self.strm.probe.read.await_args.args[-1], 5)
+        self.assertNotIn('test-key', json.dumps(self.strm.status(self.plan)))
+        sidecar = (self.out / STREAM).with_name('作品.1080p-mediainfo.json')
+        media, = json.loads(sidecar.read_bytes())
+        self.assertEqual(media['MediaSourceInfo']['MediaStreams'][0]['Width'], 1920)
+        await self.strm.notify(self.plan, self.strm.plan(self.plan))
+        self.assertFalse(any(r.method == 'POST' for r in self.requests))
+        row = self.strm.status(self.plan)['items'][0]
+        self.assertIn('实时监控', row['notice_status'])
+        self.emby_safe = True
+        self.assertEqual((await self.scan())['unchanged'], 1)
+        self.strm.probe.read.assert_awaited_once()
+        self.strm.update(self.plan, SOURCE + '/' + FILE, notice_due=time.time())
+        await self.strm.notify(self.plan, self.strm.plan(self.plan))
+        post, = [r for r in self.requests if r.method == 'POST']
+        self.assertEqual(json.loads(post.content), {'Updates': [{'Path': '/new/' + STREAM, 'UpdateType': 'Created'}]})
+        self.assertEqual(self.strm.status(self.plan)['items'][0]['notice_status'], 'Emby 已接收通知')
+
+    async def test_unrelated_notifications_and_rename_both_sides(self):
+        change = cd2_wire.FileSystemChange(changeType=cd2_wire.FileSystemChange.RENAME,
+                                           path=SOURCE + '2/video.mkv', newPath=SOURCE + '/new/video.mkv')
+        self.strm.queue(self.plan, SOURCE, change, 16)
+        self.assertEqual(set(self.strm.pending[self.plan]), {SOURCE + '/new/video.mkv'})
+        change.path = SOURCE + '/old/video.mp4'
+        self.strm.queue(self.plan, SOURCE, change, 16)
+        self.assertEqual(set(self.strm.pending[self.plan]), {change.path, change.newPath})
+
+    async def test_nova_indexes_only_changed_series_and_retries_readonly_refresh(self):
+        show = '电视剧/样本 (2026) [tmdbid-321]'
+        season = show + '/Season 01'
+        for folder in ('电视剧', show, season):
+            source = SOURCE + '/' + folder
+            self.drive.records[source] = Entry(source, source, directory=True)
+        files = [f'{season}/样本 - S01E{episode:02d}.mkv' for episode in (1, 2)]
+        for episode, file in enumerate(files, 1):
+            source = SOURCE + '/' + file
+            self.drive.records[source] = Entry(source, f'episode-{episode}', size=1000, modified='1')
+        index = self.root / 'nova-index'
+        index.mkdir()
+        self.strm.nova_index = index
+        config = self.settings.model_copy(update={'emby_notify': True, 'notify_target': 'novaemby',
+                                                  'emby_url': 'http://nova:8098', 'emby_token': 'test-key',
+                                                  'emby_root': '/nova-strm', 'emby_delay': 0})
+        self.strm.save(config, self.plan)
+        with patch('app.strm.StrmMetadata.describe',
+                   new=AsyncMock(return_value=(b'<episodedetails/>', b'<tvshow/>', {}))):
+            run = await self.scan()
+        self.assertEqual((run['state'], run['generated'], run['probe_bytes']), ('done', 3, 0))
+        self.assertTrue((self.out / show / 'tvshow.nfo').is_file())
+        for file in files:
+            self.assertTrue((self.out / file).with_suffix('.strm').is_file())
+        self.assertFalse(list(self.out.rglob('*-mediainfo.json')))
+
+        plan = self.strm.plan(self.plan)
+        await self.strm.notify(self.plan, plan)
+        self.assertFalse(any(r.method == 'POST' for r in self.requests))
+        self.assertFalse(list(index.iterdir()))
+        states = self.strm.status(self.plan)['items']
+        self.assertTrue(all('只读' in item['notice_status'] for item in states if item['source'].endswith(tuple(files))))
+        for file in files:
+            self.strm.update(self.plan, SOURCE + '/' + file, notice_due=time.time())
+
+        self.nova_readonly = True
+        self.nova_response = 409
+        self.requests.clear()
+        alias = index / Path(show).name
+        with patch.object(self.strm, 'nova_alias', return_value=alias.as_posix()) as indexer:
+            await self.strm.notify(self.plan, plan)
+        self.assertEqual(indexer.call_args.args[2], '/nova-strm/' + show)
+        post, = [r for r in self.requests if r.method == 'POST']
+        self.assertEqual(json.loads(post.content), {'paths': [alias.as_posix()]})
+        self.assertEqual(post.url.params['mode'], 'full')
+        waiting = self.store.rows('SELECT notice_due FROM strm_items WHERE plan_id=? AND notice_due IS NOT NULL', (self.plan,))
+        self.assertEqual(len(waiting), 2)
+        self.assertTrue(all(row['notice_due'] > time.time() for row in waiting))
+
+        self.nova_response = 202
+        self.requests.clear()
+        for file in files:
+            self.strm.update(self.plan, SOURCE + '/' + file, notice_due=time.time())
+        with patch.object(self.strm, 'nova_alias', return_value=alias.as_posix()):
+            await self.strm.notify(self.plan, plan)
+        post, = [r for r in self.requests if r.method == 'POST']
+        self.assertEqual(json.loads(post.content), {'paths': [alias.as_posix()]})
+        self.assertEqual((await self.scan())['unchanged'], 3)
+        self.assertFalse(self.store.rows('SELECT 1 FROM strm_items WHERE notice_due IS NOT NULL'))
+        self.drive.download_link.assert_not_called()
+
+    async def test_budget_request_keeps_signed_link_inside_supported_cdn(self):
+        link = cd2_wire.DownloadUrlPathInfo(directUrl='https://a.guangyacdn.com/video?token=test', userAgent='CD2',
+                                            additionalHeaders={'Host': 'unrelated', 'Range': 'bytes=0-', 'Referer': 'example'})
+        payload = Probe.request(link, 123, 5 * MIB)
+        self.assertEqual(payload['Headers'], {'user-agent': 'CD2', 'referer': 'example'})
+        link.directUrl = 'https://guangyacdn.com.other.example/video'
+        with self.assertRaises(ValueError):
+            Probe.request(link, 123, 5 * MIB)
+
+    async def test_om_warms_from_existing_artifacts_and_reuses_a_renamed_optical_file(self):
+        self.strm.probe = SimpleNamespace(available=lambda: True, read=AsyncMock(return_value={
+            'state': 'ok', 'bytes': 32768, 'container': {'Name': 'matroska'}, 'ticks': 100_000_000,
+            'tracks': [{'type': 'Video', 'codec': 'h264', 'width': 1920, 'height': 1080},
+                       {'type': 'Audio', 'codec': 'aac', 'channels': 2}]}))
+        self.strm.save(self.settings.model_copy(update={'probe': True}), self.plan)
+        initial = await self.scan()
+        self.assertEqual(initial['probe_bytes'], 32768)
+        self.assertEqual(self.strm.om.page(1)['total'], 0)
+        source = SOURCE + '/' + FILE
+        hash_ref = (3, 'a' * 40)
+        entry = replace(self.drive.records[source], optical_hash=hash_ref)
+        self.drive.records[source] = entry
+        requests = len(self.requests)
+
+        reused_existing = await self.scan()
+        self.assertEqual((reused_existing['unchanged'], reused_existing['probe_bytes']), (1, 0))
+        self.assertEqual(len(self.requests), requests)
+        listing = self.strm.om.page(1)
+        self.assertEqual(listing['total'], 1)
+        self.assertEqual(set(listing['items'][0]['assets']), {'nfo', 'mediainfo', 'poster', 'fanart', 'logo'})
+
+        new_file = MOVIE + '/重新命名.mkv'
+        relocated = SOURCE + '/' + new_file
+        self.drive.records[relocated] = replace(entry, path=relocated, id='second', modified='new')
+        self.plan = self.strm.save(self.settings.model_copy(update={'output': 'regenerated', 'mount': '/另一容器/光鸭', 'probe': True}))
+        run = await self.scan(paths=(relocated,))
+        self.assertEqual((run['generated'], run['om_hits'], run['probe_bytes']), (1, 1, 0))
+        self.assertEqual(len(self.requests), requests)
+        self.strm.probe.read.assert_awaited_once()
+        reads = self.store.rows('SELECT run_id,cd2_address,source,bytes FROM strm_onemedia_reads')
+        self.assertEqual(reads, [{'run_id': initial['id'], 'cd2_address': self.drive.address, 'source': source, 'bytes': 32768}])
+        out = self.root / 'strm/regenerated' / MOVIE
+        self.assertEqual((out / '重新命名.strm').read_text(encoding='utf-8').strip(), '/另一容器/光鸭/' + new_file)
+        self.assertTrue((out / '重新命名-mediainfo.json').is_file())
+        self.assertEqual((out / 'fanart.jpg').read_bytes(), (self.out / MOVIE / 'fanart.jpg').read_bytes())
+        self.assertEqual(self.strm.om.page(1)['hits'], 1)
+        key = (*hash_ref, entry.size, '["movie",123,null,[]]')
+        self.assertIsNotNone(self.strm.om.lookup(key))
+        self.assertIsNone(self.strm.om.lookup((2, *key[1:])))
+        self.assertIsNone(self.strm.om.lookup((*key[:2], entry.size + 1, key[3])))
+
+    def test_cd2_accepts_pikpak_sha1_for_optical_files_only(self):
+        file = cd2_wire.CloudDriveFile(id='test', name='样例.mkv', fileType=cd2_wire.CloudDriveFile.File,
+                                     size=4096, CloudAPI=cd2_wire.CloudAPI(name='光鸭云盘'), fileHashes={3: 'B' * 40})
+        self.assertEqual(CD2.entry(file, '/挂载别名/样例.mkv').optical_hash, (3, 'b' * 40))
+        file.CloudAPI.name = '其他网盘'
+        self.assertIsNone(CD2.entry(file, '/其他网盘/样例.mkv').optical_hash)

@@ -1,0 +1,115 @@
+import json
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
+
+from app import cd2_pb2 as wire
+from app.organizer_traffic import OrganizerTraffic, download_rates, traffic_periods
+from app.store import Store, TRANSFER_DAY_TIMEZONE
+
+
+def local(year, month, day, hour=0, minute=0, second=0):
+    return datetime(year, month, day, hour, minute, second, tzinfo=TRANSFER_DAY_TIMEZONE).timestamp()
+
+
+class TrafficTests(unittest.TestCase):
+    def test_month_end_and_daily_cutover(self):
+        rules = {'reset_day': 31, 'reset_time': '04:15'}
+        before = traffic_periods(local(2027, 2, 28, 4, 14), rules)
+        after = traffic_periods(local(2027, 2, 28, 4, 15), rules)
+        self.assertEqual(before['day'], (local(2027, 2, 27, 4, 15), local(2027, 2, 28, 4, 15)))
+        self.assertEqual(before['month'], (local(2027, 1, 31, 4, 15), local(2027, 2, 28, 4, 15)))
+        self.assertEqual(after['month'], (local(2027, 2, 28, 4, 15), local(2027, 3, 31, 4, 15)))
+
+    def test_count_only_configured_cloud_and_unambiguous_probes(self):
+        items = [wire.DownloadFileInfo(filePath='/光鸭云盘/media.mkv', bytesPerSecond=200, process=['12(/app/bin/ffprobe)']),
+                 wire.DownloadFileInfo(filePath='/光鸭云盘/mixed.mkv', bytesPerSecond=30, process=['ffprobe', 'ffmpeg']),
+                 wire.DownloadFileInfo(filePath='/光鸭云盘2/unrelated.mkv', bytesPerSecond=100, process=['ffprobe']),
+                 wire.DownloadFileInfo(filePath='/光鸭云盘/unknown.mkv', bytesPerSecond=float('nan'))]
+        self.assertEqual(download_rates(items, '/光鸭云盘'), (230, 200))
+
+    def test_sampling_splits_reset_boundary_and_omits_outage_gaps(self):
+        class Organizer:
+            def config(self, profile_id):
+                return {'cd2_url': 'http://localhost:19798', 'cd2_token': 'test-private'}
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = Store(Path(tmp.name))
+        self.addCleanup(store.db.close)
+        monitor = OrganizerTraffic(store, Organizer())
+        monitor.save({'enabled': True, 'reset_time': '04:15', 'reset_day': 3})
+        source = monitor.key('http://localhost:19798', '/光鸭云盘')
+        cutover = local(2026, 12, 3, 4, 15)
+        monitor.record(source, cutover - 2, (100, 20))
+        monitor.record(source, cutover + 2, (300, 60))
+        monitor.record(source, cutover + 40, (900, 900))
+        with patch('app.organizer_traffic.time.time', return_value=cutover + 41):
+            result = monitor.status()
+        self.assertNotIn('test-private', str(result))
+        for period in result['periods'].values():
+            self.assertEqual(period['bytes'], 400)
+            self.assertEqual(period['probe_bytes'], 80)
+            self.assertEqual(period['seconds'], 2)
+
+    def test_onemedia_uses_shared_resets_without_counting_run_totals_twice(self):
+        class Organizer:
+            def config(self, profile_id):
+                return {'cd2_url': 'http://localhost:19798', 'cd2_token': 'test-private'}
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = Store(tmp.name)
+        self.addCleanup(store.db.close)
+        monitor = OrganizerTraffic(store, Organizer())
+        monitor.save({'enabled': True, 'reset_time': '04:15', 'reset_day': 2, 'cloud_path': '/光鸭云盘/test'})
+        address = 'http://localhost:19798'
+        cutover = local(2026, 12, 3, 4, 15)
+        store.execute('INSERT INTO organizer_profiles(id,name,settings) VALUES (?,?,?)',
+                      (1, '光鸭', json.dumps({'cd2_url': address})))
+        store.execute('INSERT INTO organizer_profiles(id,name,settings) VALUES (?,?,?)',
+                      (2, '其他 CD2', json.dumps({'cd2_url': 'http://other:19798'})))
+        for plan, profile, path in ((1, 1, '/光鸭云盘/test/电影'), (2, 1, '/光鸭云盘/testing'), (3, 2, '/光鸭云盘/test')):
+            store.execute('INSERT INTO strm_plans(id,settings) VALUES (?,?)',
+                          (plan, json.dumps({'profile_id': profile, 'source': path})))
+        for run, plan, finish, measured, unknown in (
+            (1, 1, cutover - 20, 17, 1),
+            (2, 1, cutover + 1, 31, 0),
+            (3, 1, cutover + 10, 300, 1),
+            (4, 2, cutover + 1, 999, 0),
+            (5, 3, cutover + 1, 888, 0),
+            (6, 1, local(2026, 12, 2, 4, 14), 99, 0),
+        ):
+            store.execute('''INSERT INTO strm_runs(id,plan_id,trigger,state,started,finished,probe_bytes,probe_unknown)
+                VALUES (?,?,'poll','done',?,?,?,?)''', (run, plan, finish - 20, finish, measured, unknown))
+        for server, folder, finish, measured in (
+            (address, '/光鸭云盘/test', cutover - 1, 100),
+            (address, '/光鸭云盘/test', cutover, 200),
+            (address, '/光鸭云盘/test', cutover + 3, None),
+            (address, '/光鸭云盘/testing', cutover + 2, 999),
+            ('http://other:19798', '/光鸭云盘/test', cutover + 2, 888),
+        ):
+            store.execute('''INSERT INTO strm_onemedia_reads(run_id,cd2_address,source,started,finished,bytes)
+                VALUES (3,?,?,?,?,?)''', (server, folder + '/样例.mkv', finish - 1, finish, measured))
+        with patch('app.organizer_traffic.time.time', return_value=cutover + 16):
+            periods = monitor.status()['periods']
+        self.assertEqual((periods['day']['onemedia_bytes'], periods['day']['onemedia_unknown']), (231, 1))
+        self.assertEqual((periods['month']['onemedia_bytes'], periods['month']['onemedia_unknown']), (348, 2))
+        self.assertIsNone(periods['day']['bytes'])
+
+    def test_incomplete_media_read_retains_unknown_usage_after_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(directory)
+            when = local(2026, 12, 3, 4, 15)
+            store.execute('''INSERT INTO strm_onemedia_reads(run_id,cd2_address,source,started)
+                VALUES (1,'http://cd2:19798','/光鸭云盘/test.mkv',?)''', (when,))
+            store.db.close()
+            store = Store(directory)
+            try:
+                monitor = OrganizerTraffic(store, None)
+                self.assertEqual(monitor.onemedia_usage('http://cd2:19798', '/光鸭云盘', when, when + 60),
+                                 {'onemedia_bytes': 0, 'onemedia_unknown': 1})
+            finally:
+                store.db.close()

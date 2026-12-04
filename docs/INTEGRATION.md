@@ -10,6 +10,10 @@
 
 使用单个用户会话，`catch_up=False`，关闭 SDK 自动重连。连接和鉴权检查完成后才开启接收；初始化失败后即使底层连接仍打开，也会先断开再重新初始化。启用聊天的 NewMessage、MessageEdited 与在线补查共用正文、文本超链接和 URL 按钮提取及去重流程。补查时间窗以在线起点、启用时间和最近 5 分钟中最晚者为准，不回扫旧消息或补抓离线消息。回调按钮和需要机器人交互的链接不自动操作。日志仅记录消息编号、来源、处理入口、入队和去重结果，不记录正文、分享 URL 或凭据。
 
+连接关闭时，Telethon 可能取消正在进行的请求。监听循环捕获这种请求取消并重新连接，服务关闭发出的取消信号正常结束监听。正文带 Telegram URL 实体时按 UTF-16 偏移取精确链接，避免把紧接的说明拼进分享 ID。成功补查定期记录来源和消息数，空结果也可用于核对监听是否仍在运行。
+
+消息来自已启用的群或频道时，同账号在其他设备主动发出的分享也进入链接识别及全局去重。实时监听、编辑事件和在线补查使用相同规则。
+
 ## 光鸭
 
 主证据为[官方当前前端](https://www.guangyapan.com/static/js/index.b1e7c5bb.js)；交叉参考 [ChenyangGao/guangyapan](https://github.com/ChenyangGao/guangyapan/blob/main/guangyapan/client.py) 和 [DDSRem-Dev/guangyaclient](https://github.com/DDSRem-Dev/guangyaclient/blob/master/guangyaclient/client.py)。其中旧版第三方字段与当前网页不同，以官方网页为准。
@@ -48,29 +52,13 @@
 
 ## 安全与运行模型
 
-### 光鸭取链与 Emby 播放入口（2026-11-16）
+### NovaEmby 直链缓存
 
-依据用户提供的[官方 Drive Skill 1.0.2](https://gyp.guangyapan.com/guangyapan_drive/guangyapan-drive-1.0.2-bundled.zip) 中 `src/api-client.mjs` 的 `downloadUrl(fileId, requestId)`，调用 `POST /userres/v1/get_res_download_url`，参数为 `fileId` 和空 `requestId`，读取 `data.signedURL`。这与现有扫码会话共用令牌和请求限速，不引入 SDK 或其他光鸭登录方式。下载链接只接受 HTTPS 及 `guangyacdn.com` / `guangyapan.com` 域名边界；域名变化时明确报错，不把任意地址作为跳转目标。不能据此承诺客户端的“直链分享”权益、长期有效性或下载速度。
+独立的 NovaEmby CD2 兼容入口从 CloudDrive2 取得光鸭 HTTPS 直链。只缓存 `/Media` 和 `/test-end` 下成功取得、无需附加请求头的光鸭 CDN 链接。键包含 CD2 凭据及请求内容的摘要，缓存命中时跳过 CD2 取链。NovaEmby 继续处理播放器的用户授权和 HTTP 302 跳转。
 
-[Emby PlaybackInfo](https://dev.emby.media/reference/RestAPI/MediaInfoService/getItemsByIdPlaybackinfo.html) 声明需要用户认证。播放入口将原客户端凭据传给固定上游，未经成功响应不访问光鸭，不使用管理员密钥替代用户身份。媒体定位仅使用响应中的 MediaSources，`MediaSourceId` 不匹配或版本不唯一时留给上游处理；不接受客户端自报的光鸭文件 ID。[Emby 视频流接口](https://dev.emby.media/reference/RestAPI/VideoService/getVideosByIdStream.html) 中 `Static=true` 表示无编码的原始文件，本实现据此限制重定向范围，HLS 和烧录字幕不强制跳转。SenPlayer 为本阶段目标客户端，其他客户端未经现场验证不宣称兼容。
+CD2 的响应未提供适用于缓存的签名到期时间。缓存按取得时间保留 5 分钟，写入与 sbtg2cloud 共用的专用 SQLite 数据库。过期后由下一次播放重新向 CD2 取链；清空缓存会使正在取链的请求停止回填旧记录。链接若提前失效，可在管理页清空缓存。
 
-新增的 `media_proxy` 设置通过现有 settings 表保存，不修改任务表、监听、转存或清理语义。可选的第二 Uvicorn 监听器运行在主进程同一事件循环，复用现有 Store 和 Cloud，避免多实例读取 Telegram 会话。WebSocket 仅用于转发 Emby 控制消息，使用 `websockets==15.0.1`，显式关闭环境代理和协议调试日志。
-
-附加入口使用单独的 `media_proxy_secondary` 设置与 `8082` 监听端口，沿用同一 `MediaProxy` 实现，不创建第二个 Store、Cloud、Worker 或 Telegram 会话。两个代理共享取链锁及持久缓存，分别持有上游 HTTP 客户端、目录内存缓存、计数和错误。设置接口同时拒绝指向本服务两个播放端口的明显循环；添加现有反代为上游前仍需核对它的实际后端，避免间接循环。原上游返回 401/403 时不访问缓存直链或绕过鉴权。部署验证需要使用该上游认可的客户端会话，管理员 API Key 被拒绝时不把它当作普通网络故障。
-
-HTTP 请求和响应头以原始字节转发，避免中文设备名等 UTF-8 值被默认 ASCII 编码拒绝或二次编码。WebSocket 握手将有效 UTF-8 请求头交给库序列化，非法编码关闭连接，不记录原始头。错误只保留经过处理的说明及异常类型，不回显请求 URL、认证头或第三方异常内容；上游鉴权拒绝单独显示 HTTP 状态。
-
-只转发当前请求自带的 Cookie；没有 Cookie 时显式提供空头，阻止共享 HTTP 客户端将先前登录响应中的上游会话 Cookie 带给其他用户。登录响应的 Set-Cookie 原样交给原请求客户端。
-
-现场接口只读验证：复用已有扫码令牌，为一部既有影片获取 `signedURL` 成功；CDN 对 `bytes=0-1023`、`bytes=100000-101023` 均返回 HTTP 206 及正确 Content-Range，每次仅读取 1 KiB。未改动云盘文件或转存任务。这证明取链和分段接口可用，不代表 SenPlayer 设备端起播、持续速度或所有客户端已验证。
-
-### 随直链有效期保留的缓存
-
-`media_links` 是独立的 SQLite 缓存表，不改动既有转存或删除回执。缓存使用登录会话的随机归属标识和云盘路径作为唯一键；获取时间、共用的到期时间、命中次数及最近使用时间随记录持久化。可复用截止时间按 `urlDuration` 所声明的秒数计算，保留 5 秒余量，记录的 `retained_until` 与 `expires_at` 相同，不再套用固定的一天期限。升级时将已有记录的保留时间同步到原直链的到期时间，URL、命中次数和登录会话不变；不为旧记录重新签发或延长直链。SQLite 表内保存完整签名 URL，管理 API 只选择元数据列。
-
-二维码授权通过 `save_cloud_token(..., new_session=True)` 在同一事务内写入令牌、轮换缓存归属并清空旧记录；正常刷新令牌保留归属。已有数据库首次启动时补充归属标识，不更换原令牌。缓存读取和刷新串行合并；取链期间若会话变化，不保存或返回旧会话取得的 URL。每次跳转前仍使用原客户端凭据向 Emby 查询播放信息，不从缓存推断用户权限。清空缓存与在途取链共享锁，不会把刚清空的旧请求结果重新写回。
-
-列表分页、命中统计、超期淘汰和手动清空只操作本地 SQLite，不调用光鸭或探测 CDN。多用户复用仅说明服务端返回相同的有效签名地址，不代表光鸭承诺跨 IP、设备或无限并发可用，也不改变流量计费规则。
+完整签名响应保存在本地专用目录内。管理接口只返回文件路径、时间和命中次数，缓存刷新只读取本地数据库。
 
 所有云盘 HTTP 请求固定发往 account/api.guangyapan.com，不请求消息提供的任意地址；严格校验分享主机和路径，避免服务端任意 URL 访问。管理 API 要求同源及自定义请求头，拒绝跨站请求；页面使用 textContent 展示频道和服务数据，CSP 限制脚本来源。此机制不代替身份认证，局域网其他可访问端口的设备可管理该服务。
 

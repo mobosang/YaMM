@@ -1,0 +1,98 @@
+// File and notification RPC subset of https://www.clouddrive2.com/api/clouddrive.proto.
+syntax = "proto3";
+package clouddrive;
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/empty.proto";
+
+service CloudDriveFileSrv {
+  rpc GetSubFiles(ListSubFileRequest) returns (stream SubFilesReply);
+  rpc FindFileByPath(FindFileByPathRequest) returns (CloudDriveFile);
+  rpc CreateFolder(CreateFolderRequest) returns (CreateFolderResult);
+  rpc MoveFile(MoveFileRequest) returns (FileOperationResult);
+  rpc RenameFile(RenameFileRequest) returns (FileOperationResult);
+  rpc GetDownloadFileList(google.protobuf.Empty) returns (GetDownloadFileListResult);
+  rpc PushMessage(google.protobuf.Empty) returns (stream CloudDrivePushMessage);
+  rpc GetDownloadUrlPath(GetDownloadUrlPathRequest) returns (DownloadUrlPathInfo);
+}
+
+message ListSubFileRequest {
+  string path = 1;
+  bool forceRefresh = 2;
+  optional bool checkExpires = 3;
+}
+message SubFilesReply { repeated CloudDriveFile subFiles = 1; }
+message FindFileByPathRequest { string path = 2; }
+message CloudAPI {
+  string name = 1;
+  string userName = 2;
+  optional string path = 10;
+  bool readOnly = 12;
+}
+message CloudDriveFile {
+  string id = 1;
+  string name = 2;
+  string fullPathName = 3;
+  int64 size = 4;
+  enum FileType { Directory = 0; File = 1; Other = 2; }
+  FileType fileType = 5;
+  google.protobuf.Timestamp writeTime = 7;
+  CloudAPI CloudAPI = 9;
+  bool isDirectory = 30;
+  bool isForbidden = 36;
+  enum HashType { Unknown = 0; Md5 = 1; Sha1 = 2; PikPakSha1 = 3; }
+  map<uint32, string> fileHashes = 70;
+  bool readOnly = 80;
+}
+message CreateFolderRequest {
+  string parentPath = 1;
+  string folderName = 2;
+}
+message CreateFolderResult {
+  CloudDriveFile folderCreated = 1;
+  FileOperationResult result = 2;
+}
+message MoveFileRequest {
+  enum ConflictPolicy { Overwrite = 0; Rename = 1; Skip = 2; }
+  repeated string theFilePaths = 1;
+  string destPath = 2;
+  optional ConflictPolicy conflictPolicy = 3;
+  optional bool moveAcrossClouds = 4;
+}
+message RenameFileRequest {
+  string theFilePath = 1;
+  string newName = 2;
+}
+message FileOperationResult {
+  bool success = 1;
+  string errorMessage = 2;
+  repeated string resultFilePaths = 3;
+}
+message DownloadFileInfo {
+  string filePath = 1;
+  repeated string process = 5;
+  double bytesPerSecond = 8;
+}
+message GetDownloadFileListResult {
+  repeated DownloadFileInfo downloadFiles = 4;
+}
+message CloudDrivePushMessage {
+  FileSystemChange fileSystemChange = 5;
+}
+message FileSystemChange {
+  enum ChangeType { CREATE = 0; DELETE = 1; RENAME = 2; MODIFY = 3; }
+  ChangeType changeType = 1;
+  bool isDirectory = 2;
+  string path = 3;
+  optional string newPath = 4;
+}
+message GetDownloadUrlPathRequest {
+  string path = 1;
+  bool preview = 2;
+  bool lazy_read = 3;
+  bool get_direct_url = 4;
+}
+message DownloadUrlPathInfo {
+  optional string directUrl = 3;
+  optional string userAgent = 4;
+  map<string, string> additionalHeaders = 5;
+}
