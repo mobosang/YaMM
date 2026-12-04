@@ -5,6 +5,15 @@ from pathlib import Path
 
 
 LINK_CACHE_SECONDS = 300
+EVENT_RETENTION_DAYS = 30
+MAX_LINK_EVENTS = 10_000
+
+
+def _clean_ua(value):
+    if not isinstance(value, str):
+        return ''
+    cleaned = ''.join(ch for ch in value.strip() if ord(ch) >= 32 and ord(ch) != 127)
+    return cleaned[:160]
 
 
 class CD2LinkCache:
@@ -27,6 +36,15 @@ class CD2LinkCache:
                     last_used REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS links_expiry ON links(expires_at);
+                CREATE TABLE IF NOT EXISTS link_events (
+                    id INTEGER PRIMARY KEY,
+                    path TEXT NOT NULL,
+                    created REAL NOT NULL,
+                    cached INTEGER NOT NULL DEFAULT 0,
+                    user_agent TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS link_events_path ON link_events(path, created DESC);
+                CREATE INDEX IF NOT EXISTS link_events_created ON link_events(created DESC);
             ''')
 
     @contextmanager
@@ -72,3 +90,53 @@ class CD2LinkCache:
         with self.connection() as db:
             db.execute('UPDATE cache_generation SET value=value+1 WHERE id=1')
             return db.execute('DELETE FROM links').rowcount
+
+    def record_event(self, path, now, *, cached=False, user_agent=''):
+        """Record a NovaEmby GetDownloadUrlPath event for per-resource traffic auditing."""
+        if not isinstance(path, str) or not path:
+            return
+        ua = _clean_ua(user_agent)
+        cutoff = now - EVENT_RETENTION_DAYS * 86400
+        with self.connection() as db:
+            db.execute(
+                'INSERT INTO link_events(path, created, cached, user_agent) VALUES (?, ?, ?, ?)',
+                (path, now, int(bool(cached)), ua),
+            )
+            db.execute('DELETE FROM link_events WHERE created < ?', (cutoff,))
+            db.execute(
+                '''DELETE FROM link_events WHERE id <= (
+                    SELECT id FROM link_events ORDER BY id DESC LIMIT 1 OFFSET ?
+                )''',
+                (MAX_LINK_EVENTS,),
+            )
+
+    def events_for_paths(self, paths):
+        """Return aggregated link-fetch audit info keyed by Guangya path."""
+        unique = list(dict.fromkeys(p for p in paths if isinstance(p, str) and p))
+        if not unique:
+            return {}
+        placeholders = ','.join('?' for _ in unique)
+        result = {}
+        with self.connection() as db:
+            rows = db.execute(
+                f'''SELECT path, created, cached, user_agent FROM link_events
+                    WHERE path IN ({placeholders}) ORDER BY created DESC, id DESC''',
+                unique,
+            ).fetchall()
+        for row in rows:
+            path = row['path']
+            entry = result.setdefault(path, {
+                'total': 0,
+                'direct': 0,
+                'cached': 0,
+                'last_at': row['created'],
+                'last_ua': row['user_agent'],
+                'timestamps': [],
+            })
+            entry['total'] += 1
+            if row['cached']:
+                entry['cached'] += 1
+            else:
+                entry['direct'] += 1
+            entry['timestamps'].append(row['created'])
+        return result

@@ -113,3 +113,50 @@ class TrafficTests(unittest.TestCase):
                                  {'onemedia_bytes': 0, 'onemedia_unknown': 1})
             finally:
                 store.db.close()
+
+    def test_resource_audit_combines_organize_onemedia_and_nova_link_events(self):
+        from app.cd2_link_cache import CD2LinkCache
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(directory)
+            try:
+                cache = CD2LinkCache(directory + '/links.sqlite3')
+                now = local(2026, 12, 5, 10, 0)
+                src_zero = '/光鸭云盘/Media/电影/零流量 (2025)/movie.mkv'
+                src_fetched = '/光鸭云盘/Media/剧集/样本 (2025)/S01E01.mkv'
+                store.execute('''INSERT INTO organizer_files(scope,source,profile_id,file_id,size,modified,state,destination,created,updated)
+                    VALUES ('s','/in/a.mkv',1,'f1',100,'1','done',?,?,?)''', (src_zero, now - 120, now - 100))
+                store.execute('''INSERT INTO strm_items(plan_id,source,state,probe_status,probe_bytes,om_status,notice_status,updated)
+                    VALUES (1,?,'done','ready',0,'hit','Emby 已接收通知',?)''', (src_zero, now - 60))
+                store.execute('''INSERT INTO strm_items(plan_id,source,state,probe_status,probe_bytes,om_status,notice_status,updated)
+                    VALUES (1,?,'done','ready',65536,'stored','NovaEmby 已触发刷新',?)''', (src_fetched, now - 30))
+                store.execute('''INSERT INTO strm_onemedia_reads(run_id,cd2_address,source,started,finished,bytes)
+                    VALUES (1,'http://cd2:19798',?,?,?,65536)''', (src_fetched, now - 35, now - 31))
+                cache.record_event(src_fetched, now - 10, cached=False, user_agent='NovaEmby/1.0')
+                cache.record_event(src_fetched, now - 5, cached=True, user_agent='SenPlayer/2.0')
+
+                monitor = OrganizerTraffic(store, None)
+                audit = monitor.resource_audit(cache, page=1)
+                self.assertTrue(audit['link_cache_available'])
+                self.assertEqual(audit['total'], 2)
+                by_source = {row['source']: row for row in audit['items']}
+
+                zero = by_source[src_zero]
+                self.assertEqual(zero['organize_bytes'], 0)
+                self.assertEqual(zero['onemedia_bytes'], 0)
+                self.assertEqual(zero['nova_verdict'], 'zero')
+                self.assertEqual(zero['total_direct_bytes'], 0)
+
+                fetched = by_source[src_fetched]
+                self.assertEqual(fetched['onemedia_bytes'], 65536)
+                self.assertEqual(fetched['nova_verdict'], 'fetched')
+                self.assertEqual(fetched['nova_total_count'], 2)
+                self.assertEqual(fetched['nova_after_count'], 2)
+                self.assertEqual(fetched['nova_direct_count'], 1)
+                self.assertEqual(fetched['nova_cached_count'], 1)
+                self.assertEqual(fetched['nova_last_ua'], 'SenPlayer/2.0')
+
+                filtered = monitor.resource_audit(cache, page=1, query='零流量')
+                self.assertEqual(filtered['total'], 1)
+                self.assertEqual(filtered['items'][0]['source'], src_zero)
+            finally:
+                store.db.close()

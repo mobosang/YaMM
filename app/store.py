@@ -18,6 +18,8 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.executescript('''
         PRAGMA journal_mode=WAL;
+        PRAGMA synchronous=NORMAL;
+        PRAGMA busy_timeout=5000;
         CREATE TABLE IF NOT EXISTS duplicate_shares (
           id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL, source_id INTEGER NOT NULL,
           message_id INTEGER, created REAL NOT NULL, title TEXT NOT NULL,

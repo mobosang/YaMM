@@ -17,7 +17,7 @@ from app import cd2_pb2 as cd2_wire
 from app.cd2 import CD2, DriveError, Entry
 from app.store import Store
 from app.strm import FLAG_FIELDS, Strm, StrmSettings
-from app.strm_metadata import MIB, Probe
+from app.strm_metadata import MIB, Probe, mediainfo
 
 
 SOURCE = '/光鸭云盘/Media'
@@ -350,3 +350,51 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(CD2.entry(file, '/挂载别名/样例.mkv').optical_hash, (3, 'b' * 40))
         file.CloudAPI.name = '其他网盘'
         self.assertIsNone(CD2.entry(file, '/其他网盘/样例.mkv').optical_hash)
+
+    async def test_reuses_cached_mediainfo_after_identity_change_without_probing_cloud(self):
+        self.strm.probe = SimpleNamespace(available=lambda: True, read=AsyncMock(return_value={
+            'state': 'ok', 'bytes': 32768, 'container': {'Name': 'matroska'}, 'ticks': 100_000_000,
+            'tracks': [{'type': 'Video', 'codec': 'hevc', 'width': 3840, 'height': 2160, 'bitDepth': 10},
+                       {'type': 'Audio', 'codec': 'aac', 'channels': 6}]}))
+        source = SOURCE + '/' + FILE
+        hash_ref = (3, 'c' * 40)
+        self.drive.records[source] = replace(self.drive.records[source], optical_hash=hash_ref)
+        self.strm.save(self.settings.model_copy(update={'probe': True, 'probe_mib': 10}), self.plan)
+        first_run = await self.scan()
+        self.assertEqual(first_run['probe_bytes'], 32768)
+        self.assertEqual(self.strm.probe.read.await_args.args[-1], 10)
+
+        # Simulate same video file re-identified under a different TMDB id (identity changes, sha1+size unchanged)
+        other_movie = '电影/另一作品 (2025) [tmdbid-456]'
+        other_file = other_movie + '/作品.4K.mkv'
+        other_source = SOURCE + '/' + other_file
+        self.drive.records[SOURCE + '/' + other_movie] = Entry(SOURCE + '/' + other_movie, 'dir-456', directory=True)
+        self.drive.records[other_source] = replace(self.drive.records[source], path=other_source, id='file-456')
+        with patch('app.strm.StrmMetadata.describe',
+                   new=AsyncMock(return_value=(b'<movie><title>Other</title></movie>', None, {}))):
+            second_run = await self.scan(paths=(other_source,))
+        self.assertEqual((second_run['generated'], second_run['probe_bytes']), (1, 0))
+        self.strm.probe.read.assert_awaited_once()
+        sidecar = (self.out / other_file).with_name('作品.4K-mediainfo.json')
+        self.assertTrue(sidecar.is_file())
+
+    def test_mediainfo_supports_video_only_and_enriches_stream_fields(self):
+        raw = mediainfo({
+            'container': {'Name': 'mp4'}, 'ticks': 100_000_000,
+            'tracks': [{'type': 'Video', 'codec': 'h265', 'width': 1920, 'height': 1080, 'bitDepth': 10}],
+        }, 50_000_000)
+        self.assertIsNotNone(raw)
+        entry, = json.loads(raw)
+        video_stream = entry['MediaSourceInfo']['MediaStreams'][0]
+        self.assertEqual(video_stream['AspectRatio'], '16:9')
+        self.assertTrue(video_stream['IsDefault'])
+        self.assertIn('1080p', video_stream['DisplayTitle'])
+
+        with_audio = mediainfo({
+            'container': 'matroska', 'ticks': 100_000_000,
+            'tracks': [{'type': 'Video', 'codec': 'hevc', 'width': 3840, 'height': 2160},
+                       {'type': 'Audio', 'codec': 'eac3', 'channels': 6, 'language': 'chi'}],
+        }, 80_000_000)
+        audio_stream = json.loads(with_audio)[0]['MediaSourceInfo']['MediaStreams'][1]
+        self.assertEqual(audio_stream['ChannelLayout'], '5.1')
+        self.assertTrue(audio_stream['IsDefault'])

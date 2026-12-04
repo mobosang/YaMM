@@ -5,15 +5,21 @@ const jobStates = {queued:'排队中',preparing:'读取分享',submitting:'正�
 const cleanupStates = {pending:'等待清理',deleting:'正在提交删除',submitted:'云端删除中',done:'已移入回收站',blocked:'清理已停止，需核对',uncertain:'删除结果待核对'};
 let cleanupEnabled=false, historyPage=1, cleanupMinutes=60, clearToken=null, delayDirty=false, intervalDirty=false, shareLimitDirty=false, dailyLimitDirty=false;
 let mediaCachePage=1, mediaCachePages=1, mediaCacheRequest=0;
+let currentPage='overview', pollTimer=null, polling=false, initialPollDone=false;
 const pages={overview:'概览',telegram:'Telegram',cloud:'光鸭云盘',sources:'监听来源',jobs:'转存记录',organizer:'自动整理',strm:'STRM 生成',cleanup:'自动清理',media:'直链缓存'};
 function showPage(page){
   if(!Object.hasOwn(pages,page))page='overview';
+  currentPage=page;
   for(const id of Object.keys(pages)){
     $('page-'+id).hidden=id!==page;
     if(id===page)$('nav-'+id).setAttribute('aria-current','page');
     else $('nav-'+id).removeAttribute('aria-current');
   }
-  document.title=pages[page]+' · TG → 光鸭';
+  document.title=pages[page]+' · 鸭妈妈';
+  if(initialPollDone){
+    if(page==='jobs')refreshJobs().catch(e=>toast(e.message));
+    if(page==='media')refreshMediaCache().catch(e=>toast(e.message));
+  }
 }
 window.addEventListener('hashchange',()=>showPage(location.hash.slice(1)));
 showPage(location.hash.slice(1));
@@ -41,6 +47,7 @@ function cleanupResource(id,job,empty){
 }
 async function refreshState(){
   const s=await api('/state');
+  if(s.version&&$('app-version'))$('app-version').textContent=s.version;
   $('tg-state').textContent=states[s.telegram.state]||s.telegram.state;
   $('tg-error').textContent=s.telegram.error;
   image('tg-image',s.telegram.qr);
@@ -338,5 +345,21 @@ $('previous-jobs').onclick=()=>navigateJobs(jobsPage-1);
 $('next-jobs').onclick=()=>navigateJobs(jobsPage+1);
 $('page-size').onchange=async e=>{jobsPageSize=Number(e.target.value);jobsPage=1;jobsMaxId=null;try{await refreshJobs();}catch(error){toast(error.message);}};
 $('jump-page').onsubmit=e=>{e.preventDefault();navigateJobs(Number($('page-number').value));};
-async function poll(){try{await refreshState();await refreshJobs();await refreshMediaCache();}catch(error){toast('管理服务连接异常：'+error.message);}setTimeout(poll,4000);}
+async function poll(){
+  if(polling)return;
+  if(document.hidden){pollTimer=null;return;}
+  polling=true;
+  try{
+    await refreshState();
+    if(!initialPollDone||currentPage==='jobs')await refreshJobs();
+    if(!initialPollDone||currentPage==='media')await refreshMediaCache();
+    initialPollDone=true;
+  }catch(error){toast('管理服务连接异常：'+error.message);}
+  finally{polling=false;if(!document.hidden)pollTimer=setTimeout(poll,4000);}
+}
+if(typeof document.addEventListener==='function'){
+  document.addEventListener('visibilitychange',()=>{
+    if(!document.hidden){clearTimeout(pollTimer);pollTimer=null;poll();}
+  });
+}
 refreshSources().catch(e=>toast(e.message));poll();

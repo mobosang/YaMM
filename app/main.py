@@ -19,6 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from . import VERSION
 from .cloud import Cloud, CloudError
 from .store import BYTES_PER_GB, Store
 from .extract import extract
@@ -59,13 +60,13 @@ async def lifespan(app):
     app.state.directory_clear = DirectoryClear(store, cloud)
     app.state.cloud_qr = {'state': 'idle'}
     app.state.cloud_login_task = None
-    app.state.worker = Worker(store, cloud)
+    app.state.worker = Worker(store, cloud, app.state.directory_clear)
     app.state.organizer = Organizer(store, cloud.operation_lock)
     strm_mounts = tuple(filter(None, os.environ.get('STRM_OUTPUT_MOUNTS', '').split(os.pathsep)))
     app.state.strm = Strm(store, app.state.organizer, os.environ.get('STRM_OUTPUT_ROOT') or DATA / 'strm',
                          strm_mounts, DATA / 'om-cache')
     app.state.organizer_traffic = OrganizerTraffic(store, app.state.organizer)
-    app.state.organizer_retirement = OrganizerRetirement(store, cloud, app.state.organizer, app.state.worker.directory_clear)
+    app.state.organizer_retirement = OrganizerRetirement(store, cloud, app.state.organizer, app.state.directory_clear)
     try:
         app.state.link_cache = CD2LinkCache(DATA / 'nova-link-cache' / 'links.sqlite3')
     except (OSError, sqlite3.Error) as error:
@@ -86,7 +87,7 @@ async def lifespan(app):
     store.db.close()
 
 
-app = FastAPI(title='TG → 光鸭', lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title='鸭妈妈', version=VERSION, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.mount('/static', StaticFiles(directory=STATIC), name='static')
 
 
@@ -145,6 +146,7 @@ async def health():
 async def state():
     store, tg, cloud = app.state.store, app.state.tg, app.state.cloud
     return {
+        'version': os.environ.get('APP_VERSION') or VERSION,
         'telegram': {'state': tg.state, 'error': tg.error, 'configured': bool(store.get('telegram')),
                      'qr': qr_image(tg.qr_url)},
         'cloud': {'configured': bool(store.get('cloud_token')), 'error': cloud.login_error, **app.state.cloud_qr},
@@ -296,6 +298,11 @@ async def organizer_traffic_status():
 async def organizer_traffic_settings(value: TrafficSettings):
     app.state.organizer_traffic.save(value.model_dump(exclude_unset=True))
     return {'ok': True}
+
+
+@app.get('/api/organizer/traffic/resources')
+async def organizer_traffic_resources(page: int = Query(1, ge=1), q: str = Query('', max_length=200)):
+    return app.state.organizer_traffic.resource_audit(app.state.link_cache, page=page, query=q)
 
 
 @app.post('/api/organizer/{job_id}/retry')

@@ -3,81 +3,233 @@ using System.Net.Http.Headers;
 using System.Text.Json;
 using RecursiveAI.OneMedia;
 
-var input = JsonSerializer.Deserialize<Input>(await Console.In.ReadToEndAsync())
-    ?? throw new ArgumentException("Missing probe input");
 using var client = new HttpClient(new SocketsHttpHandler {
-    UseProxy = false, AllowAutoRedirect = false, MaxResponseDrainSize = 0,
+    UseProxy = false,
+    AllowAutoRedirect = false,
+    MaxResponseDrainSize = 0,
     ConnectTimeout = TimeSpan.FromSeconds(8),
+    PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+    PooledConnectionIdleTimeout = TimeSpan.FromSeconds(45),
 });
-using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(24));
-long bytes = 0;
-long requested = 0;
-var budgetExceeded = false;
-var budgetLock = new object();
-try
+
+while (await Console.In.ReadLineAsync() is { } line)
 {
-    await using var media = await Media.OpenAsync(input.Size, ReadRange, cancellationToken: deadline.Token);
-    if (budgetExceeded)
-        throw new IOException();
-    var tracks = media.Tracks.Select(track => {
-        var codec = track.DescribeCodec();
-        return new {
-            type = track.Kind.ToString(),
-            codec = track.Codec.ToString(),
-            width = track.Width,
-            height = track.Height,
-            fps = track.FrameRate,
-            channels = track.Channels,
-            sampleRate = track.SampleRate,
-            language = track.Language,
-            profile = codec?.ProfileName,
-            bitDepth = codec?.BitDepth,
-        };
-    }).ToArray();
-    Console.WriteLine(JsonSerializer.Serialize(new {
-        state = "ok", bytes, container = media.Format, ticks = media.Duration?.Ticks, tracks,
-    }));
-}
-catch (Exception error)
-{
-    var state = budgetExceeded ? "limit" : error is OperationCanceledException ? "timeout" : "failed";
-    Console.WriteLine(JsonSerializer.Serialize(new { state, bytes }));
+    if (string.IsNullOrWhiteSpace(line))
+        continue;
+    Input? input;
+    try
+    {
+        input = JsonSerializer.Deserialize<Input>(line);
+    }
+    catch (JsonException)
+    {
+        Console.WriteLine(JsonSerializer.Serialize(new { state = "failed", bytes = 0L, errorKind = "invalid_input" }));
+        await Console.Out.FlushAsync();
+        continue;
+    }
+    if (input is null || input.Size <= 0 || input.Budget <= 0)
+    {
+        Console.WriteLine(JsonSerializer.Serialize(new { state = "failed", bytes = 0L, errorKind = "invalid_input" }));
+        await Console.Out.FlushAsync();
+        continue;
+    }
+    var response = await ProbeOneAsync(client, input);
+    Console.WriteLine(response);
+    await Console.Out.FlushAsync();
 }
 
-async ValueTask<int> ReadRange(long offset, Memory<byte> buffer, CancellationToken ct)
+static async Task<string> ProbeOneAsync(HttpClient client, Input input)
 {
-    if (offset < 0) throw new IOException();
-    int count = (int)Math.Min(Math.Max(0, input.Size - offset), buffer.Length);
-    if (count == 0) return 0;
-    lock (budgetLock)
+    const int SmallReadCoalesceBytes = 16 * 1024;
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(24));
+    long bytes = 0;
+    long requested = 0;
+    var budgetExceeded = false;
+    int? lastHttpStatus = null;
+    string? errorKind = null;
+    var cacheLock = new object();
+    // Sorted non-overlapping cached ranges for this probe session (0 duplicate CDN traffic).
+    var cache = new List<CachedChunk>();
+
+    try
     {
-        if (count > input.Budget - requested) {
-            budgetExceeded = true;
+        await using var media = await Media.OpenAsync(input.Size, ReadRange, cancellationToken: deadline.Token);
+        if (budgetExceeded)
             throw new IOException();
-        }
-        requested += count;
+        var tracks = media.Tracks.Select(track => {
+            var codec = track.DescribeCodec();
+            return new {
+                type = track.Kind.ToString(),
+                codec = track.Codec.ToString(),
+                width = track.Width,
+                height = track.Height,
+                fps = track.FrameRate,
+                channels = track.Channels,
+                sampleRate = track.SampleRate,
+                language = track.Language,
+                profile = codec?.ProfileName,
+                bitDepth = codec?.BitDepth,
+            };
+        }).ToArray();
+        return JsonSerializer.Serialize(new {
+            state = "ok",
+            bytes,
+            container = media.Format,
+            ticks = media.Duration?.Ticks,
+            tracks,
+        });
     }
-    using var request = new HttpRequestMessage(HttpMethod.Get, input.Url);
-    foreach (var (name, value) in input.Headers)
-        request.Headers.TryAddWithoutValidation(name, value);
-    request.Headers.Range = new RangeHeaderValue(offset, offset + count - 1);
-    request.Headers.AcceptEncoding.ParseAdd("identity");
-    using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
-    var range = response.Content.Headers.ContentRange;
-    if (response.StatusCode != HttpStatusCode.PartialContent
-        || range?.Unit != "bytes" || range.From != offset || range.To != offset + count - 1
-        || range.Length != input.Size || response.Content.Headers.ContentEncoding.Count != 0)
-        throw new IOException();
-    await using var stream = await response.Content.ReadAsStreamAsync(ct);
-    int delivered = 0;
-    while (delivered < count)
+    catch (Exception error)
     {
-        int read = await stream.ReadAsync(buffer[delivered..count], ct);
-        if (read == 0) throw new EndOfStreamException();
-        delivered += read;
-        Interlocked.Add(ref bytes, read);
+        var state = budgetExceeded ? "limit" : error is OperationCanceledException ? "timeout" : "failed";
+        var kind = budgetExceeded ? "limit" : error is OperationCanceledException ? "timeout" : (errorKind ?? "parse_error");
+        return JsonSerializer.Serialize(new { state, bytes, httpStatus = lastHttpStatus, errorKind = kind });
     }
-    return delivered;
+
+    async ValueTask<int> ReadRange(long offset, Memory<byte> buffer, CancellationToken ct)
+    {
+        if (offset < 0)
+            throw new IOException();
+        int count = (int)Math.Min(Math.Max(0, input.Size - offset), buffer.Length);
+        if (count == 0)
+            return 0;
+
+        int filled = 0;
+        long cursor = offset;
+        long targetEnd = offset + count;
+
+        while (cursor < targetEnd)
+        {
+            long gapEnd = targetEnd;
+            CachedChunk? hit = null;
+            long? nextChunkStart = null;
+
+            lock (cacheLock)
+            {
+                for (int i = 0; i < cache.Count; i++)
+                {
+                    var chunk = cache[i];
+                    if (chunk.End <= cursor)
+                        continue;
+                    if (chunk.Start <= cursor)
+                    {
+                        hit = chunk;
+                        break;
+                    }
+                    nextChunkStart = chunk.Start;
+                    if (chunk.Start < gapEnd)
+                        gapEnd = chunk.Start;
+                    break;
+                }
+            }
+
+            if (hit is not null)
+            {
+                int srcOffset = (int)(cursor - hit.Start);
+                int available = (int)Math.Min(hit.End - cursor, targetEnd - cursor);
+                hit.Data.AsMemory(srcOffset, available).CopyTo(buffer.Slice(filled, available));
+                filled += available;
+                cursor += available;
+                continue;
+            }
+
+            long gapLen = gapEnd - cursor;
+            long fetchEnd = gapEnd;
+            long fetchLen;
+            lock (cacheLock)
+            {
+                long remaining = input.Budget - requested;
+                if (gapLen > remaining)
+                {
+                    budgetExceeded = true;
+                    throw new IOException();
+                }
+                // Coalesce tiny sequential header reads up to 16 KiB to cut HTTP RTTs
+                // without overshooting large seeks or exceeding the remaining traffic budget.
+                if (gapLen < SmallReadCoalesceBytes)
+                {
+                    long maxEnd = Math.Min(input.Size, cursor + Math.Min(SmallReadCoalesceBytes, remaining));
+                    if (nextChunkStart.HasValue && nextChunkStart.Value < maxEnd)
+                        maxEnd = nextChunkStart.Value;
+                    fetchEnd = Math.Max(gapEnd, maxEnd);
+                }
+                fetchLen = fetchEnd - cursor;
+                requested += fetchLen;
+            }
+
+            var downloaded = await FetchRangeAsync(cursor, (int)fetchLen, ct);
+            lock (cacheLock)
+            {
+                InsertChunk(cache, new CachedChunk(cursor, downloaded));
+            }
+
+            int copyLen = (int)Math.Min(downloaded.Length, targetEnd - cursor);
+            downloaded.AsMemory(0, copyLen).CopyTo(buffer.Slice(filled, copyLen));
+            filled += copyLen;
+            cursor += copyLen;
+        }
+
+        return filled;
+    }
+
+    async Task<byte[]> FetchRangeAsync(long start, int length, CancellationToken ct)
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, input.Url);
+            foreach (var (name, value) in input.Headers)
+                request.Headers.TryAddWithoutValidation(name, value);
+            request.Headers.Range = new RangeHeaderValue(start, start + length - 1);
+            request.Headers.AcceptEncoding.ParseAdd("identity");
+
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+            lastHttpStatus = (int)response.StatusCode;
+            if (attempt == 0 && response.StatusCode is HttpStatusCode.BadGateway
+                or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout)
+            {
+                await Task.Delay(300, ct);
+                continue;
+            }
+            var range = response.Content.Headers.ContentRange;
+            if (response.StatusCode != HttpStatusCode.PartialContent
+                || range?.Unit != "bytes" || range.From != start || range.To != start + length - 1
+                || range.Length != input.Size || response.Content.Headers.ContentEncoding.Count != 0)
+            {
+                errorKind = response.StatusCode == HttpStatusCode.PartialContent ? "invalid_range" : "http_error";
+                throw new IOException();
+            }
+
+            var data = new byte[length];
+            await using var stream = await response.Content.ReadAsStreamAsync(ct);
+            int delivered = 0;
+            while (delivered < length)
+            {
+                int read = await stream.ReadAsync(data.AsMemory(delivered, length - delivered), ct);
+                if (read == 0)
+                {
+                    errorKind = "eof";
+                    throw new EndOfStreamException();
+                }
+                delivered += read;
+                Interlocked.Add(ref bytes, read);
+            }
+            return data;
+        }
+        errorKind = "http_error";
+        throw new IOException();
+    }
+
+    static void InsertChunk(List<CachedChunk> list, CachedChunk chunk)
+    {
+        int idx = 0;
+        while (idx < list.Count && list[idx].Start < chunk.Start)
+            idx++;
+        list.Insert(idx, chunk);
+    }
 }
 
 sealed record Input(Uri Url, long Size, long Budget, Dictionary<string, string> Headers);
+sealed record CachedChunk(long Start, byte[] Data)
+{
+    public long End => Start + Data.Length;
+}

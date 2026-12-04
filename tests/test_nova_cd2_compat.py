@@ -120,3 +120,20 @@ class NovaCd2CompatibilityTests(unittest.TestCase):
         original = framed(reply, TRAILER)
         self.assertEqual(without_advisory_agent(original), (original, None))
         self.assertEqual(without_advisory_agent(b'\0\0'), (b'\0\0', None))
+
+    def test_link_cache_records_and_aggregates_audit_events(self):
+        import tempfile
+        from pathlib import Path
+        from app.cd2_link_cache import CD2LinkCache
+        with tempfile.TemporaryDirectory() as directory:
+            cache = CD2LinkCache(Path(directory) / 'links.sqlite3')
+            path = '/光鸭云盘/Media/movie.mkv'
+            cache.record_event(path, 1000.0, cached=False, user_agent='NovaEmby\r\n/1.0')
+            cache.record_event(path, 1010.0, cached=True, user_agent='SenPlayer/2.0')
+            events = cache.events_for_paths([path, '/光鸭云盘/Media/other.mkv'])
+            self.assertEqual(set(events), {path})
+            self.assertEqual(events[path]['total'], 2)
+            self.assertEqual(events[path]['direct'], 1)
+            self.assertEqual(events[path]['cached'], 1)
+            self.assertEqual(events[path]['last_at'], 1010.0)
+            self.assertEqual(events[path]['last_ua'], 'SenPlayer/2.0')

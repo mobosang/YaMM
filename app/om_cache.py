@@ -13,6 +13,7 @@ from xml.etree import ElementTree
 
 MAX_ASSET_BYTES = 8 * 1024 * 1024
 ROLES = frozenset(('nfo', 'mediainfo', 'tvshow', 'poster', 'fanart', 'logo', 'still'))
+SHARED_ROLES = frozenset(('tvshow', 'poster', 'fanart', 'logo'))
 SHA1 = re.compile(r'[0-9a-f]{40}')
 ENTRY_SCHEMA = '''
 CREATE TABLE om_entries (
@@ -60,6 +61,7 @@ class OMCache:
         try:
             self.db.execute('PRAGMA journal_mode=WAL')
             self.db.execute('PRAGMA synchronous=NORMAL')
+            self.db.execute('PRAGMA busy_timeout=5000')
             with self.db:
                 self.db.execute('BEGIN IMMEDIATE')
                 columns = self.db.execute('PRAGMA table_info(om_entries)').fetchall()
@@ -105,6 +107,43 @@ class OMCache:
         row = self.db.execute('SELECT assets FROM om_entries WHERE hash_type=? AND sha1=? AND size=? AND identity=?', key).fetchone()
         return json.loads(row['assets']) if row else None
 
+    def lookup_mediainfo(self, hash_type, sha1, size):
+        """Reuse file-level mediainfo by content hash even if TMDB identity changed."""
+        sha1 = (sha1 or '').strip().lower()
+        if not SHA1.fullmatch(sha1):
+            return None
+        row = self.db.execute(
+            'SELECT assets FROM om_entries WHERE sha1=? AND hash_type=? AND size=?',
+            (sha1, hash_type, size),
+        ).fetchone()
+        if not row:
+            return None
+        manifest = json.loads(row['assets'])
+        if not isinstance(manifest, dict):
+            return None
+        return self.read_blob(manifest.get('mediainfo'))
+
+    def lookup_shared(self, tmdb_id):
+        """Reuse shared work-level artwork/tvshow.nfo across versions of the same TMDB entry."""
+        if type(tmdb_id) is not int or tmdb_id <= 0:
+            return {}
+        row = self.db.execute(
+            'SELECT assets FROM om_entries WHERE tmdb_id=? ORDER BY created DESC LIMIT 1',
+            (tmdb_id,),
+        ).fetchone()
+        if not row:
+            return {}
+        manifest = json.loads(row['assets'])
+        if not isinstance(manifest, dict):
+            return {}
+        shared = {}
+        for role in SHARED_ROLES:
+            if role in manifest:
+                data = self.read_blob(manifest[role])
+                if data is not None:
+                    shared[role] = data
+        return shared
+
     def read(self, manifest):
         if not isinstance(manifest, dict):
             return None
@@ -118,7 +157,7 @@ class OMCache:
             assets[role] = data
         return assets if 'nfo' in assets else None
 
-    def read_blob(self, digest):
+    def read_blob(self, digest, *, verify=False):
         if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
             return None
         path = self.blobs / digest[:2] / digest
@@ -127,9 +166,11 @@ class OMCache:
                 data = stream.read(MAX_ASSET_BYTES + 1)
         except FileNotFoundError:
             return None
-        if data and len(data) <= MAX_ASSET_BYTES and hashlib.sha256(data).hexdigest() == digest:
-            return data
-        return None
+        if not data or len(data) > MAX_ASSET_BYTES:
+            return None
+        if verify and hashlib.sha256(data).hexdigest() != digest:
+            return None
+        return data
 
     def put(self, key, strm_name, assets):
         hash_type, sha1, size, identity = key
@@ -164,7 +205,7 @@ class OMCache:
     def put_blob(self, data):
         digest = hashlib.sha256(data).hexdigest()
         path = self.blobs / digest[:2] / digest
-        if path.is_file() and path.stat().st_size == len(data) and path.read_bytes() == data:
+        if path.is_file() and path.stat().st_size == len(data):
             return digest
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, temp = tempfile.mkstemp(prefix='.om-', dir=path.parent)
@@ -176,6 +217,64 @@ class OMCache:
             with suppress(FileNotFoundError):
                 os.unlink(temp)
         return digest
+
+    def gc_blobs(self):
+        """Remove unreferenced orphan blobs from the content-addressed asset store."""
+        if not self.blobs.is_dir():
+            return 0
+        referenced = set()
+        for row in self.db.execute('SELECT assets FROM om_entries'):
+            try:
+                manifest = json.loads(row['assets'])
+            except (ValueError, TypeError):
+                continue
+            if isinstance(manifest, dict):
+                referenced.update(v for v in manifest.values() if isinstance(v, str))
+        removed = 0
+        cutoff = time.time() - 60
+        for bucket in list(self.blobs.iterdir()):
+            if not bucket.is_dir():
+                continue
+            for item in list(bucket.iterdir()):
+                if not item.is_file():
+                    continue
+                if item.name.startswith('.om-'):
+                    try:
+                        if item.stat().st_mtime > cutoff:
+                            continue
+                    except OSError:
+                        continue
+                if item.name not in referenced:
+                    with suppress(OSError):
+                        item.unlink()
+                        removed += 1
+            with suppress(OSError):
+                bucket.rmdir()
+        return removed
+
+    def prune(self, *, max_entries=None, max_age_days=None):
+        """Evict stale entries by age or LRU count, then garbage-collect orphan blobs."""
+        evicted = 0
+        with self.db:
+            if max_age_days is not None and max_age_days > 0:
+                cutoff = time.time() - max_age_days * 86400
+                evicted += self.db.execute(
+                    'DELETE FROM om_entries WHERE COALESCE(last_used, created) < ?',
+                    (cutoff,),
+                ).rowcount
+            if max_entries is not None and max_entries >= 0:
+                total, = self.db.execute('SELECT COUNT(*) FROM om_entries').fetchone()
+                overflow = total - max_entries
+                if overflow > 0:
+                    evicted += self.db.execute(
+                        '''DELETE FROM om_entries WHERE sha1 IN (
+                            SELECT sha1 FROM om_entries
+                            ORDER BY COALESCE(last_used, created) ASC, created ASC
+                            LIMIT ?)''',
+                        (overflow,),
+                    ).rowcount
+        blobs_removed = self.gc_blobs()
+        return {'evicted': evicted, 'blobs_removed': blobs_removed}
 
     def hit(self, key):
         with self.db:

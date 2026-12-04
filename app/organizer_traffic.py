@@ -5,6 +5,7 @@ import hashlib
 import logging
 import math
 import re
+import sqlite3
 import time
 
 from pydantic import BaseModel, Field
@@ -197,3 +198,109 @@ class OrganizerTraffic:
         public['monitor_token_set'] = address == config.get('monitor_address') and bool(config['monitor_token'])
         return {'settings': public, 'periods': periods, 'current': current, 'error': error,
                 'configured': bool(address and token), 'sample_seconds': SAMPLE_SECONDS}
+
+    def resource_audit(self, link_cache=None, *, page=1, page_size=20, query=''):
+        """Per-resource end-to-end Guangya direct-link traffic audit:
+        Auto-Organize (0 B) -> STRM / OneMedia (exact bytes) -> NovaEmby Refresh (link fetch audit).
+        """
+        page = max(1, int(page))
+        page_size = max(1, min(100, int(page_size)))
+        q = (query or '').strip().lower()
+        where = "WHERE state != 'removed'"
+        params = []
+        if q:
+            where += ' AND instr(lower(source), ?) > 0'
+            params.append(q)
+        total = self.store.rows(f'SELECT COUNT(*) AS n FROM strm_items {where}', params)[0]['n']
+        pages = max(1, (total + page_size - 1) // page_size)
+        page = min(page, pages)
+        rows = self.store.rows(
+            f'''SELECT plan_id, source, state, probe_status, probe_bytes, om_status, notice_status, updated
+                FROM strm_items {where} ORDER BY updated DESC, source LIMIT ? OFFSET ?''',
+            (*params, page_size, (page - 1) * page_size),
+        )
+        paths = [row['source'] for row in rows]
+        organized_map = {}
+        onemedia_map = {}
+        if paths:
+            placeholders = ','.join('?' for _ in paths)
+            for rec in self.store.rows(
+                f'''SELECT destination, MAX(updated) AS organized_at FROM organizer_files
+                    WHERE state='done' AND destination IN ({placeholders}) GROUP BY destination''',
+                paths,
+            ):
+                organized_map[rec['destination']] = rec['organized_at']
+            for rec in self.store.rows(
+                f'''SELECT source, COALESCE(SUM(bytes), 0) AS bytes, COUNT(*) AS reads,
+                    COALESCE(SUM(CASE WHEN bytes IS NULL THEN 1 ELSE 0 END), 0) AS unknown
+                    FROM strm_onemedia_reads WHERE source IN ({placeholders}) GROUP BY source''',
+                paths,
+            ):
+                onemedia_map[rec['source']] = rec
+        link_cache_available = link_cache is not None
+        link_events = {}
+        if link_cache is not None and paths:
+            try:
+                link_events = link_cache.events_for_paths(paths)
+            except (OSError, sqlite3.Error):
+                link_cache_available = False
+        items = []
+        for row in rows:
+            source = row['source']
+            om_rec = onemedia_map.get(source)
+            if om_rec:
+                onemedia_bytes = int(om_rec['bytes'] or 0)
+                onemedia_reads = int(om_rec['reads'] or 0)
+                onemedia_unknown = int(om_rec['unknown'] or 0)
+            else:
+                onemedia_bytes = int(row['probe_bytes'] or 0)
+                onemedia_reads = 1 if row['probe_bytes'] else 0
+                onemedia_unknown = 0
+            ev = link_events.get(source)
+            if not link_cache_available:
+                nova_verdict = 'unavailable'
+                nova_total = nova_after = nova_direct = nova_cached = 0
+                nova_last_at = None
+                nova_last_ua = ''
+            elif ev:
+                nova_total = ev['total']
+                nova_direct = ev['direct']
+                nova_cached = ev['cached']
+                nova_after = sum(1 for ts in ev['timestamps'] if ts >= (row['updated'] or 0) - 5)
+                nova_last_at = ev['last_at']
+                nova_last_ua = ev['last_ua']
+                nova_verdict = 'fetched'
+            else:
+                nova_verdict = 'zero'
+                nova_total = nova_after = nova_direct = nova_cached = 0
+                nova_last_at = None
+                nova_last_ua = ''
+            items.append({
+                'source': source,
+                'name': source.rsplit('/', 1)[-1],
+                'updated': row['updated'],
+                'organized_at': organized_map.get(source),
+                'organize_bytes': 0,
+                'om_status': row['om_status'] or '',
+                'probe_status': row['probe_status'] or '',
+                'onemedia_bytes': onemedia_bytes,
+                'onemedia_reads': onemedia_reads,
+                'onemedia_unknown': onemedia_unknown,
+                'notice_status': row['notice_status'] or '',
+                'nova_verdict': nova_verdict,
+                'nova_total_count': nova_total,
+                'nova_after_count': nova_after,
+                'nova_direct_count': nova_direct,
+                'nova_cached_count': nova_cached,
+                'nova_last_at': nova_last_at,
+                'nova_last_ua': nova_last_ua,
+                'total_direct_bytes': onemedia_bytes,
+            })
+        return {
+            'total': total,
+            'page': page,
+            'pages': pages,
+            'page_size': page_size,
+            'link_cache_available': link_cache_available,
+            'items': items,
+        }

@@ -9,10 +9,10 @@ from .store import BYTES_PER_GB
 
 
 class Worker:
-    def __init__(self, store, cloud):
+    def __init__(self, store, cloud, directory_clear=None):
         self.store, self.cloud = store, cloud
         self.current_cleanup_id = None
-        self.directory_clear = DirectoryClear(store, cloud)
+        self.directory_clear = directory_clear or DirectoryClear(store, cloud)
         resume_reduced_cleanup(store)
 
     def discard_oversized(self, job_id, size):

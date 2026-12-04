@@ -184,6 +184,7 @@ class CompatHandler(BaseHTTPRequestHandler):
             lock = LINK_LOCKS[int(key[:2], 16) % len(LINK_LOCKS)] if key else nullcontext()
             with lock:
                 generation = None
+                ua = self.headers.get('User-Agent', '')
                 if cache:
                     try:
                         cached, generation = cache.lookup(key, time.time())
@@ -191,6 +192,10 @@ class CompatHandler(BaseHTTPRequestHandler):
                         log.warning('Guangya direct link cache lookup failed (%s)', type(error).__name__)
                     else:
                         if cached:
+                            try:
+                                cache.record_event(path, time.time(), cached=True, user_agent=ua)
+                            except sqlite3.Error as error:
+                                log.warning('Guangya direct link audit write failed (%s)', type(error).__name__)
                             log.info('Reused cached Guangya direct link')
                             started = True
                             self.send_cached(cached)
@@ -205,8 +210,10 @@ class CompatHandler(BaseHTTPRequestHandler):
                             and response.headers.get('Grpc-Status', '0') == '0'):
                         blocks, host = adapt_stream(blocks)
                         if host and generation is not None:
+                            now = time.time()
                             try:
-                                cache.save(key, path, blocks[0], generation, time.time())
+                                cache.save(key, path, blocks[0], generation, now)
+                                cache.record_event(path, now, cached=False, user_agent=ua)
                             except sqlite3.Error as error:
                                 log.warning('Guangya direct link cache write failed (%s)', type(error).__name__)
                     started = True

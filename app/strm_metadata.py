@@ -24,9 +24,39 @@ MEDIA_HEADERS = {'user-agent', 'referer', 'origin', 'cookie'}
 
 
 class Probe:
+    def __init__(self):
+        self._process = None
+        self._lock = asyncio.Lock()
+
     @staticmethod
     def available():
         return PROBE_DLL.is_file() and Path(DOTNET).is_file()
+
+    async def close(self):
+        process = self._process
+        self._process = None
+        if process is None:
+            return
+        try:
+            if process.stdin and not process.stdin.is_closing():
+                process.stdin.close()
+            if process.returncode is None:
+                process.terminate()
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=2)
+                except TimeoutError:
+                    process.kill()
+                    await process.wait()
+        except ProcessLookupError:
+            pass
+
+    async def _ensure_worker(self):
+        if self._process is not None and self._process.returncode is None:
+            return self._process
+        self._process = await asyncio.create_subprocess_exec(
+            DOTNET, str(PROBE_DLL), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL)
+        return self._process
 
     @staticmethod
     def request(link, size, budget):
@@ -51,29 +81,59 @@ class Probe:
             payload = self.request(link, entry.size, limit * MIB)
         except (DriveError, ValueError):
             return {'state': 'link_error', 'bytes': 0}
-        try:
-            process = await asyncio.create_subprocess_exec(
-                DOTNET, str(PROBE_DLL), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL)
-        except OSError:
-            return {'state': 'unavailable', 'bytes': 0}
-        try:
-            stdout, _ = await asyncio.wait_for(process.communicate(json.dumps(payload).encode()), timeout=32)
-            result = json.loads(stdout)
-            if (not isinstance(result, dict) or type(result.get('bytes')) is not int
-                    or not 0 <= result['bytes'] <= payload['Budget']
-                    or result.get('state') not in ('ok', 'failed', 'timeout', 'limit')):
-                raise ValueError
-            return result
-        except (json.JSONDecodeError, ValueError):
-            return {'state': 'failed', 'bytes': None}
-        except (TimeoutError, asyncio.CancelledError) as error:
-            if process.returncode is None:
-                process.kill()
-            await process.communicate()
-            if isinstance(error, asyncio.CancelledError):
-                raise
-            return {'state': 'timeout', 'bytes': None}
+        async with self._lock:
+            try:
+                process = await self._ensure_worker()
+            except OSError:
+                return {'state': 'unavailable', 'bytes': 0}
+            try:
+                process.stdin.write((json.dumps(payload, separators=(',', ':')) + '\n').encode())
+                await asyncio.wait_for(process.stdin.drain(), timeout=5)
+                stdout = await asyncio.wait_for(process.stdout.readline(), timeout=32)
+                if not stdout:
+                    raise ValueError('probe worker exited')
+                result = json.loads(stdout)
+                if (not isinstance(result, dict) or type(result.get('bytes')) is not int
+                        or not 0 <= result['bytes'] <= payload['Budget']
+                        or result.get('state') not in ('ok', 'failed', 'timeout', 'limit')):
+                    raise ValueError
+                return result
+            except (json.JSONDecodeError, ValueError, OSError):
+                await self.close()
+                return {'state': 'failed', 'bytes': None}
+            except (TimeoutError, asyncio.CancelledError) as error:
+                await self.close()
+                if isinstance(error, asyncio.CancelledError):
+                    raise
+                return {'state': 'timeout', 'bytes': None}
+
+
+CHANNEL_LAYOUTS = {1: 'mono', 2: 'stereo', 3: '2.1', 6: '5.1', 7: '6.1', 8: '7.1'}
+
+
+def _aspect_ratio(width, height):
+    if not (isinstance(width, int) and isinstance(height, int) and width > 0 and height > 0):
+        return None
+    divisor = math.gcd(width, height)
+    return f'{width // divisor}:{height // divisor}'
+
+
+def _display_title(stream):
+    kind = stream['Type']
+    codec = stream['Codec'].upper()
+    if kind == 'Video':
+        height = stream.get('Height')
+        res = f'{height}p' if height else ''
+        bits = f"{stream['BitDepth']}bit" if stream.get('BitDepth') else ''
+        return ' '.join(part for part in (res, codec, bits) if part)
+    if kind == 'Audio':
+        parts = [codec]
+        if stream.get('ChannelLayout'):
+            parts.append(stream['ChannelLayout'])
+        if stream.get('Language'):
+            parts.append(stream['Language'])
+        return ' '.join(parts)
+    return ' '.join(part for part in (codec, stream.get('Language')) if part)
 
 
 def mediainfo(result, size):
@@ -88,6 +148,7 @@ def mediainfo(result, size):
         return None
     container = formats.get(raw.lower(), raw.lower())
     streams = []
+    seen_default = set()
     for index, row in enumerate(result.get('tracks') or []):
         kind = row.get('type')
         codec = row.get('codec', '').lower()
@@ -100,14 +161,24 @@ def mediainfo(result, size):
             v = row.get(source)
             if type(v) in (int, float) and math.isfinite(v) and v > 0:
                 stream[dest] = v
+        if kind == 'Video' and stream.get('Width') and stream.get('Height'):
+            ratio = _aspect_ratio(stream['Width'], stream['Height'])
+            if ratio:
+                stream['AspectRatio'] = ratio
+        if kind == 'Audio' and stream.get('Channels') in CHANNEL_LAYOUTS:
+            stream['ChannelLayout'] = CHANNEL_LAYOUTS[stream['Channels']]
         if row.get('language'):
             stream['Language'] = row['language']
         if row.get('profile'):
             stream['Profile'] = row['profile']
+        if kind in ('Video', 'Audio') and kind not in seen_default:
+            stream['IsDefault'] = True
+            seen_default.add(kind)
+        title = _display_title(stream)
+        if title:
+            stream['DisplayTitle'] = title
         streams.append(stream)
     if not any(s['Type'] == 'Video' and s.get('Width') and s.get('Height') for s in streams):
-        return None
-    if not any(s['Type'] == 'Audio' for s in streams):
         return None
     source = {'Protocol': 'File', 'Type': 'Default', 'Container': container, 'Size': size, 'IsRemote': False,
               'RunTimeTicks': ticks, 'MediaStreams': streams, 'Bitrate': min(2_147_483_647, size * 80_000_000 // ticks)}

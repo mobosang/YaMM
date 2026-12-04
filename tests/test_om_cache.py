@@ -95,3 +95,34 @@ class OMSearchTests(unittest.TestCase):
         self.assertEqual(cache.read(cache.lookup((3, 'a' * 40, 2048, MOVIE)))['mediainfo'], MEDIA)
         reopened = self.open_cache()
         self.assertEqual(reopened.page(1)['hits'], 6)
+
+    def test_lookup_mediainfo_and_shared_artwork_decoupled_from_identity(self):
+        cache = self.open_cache()
+        first = (3, 'a' * 40, 2048, MOVIE)
+        poster = b'\xff\xd8\xffposter'
+        self.assertTrue(cache.put(first, 'v1.strm', {'nfo': NFO, 'mediainfo': MEDIA, 'poster': poster}))
+        self.assertEqual(cache.lookup_mediainfo(3, 'A' * 40, 2048), MEDIA)
+        self.assertIsNone(cache.lookup_mediainfo(3, 'a' * 40, 1024))
+        shared = cache.lookup_shared(969681)
+        self.assertEqual(shared, {'poster': poster})
+        self.assertEqual(cache.lookup_shared(999999), {})
+
+    def test_gc_blobs_and_prune_evict_orphans_and_cold_entries(self):
+        cache = self.open_cache()
+        old_nfo = b'<movie><title>Old</title></movie>'
+        new_nfo = b'<movie><title>New</title></movie>'
+        first = (3, 'a' * 40, 100, MOVIE)
+        second = (3, 'b' * 40, 200, OTHER)
+        self.assertTrue(cache.put(first, 'a.strm', {'nfo': old_nfo, 'mediainfo': MEDIA}))
+        self.assertTrue(cache.put(first, 'a.strm', {'nfo': new_nfo}))
+        # old_nfo blob is now unreferenced
+        self.assertEqual(cache.gc_blobs(), 1)
+        self.assertEqual(cache.gc_blobs(), 0)
+        self.assertEqual(cache.lookup_mediainfo(3, 'a' * 40, 100), MEDIA)
+        self.assertTrue(cache.put(second, 'b.strm', {'nfo': b'<movie><title>B</title></movie>'}))
+        cache.hit(second)
+        stats = cache.prune(max_entries=1)
+        self.assertEqual(stats['evicted'], 1)
+        self.assertGreaterEqual(stats['blobs_removed'], 1)
+        self.assertEqual(cache.page(1)['total'], 1)
+        self.assertEqual(cache.page(1)['items'][0]['sha1'], 'b' * 40)

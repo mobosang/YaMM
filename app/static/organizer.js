@@ -3,6 +3,7 @@ const organizerEditor = $('organizer-editor');
 const organizerUI = {
   tab: 'profiles', profileId: 1, recordPage: 1, runPage: 1, eventPage: 1, runId: null,
   callPage: 1, callProvider: '', callProfile: '', callRun: null,
+  auditPage: 1, auditPages: 1, auditQuery: '',
   request: 0, previewRequest: 0, data: null, profileList: '', editor: null,
 };
 const organizerFileLabels = {
@@ -300,6 +301,75 @@ function renderOrganizerTraffic(traffic, profiles) {
   }
 }
 
+function renderTrafficAudit(audit) {
+  organizerUI.auditPage = audit.page;
+  organizerUI.auditPages = audit.pages;
+  const note = audit.link_cache_available
+    ? '已连接 NovaEmby 直链缓存库（links.sqlite3），可核实刷新后是否发生直链取链。'
+    : '未检测到 NovaEmby 直链缓存库，仅显示自动整理与 OneMedia 精确读量。';
+  $('traffic-audit-summary').textContent = '共 ' + audit.total + ' 个资源 · ' + note;
+  $('traffic-audit-page').textContent = '第 ' + audit.page + ' / ' + audit.pages + ' 页 · 共 ' + audit.total + ' 条';
+  $('traffic-audit-prev').disabled = audit.page <= 1;
+  $('traffic-audit-next').disabled = audit.page >= audit.pages;
+  const body = $('traffic-audit-items');
+  body.replaceChildren();
+  const omLabels = {hit: 'OM 完整命中', partial: 'OM 复用目录资料', stored: '已写入 OM', known: '已登记 OM'};
+  for (const item of audit.items) {
+    const row = document.createElement('tr');
+    const nameCell = document.createElement('td');
+    nameCell.append(text('strong', item.name), text('small', item.source));
+
+    const orgCell = document.createElement('td');
+    orgCell.append(text('span', '0 B', 'audit-zero'));
+    orgCell.append(text('small', item.organized_at ? '已整理 · ' + organizerTime(item.organized_at) : '仅元数据'));
+
+    const omCell = document.createElement('td');
+    const omText = item.onemedia_bytes > 0
+      ? organizerBytes(item.onemedia_bytes)
+      : item.om_status === 'hit' ? '0 B（OM 命中）' : '0 B';
+    omCell.append(text('span', omText, item.onemedia_bytes === 0 ? 'audit-zero' : ''));
+    const omDetails = [];
+    if (item.onemedia_reads) omDetails.push('探测 ' + item.onemedia_reads + ' 次');
+    if (item.onemedia_unknown) omDetails.push(item.onemedia_unknown + ' 次读量未知');
+    if (omLabels[item.om_status]) omDetails.push(omLabels[item.om_status]);
+    else if (item.probe_status) omDetails.push(item.probe_status);
+    if (omDetails.length) omCell.append(text('small', omDetails.join(' · ')));
+
+    const novaCell = document.createElement('td');
+    if (item.nova_verdict === 'zero') {
+      novaCell.append(text('span', '确认 0 B（无取链）', 'audit-zero'));
+    } else if (item.nova_verdict === 'fetched') {
+      const label = item.nova_after_count > 0
+        ? '刷新后触发取链 ' + item.nova_after_count + ' 次（累计 ' + item.nova_total_count + ' 次）'
+        : '历史取链 ' + item.nova_total_count + ' 次（本次刷新后 0 次）';
+      novaCell.append(text('span', label, item.nova_after_count > 0 ? 'audit-warn' : 'audit-zero'));
+      const sub = ['直取 ' + item.nova_direct_count + ' / 缓存 ' + item.nova_cached_count];
+      if (item.nova_last_at) sub.push(organizerTime(item.nova_last_at));
+      if (item.nova_last_ua) sub.push(item.nova_last_ua);
+      novaCell.append(text('small', sub.join(' · ')));
+    } else {
+      novaCell.append(text('span', '未连接取链日志', 'hint'));
+    }
+    if (item.notice_status) novaCell.append(text('small', item.notice_status));
+
+    const totalCell = document.createElement('td');
+    const totalLabel = organizerBytes(item.total_direct_bytes) +
+      (item.nova_verdict === 'fetched' && item.nova_after_count > 0 ? ' + Nova 取链' : '');
+    totalCell.append(text('strong', totalLabel, item.nova_after_count > 0 ? 'audit-warn' : ''));
+    if (item.onemedia_unknown) totalCell.append(text('small', '含未完成探测', 'audit-warn'));
+
+    row.append(nameCell, orgCell, omCell, novaCell, totalCell);
+    body.append(row);
+  }
+  if (!audit.items.length) {
+    const row = document.createElement('tr');
+    const cell = text('td', '暂无 STRM 资源记录；生成 STRM 后这里会展示每个资源的全链路光鸭直链消耗。', 'empty');
+    cell.colSpan = 5;
+    row.append(cell);
+    body.append(row);
+  }
+}
+
 async function loadOrganizer() {
   const request = ++organizerUI.request;
   const {profileId, recordPage, tab, runPage, eventPage, runId, callPage, callProvider, callProfile, callRun} = organizerUI;
@@ -310,10 +380,13 @@ async function loadOrganizer() {
   if (callProvider) callFilters.set('provider', callProvider);
   if (callProfile) callFilters.set('profile_id', callProfile);
   if (callRun) callFilters.set('run_id', callRun);
-  const [data, logs, traffic, calls] = await Promise.all([
+  const auditFilters = new URLSearchParams({page: organizerUI.auditPage});
+  if (organizerUI.auditQuery) auditFilters.set('q', organizerUI.auditQuery);
+  const [data, logs, traffic, audit, calls] = await Promise.all([
     api(url + '&page=' + recordPage),
     tab === 'logs' ? api(logUrl) : null,
     tab === 'traffic' ? api('/organizer/traffic') : null,
+    tab === 'traffic' ? api('/organizer/traffic/resources?' + auditFilters) : null,
     tab === 'calls' ? api('/organizer/calls?' + callFilters) : null,
   ]);
   if (request !== organizerUI.request) return;
@@ -331,6 +404,7 @@ async function loadOrganizer() {
     renderRetirementStatus(data.profile, data.retirement);
   }
   if (traffic) renderOrganizerTraffic(traffic, data.profiles);
+  if (audit) renderTrafficAudit(audit);
   if (calls) renderOrganizerCalls(calls, data.profiles);
   const shared = $(tab === 'tmdb' ? 'organizer-tmdb-form' : 'organizer-ai-form');
   if ((tab === 'tmdb' || tab === 'ai') && shared.dataset.dirty !== 'true') fillOrganizerForm(shared, data.settings);
@@ -510,8 +584,21 @@ action('organizer-import', async () => {
   toast('已应用本地 MediaTidy 规则');
 });
 
+$('traffic-audit-form').addEventListener('submit', event => {
+  event.preventDefault();
+  organizerUI.auditQuery = $('traffic-audit-query').value.trim();
+  organizerUI.auditPage = 1;
+  refreshOrganizer();
+});
+$('traffic-audit-prev').addEventListener('click', () => {
+  if (organizerUI.auditPage > 1) { organizerUI.auditPage--; refreshOrganizer(); }
+});
+$('traffic-audit-next').addEventListener('click', () => {
+  if (organizerUI.auditPage < organizerUI.auditPages) { organizerUI.auditPage++; refreshOrganizer(); }
+});
+
 function organizerVisible() {
-  if (location.hash === '#organizer') refreshOrganizer();
+  if (location.hash === '#organizer' && !document.hidden) refreshOrganizer();
 }
 window.addEventListener('hashchange', organizerVisible);
 setInterval(organizerVisible, 4000);

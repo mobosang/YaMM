@@ -382,6 +382,24 @@ class Strm:
             log.warning('Unable to read OM cache entry', exc_info=True)
             return None
 
+    def om_mediainfo(self, entry):
+        if self.om is None or not entry.optical_hash or entry.size <= 0:
+            return None
+        try:
+            return self.om.lookup_mediainfo(*entry.optical_hash, entry.size)
+        except (OSError, sqlite3.Error, ValueError, TypeError):
+            log.warning('Unable to read OM cached mediainfo', exc_info=True)
+            return None
+
+    def om_shared(self, tmdb_id):
+        if self.om is None:
+            return {}
+        try:
+            return self.om.lookup_shared(tmdb_id)
+        except (OSError, sqlite3.Error, ValueError, TypeError):
+            log.warning('Unable to read OM shared artwork', exc_info=True)
+            return {}
+
     def cache_exports(self, key, pointer, exports, locations, owned):
         assets = {}
         try:
@@ -477,15 +495,21 @@ class Strm:
             cached_probe = cached and 'mediainfo' in assets
             if not cached:
                 video_nfo, show_nfo, artwork = await metadata.describe(rel, catalog)
+                shared = self.om_shared(catalog.tmdb)
                 assets = {'nfo': video_nfo}
                 if show_nfo:
                     assets['tvshow'] = show_nfo
                 for role, options in artwork.items():
                     if options[1] and not exports.file(locations[role]).is_file():
-                        content = await metadata.image(*options)
+                        content = shared.get(role) if role in shared else await metadata.image(*options)
                         if content:
                             assets[role] = content
             data = assets.get('mediainfo')
+            if not cached_probe:
+                reused_media = self.om_mediainfo(entry)
+                if reused_media:
+                    data = reused_media
+                    cached_probe = True
             if cached_probe:
                 self.update(plan_id, source, probe_key=probe_key, probe_status='ready', probe_result='', probe_bytes=0)
             elif config['probe']:
@@ -859,6 +883,8 @@ class Strm:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            if hasattr(self.probe, 'close'):
+                await self.probe.close()
             await self.http.aclose()
             if self.om is not None:
                 self.om.close()

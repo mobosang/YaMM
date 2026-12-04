@@ -1,5 +1,34 @@
 # 更新记录
 
+## v2026.12.05.2
+
+### 界面与品牌升级
+
+- 管理页面标题、浏览器标签页与头部品牌统一更名为「鸭妈妈」，并在标题旁展示当前版本号（支持 `APP_VERSION` 环境变量覆盖）。
+- 基于 Swiss Ops Console 规范重构 WebUI 配色与视觉体验：采用高对比度 Slate 中性灰 + 翡翠青主色 + 语义化状态胶囊，支持 `@media (prefers-color-scheme: dark)` 自动深浅色切换，优化数据表等宽数字排版、侧边栏活跃态指示条与毛玻璃弹窗样式。
+
+### OM 缓存与 OneMedia 低流量提取优化
+
+- **OM 缓存解耦与清理**：
+  - 文件级 `mediainfo` 按 `(hash_type, sha1, size)` 解耦复用，即使文件重新识别导致 TMDB / 季集身份变化，也能零流量复用已有媒体信息；同一 TMDB 作品的不同版本可复用共享海报、背景图、Logo 与 `tvshow.nfo`。
+  - 去除内容寻址写入时的全量字节回读与热路径重复 SHA‑256 校验，新增 `gc_blobs()` 孤儿 Blob 垃圾回收与 `prune()` LRU 淘汰接口。
+- **OneMedia 降流量与高提取率策略**：
+  - `OneMediaProbe` 新增会话内稀疏 Range 内存缓存（避免 MKV/MP4 解析时的重复回读，0 重复光鸭下行流量）与 16 KiB 小读合并（大块读取零超额，严格受预算上限控制）。
+  - 升级为常驻 NDJSON Worker 进程与 Keep‑Alive 连接池，消除批量探测时重复冷启动 `.NET` 运行时的开销；对瞬态 `502/503/504` 自动重试一次并返回脱敏诊断信息（`httpStatus`、`errorKind`）。
+  - 放宽无音轨视频的 `mediainfo` 校验，并零额外流量补全 `AspectRatio`、`ChannelLayout`、`IsDefault`、`DisplayTitle` 字段。
+
+### 单资源全链路光鸭直链流量审计
+
+- `nova_cd2_compat.py` 与共享 `CD2LinkCache`（`links.sqlite3`）新增取链审计日志 `link_events`（自动保留 30 天 / 最多 10,000 条），记录每次 `GetDownloadUrlPath` 的光鸭路径、时间、缓存命中情况与脱敏 `User-Agent`。
+- 「自动整理 → 光鸭读取流量」新增「单资源全链路光鸭直链流量审计」视图（`GET /api/organizer/traffic/resources`），支持按文件名/路径搜索与分页，逐资源核算「自动整理（0 B）→ STRM / OneMedia 精确读量 → NovaEmby 刷新取链核查」。
+
+### 架构、性能与工程化
+
+- 修复 `DirectoryClear` 在 `main.py` 与 `worker.py` 中重复实例化的问题，改为全局共享单实例。
+- 主库 `state.sqlite3` 与 `om-cache/index.sqlite3` 统一启用 `PRAGMA synchronous=NORMAL` 与 `PRAGMA busy_timeout=5000`。
+- 前端轮询改为按当前激活页面与 `document.visibilitychange` 可见性按需刷新，标签页切到后台时自动暂停空转请求。
+- 新增 GitHub Actions CI（`.github/workflows/ci.yml`），自动运行 Python 单元测试与前端 UI 测试。
+
 ## v2026.12.05.1
 
 本次版本覆盖 `d40f68d` 之后的 Telegram 监听修复、CD2 自动整理、STRM 生成和 NovaEmby 播放缓存。
