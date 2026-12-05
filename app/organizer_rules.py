@@ -20,9 +20,23 @@ TMDB_TAG = re.compile(r'[\[{](?:tmdbid|tmdb)[-=: ]+(\d+)[\]}]', re.I)
 YEAR = re.compile(r'(?<!\w)(18[8-9]\d|19\d\d|20[0-4]\d)(?!\w)')
 SEASON_EPISODE = re.compile(
     r'(?<![a-z0-9])S(\d{1,3})[ ._-]*E(\d{1,4})(?:[ ._]*(?:E|[-~]E?)(\d{1,4}))?(?!\d)', re.I)
-SEASON = re.compile(r'(?:\bSeason[ ._-]*|\bS)(\d{1,3})(?!\d)|第\s*(\d{1,3})\s*季', re.I)
-EPISODE = re.compile(r'第\s*(\d{1,4})\s*[集话話]|(?<![a-z0-9])(?:EP|E)[ ._-]*(\d{1,4})(?!\d)', re.I)
-RELEASE = re.compile(r'(?:^|[ ._\[(\-])(?:\d{3,4}[pi]|4K|UHD|WEB[ ._-]*DL|Blu[ ._-]*Ray|Remux|HEVC|AV1|[Hx]\.26[456])\b', re.I)
+X_EPISODE = re.compile(
+    r'(?<![a-z0-9])(\d{1,2})x(\d{1,4})(?:[-~](\d{1,4}))?(?![a-z0-9])', re.I)
+CN_DIGITS = {'零': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9, '十': 10}
+SEASON = re.compile(r'(?:\bSeason[ ._-]*|\bS)(\d{1,3})(?!\d)|第\s*(\d{1,3}|[一二两三四五六七八九十]{1,3})\s*季', re.I)
+EPISODE = re.compile(r'第\s*(\d{1,4})(?:\s*[-~到至]\s*(\d{1,4}))?\s*[集话話]|(?<![a-z0-9])(?:EP|E)[ ._-]*(\d{1,4})(?:[-~](?:EP|E)?(\d{1,4}))?(?!\d)', re.I)
+FANSUB_EPISODE = re.compile(r'(?:\s+-\s+|\[\s*)(\d{1,4})(?:v\d)?(?:\s*\]|\s+(?=\[|\(|\d{3,4}[pi]|4K|WEB|BDRip|BD|HD|END|完|$)|\s*$)', re.I)
+SPECIAL_EPISODE = re.compile(r'(?<![a-z0-9])(?:SP|OVA|OAD)[ ._-]*(\d{1,3})?(?![a-z0-9])', re.I)
+LEADING_TAGS = re.compile(r'^(?:\s*(?:\[[^\]]{1,48}\]|【[^】]{1,48}】))+\s*')
+TRAILING_GROUP = re.compile(r'-[A-Za-z0-9@._]{2,24}$')
+RELEASE = re.compile(
+    r'(?:^|[ ._\[(\-])(?:\d{3,4}[pi]|4K|UHD|WEB[ ._-]*DL|WEBRip|Blu[ ._-]*Ray|BDRip|Remux|HEVC|AV1|[Hx]\.26[456]|'
+    r'HDR10\+?|\bHDR\b|DoVi|Dolby[ ._-]*Vision|Atmos|DDP\d?|DTS(?:[ ._-]*HD)?|TrueHD|AAC\d?|FLAC|10bit|8bit|'
+    r'60fps|120fps|HQ|Baha|NF|AMZN|DSNP|ATVP|HMAX|CR|Viu|MyVideo|'
+    r'国粤双语|国语|粤语|双语|多音轨|中字|简繁|内封|内嵌|特效字幕|高码|帧享|杜比视界|杜比全景声|'
+    r'导演剪辑版|加长版|未删减版?|完整版|合集|全\d+集|完结)\b', re.I)
+CJK_CHAR = re.compile(r'[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]')
+BILINGUAL_SPLIT = re.compile(r'^(.+?[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af][\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af\d：:·！!？?]*)\s+([A-Za-z][A-Za-z0-9\'&,:\- ]{3,})$')
 TEMPLATE = re.compile(r'\{\{\s*([A-Za-z]\w*)\s*\}\}')
 
 
@@ -38,6 +52,7 @@ class Clues:
     tmdb: int | None = None
     season: int | None = None
     episodes: tuple[int, ...] = ()
+    en_title: str = ''
 
 
 def name_key(value):
@@ -50,35 +65,115 @@ def episode_range(start, end):
     return tuple(range(start, end + 1))
 
 
-def parse_name(stem, parent=''):
+def _parse_season_num(raw):
+    if raw is None:
+        return None
+    if raw.isdigit():
+        return int(raw)
+    if raw in CN_DIGITS:
+        return CN_DIGITS[raw]
+    if len(raw) == 2 and raw[0] == '十' and raw[1] in CN_DIGITS:
+        return 10 + CN_DIGITS[raw[1]]
+    if len(raw) == 2 and raw[1] == '十' and raw[0] in CN_DIGITS:
+        return CN_DIGITS[raw[0]] * 10
+    if len(raw) == 3 and raw[1] == '十' and raw[0] in CN_DIGITS and raw[2] in CN_DIGITS:
+        return CN_DIGITS[raw[0]] * 10 + CN_DIGITS[raw[2]]
+    return None
+
+
+def _season_from(text):
+    match = SEASON.search(text or '')
+    return _parse_season_num(match[1] or match[2]) if match else None
+
+
+def _split_bilingual(title):
+    """Split CJK primary title and trailing English/Latin title (MoviePilot MetaInfo style)."""
+    match = BILINGUAL_SPLIT.match(title.strip())
+    if not match:
+        return title.strip(), ''
+    cn_part, en_part = match[1].strip(' ._-'), match[2].strip(' ._-')
+    # Avoid splitting short technical acronyms or titles without meaningful English words.
+    if len(en_part) < 4 or CJK_CHAR.search(en_part):
+        return title.strip(), ''
+    return cn_part, en_part
+
+
+def _extract_title_year(raw):
+    cleaned = TMDB_TAG.sub('', raw).strip(' ._-')
+    cleaned = LEADING_TAGS.sub('', cleaned).strip(' ._-')
+    cleaned = TRAILING_GROUP.sub('', cleaned).strip(' ._-')
+    year_match = next((m for m in YEAR.finditer(cleaned) if m.start() > 0), None)
+    sxe = SEASON_EPISODE.search(cleaned)
+    xep = X_EPISODE.search(cleaned)
+    ep = EPISODE.search(cleaned)
+    sp = SPECIAL_EPISODE.search(cleaned)
+    fep = FANSUB_EPISODE.search(cleaned) if not (sxe or xep or ep or sp) else None
+    rel = RELEASE.search(cleaned)
+    season_in_title = SEASON.search(cleaned)
+    markers = [m.start() for m in (sxe, xep, rel, ep, sp, fep, season_in_title) if m]
+    if year_match:
+        markers.append(year_match.start())
+    end = min(markers, default=len(cleaned))
+    raw_title = re.sub(r'[._]+', ' ', cleaned[:end]).strip(' ()-[]【】')
+    title, en_title = _split_bilingual(raw_title)
+    year = int(year_match[0]) if year_match else None
+    return title, en_title, year
+
+
+def parse_name(stem, parent='', ancestor=''):
     stem = unicodedata.normalize('NFKC', stem)
     parent = unicodedata.normalize('NFKC', parent)
+    ancestor = unicodedata.normalize('NFKC', ancestor)
     clean = TMDB_TAG.sub('', stem).strip(' ._-')
-    sxe = SEASON_EPISODE.search(clean)
-    ep = EPISODE.search(clean)
+    clean_no_prefix = LEADING_TAGS.sub('', clean).strip(' ._-')
+    sxe = SEASON_EPISODE.search(clean_no_prefix)
+    xep = X_EPISODE.search(clean_no_prefix) if not sxe else None
+    ep = EPISODE.search(clean_no_prefix) if not (sxe or xep) else None
+    sp = SPECIAL_EPISODE.search(clean_no_prefix) if not (sxe or xep or ep) else None
+    fep = FANSUB_EPISODE.search(clean_no_prefix) if not (sxe or xep or ep or sp) else None
+
     season = None
     episodes = ()
     if sxe:
         season, start = (int(v) for v in sxe.groups()[:2])
         episodes = episode_range(start, int(sxe[3]) if sxe[3] else start)
-    else:
-        season_match = SEASON.search(parent)
-        if ep:
-            season = int(season_match[1] or season_match[2]) if season_match else 1
-            episodes = (int(ep[1] or ep[2]),)
-    year_match = next((m for m in YEAR.finditer(clean) if m.start() > 0), None)
-    end = min((m.start() for m in (year_match, sxe, RELEASE.search(clean), ep) if m), default=len(clean))
-    title = re.sub(r'[._]+', ' ', clean[:end]).strip(' ()-[]')
-    if not title or name_key(title).isdigit():
-        parent_clean = TMDB_TAG.sub('', parent)
-        parent_year = next((m for m in YEAR.finditer(parent_clean) if m.start() > 0), None)
-        if not SEASON.fullmatch(parent_clean.strip()):
-            title = re.sub(r'[._]+', ' ', parent_clean[:parent_year.start()] if parent_year else parent_clean).strip(' ()-[]')
-            year_match = year_match or parent_year
-    ids = {int(value) for value in TMDB_TAG.findall(stem + '/' + parent)}
+    elif xep:
+        season, start = int(xep[1]), int(xep[2])
+        episodes = episode_range(start, int(xep[3]) if xep[3] else start)
+    elif ep:
+        start = int(ep[1] or ep[3])
+        end_ep = int(ep[2] or ep[4]) if (ep[2] or ep[4]) else start
+        season = _season_from(clean_no_prefix) or _season_from(parent) or _season_from(ancestor) or 1
+        episodes = episode_range(start, end_ep)
+    elif sp:
+        season = 0
+        if sp[1]:
+            episodes = (int(sp[1]),)
+    elif fep:
+        ep_num = int(fep[1])
+        if ep_num not in (480, 720, 1080, 2160) and not (1900 <= ep_num <= 2049):
+            season = _season_from(clean_no_prefix) or _season_from(parent) or _season_from(ancestor) or 1
+            episodes = (ep_num,)
+
+    title, en_title, year = _extract_title_year(stem)
+    for folder in (parent, ancestor):
+        if not folder:
+            continue
+        folder_clean = TMDB_TAG.sub('', folder).strip()
+        if SEASON.fullmatch(folder_clean):
+            continue
+        f_title, f_en, f_year = _extract_title_year(folder)
+        if not title or name_key(title).isdigit():
+            title, en_title = f_title, f_en
+        elif not en_title and f_en and name_key(f_title) == name_key(title):
+            en_title = f_en
+        if year is None and f_year is not None:
+            year = f_year
+
+    ids = {int(value) for value in TMDB_TAG.findall('/'.join(filter(None, (stem, parent, ancestor))))}
     if len(ids) > 1:
         raise Review('文件名和目录给出了不同的 TMDB 编号')
-    return Clues(title, int(year_match[0]) if year_match else None, 'tv' if episodes else '', next(iter(ids), None), season, episodes)
+    return Clues(title, year, 'tv' if episodes else '', next(iter(ids), None), season, episodes, en_title)
 
 
 def decode_rules(text, allowed=RULE_FAMILIES):
@@ -268,7 +363,7 @@ class Rules:
         except (TypeError, AttributeError, KeyError, re.error):
             raise ValueError('MediaTidy 规则条目格式不正确') from None
 
-    def name_rules(self, stem, parent=''):
+    def name_rules(self, stem, parent='', ancestor=''):
         binding = {}
         for pattern, rule in self.regex:
             match = pattern.search(stem)
@@ -290,7 +385,7 @@ class Rules:
                     return re.sub(r'\$\{?(\d+)\}?', lambda ref: match[int(ref[1])] or ''
                                   if int(ref[1]) <= len(match.groups()) else '', rule.get('replace', ''))
                 stem = pattern.sub(substitution, stem)
-        clues = parse_name(stem, parent)
+        clues = parse_name(stem, parent, ancestor)
         if clues.tmdb and binding.get('tmdb') and binding['tmdb'] != clues.tmdb:
             raise Review('文件标注的 TMDB 编号与固定识别规则冲突')
         return replace(clues, tmdb=binding.get('tmdb', clues.tmdb), kind=binding.get('media', clues.kind),

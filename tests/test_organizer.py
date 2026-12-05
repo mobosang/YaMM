@@ -17,7 +17,7 @@ from app.cleanup import targets_manifest
 from app.cloud import Cloud
 from app.organizer import Organizer
 from app.organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB
-from app.organizer_rules import Rules, filename_quality
+from app.organizer_rules import Rules, filename_quality, parse_name
 from app.store import Store
 from app.worker import Worker
 
@@ -853,6 +853,93 @@ tv:
         job = {'target_name': '/待整理', 'cleanup_folder': 'f1', 'cleanup_name': '未移走.mkv', 'cleanup_targets': ''}
         manifest = json.dumps(['parent', 'f1', 1, '未移走.mkv', 100, ''])
         self.assertTrue(self.scan.protects_cleanup(job, manifest))
+
+    def test_metainfo_parses_fansub_bilingual_specials_and_cn_seasons(self):
+        anime = parse_name('[ANi] 葬送的芙莉莲 - 01 [1080P][Baha][WEB-DL][AAC]')
+        self.assertEqual((anime.title, anime.season, anime.episodes, anime.kind), ('葬送的芙莉莲', 1, (1,), 'tv'))
+
+        bilingual = parse_name('流浪地球2.The.Wandering.Earth.II.2023.2160p.WEB-DL.DDP5.1.HDR-FRDS')
+        self.assertEqual((bilingual.title, bilingual.en_title, bilingual.year), ('流浪地球2', 'The Wandering Earth II', 2023))
+
+        xep = parse_name('庆余年.1x03-04.2160p.高码.国语中字')
+        self.assertEqual((xep.title, xep.season, xep.episodes), ('庆余年', 1, (3, 4)))
+
+        cn_season = parse_name('第05集.2160p', '庆余年 第二季 (2024)')
+        self.assertEqual((cn_season.title, cn_season.year, cn_season.season, cn_season.episodes), ('庆余年', 2024, 2, (5,)))
+
+        special = parse_name('进击的巨人.SP01.1080p')
+        self.assertEqual((special.title, special.season, special.episodes), ('进击的巨人', 0, (1,)))
+
+    async def test_tmdb_bilingual_scoring_year_drift_and_series_folder_cache(self):
+        searches = []
+
+        def handler(request):
+            path = request.url.path
+            if path.startswith('/3/search/'):
+                searches.append((path, request.url.params.get('query'), request.url.params.get('year')))
+            if path == '/3/search/movie' and request.url.params.get('query') == 'Dune Part Two':
+                return httpx.Response(200, json={'results': [
+                    {'id': 693134, 'title': '沙丘：第二部', 'original_title': 'Dune: Part Two', 'release_date': '2024-02-27'}
+                ]})
+            if path == '/3/search/movie' and request.url.params.get('query') == '影展佳片':
+                if request.url.params.get('year') == '2023':
+                    return httpx.Response(200, json={'results': []})
+                return httpx.Response(200, json={'results': [
+                    {'id': 777, 'title': '影展佳片', 'original_title': 'Festival Film', 'release_date': '2024-03-01'}
+                ]})
+            if path == '/3/search/tv' and request.url.params.get('query') == '庆余年':
+                return httpx.Response(200, json={'results': [
+                    {'id': 95001, 'name': '庆余年', 'original_name': 'Joy of Life', 'first_air_date': '2019-11-26'}
+                ]})
+            if path == '/3/tv/95001/season/1':
+                return httpx.Response(200, json={'episodes': [{'episode_number': 1}, {'episode_number': 2}]})
+            if path == '/3/tv/95001':
+                return httpx.Response(200, json={'id': 95001, 'name': '庆余年', 'original_name': 'Joy of Life', 'first_air_date': '2019-11-26'})
+            return httpx.Response(200, json={'results': []})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            lookup = TMDB(client, {'tmdb_token': 'test-token'}, Rules([RULES], '', ''))
+            # 1. Bilingual movie matches via en_title even when cn_title differs from TMDB zh title
+            clues = parse_name('沙丘2.Dune.Part.Two.2024.2160p.WEB-DL')
+            self.assertEqual(await lookup.match(clues, '沙丘2.Dune.Part.Two.2024.2160p.WEB-DL.mkv'), ('movie', 693134))
+            # 2. +/-1 year release drift fallback
+            drift = parse_name('影展佳片.2023.1080p')
+            self.assertEqual(await lookup.match(drift, '影展佳片.2023.1080p.mkv'), ('movie', 777))
+            # 3. Series folder cache: episode 2 reuses verified TV show without another /search/tv
+            ep1 = Entry('/115open/待整理/庆余年 (2019)/Season 01/S01E01.mkv', 'e1', size=100)
+            ep2 = Entry('/115open/待整理/庆余年 (2019)/Season 01/S01E02.mkv', 'e2', size=100)
+            c1, m1 = await lookup.recognize(ep1)
+            tv_searches_after_ep1 = sum(1 for p, _, _ in searches if p == '/3/search/tv')
+            c2, m2 = await lookup.recognize(ep2)
+            tv_searches_after_ep2 = sum(1 for p, _, _ in searches if p == '/3/search/tv')
+            self.assertEqual((c1.tmdb, c1.episodes, m1['title']), (95001, (1,), '庆余年'))
+            self.assertEqual((c2.tmdb, c2.episodes, m2['title']), (95001, (2,), '庆余年'))
+            self.assertEqual(tv_searches_after_ep1, tv_searches_after_ep2)
+
+    async def test_ai_disambiguates_colliding_tmdb_candidates_and_rejects_hallucinated_ids(self):
+        ai_reply = {'media_type': 'movie', 'id': 2002}
+
+        def handler(request):
+            if request.url.path == '/3/search/movie':
+                return httpx.Response(200, json={'results': [
+                    {'id': 1001, 'title': '沙丘', 'original_title': 'Dune', 'release_date': '1984-12-14', 'overview': '老版'},
+                    {'id': 2002, 'title': '沙丘', 'original_title': 'Dune', 'release_date': '2021-10-22', 'overview': '新版'},
+                ]})
+            if request.url.path == '/3/search/tv':
+                return httpx.Response(200, json={'results': []})
+            if request.url.path == '/v1/chat/completions':
+                return httpx.Response(200, json={'choices': [{'message': {'content': json.dumps(ai_reply)}}]})
+            return httpx.Response(404)
+
+        cfg = {'tmdb_token': 'test-token', 'ai_url': 'http://ai.local/v1/chat/completions', 'ai_model': 'gpt-test', 'ai_token': ''}
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            lookup = TMDB(client, cfg, Rules([RULES], '', ''))
+            clues = parse_name('沙丘.2160p.HDR')
+            self.assertEqual(await lookup.match(clues, '沙丘.2160p.HDR.mkv'), ('movie', 2002))
+            # Hallucinated ID not in TMDB candidates must be rejected safely
+            ai_reply['id'] = 999999
+            with self.assertRaisesRegex(Exception, '同名'):
+                await lookup.match(clues, '沙丘.2160p.HDR.mkv')
 
 
 class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):

@@ -8,7 +8,7 @@ from posixpath import basename, dirname, splitext
 
 import httpx
 
-from .organizer_rules import Clues, Review, TMDB_TAG, category_field, name_key
+from .organizer_rules import Clues, Review, SEASON, TMDB_TAG, category_field, name_key
 
 
 AI_TIMEOUT_REVIEW = 'AI 识别超时，待核对'
@@ -28,6 +28,7 @@ class TMDB:
     def __init__(self, http, config, rules, *, store=None, profile_id=1, run_id=None, preview=False):
         self.http, self.config, self.rules = http, config, rules
         self.cache = {}
+        self.series_cache = {}
         self.store = store
         self.profile_id, self.run_id, self.preview = profile_id, run_id, preview
 
@@ -100,6 +101,14 @@ class TMDB:
 
     async def match(self, clues, filename=''):
         kinds = [clues.kind] if clues.kind else ['movie', 'tv']
+        query_keys = []
+        queries = []
+        for raw_title in (clues.title, getattr(clues, 'en_title', '')):
+            key = name_key(raw_title)
+            if key and key not in query_keys:
+                query_keys.append(key)
+                queries.append(raw_title)
+
         if clues.tmdb:
             results = []
             for kind in kinds:
@@ -109,30 +118,65 @@ class TMDB:
             if len(results) == 1:
                 return results[0][:2]
             confirmed = [(kind, fid) for kind, fid, data in results
-                         if name_key(clues.title) in self.names(data, kind)
+                         if any(k in self.names(data, kind) for k in query_keys)
                          and (clues.year is None or clues.year == self.year(data, kind))]
             if len(confirmed) == 1:
                 return confirmed[0]
             raise Review('标注的 TMDB 编号无法唯一核实媒体类型')
 
-        if not name_key(clues.title):
+        if not query_keys:
             raise Review('文件名和目录未提供明确的作品名')
-        matches = set()
-        for kind in kinds:
-            year_field = 'year' if kind == 'movie' else 'first_air_date_year'
-            args = {year_field: clues.year} if clues.year is not None else {}
-            data = await self.request('/search/' + kind, filename, query=clues.title, **args)
-            if not data:
-                continue
-            for item in data.get('results', []):
-                fid = item.get('id')
-                if (type(fid) is int and (kind, fid) not in self.rules.blacklist
-                        and name_key(clues.title) in self.names(item, kind)
-                        and (clues.year is None or clues.year == self.year(item, kind))):
-                    matches.add((kind, fid))
-        if len(matches) != 1:
+
+        scored = {}
+        candidate_items = {}
+
+        async def search_and_score(use_year):
+            for kind in kinds:
+                year_field = 'year' if kind == 'movie' else 'first_air_date_year'
+                args = {year_field: clues.year} if (use_year and clues.year is not None) else {}
+                for query in queries:
+                    data = await self.request('/search/' + kind, filename, query=query, **args)
+                    if not data:
+                        continue
+                    for item in data.get('results', []):
+                        fid = item.get('id')
+                        if type(fid) is not int or (kind, fid) in self.rules.blacklist:
+                            continue
+                        item_names = self.names(item, kind)
+                        matched_keys = [k for k in query_keys if k in item_names]
+                        if not matched_keys:
+                            continue
+                        item_year = self.year(item, kind)
+                        score = 100
+                        if len(matched_keys) >= 2:
+                            score += 50
+                        if clues.year is not None:
+                            if item_year == clues.year:
+                                score += 40
+                            elif not use_year and item_year is not None and abs(item_year - clues.year) == 1:
+                                score += 15
+                            else:
+                                continue
+                        prev = scored.get((kind, fid), -1)
+                        if score > prev:
+                            scored[(kind, fid)] = score
+                            candidate_items[(kind, fid)] = item
+
+        await search_and_score(use_year=True)
+        if not scored and clues.year is not None:
+            await search_and_score(use_year=False)
+
+        if not scored:
             raise Review('TMDB 暂无唯一的同名同年匹配' if clues.year else 'TMDB 暂无唯一的同名匹配')
-        return matches.pop()
+        ranked = sorted(scored.items(), key=lambda pair: pair[1], reverse=True)
+        if len(ranked) == 1 or ranked[0][1] - ranked[1][1] >= 30:
+            return ranked[0][0]
+        if self.config.get('ai_url'):
+            top = [(k, fid, candidate_items[(k, fid)]) for (k, fid), _ in ranked[:6]]
+            picked = await self.ai_disambiguate(filename, clues, top)
+            if picked is not None:
+                return picked
+        raise Review('TMDB 暂无唯一的同名同年匹配' if clues.year else 'TMDB 暂无唯一的同名匹配')
 
     async def detail(self, kind, fid, filename=''):
         if (kind, fid) in self.rules.blacklist:
@@ -148,30 +192,31 @@ class TMDB:
 
     async def recognize(self, file):
         source = file.path
-        parent = basename(dirname(source))
-        ancestor = basename(dirname(dirname(source)))
+        parent_dir = dirname(source)
+        parent = basename(parent_dir)
+        ancestor_dir = dirname(parent_dir)
+        ancestor = basename(ancestor_dir)
         stem = splitext(file.name)[0]
-        clues = self.rules.name_rules(stem, parent)
-        ancestor_ids = {int(value) for value in TMDB_TAG.findall(ancestor)}
-        if clues.tmdb:
-            ancestor_ids.add(clues.tmdb)
-        if len(ancestor_ids) > 1:
-            raise Review('作品目录和文件给出了不同的 TMDB 编号')
-        if ancestor_ids:
-            clues = replace(clues, tmdb=next(iter(ancestor_ids)))
-        if not clues.title:
-            clues = replace(clues, title=self.rules.name_rules(ancestor).title)
-        try:
-            kind, fid = await self.match(clues, file.name)
-        except Review:
-            if not self.config.get('ai_url') or clues.tmdb:
-                raise
-            suggested = await self.ai(file.name, parent, ancestor, '补全片名线索')
-            clues = replace(suggested, season=clues.season if clues.episodes else suggested.season,
-                            episodes=clues.episodes or suggested.episodes)
-            if clues.episodes:
-                clues = replace(clues, kind='tv')
-            kind, fid = await self.match(clues, file.name)
+        clues = self.rules.name_rules(stem, parent, ancestor)
+        is_season_folder = bool(SEASON.fullmatch(TMDB_TAG.sub('', parent).strip()))
+        series_folder = ancestor_dir if is_season_folder else parent_dir
+        # Only use folder-level series cache for nested show folders (not the top-level inbox).
+        can_cache_series = series_folder.count('/') >= 3
+        cached_series = self.series_cache.get(series_folder) if (can_cache_series and clues.episodes and not clues.tmdb) else None
+        if cached_series and (not clues.title or name_key(clues.title) in cached_series['names']):
+            kind, fid = 'tv', cached_series['tmdb']
+        else:
+            try:
+                kind, fid = await self.match(clues, file.name)
+            except Review:
+                if not self.config.get('ai_url') or clues.tmdb:
+                    raise
+                suggested = await self.ai(file.name, parent, ancestor, '补全片名线索')
+                clues = replace(suggested, season=clues.season if clues.episodes else suggested.season,
+                                episodes=clues.episodes or suggested.episodes)
+                if clues.episodes:
+                    clues = replace(clues, kind='tv')
+                kind, fid = await self.match(clues, file.name)
 
         clues = replace(clues, kind=kind, tmdb=fid)
         if kind == 'tv':
@@ -203,13 +248,26 @@ class TMDB:
         media = {**detail, **{k: override[k] for k in allowed if k in override},
                  'title': title, 'original_title': override.get('original_title') or detail.get(original_key) or title,
                  'year': year, 'id': fid}
+        if kind == 'tv' and can_cache_series:
+            known_names = self.names(detail, 'tv') | {name_key(title), name_key(clues.title)}
+            if getattr(clues, 'en_title', ''):
+                known_names.add(name_key(clues.en_title))
+            known_names.discard('')
+            self.series_cache[series_folder] = {'tmdb': fid, 'names': known_names}
         return clues, media
 
     async def ai(self, filename, parent, ancestor, operation='文件名辅助识别'):
         config = self.config
-        prompt = ('根据影视文件名和目录名提取作品标题与季集。仅返回 JSON，字段为 '
-                  'title（作品名）、year（年份整数或 null）、media_type（movie 或 tv）、'
-                  'season（季号整数或 null）、episodes（集号整数列表）。无法确定的值留空，禁止猜测 TMDB 编号。')
+        prompt = (
+            '你是专业的影视媒体库命名识别助手。请根据给定的文件名、父目录和上层目录，提取准确的影视作品信息。\n'
+            '规则：\n'
+            '1. 忽略字幕组/发布组前缀、分辨率、编码、HDR/杜比、音轨、双语/中字、流媒体平台等技术噪声。\n'
+            '2. 若文件名包含网盘谐音、缩写、俗称或港台译名，请还原为 TMDB 官方简体中文正式片名填入 title，并将英文/原语言片名填入 en_title（无则留空字符串）。\n'
+            '3. 区分电影续集（如“流浪地球2”是 movie）与剧集分季（如“第二季”是 tv 且 season=2）；SP/OVA/OAD 归入 season=0。\n'
+            '4. 仅返回严格 JSON，不要包含 Markdown 代码块或任何解释文字。字段固定为：'
+            'title（字符串）、en_title（字符串）、year（4位年份整数或 null）、media_type（movie 或 tv）、'
+            'season（季号整数或 null）、episodes（连续集号整数列表，电影为空列表 []）。禁止猜测 TMDB 编号。'
+        )
         headers = {'Authorization': 'Bearer ' + config['ai_token']} if config.get('ai_token') else {}
         content = json.dumps({'filename': filename, 'directory': parent, 'parent': ancestor}, ensure_ascii=False)
         with self.log_call('ai', operation, filename) as result:
@@ -225,8 +283,10 @@ class TMDB:
                 answer = response.json()['choices'][0]['message']['content'].strip()
                 data = json.loads(re.sub(r'^\x60{3}(?:json)?\s*|\s*\x60{3}$', '', answer))
                 title, kind = data['title'].strip(), data['media_type']
+                en_title = (data.get('en_title') or '').strip() if isinstance(data.get('en_title'), str) else ''
                 year, season, episodes = data.get('year'), data.get('season'), data.get('episodes') or []
-                if (not title or len(title) > 255 or kind not in ('movie', 'tv') or not isinstance(episodes, list)
+                if (not title or len(title) > 255 or len(en_title) > 255 or kind not in ('movie', 'tv')
+                        or not isinstance(episodes, list)
                         or (year is not None and (type(year) is not int or not 1888 <= year <= 2049))
                         or (season is not None and (type(season) is not int or not 0 <= season <= 999))
                         or any(type(ep) is not int or not 1 <= ep <= 9999 for ep in episodes)
@@ -242,4 +302,55 @@ class TMDB:
                 result.state = 'invalid_response'
                 raise Review('AI 未提供可核实的文件名识别结果') from None
             result.state = 'success'
-        return Clues(title, year, kind, None, season, tuple(episodes))
+        return Clues(title, year, kind, None, season, tuple(episodes), en_title)
+
+    async def ai_disambiguate(self, filename, clues, candidates):
+        """Ask AI to pick one verified TMDB candidate when multiple exact-title matches collide."""
+        config = self.config
+        allowed = {(kind, fid) for kind, fid, _ in candidates}
+        choices = [{
+            'media_type': kind,
+            'id': fid,
+            'title': item.get('title' if kind == 'movie' else 'name') or '',
+            'original_title': item.get('original_title' if kind == 'movie' else 'original_name') or '',
+            'year': self.year(item, kind),
+            'overview': (item.get('overview') or '')[:120],
+        } for kind, fid, item in candidates]
+        prompt = (
+            '你是影视媒体库消歧助手。TMDB 返回了多个同名候选，请根据文件名与已提取线索，'
+            '从 candidates 中选出唯一最匹配的一项。仅返回严格 JSON：'
+            '{"media_type": "movie" 或 "tv" 或 null, "id": 候选整数id 或 null}。'
+            '如果无法确定，两者都返回 null，严禁编造不在列表中的 id。'
+        )
+        headers = {'Authorization': 'Bearer ' + config['ai_token']} if config.get('ai_token') else {}
+        payload = {
+            'filename': filename,
+            'clues': {'title': clues.title, 'en_title': getattr(clues, 'en_title', ''),
+                      'year': clues.year, 'kind': clues.kind, 'season': clues.season, 'episodes': list(clues.episodes)},
+            'candidates': choices,
+        }
+        with self.log_call('ai', 'TMDB 多候选消歧', filename) as result:
+            try:
+                response = await self.http.post(config['ai_url'], headers=headers, json={
+                    'model': config['ai_model'], 'temperature': 0,
+                    'messages': [{'role': 'system', 'content': prompt},
+                                 {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}],
+                })
+                result.http_status = response.status_code
+                if not response.is_success:
+                    result.state = 'http_error'
+                    return None
+                answer = response.json()['choices'][0]['message']['content'].strip()
+                data = json.loads(re.sub(r'^\x60{3}(?:json)?\s*|\s*\x60{3}$', '', answer))
+                picked = (data.get('media_type'), data.get('id'))
+                if picked in allowed:
+                    result.state = 'success'
+                    return picked
+                result.state = 'no_result'
+                return None
+            except httpx.TimeoutException:
+                result.state = 'timeout'
+                return None
+            except (httpx.HTTPError, AttributeError, IndexError, KeyError, TypeError, ValueError):
+                result.state = 'invalid_response'
+                return None
