@@ -1728,6 +1728,11 @@ class Organizer:
             self.update(jid, state='retired' if rejection else 'done', destination=plan['destination'],
                         plan=json.dumps(plan, ensure_ascii=False), message=plan['message'])
             if not rejection:
+                if config.get('retired') and plan.get('retired'):
+                    for retired_item in plan['retired']:
+                        old_path = retired_item.get('source', '')
+                        if old_path:
+                            await self.retire_companion_subtitles(drive, old_path, config['retired'], jid, run=run)
                 await self.archive_companion_subtitles(drive, record['source'], plan['destination'], plan, run=run)
         except Review as error:
             self.update(jid, state='review', message=str(error))
@@ -1735,6 +1740,41 @@ class Organizer:
             state = self.store.rows('SELECT state FROM organizer_files WHERE id=?', (jid,))[0]['state']
             self.update(jid, state='uncertain' if state in ('moving', 'uncertain') else 'planned',
                         message=str(error))
+
+    async def retire_companion_subtitles(self, drive, old_video_path, retired_dir, job_id, run=None):
+        """Move stem-matched companion subtitles of a wash-retired video to retired root (best-effort)."""
+        archive_dir = dirname(old_video_path)
+        old_video_name = basename(old_video_path)
+        if not archive_dir or not retired_dir or archive_dir == retired_dir:
+            return
+        try:
+            archive_entries = await drive.children(archive_dir, refresh=True)
+        except DriveError:
+            return
+        matched = [e for e in archive_entries if is_subtitle(e) and subtitle_suffix_for_video(old_video_name, e.name)]
+        if not matched:
+            return
+        try:
+            retired_entries = await drive.children(retired_dir, refresh=True)
+        except DriveError:
+            return
+        reserved = set()
+        retired_names = []
+        for sub in matched:
+            try:
+                target_name = resolve_retire_name(sub.name, job_id, archive_entries, retired_entries, reserved)
+                sub_path = sub.path
+                if target_name != sub.name:
+                    if not await drive.rename(sub_path, target_name):
+                        continue
+                    sub_path = archive_dir + '/' + target_name
+                if await drive.move(sub_path, retired_dir):
+                    retired_names.append(target_name)
+            except DriveError as error:
+                logger.warning('Subtitle retire failed (%s -> %s): %s', sub.path, retired_dir, error)
+        if retired_names and run:
+            self.note(run, f'随旧版本淘汰字幕 {len(retired_names)} 个：{", ".join(retired_names[:4])}'
+                           + (' 等' if len(retired_names) > 4 else ''))
 
     async def archive_companion_subtitles(self, drive, source_path, final_dest_path, plan, run=None):
         """Move and rename companion subtitles alongside an archived video (best-effort, never fails main video)."""

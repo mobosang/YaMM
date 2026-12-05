@@ -1646,6 +1646,43 @@ tv:
         finally:
             self.scan.active_run = None
 
+    async def test_wash_retires_old_companion_subtitles_before_archiving_new_subtitles(self):
+        self.scan.save({'wash': True, 'rename': True})
+        self.drive.add_folder(ARCHIVE + '/电影')
+        self.drive.add_folder(MOVIE)
+        # Existing 1080p movie + companion subtitles in archive
+        self.drive.add(MOVIE + '/哥斯拉vs碧奥兰蒂 (1989) 1080p.mkv', 'old-vid')
+        self.drive.add(MOVIE + '/哥斯拉vs碧奥兰蒂 (1989) 1080p.srt', 'old-sub-1')
+        self.drive.add(MOVIE + '/哥斯拉vs碧奥兰蒂 (1989) 1080p.zh-CN.ass', 'old-sub-2')
+        # Unrelated subtitle in archive must NOT be touched
+        self.drive.add(MOVIE + '/other-movie.srt', 'other-sub')
+        # Pre-existing collision in retired folder for old-sub-1
+        self.drive.add(RETIRED + '/哥斯拉vs碧奥兰蒂 (1989) 1080p.srt', 'pre-existing-retired-sub')
+
+        # Incoming 2160p movie + new subtitles in source folder
+        folder = SOURCE + '/洗版包'
+        self.drive.add_folder(folder)
+        self.drive.add(folder + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv', 'new-vid')
+        self.drive.add(folder + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.srt', 'new-sub-1')
+        self.drive.add(folder + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.zh-CN.ass', 'new-sub-2')
+
+        await self.stabilize()
+
+        # New video + new subtitles archived under renamed target
+        self.assertEqual(self.drive.entries[MOVIE + '/哥斯拉vs碧奥兰蒂 (1989).mkv'].id, 'new-vid')
+        self.assertEqual(self.drive.entries[MOVIE + '/哥斯拉vs碧奥兰蒂 (1989).srt'].id, 'new-sub-1')
+        self.assertEqual(self.drive.entries[MOVIE + '/哥斯拉vs碧奥兰蒂 (1989).zh-CN.ass'].id, 'new-sub-2')
+        # Old subtitles moved out of archive to retired (with collision suffix for old-sub-1)
+        self.assertNotIn(MOVIE + '/哥斯拉vs碧奥兰蒂 (1989) 1080p.srt', self.drive.entries)
+        self.assertNotIn(MOVIE + '/哥斯拉vs碧奥兰蒂 (1989) 1080p.zh-CN.ass', self.drive.entries)
+        self.assertEqual(self.drive.entries[RETIRED + '/哥斯拉vs碧奥兰蒂 (1989) 1080p.zh-CN.ass'].id, 'old-sub-2')
+        retired_sub1 = [e for p, e in self.drive.entries.items() if p.startswith(RETIRED + '/') and e.id == 'old-sub-1']
+        self.assertEqual(len(retired_sub1), 1)
+        self.assertIn('[', retired_sub1[0].name)
+        # Pre-existing retired file and unrelated archive subtitle preserved
+        self.assertEqual(self.drive.entries[RETIRED + '/哥斯拉vs碧奥兰蒂 (1989) 1080p.srt'].id, 'pre-existing-retired-sub')
+        self.assertIn(MOVIE + '/other-movie.srt', self.drive.entries)
+
 
 class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
     async def test_uses_native_rpc_and_skip_on_conflict(self):
