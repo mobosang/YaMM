@@ -1466,6 +1466,101 @@ tv:
         events = [e['message'] for e in self.scan.logs(1, 1, run_id, 1)['events']]
         self.assertTrue(any('228429' in msg and 'S01E166' in msg for msg in events))
 
+    async def test_timestamp_only_drift_with_same_sha1_waits_and_moves_once_while_others_proceed(self):
+        self.scan.save({'mode': 'mp_wash', 'tmdb_token': '', 'enabled': True, 'wash': False,
+                        'retired': '', 'source': SOURCE, 'archive': ARCHIVE})
+        rel = '电视剧/药屋少女的呢喃 (2023) [tmdbid-211089]/Season 01'
+        folder = f'{SOURCE}/{rel}'
+        self.drive.add_folder(f'{SOURCE}/电视剧')
+        self.drive.add_folder(f'{SOURCE}/电视剧/药屋少女的呢喃 (2023) [tmdbid-211089]')
+        self.drive.add_folder(folder)
+        ep50 = f'{folder}/S01E50.mkv'
+        ep51 = f'{folder}/S01E51.mkv'
+        sha50 = (3, 'a' * 40)
+        sha51 = (3, 'b' * 40)
+        self.drive.entries[ep50] = Entry(ep50, 'id-50', size=1000, modified='2026-12-05T16:16:50Z', optical_hash=sha50)
+        self.drive.entries[ep51] = Entry(ep51, 'id-51', size=1000, modified='2026-12-05T16:16:50Z', optical_hash=sha51)
+        await self.scan.scan()
+        self.store.execute('UPDATE organizer_files SET created=created-60')
+
+        # Simulate CD2 bumping writeTime on ep50 between plan() and apply() while ID/size/SHA-1 stay identical
+        orig_children = self.drive.children
+        bumped = {'done': False}
+        parent_refreshes = 0
+
+        async def children_with_drift(path, refresh=False):
+            nonlocal parent_refreshes
+            if path == folder and refresh:
+                parent_refreshes += 1
+                # First refresh is the shared parent refresh before planning; bump timestamp on the second refresh (inside apply)
+                if parent_refreshes == 2 and not bumped['done'] and ep50 in self.drive.entries:
+                    bumped['done'] = True
+                    self.drive.entries[ep50] = replace(self.drive.entries[ep50], modified='2026-12-05T16:18:37Z')
+            return await orig_children(path, refresh=refresh)
+
+        self.drive.children = children_with_drift
+        await self.scan.scan()
+
+        # ep51 succeeded immediately; ep50 reverted to waiting (same record, updated modified)
+        by_src = {row['source']: row for row in self.scan.status()['items']}
+        self.assertEqual(by_src[ep51]['state'], 'done')
+        self.assertEqual(by_src[ep50]['state'], 'waiting')
+        self.assertIn('等待文件稳定', by_src[ep50]['message'])
+        ep50_id = by_src[ep50]['id']
+
+        # Simulate service restart while ep50 is waiting for stability; follow-up scan archives ep50 once using the SAME record
+        restarted = Organizer(self.store, asyncio.Lock(), drive=lambda *_: self.drive, http=self.tmdb)
+        self.store.execute('UPDATE organizer_files SET created=created-60 WHERE id=?', (ep50_id,))
+        await restarted.scan()
+        by_src = {row['source']: row for row in restarted.status()['items']}
+        self.assertEqual(by_src[ep50]['id'], ep50_id)
+        self.assertEqual(by_src[ep50]['state'], 'done')
+        ep50_moves = [w for w in self.drive.writes if w[0] == 'move' and w[1] == ep50]
+        self.assertEqual(len(ep50_moves), 1)
+        writes_after_archive = len(self.drive.writes)
+
+        # Duplicate push / rescan after archival must be a no-op (no repeat move or duplicate done record)
+        await restarted.scan()
+        self.assertEqual(len(self.drive.writes), writes_after_archive)
+        self.assertEqual(len([row for row in restarted.status()['items'] if row['state'] == 'done']), 2)
+
+    async def test_timestamp_drift_blocks_when_sha1_changed_or_missing(self):
+        self.scan.save({'mode': 'mp_wash', 'tmdb_token': '', 'enabled': True, 'wash': False,
+                        'retired': '', 'source': SOURCE, 'archive': ARCHIVE})
+        rel = '电影/校验片 (2025) [tmdbid-70001]'
+        folder = f'{SOURCE}/{rel}'
+        self.drive.add_folder(f'{SOURCE}/电影')
+        self.drive.add_folder(folder)
+        replaced = f'{folder}/replaced.mkv'
+        no_sha = f'{folder}/nosha.mkv'
+        self.drive.entries[replaced] = Entry(replaced, 'r1', size=500, modified='t1', optical_hash=(3, 'c' * 40))
+        self.drive.entries[no_sha] = Entry(no_sha, 'r2', size=500, modified='t1', optical_hash=None)
+        await self.scan.scan()
+        self.store.execute('UPDATE organizer_files SET created=created-60')
+
+        orig_children = self.drive.children
+        refreshes = {'n': 0}
+
+        async def children_mutate_in_apply(path, refresh=False):
+            if path == folder and refresh:
+                refreshes['n'] += 1
+                if refreshes['n'] >= 2:
+                    if replaced in self.drive.entries:
+                        self.drive.entries[replaced] = replace(self.drive.entries[replaced], modified='t2', optical_hash=(3, 'd' * 40))
+                    if no_sha in self.drive.entries:
+                        self.drive.entries[no_sha] = replace(self.drive.entries[no_sha], modified='t2', optical_hash=None)
+            return await orig_children(path, refresh=refresh)
+
+        self.drive.children = children_mutate_in_apply
+        await self.scan.scan()
+
+        by_src = {row['source']: row for row in self.scan.status()['items']}
+        self.assertEqual(by_src[replaced]['state'], 'review')
+        self.assertIn('SHA-1 已变化', by_src[replaced]['message'])
+        self.assertEqual(by_src[no_sha]['state'], 'review')
+        self.assertIn('缺少可信 SHA-1', by_src[no_sha]['message'])
+        self.assertEqual([w for w in self.drive.writes if w[0] == 'move'], [])
+
 
 class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
     async def test_uses_native_rpc_and_skip_on_conflict(self):

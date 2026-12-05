@@ -3,6 +3,7 @@ import hashlib
 import json
 import logging
 import re
+import sqlite3
 import time
 from collections import Counter
 from contextlib import asynccontextmanager
@@ -111,6 +112,26 @@ def find_exact(entries, name):
 
 def matches(entry, identity):
     return bool(entry and not entry.directory and entry.id == identity['id'] and entry.size == identity['size'])
+
+
+def _trusted_sha1(value):
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        return None
+    kind, digest = value
+    if type(kind) is not int or not isinstance(digest, str):
+        return None
+    digest = digest.strip().lower()
+    if not re.fullmatch(r'[0-9a-f]{40}', digest) or digest == '0' * 40:
+        return None
+    return kind, digest
+
+
+def same_trusted_sha1(entry, identity):
+    old_hash = _trusted_sha1(identity.get('optical_hash') if isinstance(identity, dict) else getattr(identity, 'optical_hash', None))
+    new_hash = _trusted_sha1(entry.optical_hash if entry else None)
+    if old_hash is None or new_hash is None:
+        return None
+    return old_hash == new_hash
 
 
 INVALID_NAME_CHARS = re.compile(r'[/\\:*?"<>|\x00-\x1f]')
@@ -771,6 +792,7 @@ class Organizer:
                 result = []
                 touched_folders = set()
                 ai_timeout_entries = []
+                refreshed_parents = {}
                 if not preview:
                     for row in self.store.rows("""SELECT * FROM organizer_files WHERE scope=?
                         AND state IN ('planned','moving','uncertain') ORDER BY id""", (scope,)):
@@ -804,6 +826,30 @@ class Organizer:
                             if run:
                                 run.unstable += 1
                             continue
+                    parent_dir = dirname(entry.path)
+                    if parent_dir != source.path:
+                        if parent_dir not in refreshed_parents:
+                            refreshed_parents[parent_dir] = await drive.children(parent_dir, refresh=True)
+                        fresh = find_exact(refreshed_parents[parent_dir], entry.name)
+                        if not fresh or not video(fresh):
+                            continue
+                        if fresh.fingerprint != entry.fingerprint:
+                            if (fresh.id == entry.id and fresh.size == entry.size
+                                    and same_trusted_sha1(fresh, entry) is True):
+                                entry = fresh
+                                if record:
+                                    try:
+                                        self.update(record['id'], modified=fresh.modified)
+                                        record = {**record, 'modified': fresh.modified}
+                                    except sqlite3.IntegrityError:
+                                        self.update(record['id'], state='skipped', message='已有更新快照记录')
+                                        continue
+                            else:
+                                if not preview:
+                                    self.discover(scope, fresh, profile_id)
+                                    if run:
+                                        run.unstable += 1
+                                continue
                     item = {'source': entry.path, 'title': '', 'tmdb': None, 'destination': '', 'retired': []}
                     try:
                         if run:
@@ -1374,7 +1420,23 @@ class Organizer:
                         if not matches(current, identity) or current.read_only or target is not None:
                             raise Review('源文件已经变化或目标名称被占用')
                         if source == identity['path'] and current.modified != identity['modified']:
-                            raise Review('核对后源文件已被修改')
+                            sha_check = same_trusted_sha1(current, identity)
+                            if cursor == 0 and not step['retire'] and sha_check is True:
+                                try:
+                                    self.update(
+                                        jid, state='waiting', modified=current.modified, plan='', destination='',
+                                        cursor=0, created=time.time(),
+                                        message='等待文件稳定（CD2 写入时间同步中，已核实 ID、大小与 SHA-1 一致）',
+                                    )
+                                except sqlite3.IntegrityError:
+                                    self.update(jid, state='skipped', message='已有更新快照记录')
+                                if run:
+                                    run.unstable += 1
+                                    self.note(run, f'{source} · 仅写入时间变化（ID/大小/SHA-1 一致），等待稳定后重新核对')
+                                return
+                            if sha_check is False:
+                                raise Review('核对后源文件 SHA-1 已变化，文件可能已被替换')
+                            raise Review('核对后源文件写入时间变化，且缺少可信 SHA-1 无法确认内容一致')
                         if run:
                             run.check()
                         latest = self.config(profile_id)
