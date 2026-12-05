@@ -26,6 +26,7 @@ CN_DIGITS = {'零': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 
 SEASON = re.compile(r'(?:\bSeason[ ._-]*|\bS)(\d{1,3})(?!\d)|第\s*(\d{1,3}|[一二两三四五六七八九十]{1,3})\s*季', re.I)
 EPISODE = re.compile(r'第\s*(\d{1,4})(?:\s*[-~到至]\s*(\d{1,4}))?\s*[集话話]|(?<![a-z0-9])(?:EP|E)[ ._-]*(\d{1,4})(?:[-~](?:EP|E)?(\d{1,4}))?(?!\d)', re.I)
 FANSUB_EPISODE = re.compile(r'(?:\s+-\s+|\[\s*)(\d{1,4})(?:v\d)?(?:\s*\]|\s+(?=\[|\(|\d{3,4}[pi]|4K|WEB|BDRip|BD|HD|END|完|$)|\s*$)', re.I)
+LEADING_NUMERIC_EP = re.compile(r'^(\d{1,4})(?:v\d)?(?:\s*$|[\s._-]+(?:\d{3,4}[pi]|4K|UHD|WEB|Blu|BD|HDR|DV|DoVi|HEVC|H\.?26[45]|AAC|DDP|FLAC|高码|国语|中字))', re.I)
 SPECIAL_EPISODE = re.compile(r'(?<![a-z0-9])(?:SP|OVA|OAD)[ ._-]*(\d{1,3})?(?![a-z0-9])', re.I)
 LEADING_TAGS = re.compile(r'^(?:\s*(?:\[[^\]]{1,48}\]|【[^】]{1,48}】))+\s*')
 TRAILING_GROUP = re.compile(r'-[A-Za-z0-9@._]{2,24}$')
@@ -131,6 +132,7 @@ def parse_name(stem, parent='', ancestor=''):
     ep = EPISODE.search(clean_no_prefix) if not (sxe or xep) else None
     sp = SPECIAL_EPISODE.search(clean_no_prefix) if not (sxe or xep or ep) else None
     fep = FANSUB_EPISODE.search(clean_no_prefix) if not (sxe or xep or ep or sp) else None
+    nep = LEADING_NUMERIC_EP.match(clean_no_prefix) if not (sxe or xep or ep or sp or fep) else None
 
     season = None
     episodes = ()
@@ -153,6 +155,11 @@ def parse_name(stem, parent='', ancestor=''):
         ep_num = int(fep[1])
         if ep_num not in (480, 720, 1080, 2160) and not (1900 <= ep_num <= 2049):
             season = _season_from(clean_no_prefix) or _season_from(parent) or _season_from(ancestor) or 1
+            episodes = (ep_num,)
+    elif nep:
+        ep_num = int(nep[1])
+        if 1 <= ep_num <= 999 and ep_num not in (480, 720):
+            season = _season_from(parent) or _season_from(ancestor) or 1
             episodes = (ep_num,)
 
     title, en_title, year = _extract_title_year(stem)

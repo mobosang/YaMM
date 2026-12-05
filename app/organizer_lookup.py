@@ -122,6 +122,14 @@ class TMDB:
                          and (clues.year is None or clues.year == self.year(data, kind))]
             if len(confirmed) == 1:
                 return confirmed[0]
+            if clues.year is not None:
+                by_year = [(kind, fid) for kind, fid, data in results if clues.year == self.year(data, kind)]
+                if len(by_year) == 1:
+                    return by_year[0]
+            if len(results) > 1 and self.config.get('ai_url'):
+                picked = await self.ai_disambiguate(filename, clues, results)
+                if picked is not None:
+                    return picked
             raise Review('标注的 TMDB 编号无法唯一核实媒体类型')
 
         if not query_keys:
@@ -129,6 +137,7 @@ class TMDB:
 
         scored = {}
         candidate_items = {}
+        fuzzy_items = {}
 
         async def search_and_score(use_year):
             for kind in kinds:
@@ -142,11 +151,13 @@ class TMDB:
                         fid = item.get('id')
                         if type(fid) is not int or (kind, fid) in self.rules.blacklist:
                             continue
+                        item_year = self.year(item, kind)
+                        if (clues.year is None or item_year is None or abs(item_year - clues.year) <= 1) and (kind, fid) not in fuzzy_items:
+                            fuzzy_items[(kind, fid)] = item
                         item_names = self.names(item, kind)
                         matched_keys = [k for k in query_keys if k in item_names]
                         if not matched_keys:
                             continue
-                        item_year = self.year(item, kind)
                         score = 100
                         if len(matched_keys) >= 2:
                             score += 50
@@ -167,6 +178,11 @@ class TMDB:
             await search_and_score(use_year=False)
 
         if not scored:
+            if fuzzy_items and self.config.get('ai_url'):
+                top = [(k, fid, item) for (k, fid), item in list(fuzzy_items.items())[:6]]
+                picked = await self.ai_disambiguate(filename, clues, top)
+                if picked is not None:
+                    return picked
             raise Review('TMDB 暂无唯一的同名同年匹配' if clues.year else 'TMDB 暂无唯一的同名匹配')
         ranked = sorted(scored.items(), key=lambda pair: pair[1], reverse=True)
         if len(ranked) == 1 or ranked[0][1] - ranked[1][1] >= 30:
@@ -198,12 +214,13 @@ class TMDB:
         ancestor = basename(ancestor_dir)
         stem = splitext(file.name)[0]
         clues = self.rules.name_rules(stem, parent, ancestor)
+        raw_title_key = name_key(clues.title)
         is_season_folder = bool(SEASON.fullmatch(TMDB_TAG.sub('', parent).strip()))
         series_folder = ancestor_dir if is_season_folder else parent_dir
         # Only use folder-level series cache for nested show folders (not the top-level inbox).
         can_cache_series = series_folder.count('/') >= 3
         cached_series = self.series_cache.get(series_folder) if (can_cache_series and clues.episodes and not clues.tmdb) else None
-        if cached_series and (not clues.title or name_key(clues.title) in cached_series['names']):
+        if cached_series and (not raw_title_key or raw_title_key in cached_series['names']):
             kind, fid = 'tv', cached_series['tmdb']
         else:
             try:
@@ -249,7 +266,7 @@ class TMDB:
                  'title': title, 'original_title': override.get('original_title') or detail.get(original_key) or title,
                  'year': year, 'id': fid}
         if kind == 'tv' and can_cache_series:
-            known_names = self.names(detail, 'tv') | {name_key(title), name_key(clues.title)}
+            known_names = self.names(detail, 'tv') | {name_key(title), name_key(clues.title), raw_title_key}
             if getattr(clues, 'en_title', ''):
                 known_names.add(name_key(clues.en_title))
             known_names.discard('')
@@ -259,12 +276,21 @@ class TMDB:
     async def ai(self, filename, parent, ancestor, operation='文件名辅助识别'):
         config = self.config
         prompt = (
-            '你是专业的影视媒体库命名识别助手。请根据给定的文件名、父目录和上层目录，提取准确的影视作品信息。\n'
+            '你是专业的影视与国漫媒体库命名识别助手。请根据给定的文件名、父目录和上层目录，还原并提取准确的影视作品信息。\n'
             '规则：\n'
-            '1. 忽略字幕组/发布组前缀、分辨率、编码、HDR/杜比、音轨、双语/中字、流媒体平台等技术噪声。\n'
-            '2. 若文件名包含网盘谐音、缩写、俗称或港台译名，请还原为 TMDB 官方简体中文正式片名填入 title，并将英文/原语言片名填入 en_title（无则留空字符串）。\n'
+            '1. 忽略字幕组/发布组前缀、分辨率(4K/2160p/1080p)、编码、HDR/杜比、音轨、双语/中字、流媒体平台等技术噪声。\n'
+            '2. 主动破解中文网盘常见的防和谐混淆写法，绝对不要把乱码、偏旁、符号或 Emoji 原样留在 title 里：\n'
+            '   - 去掉开头的单个大写拼音首字母分类前缀（可能带空格也可能紧贴片名，如 "B 不为..."、"C倉..."、"DDA..." 开头首字母）；\n'
+            '   - 破解偏旁拆字、繁简同音字、拼音夹杂、符号/Emoji 谐音表意替换，并结合集数规模（如 EP98、S02E50 多为长篇国漫/热播剧）推断真实正式片名：\n'
+            '     * 示例1："B 不为亻知的🥁🔟（2026）" + "10 4K.mkv" → title="不为人知的故事", year=2026, media_type="tv", season=1, episodes=[10]\n'
+            '     * 示例2："C倉○🤮" + "EP98.4K.mp4"（倉→沧, ○圆→元, 🤮吐→图）→ title="沧元图", media_type="tv", season=1, episodes=[98]\n'
+            '     * 示例3："DDA🐷崽" + "S02E50.4K.mp4"（D前缀, DA→大, 🐷猪→主, 崽→宰）→ title="大主宰", media_type="tv", season=2, episodes=[50]\n'
+            '     * 示例4："D鬥锣DA🦌2"（D前缀, 鬥锣→斗罗, DA→大, 🦌鹿→陆）→ title="斗罗大陆2 绝世唐门", media_type="tv"\n'
+            '   - 去掉更新集数 Emoji 标记（如 🔟、1️⃣0️⃣、更至10、全24集），不要把它们当成片名的一部分；\n'
+            '   - 将缩写、俗称或港台译名还原为 TMDB 官方简体中文正式片名填入 title，英文/原语言片名填入 en_title（无则留空字符串）。\n'
             '3. 区分电影续集（如“流浪地球2”是 movie）与剧集分季（如“第二季”是 tv 且 season=2）；SP/OVA/OAD 归入 season=0。\n'
-            '4. 仅返回严格 JSON，不要包含 Markdown 代码块或任何解释文字。字段固定为：'
+            '4. 若文件位于作品目录下且文件名仅为纯数字集号（如 "10 4K.mkv"、"01.mkv"）或仅有集号（如 "EP98.4K.mp4"），判定为 media_type="tv"，未明确标注季号时默认 season=1。\n'
+            '5. 仅返回严格 JSON，不要包含 Markdown 代码块或任何解释文字。字段固定为：'
             'title（字符串）、en_title（字符串）、year（4位年份整数或 null）、media_type（movie 或 tv）、'
             'season（季号整数或 null）、episodes（连续集号整数列表，电影为空列表 []）。禁止猜测 TMDB 编号。'
         )
@@ -292,6 +318,8 @@ class TMDB:
                         or any(type(ep) is not int or not 1 <= ep <= 9999 for ep in episodes)
                         or (episodes and episodes != list(range(episodes[0], episodes[-1]+1)))):
                     raise ValueError
+                if kind == 'tv' and episodes and season is None:
+                    season = 1
             except httpx.TimeoutException:
                 result.state = 'timeout'
                 raise Review(AI_TIMEOUT_REVIEW) from None

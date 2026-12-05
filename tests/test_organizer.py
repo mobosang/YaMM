@@ -941,6 +941,85 @@ tv:
             with self.assertRaisesRegex(Exception, '同名'):
                 await lookup.match(clues, '沙丘.2160p.HDR.mkv')
 
+    async def test_numeric_episode_filename_and_obfuscated_folder_default_season_one(self):
+        parsed = parse_name('10 4K', 'B 不为亻知的🥁🔟（2026）')
+        self.assertEqual((parsed.episodes, parsed.season, parsed.year, parsed.kind), ((10,), 1, 2026, 'tv'))
+
+        def handler(request):
+            if request.url.path == '/v1/chat/completions':
+                body = json.loads(request.content)
+                if 'candidates' in body['messages'][1]['content']:
+                    return httpx.Response(200, json={'choices': [{'message': {'content': json.dumps({'media_type': 'tv', 'id': 8888})}}]})
+                # Even if AI returns season=null with episodes=[10], organizer_lookup defaults season=1.
+                return httpx.Response(200, json={'choices': [{'message': {'content': json.dumps({
+                    'title': '不为人知的故事', 'en_title': '', 'year': 2026,
+                    'media_type': 'tv', 'season': None, 'episodes': [10],
+                })}}]})
+            if request.url.path == '/3/search/tv':
+                if request.url.params.get('query') == '不为人知的故事':
+                    return httpx.Response(200, json={'results': [
+                        {'id': 8888, 'name': '不为人知的故事', 'original_name': 'Untold Story', 'first_air_date': '2026-01-15'}
+                    ]})
+                return httpx.Response(200, json={'results': []})
+            if request.url.path == '/3/tv/8888/season/1':
+                return httpx.Response(200, json={'episodes': [{'episode_number': 10}]})
+            if request.url.path == '/3/tv/8888':
+                return httpx.Response(200, json={'id': 8888, 'name': '不为人知的故事', 'original_name': 'Untold Story', 'first_air_date': '2026-01-15'})
+            return httpx.Response(200, json={'results': []})
+
+        cfg = {'tmdb_token': 'test-token', 'ai_url': 'http://ai.local/v1/chat/completions', 'ai_model': 'gpt-test', 'ai_token': ''}
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            lookup = TMDB(client, cfg, Rules([RULES], '', ''))
+            entry = Entry('/光鸭云盘/Media待刮削/B 不为亻知的🥁🔟（2026）/10 4K.mkv', 'f10', size=100)
+            clues, media = await lookup.recognize(entry)
+            self.assertEqual((clues.tmdb, clues.season, clues.episodes, media['title']), (8888, 1, (10,), '不为人知的故事'))
+
+    async def test_obfuscated_series_folder_calls_ai_only_once_across_episodes(self):
+        ai_calls = 0
+
+        def handler(request):
+            nonlocal ai_calls
+            if request.url.path == '/v1/chat/completions':
+                ai_calls += 1
+                return httpx.Response(200, json={'choices': [{'message': {'content': json.dumps({
+                    'title': '沧元图', 'en_title': '', 'year': 2023,
+                    'media_type': 'tv', 'season': 1, 'episodes': [98],
+                })}}]})
+            if request.url.path == '/3/search/tv' and request.url.params.get('query') == '沧元图':
+                return httpx.Response(200, json={'results': [
+                    {'id': 229999, 'name': '沧元图', 'original_name': '沧元图', 'first_air_date': '2023-06-22'}
+                ]})
+            if request.url.path == '/3/tv/229999/season/1':
+                return httpx.Response(200, json={'episodes': [{'episode_number': 98}, {'episode_number': 99}]})
+            if request.url.path == '/3/tv/229999':
+                return httpx.Response(200, json={'id': 229999, 'name': '沧元图', 'original_name': '沧元图', 'first_air_date': '2023-06-22'})
+            return httpx.Response(200, json={'results': []})
+
+        cfg = {'tmdb_token': 'test-token', 'ai_url': 'http://ai.local/v1/chat/completions', 'ai_model': 'gpt-test', 'ai_token': ''}
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            lookup = TMDB(client, cfg, Rules([RULES], '', ''))
+            ep98 = Entry('/光鸭云盘/Media待刮削/C倉○🤮/EP98.4K.mp4', 'e98', size=100)
+            ep99 = Entry('/光鸭云盘/Media待刮削/C倉○🤮/EP99.4K.mp4', 'e99', size=100)
+            c98, m98 = await lookup.recognize(ep98)
+            c99, m99 = await lookup.recognize(ep99)
+            self.assertEqual((c98.tmdb, c98.episodes, m98['title']), (229999, (98,), '沧元图'))
+            self.assertEqual((c99.tmdb, c99.episodes, m99['title']), (229999, (99,), '沧元图'))
+            self.assertEqual(ai_calls, 1)
+
+    async def test_tagged_obfuscated_folder_disambiguates_movie_vs_tv_by_year(self):
+        def handler(request):
+            if request.url.path == '/3/movie/23168':
+                return httpx.Response(200, json={'id': 23168, 'title': '城中大盗', 'original_title': 'The Town', 'release_date': '2010-09-15'})
+            if request.url.path == '/3/tv/23168':
+                return httpx.Response(200, json={'id': 23168, 'name': '某部老剧', 'original_name': 'Old Show', 'first_air_date': '1995-01-01'})
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            lookup = TMDB(client, {'tmdb_token': 'test-token'}, Rules([RULES], '', ''))
+            entry = Entry('/光鸭云盘/Media待刮削/C_中=大盗 (2010) [tmdbid=23168]/movie.2160p.mkv', 'm1', size=100)
+            clues, media = await lookup.recognize(entry)
+            self.assertEqual((clues.kind, clues.tmdb, media['title'], media['year']), ('movie', 23168, '城中大盗', 2010))
+
 
 class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
     async def test_uses_native_rpc_and_skip_on_conflict(self):
