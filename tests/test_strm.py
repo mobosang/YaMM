@@ -74,6 +74,8 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
         self.emby_safe = False
         self.nova_readonly = False
         self.nova_response = 202
+        self.nova_movie_root = '/nova-strm/电影'
+        self.nova_movie_markers = False
         self.strm.http = httpx.AsyncClient(transport=httpx.MockTransport(self.upstream))
         self.addAsyncCleanup(self.strm.http.aclose)
         self.settings = StrmSettings(name='测试', source=SOURCE, mount=MOUNT, output='isolated')
@@ -96,11 +98,14 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(204)
         if path == '/api/v1/admin/libraries':
             mode = 'readonly' if self.nova_readonly else 'normal'
-            return httpx.Response(200, json={'items': [{
-                'id': '42', 'type': 'tvshows', 'paths': [self.strm.nova_index.as_posix()],
-                'options': {'metadataMode': mode, 'scanRepair': False}
-            }]})
-        if path == '/api/v1/admin/libraries/42/scan':
+            libraries = [{'id': '43', 'type': 'movies', 'paths': [self.nova_movie_root],
+                          'options': {'metadataMode': mode, 'scanRepair': False,
+                                      'markerDetection': self.nova_movie_markers}}]
+            if self.strm.nova_index:
+                libraries.append({'id': '42', 'type': 'tvshows', 'paths': [self.strm.nova_index.as_posix()],
+                                  'options': {'metadataMode': mode, 'scanRepair': False}})
+            return httpx.Response(200, json={'items': libraries})
+        if path in ('/api/v1/admin/libraries/42/scan', '/api/v1/admin/libraries/43/scan'):
             return httpx.Response(self.nova_response)
         return httpx.Response(404)
 
@@ -293,6 +298,46 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.store.rows('SELECT 1 FROM strm_items WHERE notice_due IS NOT NULL'))
         self.drive.download_link.assert_not_called()
 
+    async def test_nova_refreshes_only_movie_folder_without_index_or_media_reads(self):
+        self.strm.nova_index = None
+        self.nova_readonly = True
+        self.nova_movie_markers = True
+        config = self.settings.model_copy(update={'emby_notify': True, 'notify_target': 'novaemby',
+                                                  'emby_url': 'http://nova:8098', 'emby_token': 'test-key',
+                                                  'emby_root': '/nova-strm', 'emby_delay': 0})
+        self.strm.save(config, self.plan)
+        second = SOURCE + '/' + FILE.replace('1080p', '2160p')
+        self.drive.records[second] = Entry(second, 'second-version', size=50_000, modified='1')
+        run = await self.scan()
+        self.assertEqual((run['generated'], run['probe_bytes']), (2, 0))
+        plan = self.strm.plan(self.plan)
+        await self.strm.notify(self.plan, plan)
+        self.assertFalse(any(r.method == 'POST' for r in self.requests))
+        self.assertTrue(all('片头检测' in item['notice_status'] for item in self.strm.status(self.plan)['items']))
+
+        self.nova_movie_markers = False
+        for source in (SOURCE + '/' + FILE, second):
+            self.strm.update(self.plan, source, notice_due=time.time())
+        await self.strm.notify(self.plan, plan)
+        post, = [r for r in self.requests if r.method == 'POST']
+        self.assertEqual(post.url.path, '/api/v1/admin/libraries/43/scan')
+        self.assertEqual(json.loads(post.content), {'paths': ['/nova-strm/' + MOVIE]})
+        self.assertTrue(all(item['notice_status'] == 'NovaEmby 已接收电影刷新' for item in self.strm.status(self.plan)['items']))
+        self.assertFalse(self.store.rows('SELECT 1 FROM strm_items WHERE notice_due IS NOT NULL'))
+        self.assertFalse(list(self.out.rglob('*-mediainfo.json')))
+        self.drive.download_link.assert_not_called()
+
+    async def test_nova_skips_a_movie_folder_that_is_the_library_root(self):
+        self.nova_readonly = True
+        self.nova_movie_root = '/nova-strm/' + MOVIE
+        self.strm.save(self.settings.model_copy(update={'emby_notify': True, 'notify_target': 'novaemby',
+                                                        'emby_url': 'http://nova:8098', 'emby_token': 'test-key',
+                                                        'emby_root': '/nova-strm', 'emby_delay': 0}), self.plan)
+        await self.scan()
+        await self.strm.notify(self.plan, self.strm.plan(self.plan))
+        self.assertFalse(any(r.method == 'POST' for r in self.requests))
+        self.assertIn('找不到唯一', self.strm.status(self.plan)['items'][0]['notice_status'])
+
     async def test_budget_request_keeps_signed_link_inside_supported_cdn(self):
         link = cd2_wire.DownloadUrlPathInfo(directUrl='https://a.guangyacdn.com/video?token=test', userAgent='CD2',
                                             additionalHeaders={'Host': 'unrelated', 'Range': 'bytes=0-', 'Referer': 'example'})
@@ -332,8 +377,9 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((run['generated'], run['om_hits'], run['probe_bytes']), (1, 1, 0))
         self.assertEqual(len(self.requests), requests)
         self.strm.probe.read.assert_awaited_once()
-        reads = self.store.rows('SELECT run_id,cd2_address,source,bytes FROM strm_onemedia_reads')
-        self.assertEqual(reads, [{'run_id': initial['id'], 'cd2_address': self.drive.address, 'source': source, 'bytes': 32768}])
+        reads = self.store.rows('SELECT run_id,cd2_address,source,bytes,media_kind FROM strm_onemedia_reads')
+        self.assertEqual(reads, [{'run_id': initial['id'], 'cd2_address': self.drive.address, 'source': source,
+                                  'bytes': 32768, 'media_kind': 'movie'}])
         out = self.root / 'strm/regenerated' / MOVIE
         self.assertEqual((out / '重新命名.strm').read_text(encoding='utf-8').strip(), '/另一容器/光鸭/' + new_file)
         self.assertTrue((out / '重新命名-mediainfo.json').is_file())

@@ -5,7 +5,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from posixpath import basename, dirname
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import asyncio
 import grpc
@@ -13,10 +13,13 @@ import httpx
 
 from app import cd2_pb2 as wire
 from app.cd2 import CD2, DriveError, Entry
+from app.cleanup import targets_manifest
+from app.cloud import Cloud
 from app.organizer import Organizer
-from app.organizer_lookup import LookupError, TMDB
+from app.organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB
 from app.organizer_rules import Rules, filename_quality
 from app.store import Store
+from app.worker import Worker
 
 
 RULES = '''
@@ -182,7 +185,7 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         motions = [w for w in self.drive.writes if w[0] == 'move']
         self.assertEqual([m[1] for m in motions], [new, old])
         self.assertEqual(self.drive.entries[motions[0][2]].id, 'new')
-        self.assertEqual(motions[1][2], RETIRED + '/电影/' + basename(MOVIE) + '/' + basename(old))
+        self.assertEqual(motions[1][2], RETIRED + '/' + basename(old))
         record = self.scan.status()['items'][0]
         self.assertEqual(record['state'], 'done')
         self.assertIn('最低分差', record['message'])
@@ -208,11 +211,12 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         candidate = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 1080p.mkv'
         self.drive.add(candidate, 'same')
         await self.stabilize()
-        discarded = RETIRED + '/电影/' + basename(MOVIE) + '/' + basename(candidate)
+        discarded = RETIRED + '/' + basename(candidate)
         record = self.scan.status()['items'][0]
         self.assertEqual((record['state'], record['destination']), ('retired', discarded))
         self.assertIn('最低分差', record['message'])
         self.assertIn(discarded, self.drive.entries)
+        self.assertEqual(self.drive.writes, [('move', candidate, discarded)])
         new = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
         self.drive.add(new, 'new')
         self.drive.fail_before = new
@@ -236,7 +240,7 @@ quality:
 ''')
         old = self.old_movie('现存版本 2160p Dolby Vision.mkv')
         src = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
-        dest = RETIRED + '/电影/' + basename(MOVIE) + '/' + basename(src)
+        dest = RETIRED + '/' + basename(src)
         self.drive.add(src, 'new')
         await self.scan.scan()
         self.store.execute("UPDATE organizer_files SET state='review',message='候选文件未命中洗版版本槽位',created=0")
@@ -340,9 +344,57 @@ quality:
         self.scan.import_rules('')
         await self.scan.scan()
         self.assertEqual(self.scan.status()['items'][0]['state'], 'done')
-        retired_old = RETIRED + '/电影/' + basename(MOVIE) + '/' + basename(old)
+        retired_old = RETIRED + '/' + basename(old)
         self.assertEqual([m for m in self.drive.writes if m[0] == 'move'],
                          [('move', src, MOVIE + '/' + name), ('move', old, retired_old)])
+
+    async def test_flat_retirement_conflict_stops_a_planned_upgrade_before_any_move(self):
+        self.scan.save({'wash': True})
+        old = self.old_movie()
+        source = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        target = RETIRED + '/' + basename(old)
+        self.drive.add(source, 'new')
+        with patch.object(self.scan, 'active_deletion', return_value=True):
+            await self.stabilize()
+        self.assertEqual(self.scan.status()['items'][0]['state'], 'planned')
+        self.drive.add(target, 'unrelated')
+        await self.scan.scan()
+        record = self.scan.status()['items'][0]
+        self.assertEqual(record['state'], 'review')
+        self.assertIn('淘汰目录已存在同名文件', record['message'])
+        self.assertEqual(self.drive.writes, [])
+        self.assertEqual([self.drive.entries[p].id for p in (source, old, target)], ['new', 'old', 'unrelated'])
+
+    async def test_legacy_retirement_replans_only_when_no_move_was_submitted(self):
+        self.scan.save({'wash': True})
+        self.scan.import_rules('quality:\n  - {id: balanced, exclude: {resolutions: [2160p, 480p]}}\n')
+        self.old_movie()
+        pending = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        in_flight = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 480p.mkv'
+        self.drive.add(pending, 'pending')
+        self.drive.add(in_flight, 'in-flight')
+        with patch.object(self.scan, 'active_deletion', return_value=True):
+            await self.stabilize()
+        legacy = RETIRED + '/电影/' + basename(MOVIE)
+        self.drive.add_folder(dirname(legacy))
+        self.drive.add_folder(legacy)
+        rows = self.store.rows('SELECT id,source,plan,state FROM organizer_files')
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertEqual(row['state'], 'planned')
+            plan = json.loads(row['plan'])
+            target = legacy + '/' + basename(row['source'])
+            plan['destination'] = plan['retired'][0]['destination'] = plan['steps'][0]['destination'] = target
+            state = 'uncertain' if row['source'] == in_flight else 'planned'
+            self.scan.update(row['id'], plan=json.dumps(plan), destination=target, state=state)
+        old_target = legacy + '/' + basename(in_flight)
+        self.drive.entries[old_target] = replace(self.drive.entries.pop(in_flight), path=old_target)
+        await self.scan.scan()
+        fresh_target = RETIRED + '/' + basename(pending)
+        self.assertEqual(self.drive.writes, [('move', pending, fresh_target)])
+        records = self.store.rows('SELECT state,destination FROM organizer_files')
+        self.assertEqual({(row['state'], row['destination']) for row in records},
+                         {('retired', fresh_target), ('retired', old_target)})
 
     async def test_unsubmitted_rejection_is_replanned_when_archived_version_disappears(self):
         self.scan.save({'wash': True})
@@ -480,6 +532,130 @@ tv:
                 await asyncio.sleep(.01)
         return await asyncio.wait_for(completed(), 2)
 
+    def guangya_worker(self):
+        source, archive = '/光鸭云盘/待整理', '/光鸭云盘/归档'
+        for path in ('/光鸭云盘', source, archive):
+            self.drive.add_folder(path)
+        self.scan.save({'source': source, 'archive': archive, 'retired': '/光鸭云盘/淘汰'})
+        cloud = Cloud(self.store)
+        cloud.operation_lock = self.scan.operation_lock
+        self.addAsyncCleanup(cloud.http.aclose)
+        return Worker(self.store, cloud, organizer=self.scan)
+
+    def transfer_job(self, share_id, folder='/待整理', parent='parent'):
+        return self.store.enqueue({'share_id': share_id, 'url': 'https://example.com/' + share_id, 'code': ''},
+                                  {'id': 1, 'target_id': parent, 'target_name': folder}, 1)
+
+    async def test_organizer_waits_for_receipts_and_releases_only_its_directory(self):
+        worker = self.guangya_worker()
+        source = self.scan.config()['source']
+        candidate = source + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        self.drive.add(candidate, 'incoming')
+        incoming = self.transfer_job('in-flight')
+        queued = self.transfer_job('next')
+        nested = self.transfer_job('nested', '/待整理/剧集')
+        sibling = self.transfer_job('other', '/待整理备份')
+        self.store.update_job(incoming, status='submitted', remote_task='cloud-task')
+        worker.cloud.task = AsyncMock(return_value=True)
+
+        run_id = self.scan.start(1, 'scheduled')
+        self.assertIsNone(self.scan.ready_run())
+        self.assertIn('等待在途', self.scan.logs(1, 1, run_id, 1)['run']['message'])
+        self.assertEqual(worker.next_jobs('queued')[0]['id'], sibling)
+        self.assertEqual(worker.next_jobs('submitted')[0]['id'], incoming)
+        self.assertTrue(self.scan.holds_transfer('/待整理/剧集'))
+        self.assertIn(candidate, self.drive.entries)
+
+        other_source = '/光鸭云盘/另一方案'
+        self.drive.add_folder(other_source)
+        second = self.scan.create('另一方案', {'source': other_source}, 1)
+        self.scan.save({'enabled': True}, second)
+        other_run = self.scan.start(second)
+        self.assertEqual(self.scan.ready_run()['id'], other_run)
+        await self.start_scheduler()
+        self.assertEqual((await self.wait_for_run(other_run))['state'], 'done')
+        self.assertEqual(self.scan.logs(1, 1, run_id, 1)['run']['state'], 'queued')
+
+        await worker.process(worker.next_jobs('submitted')[0])
+        worker.cloud.task.assert_awaited_once_with('cloud-task')
+        self.assertEqual(self.scan.ready_run()['id'], run_id)
+        self.assertEqual(worker.next_jobs('queued')[0]['id'], sibling)
+        with patch('app.organizer.STABLE_SECONDS', .01):
+            self.scan.wake.set()
+            self.assertEqual((await self.wait_for_run(run_id))['state'], 'done')
+
+        self.assertEqual(self.scan.logs(1, 1, run_id, 1)['run']['message'], '已整理 1 个 · 待处理 0 个')
+        self.assertEqual(self.scan.status()['items'][0]['state'], 'done')
+        self.assertEqual(worker.next_jobs('queued')[0]['id'], queued)
+        self.assertFalse(self.scan.holds_transfer('/待整理'))
+        self.assertEqual(self.store.rows('SELECT status FROM jobs WHERE id=?', (nested,))[0]['status'], 'queued')
+
+    async def test_interrupted_organizer_keeps_transfer_held_until_recovery_scan(self):
+        worker = self.guangya_worker()
+        run_id = self.scan.start(1)
+        self.store.execute("UPDATE organizer_runs SET state='running' WHERE id=?", (run_id,))
+        self.store.execute('UPDATE organizer_profiles SET next_scan=? WHERE id=1', (time.time()+300,))
+        queued = self.transfer_job('after-restart')
+
+        recovered = Organizer(self.store, self.scan.operation_lock, drive=lambda *_: self.drive)
+        self.addAsyncCleanup(recovered.close)
+        worker.organizer = recovered
+        self.assertEqual(recovered.logs(1, 1, run_id, 1)['run']['state'], 'interrupted')
+        self.assertEqual(worker.next_jobs('queued'), [])
+        recovered_id = recovered.start(1, 'scheduled')
+        await recovered.execute_run(recovered.ready_run())
+        self.assertEqual(recovered.logs(1, 1, recovered_id, 1)['run']['state'], 'done')
+        self.assertEqual(worker.next_jobs('queued')[0]['id'], queued)
+
+    async def test_transfer_prepared_during_scan_queue_is_deferred_without_using_quota(self):
+        worker = self.guangya_worker()
+        queued = self.transfer_job('about-to-submit')
+        job = worker.next_jobs('queued')[0]
+        worker.cloud.share_size = AsyncMock(return_value=100)
+        worker.cloud.submit = AsyncMock()
+
+        async def prepare(*_, **__):
+            self.scan.start(1)
+            return 'access', ['file-id'], '排队样本'
+
+        worker.cloud.prepare = AsyncMock(side_effect=prepare)
+        await worker.process(job)
+        worker.cloud.submit.assert_not_awaited()
+        row = self.store.rows('SELECT status,attempts,transfer_bytes FROM jobs WHERE id=?', (queued,))[0]
+        self.assertEqual(row, {'status': 'queued', 'attempts': 0, 'transfer_bytes': None})
+        self.assertEqual(self.store.transfer_quota()['used_bytes'], 0)
+
+    async def test_auto_cleanup_protects_unseen_nested_media_in_the_organizer_source(self):
+        worker = self.guangya_worker()
+        self.store.set('auto_cleanup', True)
+        folders = {'parent': [{'fileId': 'source', 'fileName': '待整理', 'resType': 2},
+                              {'fileId': 'other', 'fileName': '其他', 'resType': 2}],
+                   'source': [{'fileId': 'season', 'fileName': 'Season 01', 'resType': 2}],
+                   'season': [{'fileId': 'watch', 'fileName': '等待发现.mkv', 'resType': 1, 'fileSize': 12}],
+                   'other': [{'fileId': 'safe', 'fileName': '其他目录的电影.mkv', 'resType': 1, 'fileSize': 34}]}
+
+        async def list_folder(_, params):
+            return folders[params['parentId']]
+
+        worker.cloud.pages = AsyncMock(side_effect=list_folder)
+        worker.cloud.delete_cleanup_targets = AsyncMock(return_value='cleanup-task')
+        job = self.transfer_job('unseen-tree', '/')
+        targets = [{'id': 'source', 'name': '待整理'}, {'id': 'other', 'name': '其他'}]
+        manifest = await targets_manifest(worker.cloud, 'parent', targets)
+        self.store.update_job(job, status='success', completed_at=time.time()-3700, cleanup_state='pending',
+                              cleanup_manifest=manifest, cleanup_targets=json.dumps(targets))
+        await worker.cleanup_due()
+        worker.cloud.delete_cleanup_targets.assert_not_awaited()
+        row = self.store.rows('SELECT cleanup_state,cleanup_error,cleanup_next FROM jobs WHERE id=?', (job,))[0]
+        self.assertEqual(row['cleanup_state'], 'pending')
+        self.assertIn('待整理视频', row['cleanup_error'])
+        self.assertGreater(row['cleanup_next'], time.time())
+
+        folders['season'] = []
+        self.store.update_job(job, cleanup_next=0)
+        await worker.cleanup_due()
+        worker.cloud.delete_cleanup_targets.assert_awaited_once_with(['source', 'other'])
+
     async def test_manual_start_rechecks_new_files_and_records_run_details(self):
         candidate = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
         self.drive.add(candidate, 'new')
@@ -544,6 +720,43 @@ tv:
         calls = self.store.organizer_calls('tmdb', 1, None, 1)['items']
         self.assertEqual([(row['state'], row['http_status']) for row in calls], [('timeout', None), ('success', 200)])
         self.assertNotIn('token in exception body', str(calls))
+
+    async def test_ai_timeout_records_review_and_finishes_the_rest_of_the_run(self):
+        self.scan.save_recognition({'ai_url': 'https://model.example/v1/chat/completions', 'ai_model': 'mock'})
+        stalled = SOURCE + '/需要 AI 的样本 (1989).mkv'
+        candidate = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        self.drive.add(stalled, 'stalled')
+        self.drive.add(candidate, 'ready')
+
+        def respond(request):
+            if request.url.host == 'model.example':
+                raise httpx.ReadTimeout('private exception text', request=request)
+            if request.url.params.get('query') == '需要 AI 的样本':
+                return httpx.Response(200, json={'results': []})
+            return self.tmdb_route(request)
+
+        original = self.scan.http
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            self.scan.http = client
+            try:
+                with patch('app.organizer.STABLE_SECONDS', .01):
+                    run_id = self.scan.start(1)
+                    await self.scan.execute_run(self.scan.ready_run())
+                next_run = self.scan.start(1, 'scheduled')
+                await self.scan.execute_run(self.scan.ready_run())
+            finally:
+                self.scan.http = original
+
+        logs = self.scan.logs(1, 1, run_id, 1)
+        self.assertEqual(logs['run']['state'], 'done')
+        self.assertTrue(any(stalled in event['message'] and AI_TIMEOUT_REVIEW in event['message'] for event in logs['events']))
+        row = self.store.rows('SELECT state,plan,message FROM organizer_files WHERE source=?', (stalled,))[0]
+        self.assertEqual(row, {'state': 'review', 'plan': '', 'message': AI_TIMEOUT_REVIEW})
+        self.assertIn(stalled, self.drive.entries)
+        self.assertIn(MOVIE + '/' + basename(candidate), self.drive.entries)
+        calls = self.store.organizer_calls('ai', 1, None, 1)['items']
+        self.assertEqual([(call['run_id'], call['state']) for call in calls], [(run_id, 'timeout')])
+        self.assertEqual(self.scan.logs(1, 1, next_run, 1)['run']['state'], 'done')
 
     async def test_stop_waits_for_inflight_move_and_another_profile_still_runs(self):
         self.scan.save({'wash': True})

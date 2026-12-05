@@ -9,11 +9,12 @@ function setup(fetch,confirm=()=>true,hash=''){
   function element(){return {value:'parent',disabled:false,textContent:'',handlers:{},children:[],attributes:{},dataset:{},
     addEventListener(event,fn){this.handlers[event]=fn;},setAttribute(name,value){this.attributes[name]=value;},
     removeAttribute(name){delete this.attributes[name];},focus(){},scrollIntoView(){},
-    replaceChildren(...items){this.children=items;},append(...items){this.children.push(...items);}};}
+    replaceChildren(...items){this.children=items;},append(...items){this.children.push(...items);},
+    prepend(...items){this.children.unshift(...items);}};}
   const get=id=>{if(!elements.has(id))elements.set(id,element());return elements.get(id);};
-  const context={document:{getElementById:get,createElement:element},fetch,AbortController,confirm,
+  const context={document:{getElementById:get,createElement:element,querySelectorAll(){return [];}},fetch,AbortController,confirm,
     location:{hostname:'192.0.2.1',hash},window:{addEventListener(event,fn){events[event]=fn;}},
-    setTimeout(fn,ms){timers.set(++timer,{fn,ms});return timer;},clearTimeout(id){timers.delete(id);}};
+    setTimeout(fn,ms){timers.set(++timer,{fn,ms});return timer;},clearTimeout(id){timers.delete(id);},setInterval(){}};
   const source=fs.readFileSync(path.join(__dirname,'../app/static/app.js'),'utf8');
   vm.runInNewContext(source.replace('refreshSources().catch(e=>toast(e.message));poll();',''),context);
   return {get,timers,context,events,click:id=>get(id).handlers.click({preventDefault(){}})};
@@ -41,6 +42,30 @@ test('record shortcuts open the records page as well as its filter',async()=>{
   assert.equal(ui.get('page-jobs').hidden,false);
   assert.equal(ui.get('page-overview').hidden,true);
   assert.equal(ui.get('job-filter').value,'cleanup');
+});
+
+test('view log reveals and focuses the selected organizer run only once',()=>{
+  const ui=setup();
+  const source=fs.readFileSync(path.join(__dirname,'../app/static/organizer.js'),'utf8');
+  vm.runInNewContext(source,ui.context);
+  ui.context.location.hash='#organizer';
+  let requests=0, focused=0, scrolled=0;
+  ui.context.refreshOrganizer=()=>{requests++;};
+  const heading=ui.get('organizer-log-heading');
+  const panel=ui.get('organizer-events');
+  heading.focus=()=>{focused++;};
+  panel.scrollIntoView=()=>{scrolled++;};
+  const run={id:421,state:'done',trigger:'manual'};
+  const logs={runs:[run],run,events:[{level:'info',message:'已整理 3 个',created:1}],total:1,event_total:1};
+  ui.get('organizer-runs').handlers.click({target:{closest:()=>({dataset:{organizerRun:'421'}})}});
+  assert.equal(requests,1);
+  ui.context.renderOrganizerLogs({...logs,run:{...run,id:420}},{run_state:'done'});
+  assert.equal(scrolled,0);
+  for(let i=0;i<2;i++) ui.context.renderOrganizerLogs(logs,{run_state:'done'});
+  assert.equal(panel.hidden,false);
+  assert.match(heading.textContent,/#421/);
+  assert.equal(focused,1);
+  assert.equal(scrolled,1);
 });
 
 test('manual share queues once, refreshes records and reports existing tasks',async()=>{

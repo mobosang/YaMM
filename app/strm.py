@@ -264,11 +264,8 @@ class Strm:
                     != (config['notify_target'], config['emby_url'])):
                 raise ValueError('媒体库服务已切换，请重新填写 API 令牌')
             if config['notify_target'] == 'novaemby':
-                try:
-                    index = self.nova_index_dir()
-                except (Review, OSError, RuntimeError):
-                    raise ValueError('NovaEmby 剧名索引未挂载或不可写') from None
-                if index.is_relative_to(output_path) or output_path.is_relative_to(index):
+                if self.nova_index and (self.nova_index.is_relative_to(output_path)
+                                        or output_path.is_relative_to(self.nova_index)):
                     raise ValueError('NovaEmby 剧名索引须使用独立的本地挂载目录')
             elif not config['probe']:
                 raise ValueError('通知 Emby 需要启用媒体流 JSON')
@@ -430,9 +427,9 @@ class Strm:
             return False
         return self.cache_exports(key, pointer, exports, locations, owned)
 
-    async def read_media(self, run_id, drive, entry, limit, counts):
-        read_id = self.store.execute('''INSERT INTO strm_onemedia_reads(run_id,cd2_address,source,started)
-            VALUES (?,?,?,?)''', (run_id, drive.address, entry.path, time.time())).lastrowid
+    async def read_media(self, run_id, drive, entry, limit, counts, media_kind):
+        read_id = self.store.execute('''INSERT INTO strm_onemedia_reads(run_id,cd2_address,source,started,media_kind)
+            VALUES (?,?,?,?,?)''', (run_id, drive.address, entry.path, time.time(), media_kind)).lastrowid
         measured = None
         try:
             result = await self.probe.read(drive, entry, limit)
@@ -519,7 +516,7 @@ class Strm:
                     result = previous_probe
                 else:
                     self.update(plan_id, source, probe_key=probe_key, probe_status='reading', probe_bytes=None, probe_result='')
-                    result = await self.read_media(run_id, drive, entry, config['probe_mib'], counts)
+                    result = await self.read_media(run_id, drive, entry, config['probe_mib'], counts, catalog.kind)
                 data = mediainfo(result, entry.size) if result.get('state') == 'ok' else None
                 probe_state = ('ready' if data else 'incomplete') if result.get('state') == 'ok' else result.get('state', 'failed')
                 self.update(plan_id, source, probe_key=probe_key, probe_status=probe_state,
@@ -562,15 +559,17 @@ class Strm:
                     if not cached:
                         om_status = 'stored' if saved else 'unavailable'
             nova = config.get('notify_target') == 'novaemby'
-            show = str(catalog.artwork_dir) if nova and catalog.episodes else ''
-            notify = config['emby_notify'] and (bool(show) if nova else data is not None and probe_file in owned)
+            notice_path = ''
+            if nova and catalog.artwork_dir.parts:
+                notice_path = str(catalog.artwork_dir) if catalog.episodes else f"{config['emby_root']}/{catalog.artwork_dir}"
+            notify = config['emby_notify'] and (bool(notice_path) if nova else data is not None and probe_file in owned)
             notice_status = '等待通知' if notify else ''
-            if config['emby_notify'] and not notify and not nova:
-                notice_status = '缺少有效媒体流 JSON，已跳过'
+            if config['emby_notify'] and not notify:
+                notice_status = '缺少独立的资源目录，已跳过' if nova else '缺少有效媒体流 JSON，已跳过'
             self.update(plan_id, source, fingerprint=fingerprint, artifacts=json.dumps(owned, ensure_ascii=False),
                         state='done', message='', om_hash=optical_hash, om_status=om_status,
                         notice_type='Modified' if existed else 'Created',
-                        notice_path=show,
+                        notice_path=notice_path,
                         notice_due=time.time() + config['emby_delay'] if notify else None,
                         notice_status=notice_status)
             counts['generated'] += 1
@@ -727,70 +726,111 @@ class Strm:
             return aliases[target]
         raise Review('NovaEmby 剧名索引有同名冲突')
 
+    @staticmethod
+    def nova_library_id(libraries, kind, path):
+        candidates = []
+        for library in libraries:
+            if not isinstance(library, dict) or library.get('type') != kind or not isinstance(library.get('paths'), list):
+                continue
+            roots = {root.rstrip('/') for root in library['paths'] if isinstance(root, str) and root.rstrip('/')}
+            if kind == 'tvshows':
+                matches = path in roots
+            else:
+                matches = path not in roots and any(under(path, root) for root in roots)
+            if matches:
+                candidates.append(library)
+        if len(candidates) != 1:
+            label = '剧名索引' if kind == 'tvshows' else '该电影目录对应的'
+            raise Review(f'NovaEmby 找不到唯一的{label}媒体库')
+        library, = candidates
+        options = library.get('options')
+        if (not isinstance(options, dict) or options.get('metadataMode') != 'readonly'
+                or options.get('scanRepair') is not False or options.get('markerDetection')):
+            raise Review('NovaEmby 媒体库需使用只读模式并关闭扫描修复和片头检测')
+        library_id = str(library.get('id', ''))
+        if not library_id.isascii() or not library_id.isdecimal():
+            raise Review('NovaEmby 媒体库编号无效')
+        return library_id
+
+    def nova_notice_failed(self, plan_id, items, message, retry=None):
+        next_due = time.time() + retry if retry else None
+        for row in items:
+            self.notice_done(plan_id, row, message + ('，稍后重试' if retry else ''), next_due)
+
     async def notify_nova(self, plan_id, config, items):
         headers = {'X-Emby-Token': config['emby_token']}
         endpoint = config['emby_url'] + '/api/v1/admin/libraries'
-        ready = []
-        retry = None
         try:
-            index = self.nova_index_dir()
             _, directory = self.local_output(config['output'])
             exports = Exports(directory)
             response = await self.http.get(endpoint, headers=headers)
             if not response.is_success:
                 retry = 30 if response.status_code in (409, 429) or response.status_code >= 500 else None
-                raise LookupError(f'NovaEmby 媒体库读取失败（HTTP {response.status_code}）')
-            libraries = response.json()
-            if not isinstance(libraries, dict) or not isinstance(libraries.get('items'), list):
+                self.nova_notice_failed(plan_id, items, f'NovaEmby 媒体库读取失败（HTTP {response.status_code}）', retry)
+                return
+            payload = response.json()
+            if not isinstance(payload, dict) or not isinstance(payload.get('items'), list):
                 raise Review('NovaEmby 媒体库接口响应格式不受支持')
-            libraries = [lib for lib in libraries['items'] if isinstance(lib, dict) and lib.get('type') == 'tvshows'
-                         and isinstance(lib.get('paths'), list) and index.as_posix() in lib['paths']]
-            if len(libraries) != 1:
-                raise Review('NovaEmby 找不到唯一的剧名索引媒体库')
-            library = libraries[0]
-            options = library.get('options') or {}
-            if (not isinstance(options, dict) or options.get('metadataMode') != 'readonly'
-                    or options.get('scanRepair')):
-                raise Review('NovaEmby 媒体库需使用只读模式并关闭扫描修复')
-            library_id = str(library['id'])
-            if not library_id.isascii() or not library_id.isdecimal():
-                raise Review('NovaEmby 媒体库编号无效')
+        except (OSError, httpx.HTTPError, ValueError, RuntimeError, Review) as error:
+            message = str(error) if isinstance(error, Review) else 'NovaEmby 媒体库读取未确认'
+            self.nova_notice_failed(plan_id, items, message, 30 if isinstance(error, (OSError, httpx.HTTPError)) else None)
+            return
+
+        libraries = payload['items']
+        groups = {}
+        aliases = None
+        if self.plan(plan_id) != config:
+            return
+        for row in items:
+            try:
+                folder = PurePosixPath(row['notice_path'])
+                relative = PurePosixPath(row['source']).relative_to(config['source'])
+                if not exports.file(str(relative.with_suffix('.strm'))).is_file():
+                    raise Review('本地 STRM 不完整，已跳过刷新')
+                if folder.is_absolute():
+                    if (not relative.parent.parts or folder != PurePosixPath(config['emby_root']) / relative.parent
+                            or not exports.file(str(relative.with_suffix('.nfo'))).is_file()):
+                        raise Review('电影目录或 NFO 不完整，已跳过刷新')
+                    label, path = '电影', str(folder)
+                    library_id = self.nova_library_id(libraries, 'movies', path)
+                else:
+                    if (not folder.parts or folder == relative or not relative.is_relative_to(folder)
+                            or not exports.file(str(folder / 'tvshow.nfo')).is_file()):
+                        raise Review('剧集的 STRM 或 tvshow.nfo 不完整')
+                    index = self.nova_index_dir()
+                    library_id = self.nova_library_id(libraries, 'tvshows', index.as_posix())
+                    if aliases is None:
+                        aliases = {}
+                        for entry in sorted(index.iterdir()):
+                            if entry.is_symlink():
+                                with suppress(FileNotFoundError):
+                                    aliases.setdefault(os.readlink(entry), entry.as_posix())
+                    label, path = '剧集', self.nova_alias(index, aliases, config['emby_root'] + '/' + str(folder))
+                groups.setdefault((library_id, label), []).append((row, path))
+            except Review as error:
+                self.notice_done(plan_id, row, str(error))
+            except (RuntimeError, ValueError):
+                self.notice_done(plan_id, row, 'NovaEmby 本地刷新路径未核实')
+            except OSError:
+                self.nova_notice_failed(plan_id, [row], 'NovaEmby 本地刷新路径未核实', 30)
+
+        for (library_id, label), ready in groups.items():
             if self.plan(plan_id) != config:
                 return
-            aliases = {}
-            for entry in sorted(index.iterdir()):
-                if entry.is_symlink():
-                    with suppress(FileNotFoundError):
-                        aliases.setdefault(os.readlink(entry), entry.as_posix())
-            for row in items:
-                try:
-                    show = PurePosixPath(row['notice_path'])
-                    relative = PurePosixPath(row['source'][len(config['source']) + 1:])
-                    if (not show.parts or show == relative or not relative.is_relative_to(show)
-                            or not exports.file(str(show / 'tvshow.nfo')).is_file()
-                            or not exports.file(str(relative.with_suffix('.strm'))).is_file()):
-                        raise Review('剧集的 STRM 或 tvshow.nfo 不完整')
-                    alias = self.nova_alias(index, aliases, config['emby_root'] + '/' + str(show))
-                    ready.append((row, alias))
-                except Review as error:
-                    self.notice_done(plan_id, row, str(error))
-            if not ready:
-                return
-            response = await self.http.post(f'{endpoint}/{library_id}/scan', headers=headers, params={'mode': 'full'},
-                                            json={'paths': sorted({path for _, path in ready})})
+            rows = [row for row, _ in ready]
+            try:
+                response = await self.http.post(f'{endpoint}/{library_id}/scan', headers=headers, params={'mode': 'full'},
+                                                json={'paths': sorted({path for _, path in ready})})
+            except httpx.HTTPError:
+                self.nova_notice_failed(plan_id, rows, f'NovaEmby {label}刷新未确认', 30)
+                continue
             if not response.is_success:
                 retry = 3 if response.status_code == 409 else (
                     30 if response.status_code == 429 or response.status_code >= 500 else None)
-                raise LookupError(f'NovaEmby 剧集刷新失败（HTTP {response.status_code}）')
-            for row, _ in ready:
-                self.notice_done(plan_id, row, 'NovaEmby 已接收剧集刷新')
-        except (OSError, httpx.HTTPError, LookupError, ValueError, KeyError, TypeError, RuntimeError, Review) as error:
-            if isinstance(error, (OSError, httpx.HTTPError)):
-                retry = 30
-            message = str(error) if isinstance(error, (LookupError, Review)) else 'NovaEmby 剧集刷新未确认'
-            next_due = time.time() + retry if retry else None
-            for row in items:
-                self.notice_done(plan_id, row, message + ('，稍后重试' if retry else ''), next_due)
+                self.nova_notice_failed(plan_id, rows, f'NovaEmby {label}刷新失败（HTTP {response.status_code}）', retry)
+                continue
+            for row in rows:
+                self.notice_done(plan_id, row, f'NovaEmby 已接收{label}刷新')
 
     async def notify(self, plan_id, config):
         items = self.store.rows('''SELECT source,artifacts,notice_type,notice_due,notice_path FROM strm_items

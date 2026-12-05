@@ -2,6 +2,9 @@
 import re
 import time
 import json
+from collections import defaultdict
+
+from .cd2 import path_segment
 
 
 def cleanup_snapshot_matches(original, current, multiple_targets=False):
@@ -32,6 +35,34 @@ def cleanup_snapshot_matches(original, current, multiple_targets=False):
         return compatible(old, new)
     except (ValueError, TypeError, KeyError):
         return False
+
+
+def cleanup_file_paths(job, manifest):
+    """Resolve files in the verified delete snapshot, including folder descendants."""
+    records = json.loads(manifest)
+    if job['cleanup_targets']:
+        snapshots = zip(json.loads(job['cleanup_targets']), map(json.loads, records), strict=True)
+    else:
+        snapshots = [({'id': job['cleanup_folder'], 'name': job['cleanup_name']}, records)]
+    for target, entries in snapshots:
+        path = job['target_name'].rstrip('/') + '/' + path_segment(target['name'])
+        if len(entries) == 6 and isinstance(entries[0], str):
+            yield path
+            continue
+        children = defaultdict(list)
+        for parent, fid, kind, name, *_ in entries:
+            children[parent].append((fid, kind, path_segment(name)))
+        pending = [(target['id'], path)]
+        while pending:
+            parent, directory = pending.pop()
+            for fid, kind, name in children.pop(parent, []):
+                path = directory + '/' + name
+                if kind == 1:
+                    yield path
+                else:
+                    pending.append((fid, path))
+        if children:
+            raise ValueError('清理快照中的子目录无法核对')
 
 
 def resume_reduced_cleanup(store):

@@ -84,19 +84,24 @@ class TrafficTests(unittest.TestCase):
         ):
             store.execute('''INSERT INTO strm_runs(id,plan_id,trigger,state,started,finished,probe_bytes,probe_unknown)
                 VALUES (?,?,'poll','done',?,?,?,?)''', (run, plan, finish - 20, finish, measured, unknown))
-        for server, folder, finish, measured in (
-            (address, '/光鸭云盘/test', cutover - 1, 100),
-            (address, '/光鸭云盘/test', cutover, 200),
-            (address, '/光鸭云盘/test', cutover + 3, None),
-            (address, '/光鸭云盘/testing', cutover + 2, 999),
-            ('http://other:19798', '/光鸭云盘/test', cutover + 2, 888),
+        for server, folder, finish, measured, kind in (
+            (address, '/光鸭云盘/test/电影', cutover - 1, 100, ''),
+            (address, '/光鸭云盘/test/自定义分类', cutover, 200, 'movie'),
+            (address, '/光鸭云盘/test/自定义分类', cutover + 1, 5, 'movie'),
+            (address, '/光鸭云盘/test/电影', cutover + 2, 7, 'tv'),
+            (address, '/光鸭云盘/test/电影', cutover + 3, None, 'movie'),
+            (address, '/光鸭云盘/test/电影', cutover + 4, 0, 'movie'),
+            (address, '/光鸭云盘/testing/电影', cutover + 2, 999, 'movie'),
+            ('http://other:19798', '/光鸭云盘/test/电影', cutover + 2, 888, 'movie'),
         ):
-            store.execute('''INSERT INTO strm_onemedia_reads(run_id,cd2_address,source,started,finished,bytes)
-                VALUES (3,?,?,?,?,?)''', (server, folder + '/样例.mkv', finish - 1, finish, measured))
+            store.execute('''INSERT INTO strm_onemedia_reads(run_id,cd2_address,source,started,finished,bytes,media_kind)
+                VALUES (3,?,?,?,?,?,?)''', (server, folder + '/样例.mkv', finish - 1, finish, measured, kind))
         with patch('app.organizer_traffic.time.time', return_value=cutover + 16):
             periods = monitor.status()['periods']
-        self.assertEqual((periods['day']['onemedia_bytes'], periods['day']['onemedia_unknown']), (231, 1))
-        self.assertEqual((periods['month']['onemedia_bytes'], periods['month']['onemedia_unknown']), (348, 2))
+        self.assertEqual((periods['day']['onemedia_bytes'], periods['day']['onemedia_unknown']), (243, 1))
+        self.assertEqual((periods['month']['onemedia_bytes'], periods['month']['onemedia_unknown']), (360, 2))
+        self.assertEqual(periods['day']['onemedia_movie_reads'], 2)
+        self.assertEqual(periods['month']['onemedia_movie_reads'], 3)
         self.assertIsNone(periods['day']['bytes'])
 
     def test_incomplete_media_read_retains_unknown_usage_after_restart(self):
@@ -110,7 +115,7 @@ class TrafficTests(unittest.TestCase):
             try:
                 monitor = OrganizerTraffic(store, None)
                 self.assertEqual(monitor.onemedia_usage('http://cd2:19798', '/光鸭云盘', when, when + 60),
-                                 {'onemedia_bytes': 0, 'onemedia_unknown': 1})
+                                 {'onemedia_bytes': 0, 'onemedia_unknown': 1, 'onemedia_movie_reads': 0})
             finally:
                 store.db.close()
 

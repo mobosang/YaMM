@@ -125,7 +125,7 @@
         <label>STRM 输出目录在媒体库容器中的路径<input name="emby_root" placeholder="/sbtg2cloud-strm"></label>
         <label>通知延迟（秒）<input name="emby_delay" type="number" value="10" min="0" max="600" required></label>
       </div>
-      <p class="hint">NovaEmby 会更新本地剧名索引并只刷新对应剧集，目标必须是只读库。Emby 通知仍需生成媒体流 JSON 并关闭实时监控、截图和片头检测。</p>
+      <p class="hint">NovaEmby 只刷新对应的电影目录或剧集索引，媒体库须设为只读并关闭扫描修复和片头检测。Emby 通知需生成媒体流 JSON，并关闭实时监控、截图和片头检测。</p>
       <p id="strm-editor-error" class="error" role="status" hidden></p><button id="strm-save">保存方案</button>
     </form>
   </dialog>

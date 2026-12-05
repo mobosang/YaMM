@@ -68,7 +68,7 @@ class Store:
         CREATE INDEX IF NOT EXISTS strm_run_history ON strm_runs(plan_id,id DESC);
         CREATE TABLE IF NOT EXISTS strm_onemedia_reads (
           id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, cd2_address TEXT NOT NULL, source TEXT NOT NULL,
-          started REAL NOT NULL, finished REAL, bytes INTEGER);
+          started REAL NOT NULL, finished REAL, bytes INTEGER, media_kind TEXT NOT NULL DEFAULT '');
         CREATE INDEX IF NOT EXISTS strm_onemedia_period ON strm_onemedia_reads(cd2_address,finished);
         CREATE INDEX IF NOT EXISTS strm_onemedia_run ON strm_onemedia_reads(run_id);
         CREATE TABLE IF NOT EXISTS strm_items (
@@ -121,6 +121,8 @@ class Store:
         for name in ('om_hash', 'om_status', 'notice_path'):
             if name not in strm_columns:
                 self.db.execute(f"ALTER TABLE strm_items ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+        if 'media_kind' not in {row[1] for row in self.db.execute('PRAGMA table_info(strm_onemedia_reads)')}:
+            self.db.execute("ALTER TABLE strm_onemedia_reads ADD COLUMN media_kind TEXT NOT NULL DEFAULT ''")
         if 'retirement_run_id' not in {row[1] for row in self.db.execute('PRAGMA table_info(directory_clears)')}:
             self.db.execute('ALTER TABLE directory_clears ADD COLUMN retirement_run_id INTEGER')
         self.db.execute('CREATE INDEX IF NOT EXISTS directory_clears_retirement ON directory_clears(retirement_run_id)')

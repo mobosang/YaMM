@@ -53,9 +53,9 @@ class RetirementTests(unittest.IsolatedAsyncioTestCase):
         self.organizer.save({'retired':ROOT,'retired_cleanup':True,'retired_keep_days':7})
         self.store.execute('UPDATE organizer_retirement_schedule SET next_at=? WHERE profile_id=1', (NOW,))
 
-    def retire_record(self, key, filename, age, cursor=2):
+    def retire_record(self, key, filename, age, cursor=2, directory=ROOT+'/电影'):
         plan = {'settings':{'retired':ROOT},'steps':[{'retire':False,'mode':'move','destination':'/光鸭云盘/Media/new.mkv','entry':{'id':'new','size':1}},
-            {'retire':True,'mode':'move','destination':ROOT+'/电影/'+filename,'entry':{'id':key,'size':42}}]}
+            {'retire':True,'mode':'move','destination':directory+'/'+filename,'entry':{'id':key,'size':42}}]}
         self.store.execute('''INSERT INTO organizer_files(scope,source,file_id,size,modified,state,plan,cursor,created,updated)
             VALUES ('case',?, ?,42,'','done',?,?,?,?)''',(filename,key,json.dumps(plan),cursor,NOW-age*DAY,NOW-age*DAY))
 
@@ -77,6 +77,12 @@ class RetirementTests(unittest.IsolatedAsyncioTestCase):
         status = retirement_status(self.store,1)
         self.assertEqual((status['state'],status['done']),('done',1))
         self.assertEqual(self.organizer.profile(1)['next_retired_cleanup'], next_retirement_cleanup(NOW,'03:00'))
+
+    def test_expiration_tracks_flat_and_legacy_retirement_paths(self):
+        self.retire_record('flat', '新布局.mkv', 8, directory=ROOT)
+        self.retire_record('nested', '旧布局.mkv', 8)
+        self.assertEqual(self.schedule.expired(1, ROOT, NOW-7*DAY),
+                         {'/淘汰': {'flat': ('新布局.mkv', 42)}, '/淘汰/电影': {'nested': ('旧布局.mkv', 42)}})
 
     async def test_changing_retention_blocks_unsubmitted_delete(self):
         self.retire_record('confirmed','旧片.mkv',8)

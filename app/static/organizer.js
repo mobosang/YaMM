@@ -2,6 +2,7 @@ const organizerForm = $('organizer-form');
 const organizerEditor = $('organizer-editor');
 const organizerUI = {
   tab: 'profiles', profileId: 1, recordPage: 1, runPage: 1, eventPage: 1, runId: null,
+  focusRunId: null,
   callPage: 1, callProvider: '', callProfile: '', callRun: null,
   auditPage: 1, auditPages: 1, auditQuery: '',
   request: 0, previewRequest: 0, data: null, profileList: '', editor: null,
@@ -194,6 +195,7 @@ function renderOrganizerLogs(data, profile) {
     const button = text('button', '查看日志', 'secondary');
     button.type = 'button';
     button.dataset.organizerRun = run.id;
+    button.setAttribute('aria-controls', 'organizer-events');
     if (data.run?.id === run.id) button.setAttribute('aria-current', 'true');
     details.append(button);
     const result = text('td', run.message || '—');
@@ -204,10 +206,12 @@ function renderOrganizerLogs(data, profile) {
   if (!data.runs.length) appendOrganizerEmpty(rows, 4, '此方案暂无运行日志。');
   organizerPagination('organizer-run', organizerUI.runPage, data.total, 20);
   $('organizer-stop-current').disabled = !['queued', 'running'].includes(profile.run_state);
-  $('organizer-events').hidden = !data.run;
+  const events = $('organizer-events');
+  events.hidden = !data.run;
   if (!data.run) return;
   $('organizer-run-calls').dataset.runId = data.run.id;
-  $('organizer-log-heading').textContent = '任务 #' + data.run.id + ' · ' + organizerRunLabels[data.run.state];
+  const heading = $('organizer-log-heading');
+  heading.textContent = '任务 #' + data.run.id + ' · ' + organizerRunLabels[data.run.state];
   const lines = data.events.map(event => {
     const item = text('li', event.message, event.level === 'info' ? '' : 'error');
     item.prepend(text('time', organizerTime(event.created)));
@@ -216,6 +220,14 @@ function renderOrganizerLogs(data, profile) {
   if (!lines.length) lines.push(text('li', data.run.message || '等待扫描日志'));
   $('organizer-log-lines').replaceChildren(...lines);
   organizerPagination('organizer-event', organizerUI.eventPage, data.event_total, 30);
+  if (organizerUI.focusRunId === data.run.id) {
+    organizerUI.focusRunId = null;
+    if (location.hash === '#organizer') {
+      heading.tabIndex = -1;
+      heading.focus({preventScroll: true});
+      events.scrollIntoView({block: 'start'});
+    }
+  }
 }
 
 function renderOrganizerCalls(data, profiles) {
@@ -283,7 +295,9 @@ function renderOrganizerTraffic(traffic, profiles) {
     const data = document.createElement('dl');
     for (const [label, value] of [
       ['光鸭读取估算', organizerBytes(period.bytes)], ['其中 ffprobe / MediaInfo', organizerBytes(period.probe_bytes)],
-      ['OneMedia 实际读取', onemedia], ['CD2 目录元数据', organizerBytes(period.directory_bytes)],
+      ['OneMedia 实际读取', onemedia],
+      ['OneMedia 电影提取次数', (period.onemedia_movie_reads ?? 0).toLocaleString() + ' 次'],
+      ['CD2 目录元数据', organizerBytes(period.directory_bytes)],
     ]) {
       const row = document.createElement('div');
       row.append(text('dt', label), text('dd', value));
@@ -415,7 +429,7 @@ function refreshOrganizer() {
 }
 
 function openOrganizerTab(tab, profileId = organizerUI.profileId, runId = null) {
-  Object.assign(organizerUI, {tab, profileId, runId, recordPage: 1, runPage: 1, eventPage: 1});
+  Object.assign(organizerUI, {tab, profileId, runId, focusRunId: null, recordPage: 1, runPage: 1, eventPage: 1});
   for (const button of $('organizer-nav').querySelectorAll('[data-organizer-tab]')) {
     if (button.dataset.organizerTab === tab) button.setAttribute('aria-current', 'page');
     else button.removeAttribute('aria-current');
@@ -528,8 +542,10 @@ $('organizer-stop-current').onclick = async () => {
 };
 
 $('organizer-runs').addEventListener('click', event => {
-  if (!event.target.dataset.organizerRun) return;
-  organizerUI.runId = Number(event.target.dataset.organizerRun);
+  const button = event.target.closest('[data-organizer-run]');
+  if (!button) return;
+  const runId = Number(button.dataset.organizerRun);
+  organizerUI.runId = organizerUI.focusRunId = runId;
   organizerUI.eventPage = 1;
   refreshOrganizer();
 });
@@ -544,7 +560,7 @@ for (const [prefix, key] of [['organizer', 'recordPage'], ['organizer-run', 'run
   for (const [direction, delta] of [['prev', -1], ['next', 1]]) {
     $(prefix + '-' + direction).onclick = () => {
       organizerUI[key] += delta;
-      if (key === 'runPage') { organizerUI.runId = null; organizerUI.eventPage = 1; }
+      if (key === 'runPage') Object.assign(organizerUI, {runId: null, focusRunId: null, eventPage: 1});
       refreshOrganizer();
     };
   }

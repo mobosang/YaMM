@@ -13,6 +13,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from .cd2 import CD2, DriveError, cd2_address, drive_path
+from .cleanup import cleanup_file_paths
 from .organizer_lookup import LookupError, TMDB
 from .organizer_retirement import next_retirement_cleanup, retirement_status
 from .organizer_rules import RULE_SIZE, RULE_URLS, SEASON, TMDB_TAG, Review, Rules, filename_quality, parse_name
@@ -20,6 +21,7 @@ from .organizer_rules import RULE_SIZE, RULE_URLS, SEASON, TMDB_TAG, Review, Rul
 
 logger = logging.getLogger(__name__)
 VIDEO_EXTENSIONS = {'.mkv', '.mp4', '.m4v', '.avi', '.mov', '.webm', '.ts', '.m2ts', '.wmv', '.iso'}
+GUANGYA_MOUNT = '/光鸭云盘'
 SYNC_INTERVAL = 6 * 3600
 STABLE_SECONDS = 30
 SECRET_KEYS = ('cd2_token', 'tmdb_token', 'ai_token')
@@ -29,6 +31,7 @@ WASH_EXCLUDED = '候选文件命中评分规则的排除条件'
 WASH_NO_SLOT = '候选文件未命中洗版版本槽位'
 WASH_SCORE = '未达到 MediaTidy 洗版条件'
 WASH_SLOT_LIMIT = '已经达到评分规则的版本数量上限'
+WAITING_CLOUD = '同目录暂停提交新转存，等待在途转存或清理完成后优先整理'
 
 
 class OrganizerRecognition(BaseModel):
@@ -121,6 +124,10 @@ class Organizer:
                                   ('现有整理配置', self.profile_json(legacy), due))
             self.store.db.execute('INSERT OR IGNORE INTO settings VALUES (?,?)',
                                   ('organizer_recognition', json.dumps({k: legacy[k] for k in RECOGNITION_KEYS})))
+            self.store.db.execute("""UPDATE organizer_profiles SET next_scan=? WHERE next_scan IS NOT NULL
+                AND instr(json_extract(settings,'$.source'),?)=1
+                AND id IN (SELECT profile_id FROM organizer_runs WHERE state='running')""",
+                                  (time.time(), GUANGYA_MOUNT + '/'))
             self.store.db.execute("""UPDATE organizer_runs SET state='interrupted',finished=?,
                 message='服务重启，已提交的 CD2 操作将在下次运行时核对'
                 WHERE state IN ('running','stopping')""", (time.time(),))
@@ -148,6 +155,32 @@ class Organizer:
 
     def config(self, profile_id=1):
         return {**self.profile_config(self.profile(profile_id)), **self.recognition_config()}
+
+    def cloud_sources(self, holding=False):
+        profiles = self.store.rows("""SELECT settings FROM organizer_profiles p WHERE ?=0 OR next_scan<=?
+            OR EXISTS (SELECT 1 FROM organizer_runs r WHERE r.profile_id=p.id AND r.state IN ('queued','running','stopping'))""",
+                                  (int(holding), time.time()))
+        sources = set()
+        for row in profiles:
+            config = json.loads(row['settings'])
+            source = config.get('source', '')
+            if config.get('enabled') and source.startswith(GUANGYA_MOUNT + '/'):
+                sources.add(source[len(GUANGYA_MOUNT):].rstrip('/'))
+        return sorted(sources)
+
+    def holds_transfer(self, target):
+        return any(overlaps(target, root) for root in self.cloud_sources(holding=True))
+
+    def protects_cleanup(self, job, manifest):
+        sources = [root for root in self.cloud_sources() if overlaps(job['target_name'], root)]
+        if not sources:
+            return False
+        for path in cleanup_file_paths(job, manifest):
+            if splitext(path)[1].lower() in VIDEO_EXTENSIONS and any(
+                    path.startswith(root + '/') and not any(part.startswith('.') for part in path[len(root)+1:].split('/'))
+                    for root in sources):
+                return True
+        return False
 
     def rules(self, config, remote=None, local=None):
         if remote is None:
@@ -413,10 +446,12 @@ class Organizer:
         self.store.execute("UPDATE organizer_runs SET state='running',started=?,message='' WHERE id=?", (time.time(), run.id))
         state, message = 'done', ''
         try:
+            config = self.config(run.profile_id)
+            guangya = config['source'].startswith(GUANGYA_MOUNT + '/')
             self.note(run, '立即开始 · 开始扫描' if record['trigger'] == 'manual' else '定时整理 · 开始扫描')
             await self.scan(profile_id=run.profile_id, run=run)
             run.check()
-            if record['trigger'] == 'manual' and run.unstable:
+            if run.unstable and (record['trigger'] == 'manual' or guangya):
                 self.note(run, f'{run.unstable} 个文件等待稳定，{STABLE_SECONDS} 秒后复查')
                 settle_at = time.time() + STABLE_SECONDS
                 while (remaining := settle_at - time.time()) > 0:
@@ -447,24 +482,42 @@ class Organizer:
             config = self.config(run.profile_id)
             with self.store.db:
                 now = time.time()
+                recover = state == 'interrupted' and config['source'].startswith(GUANGYA_MOUNT + '/') and not run.stop.is_set()
+                due = now if recover else now + config['minutes'] * 60
                 self.store.db.execute('UPDATE organizer_runs SET state=?,finished=?,message=? WHERE id=?',
                                       (state, now, message, run.id))
                 self.store.db.execute('UPDATE organizer_profiles SET next_scan=? WHERE id=?',
-                                      (now + config['minutes'] * 60 if config['enabled'] else None, run.profile_id))
+                                      (due if config['enabled'] else None, run.profile_id))
                 self.store.db.execute('INSERT INTO organizer_events(run_id,created,level,message) VALUES (?,?,?,?)',
                                       (run.id, now, 'error' if state == 'failed' else 'info', message))
             self.active_run = None
+
+    def ready_run(self):
+        for row in self.store.rows("SELECT * FROM organizer_runs WHERE state='queued' ORDER BY id"):
+            config = self.config(row['profile_id'])
+            source = config['source']
+            if (not config['enabled'] or not source.startswith(GUANGYA_MOUNT + '/')
+                    or not self.cloud_busy(source[len(GUANGYA_MOUNT):])):
+                return row
+            if row['message'] != WAITING_CLOUD:
+                with self.store.db:
+                    self.store.db.execute('UPDATE organizer_runs SET message=? WHERE id=?', (WAITING_CLOUD, row['id']))
+                    self.store.db.execute('INSERT INTO organizer_events(run_id,created,level,message) VALUES (?,?,?,?)',
+                                          (row['id'], time.time(), 'info', f'{source} · {WAITING_CLOUD}'))
+        return None
 
     async def run(self):
         while True:
             self.wake.clear()
             now = time.time()
             if not self.lock.locked():
-                queued = self.store.rows("SELECT * FROM organizer_runs WHERE state='queued' ORDER BY id LIMIT 1")
+                queued = self.ready_run()
                 if queued:
-                    await self.execute_run(queued[0])
+                    await self.execute_run(queued)
                     continue
-                due = self.store.rows('SELECT id FROM organizer_profiles WHERE next_scan<=? ORDER BY next_scan,id LIMIT 1', (now,))
+                due = self.store.rows("""SELECT id FROM organizer_profiles p WHERE next_scan<=? AND NOT EXISTS
+                    (SELECT 1 FROM organizer_runs r WHERE r.profile_id=p.id AND r.state IN ('queued','running','stopping'))
+                    ORDER BY next_scan,id LIMIT 1""", (now,))
                 if due:
                     self.start(due[0]['id'], 'scheduled')
                     continue
@@ -703,7 +756,6 @@ class Organizer:
         folder_path = await self.archive_path(drive, archive, relative, clues)
         if config['retired'] and overlaps(folder_path, config['retired']):
             raise Review('归档结果与淘汰目录重叠')
-        relative = folder_path[len(archive)+1:]
         existing = await self.folder(drive, archive, folder_path)
         children = await drive.children(folder_path) if existing else []
         old = []
@@ -727,8 +779,8 @@ class Organizer:
             plan['wash_basis'] = {'folder': folder_path, 'videos': archive_video_key(children)}
         if config['wash'] and old:
             quality = rules.quality_rule(config['quality'])
-            retired_folder = config['retired'] + '/' + relative
-            retired_mount = '/' + config['retired'].split('/')[1]
+            retired_folder = config['retired']
+            retired_mount = '/' + retired_folder.split('/')[1]
 
             def reject(reason):
                 destination = retired_folder + '/' + entry.name
@@ -807,14 +859,17 @@ class Organizer:
             AND file_id=? AND size=? AND state='done' ORDER BY id DESC LIMIT 1""", (scope, entry.path, entry.id, entry.size))
         return json.loads(rows[0]['plan']).get('quality') if rows else None
 
-    def active_deletion(self, path):
-        if not path.startswith('/光鸭云盘/'):
-            return False
-        folder = dirname(path[len('/光鸭云盘'):])
+    def cloud_busy(self, folder, include_uncertain=False):
         rows = self.store.rows("""SELECT target_name AS name FROM jobs
-            WHERE status IN ('submitting','submitted') OR cleanup_state IN ('deleting','submitted','uncertain')
-            UNION SELECT parent_name AS name FROM directory_clears WHERE state IN ('queued','running','uncertain')""")
+            WHERE status IN ('submitting','submitted') OR cleanup_state IN ('deleting','submitted')
+            OR (? AND cleanup_state='uncertain')
+            UNION SELECT parent_name AS name FROM directory_clears
+            WHERE state IN ('queued','running') OR (? AND state='uncertain')""", (include_uncertain, include_uncertain))
         return any(overlaps(folder, row['name']) for row in rows)
+
+    def active_deletion(self, path):
+        return path.startswith(GUANGYA_MOUNT + '/') and self.cloud_busy(
+            dirname(path[len(GUANGYA_MOUNT):]), include_uncertain=True)
 
     def suspend_cleanup(self, step):
         if step['source'].startswith('/光鸭云盘/'):
@@ -848,6 +903,11 @@ class Organizer:
             else:
                 self.update(jid, message='整理目录或洗版设置已有变化，请按记录核对原操作')
             return
+        retire_steps = [step for step in plan['steps'] if step['retire']]
+        retired_folder = config['retired']
+        if unsubmitted and any(dirname(step['destination']) != retired_folder for step in retire_steps):
+            self.update(jid, state='waiting', plan='', destination='', message='淘汰目录规则已变化，将重新核对')
+            return
         cursor = record['cursor']
         try:
             async with self.operation_lock:
@@ -858,6 +918,17 @@ class Organizer:
                     if archive_video_key(entries) != basis['videos']:
                         self.update(jid, state='waiting', plan='', destination='', message='归档目录的版本已变化，将重新核对')
                         return
+                if unsubmitted and retire_steps and not rejection:
+                    names = [basename(step['destination']) for step in retire_steps]
+                    if len(set(name.casefold() for name in names)) != len(names):
+                        raise Review('待淘汰文件存在同名冲突')
+                    mount = '/' + retired_folder.split('/')[1]
+                    if await self.folder(drive, mount, retired_folder):
+                        entries = await drive.children(retired_folder, refresh=True)
+                        for step, name in zip(retire_steps, names):
+                            target = find_exact(entries, name)
+                            if target is not None and not matches(target, step['entry']):
+                                raise Review('淘汰目录已存在同名文件')
                 for step in plan['steps'][cursor:]:
                     if run:
                         run.check()
@@ -886,6 +957,8 @@ class Organizer:
                         if unknown:
                             self.update(jid, state='uncertain', message=f'CD2 操作结果待核对：{destination}')
                             return
+                        if step['retire'] and target is not None:
+                            raise Review('淘汰目录已存在同名文件')
                         if not matches(current, identity) or current.read_only or target is not None:
                             raise Review('源文件已经变化或目标名称被占用')
                         if source == identity['path'] and current.modified != identity['modified']:

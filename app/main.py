@@ -60,8 +60,8 @@ async def lifespan(app):
     app.state.directory_clear = DirectoryClear(store, cloud)
     app.state.cloud_qr = {'state': 'idle'}
     app.state.cloud_login_task = None
-    app.state.worker = Worker(store, cloud, app.state.directory_clear)
     app.state.organizer = Organizer(store, cloud.operation_lock)
+    app.state.worker = Worker(store, cloud, app.state.directory_clear, organizer=app.state.organizer)
     strm_mounts = tuple(filter(None, os.environ.get('STRM_OUTPUT_MOUNTS', '').split(os.pathsep)))
     app.state.strm = Strm(store, app.state.organizer, os.environ.get('STRM_OUTPUT_ROOT') or DATA / 'strm',
                          strm_mounts, DATA / 'om-cache')

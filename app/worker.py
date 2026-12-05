@@ -9,8 +9,9 @@ from .store import BYTES_PER_GB
 
 
 class Worker:
-    def __init__(self, store, cloud, directory_clear=None):
+    def __init__(self, store, cloud, directory_clear=None, organizer=None):
         self.store, self.cloud = store, cloud
+        self.organizer = organizer
         self.current_cleanup_id = None
         self.directory_clear = directory_clear or DirectoryClear(store, cloud)
         resume_reduced_cleanup(store)
@@ -63,6 +64,8 @@ class Worker:
                 else:
                     self.store.update_job(jid, next_at=time.time() + 60, error='查询进度暂不可用；保留原云端任务，稍后继续查询')
             return
+        if self.organizer and self.organizer.holds_transfer(job['target_name']):
+            return
         if self.defer_for_quota(job, self.store.transfer_quota()):
             return
         attempts = job['attempts'] + 1
@@ -104,6 +107,9 @@ class Worker:
             self.store.update_job(jid, status='failed', error=f'{stage}发生异常，未提交转存；请检查接口或配置后重试')
             return
         # Settings may change while share and destination metadata are being read.
+        if self.organizer and self.organizer.holds_transfer(job['target_name']):
+            self.store.update_job(jid, status='queued', attempts=job['attempts'], quota_wait=job['quota_wait'])
+            return
         if self.discard_oversized(jid, size):
             return
         quota = self.store.reserve_transfer(jid, size)
@@ -147,6 +153,10 @@ class Worker:
                 raise CloudError('缺少转存时的内容快照，不能确认删除范围')
             if not cleanup_snapshot_matches(job['cleanup_manifest'], manifest, bool(job['cleanup_targets'])):
                 raise CloudError('当前文件清单与原快照不同：存在新增、修改、移动或快照异常；仅减少文件才允许清理')
+            if self.organizer and self.organizer.protects_cleanup(job, manifest):
+                self.store.update_job(jid, cleanup_next=time.time() + 300,
+                                      cleanup_error='目标仍有待整理视频，5 分钟后重新核对')
+                return
         except (httpx.TransportError, TimeoutError):
             self.store.update_job(jid, cleanup_next=time.time() + 300,
                                   cleanup_error='读取云盘超时或网络暂不可用，未提交删除；5 分钟后重新核对')
@@ -202,8 +212,7 @@ class Worker:
             if self.store.get('cloud_token'):
                 async with self.cloud.operation_lock:
                     if not await self.directory_clear.step():
-                        jobs = self.store.rows("""SELECT * FROM jobs WHERE status IN ('queued','submitted') AND next_at<=?
-                            ORDER BY CASE WHEN status=? THEN 0 ELSE 1 END,next_at,id LIMIT 1""", (time.time(), preferred_status))
+                        jobs = self.next_jobs(preferred_status)
                         if jobs:
                             preferred_status = 'submitted' if jobs[0]['status'] == 'queued' else 'queued'
                             try:
@@ -215,3 +224,12 @@ class Worker:
                             await self.cleanup_due()
                             last_cleanup_check = time.monotonic()
             await asyncio.sleep(1)
+
+    def next_jobs(self, preferred_status):
+        holds = self.organizer.cloud_sources(holding=True) if self.organizer else []
+        return self.store.rows("""SELECT * FROM jobs WHERE status IN ('queued','submitted') AND next_at<=?
+            AND (status='submitted' OR (remote_task IS NOT NULL AND remote_task!='') OR NOT EXISTS (
+                SELECT 1 FROM json_each(?) AS held WHERE rtrim(target_name,'/')=held.value
+                OR instr(target_name,held.value || '/')=1 OR instr(held.value,rtrim(target_name,'/') || '/')=1))
+            ORDER BY CASE WHEN status=? THEN 0 ELSE 1 END,next_at,id LIMIT 1""",
+                               (time.time(), json.dumps(holds), preferred_status))

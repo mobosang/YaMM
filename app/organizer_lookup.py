@@ -11,6 +11,9 @@ import httpx
 from .organizer_rules import Clues, Review, TMDB_TAG, category_field, name_key
 
 
+AI_TIMEOUT_REVIEW = 'AI 识别超时，待核对'
+
+
 class LookupError(Exception):
     pass
 
@@ -229,8 +232,11 @@ class TMDB:
                         or any(type(ep) is not int or not 1 <= ep <= 9999 for ep in episodes)
                         or (episodes and episodes != list(range(episodes[0], episodes[-1]+1)))):
                     raise ValueError
-            except httpx.HTTPError as error:
-                result.state = 'timeout' if isinstance(error, httpx.TimeoutException) else 'network_error'
+            except httpx.TimeoutException:
+                result.state = 'timeout'
+                raise Review(AI_TIMEOUT_REVIEW) from None
+            except httpx.HTTPError:
+                result.state = 'network_error'
                 raise LookupError('连接 AI 识别服务失败或超时') from None
             except (AttributeError, IndexError, KeyError, TypeError, ValueError):
                 result.state = 'invalid_response'

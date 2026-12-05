@@ -157,16 +157,19 @@ class OrganizerTraffic:
 
     def onemedia_usage(self, address, root, start, end):
         prefix = root + '/'
-        # Older runs recorded one total at completion. New per-read rows replace that total.
+        # Older runs only have byte totals. Older per-read rows can use the movie directory.
         return self.store.rows('''
-            SELECT COALESCE(SUM(bytes),0) AS onemedia_bytes, COALESCE(SUM(unknown),0) AS onemedia_unknown
+            SELECT COALESCE(SUM(bytes),0) AS onemedia_bytes, COALESCE(SUM(unknown),0) AS onemedia_unknown,
+                   COALESCE(SUM(movie_read),0) AS onemedia_movie_reads
             FROM (
-              SELECT COALESCE(bytes,0) AS bytes, bytes IS NULL AS unknown
+              SELECT COALESCE(bytes,0) AS bytes, bytes IS NULL AS unknown,
+                     CASE WHEN bytes>0 AND (media_kind='movie' OR (media_kind='' AND instr(source,'/电影/')>0))
+                          THEN 1 ELSE 0 END AS movie_read
               FROM strm_onemedia_reads
               WHERE cd2_address=? AND finished>=? AND finished<?
                 AND (source=? OR substr(source,1,?)=?)
               UNION ALL
-              SELECT r.probe_bytes, r.probe_unknown
+              SELECT r.probe_bytes, r.probe_unknown, 0
               FROM strm_runs r
               JOIN strm_plans p ON p.id=r.plan_id
               JOIN organizer_profiles o ON o.id=json_extract(p.settings,'$.profile_id')
