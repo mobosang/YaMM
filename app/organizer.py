@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import time
 from collections import Counter
 from contextlib import asynccontextmanager
@@ -100,6 +101,54 @@ def find_exact(entries, name):
 
 def matches(entry, identity):
     return bool(entry and not entry.directory and entry.id == identity['id'] and entry.size == identity['size'])
+
+
+INVALID_NAME_CHARS = re.compile(r'[/\\:*?"<>|\x00-\x1f]')
+
+
+def _safe_name(value):
+    if not isinstance(value, str):
+        return ''
+    cleaned = re.sub(r'\s+', ' ', INVALID_NAME_CHARS.sub(' ', value)).strip(' .')
+    return '' if cleaned in ('', '.', '..') else cleaned
+
+
+def _replace_title_in_name(original, old_title, new_title):
+    """Replace Chinese title with English title while preserving year, [tmdbid-...], season/episode, and quality."""
+    new_title = _safe_name(new_title)
+    if not new_title:
+        return ''
+    if old_title:
+        pattern = re.compile(re.escape(old_title), re.I)
+        if pattern.search(original):
+            return _safe_name(pattern.sub(lambda _: new_title, original, count=1))
+    # Fallback for folder names like "中文名 (2016) [tmdbid-380762]"
+    marker = re.search(r'\s*(?:\(\d{4}\)|\[(?:tmdbid|tmdb)| - |\bS\d{1,3}E\d{1,4})', original, re.I)
+    if marker and marker.start() > 0:
+        return _safe_name(new_title + original[marker.start():])
+    stem, ext = splitext(original)
+    if ext:
+        return _safe_name(new_title) + ext
+    return new_title
+
+
+def _rewrite_path_prefix(path, old_dir, new_dir):
+    if path == old_dir:
+        return new_dir
+    if path.startswith(old_dir + '/'):
+        return new_dir + path[len(old_dir):]
+    return path
+
+
+def _rewrite_plan_dir(plan, old_dir, new_dir):
+    plan['destination'] = _rewrite_path_prefix(plan['destination'], old_dir, new_dir)
+    if plan.get('replacement'):
+        plan['replacement'] = _rewrite_path_prefix(plan['replacement'], old_dir, new_dir)
+    if isinstance(plan.get('wash_basis'), dict) and plan['wash_basis'].get('folder'):
+        plan['wash_basis']['folder'] = _rewrite_path_prefix(plan['wash_basis']['folder'], old_dir, new_dir)
+    for step in plan.get('steps', []):
+        step['source'] = _rewrite_path_prefix(step['source'], old_dir, new_dir)
+        step['destination'] = _rewrite_path_prefix(step['destination'], old_dir, new_dir)
 
 
 def mp_handoff_plan(config, entry):
@@ -631,7 +680,7 @@ class Organizer:
                 if not preview:
                     for row in self.store.rows("""SELECT * FROM organizer_files WHERE scope=?
                         AND state IN ('planned','moving','uncertain') ORDER BY id""", (scope,)):
-                        await self.apply(drive, row, config, run)
+                        await self.apply(drive, row, config, run, lookup=lookup)
                         self.log_result(run, row['id'])
                 result = []
                 async for entry in self.walk(drive, source, run):
@@ -673,7 +722,7 @@ class Organizer:
                                 run.check()
                             self.update(record['id'], state='planned', message=plan['message'],
                                         destination=plan['destination'], plan=json.dumps(plan, ensure_ascii=False))
-                            await self.apply(drive, {**record, 'state': 'planned', 'plan': json.dumps(plan)}, config, run)
+                            await self.apply(drive, {**record, 'state': 'planned', 'plan': json.dumps(plan)}, config, run, lookup=lookup)
                     except (Review, ValueError) as error:
                         item.update(state='review', message=str(error))
                         if record:
@@ -823,8 +872,8 @@ class Organizer:
 
         retired = []
         score_notes = []
-        plan = {'title': media['title'], 'tmdb': clues.tmdb, 'incoming': asdict(entry),
-                'settings': {k: config[k] for k in PLAN_SETTINGS}, 'quality': facts}
+        plan = {'title': media['title'], 'tmdb': clues.tmdb, 'kind': clues.kind, 'year': media.get('year'),
+                'incoming': asdict(entry), 'settings': {k: config[k] for k in PLAN_SETTINGS}, 'quality': facts}
         if config['wash']:
             plan['wash_basis'] = {'folder': folder_path, 'videos': archive_video_key(children)}
         if config['wash'] and old:
@@ -940,7 +989,7 @@ class Organizer:
         rule_id = config['quality']
         return rejection == wash_rule_key(rule_id, self.rules(config).quality.get(rule_id))
 
-    async def apply(self, drive, record, config, run=None):
+    async def apply(self, drive, record, config, run=None, lookup=None):
         jid = record['id']
         profile_id = record['profile_id']
         plan = json.loads(record['plan'])
@@ -958,6 +1007,26 @@ class Organizer:
         if unsubmitted and any(dirname(step['destination']) != retired_folder for step in retire_steps):
             self.update(jid, state='waiting', plan='', destination='', message='淘汰目录规则已变化，将重新核对')
             return
+
+        async def get_english_title(filename):
+            if plan.get('en_title'):
+                return plan['en_title']
+            kind = plan.get('kind') or ('tv' if SEASON.fullmatch(basename(dirname(plan['destination']))) else 'movie')
+            tmdb = plan.get('tmdb')
+            if not tmdb:
+                return ''
+            active_lookup = lookup or TMDB(
+                self.http, config, self.rules(config), store=self.store, profile_id=profile_id,
+                run_id=run.id if run else None, preview=False,
+            )
+            try:
+                title = _safe_name(await active_lookup.english_title(kind, tmdb, filename))
+            except LookupError:
+                return ''
+            if title:
+                plan['en_title'] = title
+            return title
+
         cursor = record['cursor']
         try:
             async with self.operation_lock:
@@ -1000,7 +1069,54 @@ class Organizer:
                             await self.require_folder(drive, '/' + config['retired'].split('/')[1], False)
                             await self.folder(drive, '/' + config['retired'].split('/')[1], dirname(destination), create=True, run=run)
                         else:
-                            await self.folder(drive, config['archive'], dirname(destination), create=True, run=run)
+                            try:
+                                await self.folder(drive, config['archive'], dirname(destination), create=True, run=run)
+                            except DriveError as error:
+                                if not (error.is_name_rejected and error.operation == 'CreateFolder'):
+                                    raise
+                                old_dir = dirname(destination)
+                                season_seg = basename(old_dir) if SEASON.fullmatch(basename(old_dir)) else ''
+                                resource_dir = dirname(old_dir) if season_seg else old_dir
+                                category_dir = dirname(resource_dir)
+                                old_res_name = basename(resource_dir)
+                                if plan.get('fallback_dir_tried'):
+                                    raise Review(f'CreateFolder 光鸭 166 回退仍失败（目录：{old_res_name}，上游：{error.detail or error}）') from None
+                                plan['fallback_dir_tried'] = True
+                                reused = None
+                                if plan.get('tmdb') and await self.folder(drive, config['archive'], category_dir):
+                                    matches_tmdb = [
+                                        entry for entry in await drive.children(category_dir, refresh=True)
+                                        if entry.directory and TMDB_TAG.findall(entry.name) == [str(plan['tmdb'])]
+                                    ]
+                                    if len(matches_tmdb) > 1:
+                                        raise Review(f'CreateFolder 光鸭 166 回退冲突：分类下已有多个 TMDB {plan["tmdb"]} 目录') from None
+                                    if len(matches_tmdb) == 1:
+                                        reused = matches_tmdb[0]
+                                if reused is not None:
+                                    new_resource_dir, en_res_name = reused.path, reused.name
+                                else:
+                                    en_title = await get_english_title(basename(source))
+                                    en_res_name = _replace_title_in_name(old_res_name, plan.get('title', ''), en_title) if en_title else ''
+                                    if not en_res_name or en_res_name.casefold() == old_res_name.casefold():
+                                        raise Review(
+                                            f'CreateFolder 光鸭 166 拒绝（原名：{old_res_name}，无可用英文名，上游：{error.detail or error}）'
+                                        ) from None
+                                    new_resource_dir = category_dir + '/' + en_res_name
+                                new_dir = (new_resource_dir + '/' + season_seg) if season_seg else new_resource_dir
+                                if config['retired'] and overlaps(new_dir, config['retired']):
+                                    raise Review(f'CreateFolder 英文回退目录与淘汰目录重叠（原名：{old_res_name}，备用名：{en_res_name}）') from None
+                                _rewrite_plan_dir(plan, old_dir, new_dir)
+                                source, destination = step['source'], step['destination']
+                                self.update(jid, plan=json.dumps(plan, ensure_ascii=False), destination=plan['destination'])
+                                try:
+                                    await self.folder(drive, config['archive'], new_dir, create=True, run=run)
+                                except DriveError as retry_error:
+                                    raise Review(
+                                        f'CreateFolder 光鸭 166 英文回退仍失败（原名：{old_res_name}，备用名：{en_res_name}，'
+                                        f'上游：{retry_error.detail or retry_error}）'
+                                    ) from None
+                                if run:
+                                    self.note(run, f'光鸭 166 目录回退英文名：{old_res_name} → {en_res_name}')
                     current, target = await self.applying_entries(drive, step)
                     identity = step['entry']
                     if not (matches(target, identity) and current is None):
@@ -1026,7 +1142,49 @@ class Organizer:
                         if step['mode'] == 'move':
                             accepted = await drive.move(source, dirname(destination))
                         else:
-                            accepted = await drive.rename(source, basename(destination))
+                            try:
+                                accepted = await drive.rename(source, basename(destination))
+                            except DriveError as error:
+                                if not (error.is_name_rejected and error.operation == 'RenameFile') or step['retire']:
+                                    raise
+                                old_name = basename(destination)
+                                check_cur, check_tgt = await self.applying_entries(drive, step)
+                                if not matches(check_cur, identity) or check_tgt is not None:
+                                    self.update(jid, state='uncertain', message=f'RenameFile 166 后状态待核对：{destination}')
+                                    return
+                                if plan.get('fallback_name_tried'):
+                                    raise Review(f'RenameFile 光鸭 166 回退仍失败（原名：{old_name}，上游：{error.detail or error}）') from None
+                                plan['fallback_name_tried'] = True
+                                en_title = await get_english_title(basename(source))
+                                en_name = _replace_title_in_name(old_name, plan.get('title', ''), en_title) if en_title else ''
+                                if not en_name or en_name.casefold() == old_name.casefold():
+                                    raise Review(
+                                        f'RenameFile 光鸭 166 拒绝（原名：{old_name}，无可用英文名，上游：{error.detail or error}）'
+                                    ) from None
+                                new_dest = dirname(destination) + '/' + en_name
+                                existing_dest = find_exact(await drive.children(dirname(destination), refresh=True), en_name)
+                                if existing_dest is not None and not matches(existing_dest, identity):
+                                    raise Review(
+                                        f'RenameFile 光鸭 166 英文回退冲突（原名：{old_name}，备用名：{en_name}，目标已存在同名文件）'
+                                    ) from None
+                                old_dest = destination
+                                step['destination'] = new_dest
+                                if plan.get('destination') == old_dest:
+                                    plan['destination'] = new_dest
+                                if plan.get('replacement') == old_dest:
+                                    plan['replacement'] = new_dest
+                                destination = new_dest
+                                self.update(jid, state='moving', plan=json.dumps(plan, ensure_ascii=False),
+                                            destination=plan['destination'], message=f'光鸭 166 重命名回退英文名：{en_name}')
+                                try:
+                                    accepted = await drive.rename(source, en_name)
+                                except DriveError as retry_error:
+                                    raise Review(
+                                        f'RenameFile 光鸭 166 英文回退仍失败（原名：{old_name}，备用名：{en_name}，'
+                                        f'上游：{retry_error.detail or retry_error}）'
+                                    ) from None
+                                if run:
+                                    self.note(run, f'光鸭 166 文件名回退英文名：{old_name} → {en_name}')
                         current, target = await self.applying_entries(drive, step)
                         if not matches(target, identity) or current is not None:
                             if not accepted and matches(current, identity) and target is None:
@@ -1034,10 +1192,12 @@ class Organizer:
                             self.update(jid, state='uncertain', message=f'CD2 操作结果待核对：{destination}')
                             return
                     cursor += 1
-                    self.update(jid, state='planned', cursor=cursor, message=plan['message'])
+                    self.update(jid, state='planned', cursor=cursor, destination=plan['destination'],
+                                plan=json.dumps(plan, ensure_ascii=False), message=plan['message'])
                     if run and step['retire'] and not rejection:
                         self.note(run, f'淘汰 {source} → {destination}')
-            self.update(jid, state='retired' if rejection else 'done', message=plan['message'])
+            self.update(jid, state='retired' if rejection else 'done', destination=plan['destination'],
+                        plan=json.dumps(plan, ensure_ascii=False), message=plan['message'])
         except Review as error:
             self.update(jid, state='review', message=str(error))
         except DriveError as error:

@@ -52,14 +52,14 @@ class TMDB:
                 self.store.execute('UPDATE organizer_lookup_calls SET state=?,http_status=?,elapsed_ms=? WHERE id=?',
                                    (result.state, result.http_status, round((time.monotonic() - start) * 1000), call_id))
 
-    async def request(self, path, filename='', *, expected_id=None, **parameters):
+    async def request(self, path, filename='', *, expected_id=None, language='zh-CN', **parameters):
         token = self.config['tmdb_token']
         headers = {}
         if re.fullmatch(r'[a-fA-F0-9]{32}', token):
             parameters['api_key'] = token
         else:
             headers['Authorization'] = 'Bearer ' + token
-        parameters['language'] = 'zh-CN'
+        parameters['language'] = language
         key = path, tuple(parameters.items())
         if key in self.cache:
             return self.cache[key]
@@ -194,17 +194,28 @@ class TMDB:
                 return picked
         raise Review('TMDB 暂无唯一的同名同年匹配' if clues.year else 'TMDB 暂无唯一的同名匹配')
 
-    async def detail(self, kind, fid, filename=''):
+    async def detail(self, kind, fid, filename='', *, language='zh-CN'):
         if (kind, fid) in self.rules.blacklist:
             return None
         fields = {category_field(key) for _, fields in self.rules.categories[kind] for key, _ in fields}
         extra = []
-        if fields & {'include_keywords', 'keyword_ids'}:
-            extra.append('keywords')
-        if fields & {'series_actors', 'series_directors'}:
-            extra.append('credits')
+        if language == 'zh-CN':
+            if fields & {'include_keywords', 'keyword_ids'}:
+                extra.append('keywords')
+            if fields & {'series_actors', 'series_directors'}:
+                extra.append('credits')
         parameters = {'append_to_response': ','.join(extra)} if extra else {}
-        return await self.request(f'/{kind}/{fid}', filename, expected_id=fid, **parameters)
+        return await self.request(f'/{kind}/{fid}', filename, expected_id=fid, language=language, **parameters)
+
+    async def english_title(self, kind, fid, filename=''):
+        """Fetch TMDB en-US title for Guangya 166 name-rejection fallback."""
+        if kind not in ('movie', 'tv') or not fid or not self.config.get('tmdb_token'):
+            return ''
+        data = await self.request(f'/{kind}/{fid}', filename, expected_id=fid, language='en-US')
+        if not data:
+            return ''
+        title = data.get('title' if kind == 'movie' else 'name') or ''
+        return title.strip() if isinstance(title, str) else ''
 
     async def recognize(self, file):
         source = file.path
@@ -345,10 +356,10 @@ class TMDB:
             'overview': (item.get('overview') or '')[:120],
         } for kind, fid, item in candidates]
         prompt = (
-            '你是影视媒体库消歧助手。TMDB 返回了多个同名候选，请根据文件名与已提取线索，'
-            '从 candidates 中选出唯一最匹配的一项。仅返回严格 JSON：'
-            '{"media_type": "movie" 或 "tv" 或 null, "id": 候选整数id 或 null}。'
-            '如果无法确定，两者都返回 null，严禁编造不在列表中的 id。'
+            '你是影视媒体库核验与消歧助手。TMDB 搜索返回了候选列表（可能是跨语种译名/音译差异导致的单条近似候选，也可能是多个同名候选）。'
+            '请结合文件名与已提取线索，判断 candidates 中是否存在唯一匹配的作品（需核对中/英/日/韩译名或音译、年份与电影/剧集类型）。'
+            '仅返回严格 JSON：{"media_type": "movie" 或 "tv" 或 null, "id": 候选整数id 或 null}。'
+            '若无法确认匹配，两者都返回 null，严禁编造不在列表中的 id。'
         )
         headers = {'Authorization': 'Bearer ' + config['ai_token']} if config.get('ai_token') else {}
         payload = {

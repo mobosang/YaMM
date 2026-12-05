@@ -10,8 +10,31 @@ from google.protobuf.empty_pb2 import Empty
 from . import cd2_pb2 as wire
 
 
+GUANGYA_ERROR_166 = re.compile(r'(?<!\d)166(?!\d)')
+
+
+def _clean_detail(value):
+    if not isinstance(value, str):
+        return ''
+    cleaned = ''.join(ch for ch in value.strip() if ord(ch) >= 32 and ord(ch) != 127)
+    return cleaned[:200]
+
+
+def _extract_upstream_code(detail):
+    return 166 if detail and GUANGYA_ERROR_166.search(detail) else None
+
+
 class DriveError(Exception):
-    pass
+    def __init__(self, message, *, operation='', grpc_code='', detail='', upstream_code=None):
+        super().__init__(message)
+        self.operation = operation
+        self.grpc_code = grpc_code
+        self.detail = detail
+        self.upstream_code = upstream_code
+
+    @property
+    def is_name_rejected(self):
+        return self.upstream_code == 166 and self.operation in ('CreateFolder', 'RenameFile')
 
 
 def path_segment(value):
@@ -83,12 +106,28 @@ class CD2:
                               response_deserializer=reply.FromString)
 
     @staticmethod
-    def rpc_error(error):
-        if error.code() in (grpc.StatusCode.PERMISSION_DENIED, grpc.StatusCode.UNAUTHENTICATED):
-            return DriveError('CD2 令牌无效或缺少目录权限')
-        if error.code() == grpc.StatusCode.UNIMPLEMENTED:
-            return DriveError('当前 CD2 版本不支持所需的文件操作')
-        return DriveError(f'CD2 请求未成功（{error.code().name}）')
+    def rpc_error(error, operation=''):
+        code = error.code()
+        detail = _clean_detail(error.details() if hasattr(error, 'details') else '')
+        upstream_code = _extract_upstream_code(detail)
+        if code in (grpc.StatusCode.PERMISSION_DENIED, grpc.StatusCode.UNAUTHENTICATED):
+            return DriveError('CD2 令牌无效或缺少目录权限', operation=operation, grpc_code=code.name, detail=detail)
+        if code == grpc.StatusCode.UNIMPLEMENTED:
+            return DriveError('当前 CD2 版本不支持所需的文件操作', operation=operation, grpc_code=code.name, detail=detail)
+        if upstream_code == 166 and operation in ('CreateFolder', 'RenameFile'):
+            return DriveError(
+                f'CD2 {operation} 被光鸭拒绝（166：{detail or "名称不可用，请更换后重试"}）',
+                operation=operation, grpc_code=code.name, detail=detail, upstream_code=166,
+            )
+        if detail and operation:
+            return DriveError(
+                f'CD2 {operation} 未成功（{code.name}：{detail}）',
+                operation=operation, grpc_code=code.name, detail=detail, upstream_code=upstream_code,
+            )
+        return DriveError(
+            f'CD2 请求未成功（{code.name}）',
+            operation=operation, grpc_code=code.name, detail=detail, upstream_code=upstream_code,
+        )
 
     async def unary(self, name, request, reply, timeout=15):
         try:
@@ -97,10 +136,10 @@ class CD2:
             if name == 'FindFileByPath' and error.code() == grpc.StatusCode.NOT_FOUND:
                 return None
             if name == 'GetDownloadFileList' and error.code() in (grpc.StatusCode.PERMISSION_DENIED, grpc.StatusCode.UNAUTHENTICATED):
-                raise DriveError('CD2 令牌无法查看传输任务，请在流量设置中填写有任务查看权限的令牌') from None
-            raise self.rpc_error(error) from None
+                raise DriveError('CD2 令牌无法查看传输任务，请在流量设置中填写有任务查看权限的令牌', operation=name) from None
+            raise self.rpc_error(error, operation=name) from None
         except DecodeError:
-            raise DriveError('CD2 返回的数据格式无法识别') from None
+            raise DriveError('CD2 返回的数据格式无法识别', operation=name) from None
 
     @staticmethod
     def entry(row, path):
@@ -166,6 +205,13 @@ class CD2:
     async def mkdir(self, parent, name):
         response = await self.unary('CreateFolder', wire.CreateFolderRequest(parentPath=parent, folderName=name),
                                     wire.CreateFolderResult)
+        if not response.result.success:
+            detail = _clean_detail(response.result.errorMessage)
+            if _extract_upstream_code(detail) == 166:
+                raise DriveError(
+                    f'CD2 CreateFolder 被光鸭拒绝（166：{detail}）',
+                    operation='CreateFolder', detail=detail, upstream_code=166,
+                )
         return response.result.success
 
     async def move(self, source, destination):
@@ -174,5 +220,13 @@ class CD2:
         return (await self.unary('MoveFile', request, wire.FileOperationResult)).success
 
     async def rename(self, source, name):
-        request = wire.RenameFileRequest(theFilePath=source, newName=name)
-        return (await self.unary('RenameFile', request, wire.FileOperationResult)).success
+        response = await self.unary('RenameFile', wire.RenameFileRequest(theFilePath=source, newName=name),
+                                    wire.FileOperationResult)
+        if not response.success:
+            detail = _clean_detail(response.errorMessage)
+            if _extract_upstream_code(detail) == 166:
+                raise DriveError(
+                    f'CD2 RenameFile 被光鸭拒绝（166：{detail}）',
+                    operation='RenameFile', detail=detail, upstream_code=166,
+                )
+        return response.success

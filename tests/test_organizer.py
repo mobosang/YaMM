@@ -1020,6 +1020,136 @@ tv:
             clues, media = await lookup.recognize(entry)
             self.assertEqual((clues.kind, clues.tmdb, media['title'], media['year']), ('movie', 23168, '城中大盗', 2010))
 
+    async def test_guangya_166_falls_back_to_english_folder_and_resumes_rename(self):
+        self.scan.save({'mode': 'builtin', 'enabled': True, 'rename': True, 'wash': False,
+                        'source': SOURCE, 'archive': ARCHIVE, 'retired': ''})
+        self.drive.add(f'{SOURCE}/树大招风.2016.2160p.mkv', 'trivisa-1')
+
+        orig_mkdir = self.drive.mkdir
+        orig_rename = self.drive.rename
+
+        async def mkdir_166(parent, name):
+            if '树大招风' in name:
+                raise DriveError('CD2 CreateFolder 被光鸭拒绝（166：名称不可用，请更换后重试）',
+                                 operation='CreateFolder', grpc_code='INTERNAL',
+                                 detail='166 名称不可用，请更换后重试', upstream_code=166)
+            return await orig_mkdir(parent, name)
+
+        async def rename_166(source, name):
+            if '树大招风' in name:
+                raise DriveError('CD2 RenameFile 被光鸭拒绝（166：名称不可用，请更换后重试）',
+                                 operation='RenameFile', grpc_code='INTERNAL',
+                                 detail='166 名称不可用，请更换后重试', upstream_code=166)
+            return await orig_rename(source, name)
+
+        self.drive.mkdir = mkdir_166
+        self.drive.rename = rename_166
+
+        def tmdb_handler(request):
+            lang = request.url.params.get('language')
+            if request.url.path == '/3/search/movie':
+                return httpx.Response(200, json={'results': [
+                    {'id': 380762, 'title': '树大招风', 'original_title': 'Trivisa', 'release_date': '2016-04-07'}
+                ]})
+            if request.url.path == '/3/movie/380762':
+                title = 'Trivisa' if lang == 'en-US' else '树大招风'
+                return httpx.Response(200, json={'id': 380762, 'title': title, 'original_title': 'Trivisa', 'release_date': '2016-04-07'})
+            return httpx.Response(200, json={'results': []})
+
+        await self.scan.http.aclose()
+        self.scan.http = httpx.AsyncClient(transport=httpx.MockTransport(tmdb_handler))
+        await self.scan.scan()
+        self.store.execute('UPDATE organizer_files SET created=created-60')
+        await self.scan.scan()
+
+        expected = f'{ARCHIVE}/电影/Trivisa (2016) [tmdbid-380762]/Trivisa (2016).mkv'
+        self.assertIn(expected, self.drive.entries)
+        row = self.scan.status()['items'][0]
+        self.assertEqual((row['state'], row['destination']), ('done', expected))
+        # Ensure MoveFile was called only once (RenameFile 166 resumed from rename step, never re-moved)
+        moves = [w for w in self.drive.writes if w[0] == 'move']
+        self.assertEqual(len(moves), 1)
+
+    async def test_guangya_166_tv_episodes_reuse_english_folder_and_failure_does_not_block_others(self):
+        self.scan.save({'mode': 'builtin', 'enabled': True, 'rename': True, 'wash': False,
+                        'source': SOURCE, 'archive': ARCHIVE, 'retired': ''})
+        self.drive.add(f'{SOURCE}/萤火虫之婚.S01E01.2160p.mkv', 'fw-1')
+        self.drive.add(f'{SOURCE}/萤火虫之婚.S01E02.2160p.mkv', 'fw-2')
+        self.drive.add(f'{SOURCE}/禁止片名.2025.mkv', 'blocked-1')
+
+        orig_mkdir = self.drive.mkdir
+        orig_rename = self.drive.rename
+        mkdir_calls = []
+
+        async def mkdir_166(parent, name):
+            mkdir_calls.append(name)
+            if any(word in name for word in ('萤火虫之婚', '禁止片名', 'Blocked Film')):
+                raise DriveError('CD2 CreateFolder 被光鸭拒绝（166：名称不可用）',
+                                 operation='CreateFolder', grpc_code='INTERNAL',
+                                 detail='166 名称不可用', upstream_code=166)
+            return await orig_mkdir(parent, name)
+
+        async def rename_166(source, name):
+            if '萤火虫之婚' in name:
+                raise DriveError('CD2 RenameFile 被光鸭拒绝（166：名称不可用）',
+                                 operation='RenameFile', grpc_code='INTERNAL',
+                                 detail='166 名称不可用', upstream_code=166)
+            return await orig_rename(source, name)
+
+        self.drive.mkdir = mkdir_166
+        self.drive.rename = rename_166
+
+        def tmdb_handler(request):
+            lang = request.url.params.get('language')
+            if request.url.path == '/3/search/tv' and request.url.params.get('query') == '萤火虫之婚':
+                return httpx.Response(200, json={'results': [
+                    {'id': 320909, 'name': '萤火虫之婚', 'original_name': 'Firefly Wedding', 'first_air_date': '2026-01-01'}
+                ]})
+            if request.url.path == '/3/tv/320909/season/1':
+                return httpx.Response(200, json={'episodes': [{'episode_number': 1}, {'episode_number': 2}]})
+            if request.url.path == '/3/tv/320909':
+                name = 'Firefly Wedding' if lang == 'en-US' else '萤火虫之婚'
+                return httpx.Response(200, json={'id': 320909, 'name': name, 'original_name': 'Firefly Wedding', 'first_air_date': '2026-01-01'})
+            if request.url.path == '/3/search/movie' and request.url.params.get('query') == '禁止片名':
+                return httpx.Response(200, json={'results': [
+                    {'id': 990001, 'title': '禁止片名', 'original_title': 'Blocked Film', 'release_date': '2025-05-01'}
+                ]})
+            if request.url.path == '/3/movie/990001':
+                title = 'Blocked Film' if lang == 'en-US' else '禁止片名'
+                return httpx.Response(200, json={'id': 990001, 'title': title, 'original_title': 'Blocked Film', 'release_date': '2025-05-01'})
+            return httpx.Response(200, json={'results': []})
+
+        await self.scan.http.aclose()
+        self.scan.http = httpx.AsyncClient(transport=httpx.MockTransport(tmdb_handler))
+        await self.scan.scan()
+        self.store.execute('UPDATE organizer_files SET created=created-60')
+        await self.scan.scan()
+
+        ep1 = f'{ARCHIVE}/电视剧/Firefly Wedding (2026) [tmdbid-320909]/Season 01/Firefly Wedding - S01E01.mkv'
+        ep2 = f'{ARCHIVE}/电视剧/Firefly Wedding (2026) [tmdbid-320909]/Season 01/Firefly Wedding - S01E02.mkv'
+        self.assertIn(ep1, self.drive.entries)
+        self.assertIn(ep2, self.drive.entries)
+        # Episode 2 reused the existing Firefly Wedding folder (only 1 failed Chinese mkdir attempt)
+        self.assertEqual(sum(1 for name in mkdir_calls if '萤火虫之婚' in name), 1)
+        by_src = {row['source']: row for row in self.scan.status()['items']}
+        blocked = by_src[f'{SOURCE}/禁止片名.2025.mkv']
+        self.assertEqual(blocked['state'], 'review')
+        self.assertIn('CreateFolder', blocked['message'])
+        self.assertIn('Blocked Film', blocked['message'])
+
+    def test_cd2_rpc_error_preserves_guangya_166_and_operation(self):
+        class FakeRpcError:
+            def code(self):
+                return grpc.StatusCode.INTERNAL
+            def details(self):
+                return 'rpc error: code = 166, msg = 名称不可用，请更换后重试'
+
+        err = CD2.rpc_error(FakeRpcError(), operation='CreateFolder')
+        self.assertTrue(err.is_name_rejected)
+        self.assertEqual((err.operation, err.upstream_code, err.grpc_code), ('CreateFolder', 166, 'INTERNAL'))
+        move_err = CD2.rpc_error(FakeRpcError(), operation='MoveFile')
+        self.assertFalse(move_err.is_name_rejected)
+
 
 class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
     async def test_uses_native_rpc_and_skip_on_conflict(self):
