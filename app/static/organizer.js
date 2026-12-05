@@ -68,7 +68,7 @@ function organizerRows(target, items, preview, profileId) {
       ? (item.retire_candidate ? '拟淘汰' : '可整理') : organizerFileLabels[item.state] || item.state;
     const state = text('td', label);
     if (item.message) state.append(text('small', item.message));
-    if (!preview && item.state === 'review' && !item.destination) {
+    if (!preview && item.state === 'review' && (item.retryable ?? !item.destination)) {
       const retry = text('button', '重新识别', 'secondary');
       retry.type = 'button';
       retry.onclick = async () => {

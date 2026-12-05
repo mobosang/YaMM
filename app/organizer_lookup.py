@@ -241,6 +241,41 @@ class TMDB:
         title = data.get('title' if kind == 'movie' else 'name') or ''
         return title.strip() if isinstance(title, str) else ''
 
+    def sibling_series_evidence(self, series_folder, current_source):
+        """Find unanimous confirmed TV TMDB ID from sibling records in the same profile & show subfolder."""
+        if self.store is None or series_folder.count('/') < 3:
+            return None
+        prefix = series_folder.rstrip('/') + '/'
+        rows = self.store.rows(
+            """SELECT id, source, destination, plan FROM organizer_files
+               WHERE profile_id=? AND state IN ('done','retired') AND plan!=''
+                 AND source!=? AND substr(source, 1, ?)=?
+               ORDER BY id""",
+            (self.profile_id, current_source, len(prefix), prefix),
+        )
+        tmdb_ids = set()
+        evidence_ids = []
+        for row in rows:
+            try:
+                plan = json.loads(row['plan'])
+            except (ValueError, TypeError):
+                continue
+            tmdb_id = plan.get('tmdb')
+            if type(tmdb_id) is not int or tmdb_id <= 0:
+                continue
+            kind = plan.get('kind')
+            if not kind:
+                dest_parent = basename(dirname(row['destination'] or ''))
+                kind = 'tv' if SEASON.fullmatch(dest_parent) else 'movie'
+            if kind != 'tv':
+                # Mixed movie/TV batch in the same folder: do not reuse.
+                return None
+            tmdb_ids.add(tmdb_id)
+            evidence_ids.append(row['id'])
+        if len(tmdb_ids) != 1:
+            return None
+        return {'tmdb': tmdb_ids.pop(), 'records': evidence_ids}
+
     async def recognize(self, file):
         source = file.path
         parent_dir = dirname(source)
@@ -254,24 +289,53 @@ class TMDB:
         series_folder = ancestor_dir if is_season_folder else parent_dir
         # Only use folder-level series cache for nested show folders (not the top-level inbox).
         can_cache_series = series_folder.count('/') >= 3
+        reused_evidence = None
+        verified_season = False
         cached_series = self.series_cache.get(series_folder) if (can_cache_series and clues.episodes and not clues.tmdb) else None
         if cached_series and (not raw_title_key or raw_title_key in cached_series['names']):
             kind, fid = 'tv', cached_series['tmdb']
+            ev = self.sibling_series_evidence(series_folder, source)
+            if ev and ev['tmdb'] == fid:
+                reused_evidence = {'records': ev['records'], 'tmdb': fid,
+                                   'season': clues.season if clues.season is not None else 1,
+                                   'episodes': list(clues.episodes)}
         else:
             try:
                 kind, fid = await self.match(clues, file.name)
             except Review:
-                if not self.has_ai() or clues.tmdb:
+                if clues.tmdb:
                     raise
-                suggested = await self.ai(file.name, parent, ancestor, '补全片名线索')
-                clues = replace(suggested, season=clues.season if clues.episodes else suggested.season,
-                                episodes=clues.episodes or suggested.episodes)
-                if clues.episodes:
-                    clues = replace(clues, kind='tv')
-                kind, fid = await self.match(clues, file.name)
+                # Before calling AI, try reusing unanimous confirmed sibling TV TMDB ID in the same show folder.
+                evidence = self.sibling_series_evidence(series_folder, source) if (can_cache_series and clues.episodes) else None
+                if evidence is not None:
+                    candidate = replace(
+                        clues, kind='tv', tmdb=evidence['tmdb'],
+                        season=clues.season if clues.season is not None else 1,
+                    )
+                    remapped = self.rules.remap(candidate)
+                    season_data = await self.request(f'/tv/{remapped.tmdb}/season/{remapped.season}', file.name)
+                    if season_data and set(remapped.episodes) <= {e.get('episode_number') for e in season_data.get('episodes', [])}:
+                        clues = remapped
+                        kind, fid = 'tv', remapped.tmdb
+                        verified_season = True
+                        reused_evidence = {
+                            'records': evidence['records'],
+                            'tmdb': fid,
+                            'season': clues.season,
+                            'episodes': list(clues.episodes),
+                        }
+                if reused_evidence is None:
+                    if not self.has_ai():
+                        raise
+                    suggested = await self.ai(file.name, parent, ancestor, '补全片名线索')
+                    clues = replace(suggested, season=clues.season if clues.episodes else suggested.season,
+                                    episodes=clues.episodes or suggested.episodes)
+                    if clues.episodes:
+                        clues = replace(clues, kind='tv')
+                    kind, fid = await self.match(clues, file.name)
 
         clues = replace(clues, kind=kind, tmdb=fid)
-        if kind == 'tv':
+        if kind == 'tv' and not verified_season:
             if not clues.episodes or clues.season is None:
                 if self.has_ai():
                     proposed = await self.ai(file.name, parent, ancestor, '补全季集线索')
@@ -283,7 +347,7 @@ class TMDB:
             season = await self.request(f'/tv/{fid}/season/{clues.season}', file.name)
             if not season or not set(clues.episodes) <= {e.get('episode_number') for e in season.get('episodes', [])}:
                 raise Review('季集在 TMDB 上未能核实')
-        elif clues.episodes:
+        elif kind != 'tv' and clues.episodes:
             raise Review('文件名包含季集，但识别成了电影')
 
         detail = await self.detail(kind, fid, file.name)
@@ -300,6 +364,8 @@ class TMDB:
         media = {**detail, **{k: override[k] for k in allowed if k in override},
                  'title': title, 'original_title': override.get('original_title') or detail.get(original_key) or title,
                  'year': year, 'id': fid}
+        if reused_evidence is not None:
+            media['reused_evidence'] = reused_evidence
         if kind == 'tv' and can_cache_series:
             known_names = self.names(detail, 'tv') | {name_key(title), name_key(clues.title), raw_title_key}
             if getattr(clues, 'en_title', ''):

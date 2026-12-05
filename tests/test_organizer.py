@@ -4,7 +4,7 @@ import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from posixpath import basename, dirname
+from posixpath import basename, dirname, splitext
 from unittest.mock import AsyncMock, patch
 
 import asyncio
@@ -348,7 +348,7 @@ quality:
         self.assertEqual([m for m in self.drive.writes if m[0] == 'move'],
                          [('move', src, MOVIE + '/' + name), ('move', old, retired_old)])
 
-    async def test_flat_retirement_conflict_stops_a_planned_upgrade_before_any_move(self):
+    async def test_flat_retirement_conflict_renames_with_stable_suffix_and_preserves_existing_file(self):
         self.scan.save({'wash': True})
         old = self.old_movie()
         source = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
@@ -360,10 +360,13 @@ quality:
         self.drive.add(target, 'unrelated')
         await self.scan.scan()
         record = self.scan.status()['items'][0]
-        self.assertEqual(record['state'], 'review')
-        self.assertIn('淘汰目录已存在同名文件', record['message'])
-        self.assertEqual(self.drive.writes, [])
-        self.assertEqual([self.drive.entries[p].id for p in (source, old, target)], ['new', 'old', 'unrelated'])
+        self.assertEqual(record['state'], 'done')
+        stem, ext = splitext(basename(old))
+        suffixed = f'{RETIRED}/{stem} [{record["id"]}]{ext}'
+        self.assertEqual(self.drive.entries[target].id, 'unrelated')
+        self.assertEqual(self.drive.entries[suffixed].id, 'old')
+        self.assertEqual(record['retired'][0]['destination'], suffixed)
+        self.assertEqual(record['retired'][0]['conflict_path'], target)
 
     async def test_legacy_retirement_replans_only_when_no_move_was_submitted(self):
         self.scan.save({'wash': True})
@@ -1225,6 +1228,243 @@ tv:
             mode['scenario'] = 'disambiguate_failover'
             self.assertEqual(await lookup.ai_disambiguate('沙丘.mkv', parse_name('沙丘'), candidates), ('movie', 2002))
             self.assertEqual(called, ['ai1.local', 'ai2.local'])
+
+    async def test_moves_residual_parent_folder_only_after_all_videos_organized(self):
+        processed = '/115open/已整理残留'
+        self.drive.add_folder(processed)
+        with self.assertRaisesRegex(ValueError, '重叠'):
+            self.scan.save({'processed_dir': ARCHIVE + '/sub'})
+        self.scan.save({'mode': 'mp_wash', 'tmdb_token': '', 'enabled': True, 'wash': False,
+                        'retired': '', 'source': SOURCE, 'archive': ARCHIVE, 'processed_dir': processed})
+
+        # Folder A: 2 videos + 1 non-video residue -> all videos organized -> parent folder moved to processed_dir
+        folder_a = f'{SOURCE}/电视剧/庆余年 (2019) [tmdbid-95001]'
+        season_a = f'{folder_a}/Season 01'
+        self.drive.add_folder(f'{SOURCE}/电视剧')
+        self.drive.add_folder(folder_a)
+        self.drive.add_folder(season_a)
+        self.drive.add(f'{season_a}/S01E01.mkv', 'q1')
+        self.drive.add(f'{season_a}/S01E02.mkv', 'q2')
+        self.drive.entries[f'{folder_a}/readme.txt'] = Entry(f'{folder_a}/readme.txt', 'txt1', size=50, modified='1')
+
+        # Folder B: 1 valid video + 1 untagged video (goes to review) -> parent folder MUST NOT move
+        folder_b = f'{SOURCE}/电影'
+        sub_b = f'{folder_b}/混合包'
+        self.drive.add_folder(folder_b)
+        self.drive.add_folder(sub_b)
+        self.drive.add(f'{sub_b}/流浪地球 (2019) [tmdbid-535167].mkv', 'b1')
+        self.drive.add(f'{sub_b}/无编号视频.mkv', 'b2')
+
+        await self.scan.scan()
+        self.store.execute('UPDATE organizer_files SET created=created-60')
+        await self.scan.scan()
+
+        # Folder A's top-level dir under SOURCE ('/115open/待整理/电视剧') has 0 videos left -> moved!
+        self.assertIn(f'{processed}/电视剧', self.drive.entries)
+        self.assertNotIn(f'{SOURCE}/电视剧', self.drive.entries)
+        # Folder B's top-level dir under SOURCE ('/115open/待整理/电影') still has an unorganized video -> preserved!
+        self.assertIn(f'{SOURCE}/电影', self.drive.entries)
+        self.assertNotIn(f'{processed}/电影', self.drive.entries)
+
+    async def test_retirement_suffix_increments_on_double_conflict_and_case_collision(self):
+        self.scan.save({'wash': True})
+        self.old_movie()
+        # Rejected candidate (480p excluded) collides in RETIRED with both original name and [id] suffix (case-insensitive)
+        candidate = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 480p.mkv'
+        self.drive.add(candidate, 'cand-480p')
+        await self.scan.scan()
+        jid = self.scan.status()['items'][0]['id']
+        self.drive.add(f'{RETIRED}/哥斯拉vs碧奥兰蒂 (1989) 480p.mkv', 'existing-1')
+        self.drive.add(f'{RETIRED}/哥斯拉vs碧奥兰蒂 (1989) 480P [{jid}].mkv', 'existing-2')
+        self.drive.add(f'{SOURCE}/哥斯拉vs碧奥兰蒂 (1989) 480p [{jid}-2].MKV', 'source-case-clash')
+        self.store.execute('UPDATE organizer_files SET created=created-60')
+        await self.scan.scan()
+
+        expected = f'{RETIRED}/哥斯拉vs碧奥兰蒂 (1989) 480p [{jid}-3].mkv'
+        self.assertIn(expected, self.drive.entries)
+        self.assertEqual(self.drive.entries[expected].id, 'cand-480p')
+        self.assertEqual(self.drive.entries[f'{RETIRED}/哥斯拉vs碧奥兰蒂 (1989) 480p.mkv'].id, 'existing-1')
+        row = next(item for item in self.scan.status()['items'] if item['id'] == jid)
+        self.assertEqual((row['state'], row['destination']), ('retired', expected))
+
+    async def test_retirement_resumes_after_rename_restart_and_unconfirmed_move(self):
+        self.scan.save({'wash': True})
+        self.old_movie()
+        candidate = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 480p.mkv'
+        self.drive.add(candidate, 'cand-id')
+        self.drive.add(f'{RETIRED}/哥斯拉vs碧奥兰蒂 (1989) 480p.mkv', 'existing-id')
+        await self.scan.scan()
+        jid = self.scan.status()['items'][0]['id']
+        self.store.execute('UPDATE organizer_files SET created=created-60')
+
+        # 1) Simulate crash right AFTER source rename succeeded (move fails with DriveError)
+        orig_move = self.drive.move
+        async def fail_move_once(src, dst):
+            self.drive.move = orig_move
+            raise DriveError('timeout during move')
+        self.drive.move = fail_move_once
+        await self.scan.scan()
+
+        renamed_src = f'{SOURCE}/哥斯拉vs碧奥兰蒂 (1989) 480p [{jid}].mkv'
+        final_dst = f'{RETIRED}/哥斯拉vs碧奥兰蒂 (1989) 480p [{jid}].mkv'
+        self.assertIn(renamed_src, self.drive.entries)
+        self.assertEqual(self.drive.entries[renamed_src].id, 'cand-id')
+        row = self.store.rows('SELECT state,cursor FROM organizer_files WHERE id=?', (jid,))[0]
+        self.assertEqual((row['state'], row['cursor']), ('uncertain', 1))
+
+        # 2) Simulate CD2 move actually succeeded on server while client saw timeout (uncertain at move step)
+        await orig_move(renamed_src, RETIRED)
+        self.assertIn(final_dst, self.drive.entries)
+        # On recovery scan, Organizer verifies file ID at destination and marks retired without touching existing-id
+        await self.scan.scan()
+        recovered = self.scan.status()['items'][0]
+        self.assertEqual((recovered['state'], recovered['destination']), ('retired', final_dst))
+        self.assertEqual(self.drive.entries[f'{RETIRED}/哥斯拉vs碧奥兰蒂 (1989) 480p.mkv'].id, 'existing-id')
+
+    async def test_targeted_retry_recovers_only_unsubmitted_retire_conflict_review(self):
+        now = time.time()
+        stuck_id = self.store.execute(
+            """INSERT INTO organizer_files(scope,source,profile_id,file_id,size,modified,state,destination,plan,cursor,message,created,updated)
+               VALUES ('s','/a.mkv',1,'f1',100,'1','review','/r/a.mkv','{"steps":[]}',0,'淘汰目录已存在同名文件',?,?)""",
+            (now, now),
+        ).lastrowid
+        other_planned_id = self.store.execute(
+            """INSERT INTO organizer_files(scope,source,profile_id,file_id,size,modified,state,destination,plan,cursor,message,created,updated)
+               VALUES ('s','/b.mkv',1,'f2',100,'1','review','/r/b.mkv','{"steps":[]}',0,'其他待核对原因',?,?)""",
+            (now, now),
+        ).lastrowid
+        moved_id = self.store.execute(
+            """INSERT INTO organizer_files(scope,source,profile_id,file_id,size,modified,state,destination,plan,cursor,message,created,updated)
+               VALUES ('s','/c.mkv',1,'f3',100,'1','review','/r/c.mkv','{"steps":[]}',1,'淘汰目录已存在同名文件',?,?)""",
+            (now, now),
+        ).lastrowid
+
+        items = {item['id']: item for item in self.scan.status()['items']}
+        self.assertTrue(items[stuck_id]['retryable'])
+        self.assertFalse(items[other_planned_id]['retryable'])
+        self.assertFalse(items[moved_id]['retryable'])
+
+        self.scan.retry(stuck_id, 1)
+        row = self.store.rows('SELECT state,plan,destination,cursor,message FROM organizer_files WHERE id=?', (stuck_id,))[0]
+        self.assertEqual(row, {'state': 'waiting', 'plan': '', 'destination': '', 'cursor': 0, 'message': ''})
+
+        with self.assertRaisesRegex(ValueError, '尚未提交移动'):
+            self.scan.retry(other_planned_id, 1)
+        with self.assertRaisesRegex(ValueError, '尚未提交移动'):
+            self.scan.retry(moved_id, 1)
+
+    async def test_sibling_confirmed_tmdb_reused_for_ep166_with_zero_ai_calls_and_conflict_guards(self):
+        ai_calls = 0
+        folder = f'{SOURCE}/D鬥锣DA🦌2'
+        self.drive.add_folder(folder)
+        ep166 = f'{folder}/EP166.4K.mp4'
+        self.drive.add(ep166, 'ep166-id')
+        now = time.time()
+        # Seed confirmed sibling records EP165 and EP167 for TMDB 228429
+        r165 = self.store.execute(
+            """INSERT INTO organizer_files(scope,source,profile_id,file_id,size,modified,state,destination,plan,cursor,message,created,updated)
+               VALUES ('s',?,1,'e165',100,'1','done',?,?,1,'ok',?,?)""",
+            (f'{folder}/EP165.4K.mp4', f'{ARCHIVE}/电视剧/斗罗大陆Ⅱ绝世唐门 (2023) [tmdbid-228429]/Season 01/EP165.mp4',
+             json.dumps({'tmdb': 228429, 'kind': 'tv', 'title': '斗罗大陆Ⅱ绝世唐门'}), now, now),
+        ).lastrowid
+        r167 = self.store.execute(
+            """INSERT INTO organizer_files(scope,source,profile_id,file_id,size,modified,state,destination,plan,cursor,message,created,updated)
+               VALUES ('s',?,1,'e167',100,'1','done',?,?,1,'ok',?,?)""",
+            (f'{folder}/EP167.4K.mp4', f'{ARCHIVE}/电视剧/斗罗大陆Ⅱ绝世唐门 (2023) [tmdbid-228429]/Season 01/EP167.mp4',
+             json.dumps({'tmdb': 228429, 'kind': 'tv', 'title': '斗罗大陆Ⅱ绝世唐门'}), now, now),
+        ).lastrowid
+
+        def handler(request):
+            nonlocal ai_calls
+            if request.url.path == '/v1/chat/completions':
+                ai_calls += 1
+                raise httpx.ReadTimeout('should not call ai')
+            if request.url.path == '/3/tv/228429/season/1':
+                return httpx.Response(200, json={'episodes': [{'episode_number': 165}, {'episode_number': 166}, {'episode_number': 167}]})
+            if request.url.path == '/3/tv/228429':
+                return httpx.Response(200, json={'id': 228429, 'name': '斗罗大陆Ⅱ绝世唐门', 'original_name': '斗罗大陆2', 'first_air_date': '2023-06-24'})
+            if request.url.path == '/3/tv/555555/season/1':
+                return httpx.Response(200, json={'episodes': [{'episode_number': 166}]})
+            if request.url.path == '/3/tv/555555':
+                return httpx.Response(200, json={'id': 555555, 'name': '显式剧集', 'original_name': 'Explicit Show', 'first_air_date': '2024-01-01'})
+            return httpx.Response(200, json={'results': []})
+
+        cfg = {'tmdb_token': 'test-token', 'ai_url': 'http://ai.local/v1/chat/completions', 'ai_model': 'qwen', 'ai_token': ''}
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            lookup = TMDB(client, cfg, Rules([RULES], '', ''), store=self.store, profile_id=1)
+            # 1) EP166 reuses 228429 with 0 AI calls
+            clues, media = await lookup.recognize(Entry(ep166, 'ep166-id', size=100))
+            self.assertEqual((clues.tmdb, clues.season, clues.episodes, media['title']), (228429, 1, (166,), '斗罗大陆Ⅱ绝世唐门'))
+            self.assertEqual(ai_calls, 0)
+            self.assertEqual(media['reused_evidence']['records'], [r165, r167])
+
+            # 2) Explicit [tmdbid-555555] overrides sibling evidence
+            explicit = Entry(f'{folder}/EP166 [tmdbid-555555].mp4', 'exp-id', size=100)
+            c_exp, m_exp = await lookup.recognize(explicit)
+            self.assertEqual((c_exp.tmdb, m_exp['title']), (555555, '显式剧集'))
+
+            # 3) Missing episode (EP999 not in TMDB season 1) falls back to normal AI flow
+            lookup.series_cache.clear()
+            with self.assertRaisesRegex(Exception, '超时'):
+                await lookup.recognize(Entry(f'{folder}/EP999.4K.mp4', 'e999', size=100))
+            self.assertEqual(ai_calls, 1)
+
+            # 4) Conflicting sibling TMDB IDs disable reuse
+            self.store.execute(
+                """INSERT INTO organizer_files(scope,source,profile_id,file_id,size,modified,state,destination,plan,cursor,message,created,updated)
+                   VALUES ('s',?,1,'e168',100,'1','done',?,?,1,'ok',?,?)""",
+                (f'{folder}/EP168.4K.mp4', f'{ARCHIVE}/电视剧/另一部剧 (2024) [tmdbid-999999]/Season 01/EP168.mp4',
+                 json.dumps({'tmdb': 999999, 'kind': 'tv', 'title': '另一部剧'}), now, now),
+            )
+            self.assertIsNone(lookup.sibling_series_evidence(folder, ep166))
+
+    async def test_ai_timeout_continues_scan_and_backfills_once_sibling_confirms(self):
+        self.scan.save({'mode': 'builtin', 'enabled': True, 'rename': False, 'wash': False,
+                        'source': SOURCE, 'archive': ARCHIVE, 'retired': ''})
+        self.scan.save_recognition({'ai_url': 'http://ai.local/v1/chat/completions', 'ai_model': 'qwen', 'ai_token': ''})
+        folder = f'{SOURCE}/D鬥锣DA🦌2'
+        self.drive.add_folder(folder)
+        ep166 = f'{folder}/EP166.4K.mp4'
+        ep167 = f'{folder}/EP167.4K.mp4'
+        self.drive.add(ep166, 'e166')
+        self.drive.add(ep167, 'e167')
+        ai_calls = []
+
+        def handler(request):
+            if request.url.path == '/v1/chat/completions':
+                body = json.loads(request.content)
+                fname = json.loads(body['messages'][1]['content'])['filename']
+                ai_calls.append(fname)
+                if fname == 'EP166.4K.mp4':
+                    raise httpx.ReadTimeout('ai timeout on ep166')
+                return httpx.Response(200, json={'choices': [{'message': {'content': json.dumps({
+                    'title': '斗罗大陆Ⅱ绝世唐门', 'en_title': '', 'year': 2023,
+                    'media_type': 'tv', 'season': 1, 'episodes': [167],
+                })}}]})
+            if request.url.path == '/3/search/tv' and request.url.params.get('query') == '斗罗大陆Ⅱ绝世唐门':
+                return httpx.Response(200, json={'results': [
+                    {'id': 228429, 'name': '斗罗大陆Ⅱ绝世唐门', 'original_name': '斗罗大陆2', 'first_air_date': '2023-06-24'}
+                ]})
+            if request.url.path == '/3/tv/228429/season/1':
+                return httpx.Response(200, json={'episodes': [{'episode_number': 166}, {'episode_number': 167}]})
+            if request.url.path == '/3/tv/228429':
+                return httpx.Response(200, json={'id': 228429, 'name': '斗罗大陆Ⅱ绝世唐门', 'original_name': '斗罗大陆2', 'first_air_date': '2023-06-24'})
+            return httpx.Response(200, json={'results': []})
+
+        await self.scan.http.aclose()
+        self.scan.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        await self.scan.scan()
+        self.store.execute('UPDATE organizer_files SET created=created-60')
+        run_id = self.scan.start(1)
+        await self.scan.execute_run(self.scan.ready_run())
+
+        items = {row['source']: row for row in self.scan.status()['items']}
+        self.assertEqual(items[ep167]['state'], 'done')
+        self.assertEqual(items[ep166]['state'], 'done')
+        # EP166 timed out once, EP167 succeeded, then EP166 backfilled without calling AI again
+        self.assertEqual(ai_calls.count('EP166.4K.mp4'), 1)
+        events = [e['message'] for e in self.scan.logs(1, 1, run_id, 1)['events']]
+        self.assertTrue(any('228429' in msg and 'S01E166' in msg for msg in events))
 
 
 class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):

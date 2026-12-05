@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 
 from .cd2 import CD2, DriveError, cd2_address, drive_path
 from .cleanup import cleanup_file_paths
-from .organizer_lookup import LookupError, TMDB
+from .organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB
 from .organizer_retirement import next_retirement_cleanup, retirement_status
 from .organizer_rules import RULE_SIZE, RULE_URLS, SEASON, TMDB_TAG, Review, Rules, filename_quality, parse_name
 
@@ -33,6 +33,7 @@ WASH_EXCLUDED = '候选文件命中评分规则的排除条件'
 WASH_NO_SLOT = '候选文件未命中洗版版本槽位'
 WASH_SCORE = '未达到 MediaTidy 洗版条件'
 WASH_SLOT_LIMIT = '已经达到评分规则的版本数量上限'
+RETIRE_CONFLICT_ERROR = '淘汰目录已存在同名文件'
 WAITING_CLOUD = '同目录暂停提交新转存，等待在途转存或清理完成后优先整理'
 
 
@@ -59,6 +60,7 @@ class OrganizerSettings(OrganizerRecognition):
     source: str = Field(default='', max_length=4096)
     archive: str = Field(default='', max_length=4096)
     retired: str = Field(default='', max_length=4096)
+    processed_dir: str = Field(default='', max_length=4096)
     retired_cleanup: bool = Field(default=False, strict=True)
     retired_keep_days: int = Field(default=7, ge=0, le=365, strict=True)
     retired_cleanup_time: str = Field(default='03:00', pattern=r'^(?:[01][0-9]|2[0-3]):[0-5][0-9]$')
@@ -157,6 +159,26 @@ def _rewrite_plan_dir(plan, old_dir, new_dir):
     for step in plan.get('steps', []):
         step['source'] = _rewrite_path_prefix(step['source'], old_dir, new_dir)
         step['destination'] = _rewrite_path_prefix(step['destination'], old_dir, new_dir)
+
+
+def resolve_retire_name(original_name, job_id, source_entries, retired_entries, reserved_lower=None):
+    """Pick a conflict-free name in retired root: keep original if free, else append [job_id] / [job_id-N]."""
+    reserved = reserved_lower if reserved_lower is not None else set()
+    retired_lower = {entry.name.casefold() for entry in retired_entries} | reserved
+    source_lower = {entry.name.casefold() for entry in source_entries}
+    if original_name.casefold() not in retired_lower:
+        reserved.add(original_name.casefold())
+        return original_name
+    stem, ext = splitext(original_name)
+    seq = 1
+    while True:
+        tag = f'[{job_id}]' if seq == 1 else f'[{job_id}-{seq}]'
+        candidate = f'{stem} {tag}{ext}'
+        lowered = candidate.casefold()
+        if lowered not in retired_lower and lowered not in source_lower:
+            reserved.add(lowered)
+            return candidate
+        seq += 1
 
 
 def mp_handoff_plan(config, entry):
@@ -356,17 +378,19 @@ class Organizer:
                 self.stop(self.active_run.profile_id)
 
     def validate(self, config):
-        for key in ('source', 'archive', 'retired'):
+        for key in ('source', 'archive', 'retired', 'processed_dir'):
             if config[key].strip():
                 config[key] = drive_path(config[key])
-        paths = [config[key] for key in ('source', 'archive', 'retired') if config[key]]
+        paths = [config[key] for key in ('source', 'archive', 'retired', 'processed_dir') if config[key]]
         if len({path.split('/')[1] for path in paths}) > 1:
-            raise ValueError('待整理、归档和淘汰目录须位于同一个 CD2 网盘')
-        source, archive, retired = (config[k] for k in ('source', 'archive', 'retired'))
-        if source and any(p and overlaps(source, p) for p in (archive, retired)):
-            raise ValueError('待整理目录不能与归档或淘汰目录重叠')
+            raise ValueError('待整理、归档、淘汰和残留目标目录须位于同一个 CD2 网盘')
+        source, archive, retired, processed_dir = (config[k] for k in ('source', 'archive', 'retired', 'processed_dir'))
+        if source and any(p and overlaps(source, p) for p in (archive, retired, processed_dir)):
+            raise ValueError('待整理目录不能与归档、淘汰或残留目标目录重叠')
         if archive and retired and (archive == retired or archive.startswith(retired + '/')):
             raise ValueError('归档目录不能设在淘汰目录里')
+        if processed_dir and archive and overlaps(processed_dir, archive):
+            raise ValueError('残留目标目录不能与归档目录重叠')
         if config['cd2_url'].strip():
             config['cd2_url'] = cd2_address(config['cd2_url'])
         config['cd2_token'] = self.token(config['cd2_token'])
@@ -472,13 +496,19 @@ class Organizer:
         profiles = self.profiles()
         profile = next(item for item in profiles if item['id'] == profile_id)
         count = self.store.rows('SELECT COUNT(*) AS n FROM organizer_files WHERE profile_id=?', (profile_id,))[0]['n']
-        items = self.store.rows("""SELECT id,source,destination,state,message,updated,plan FROM organizer_files
+        items = self.store.rows("""SELECT id,source,destination,state,message,updated,plan,cursor FROM organizer_files
             WHERE profile_id=? ORDER BY updated DESC,id DESC LIMIT 20 OFFSET ?""", (profile_id, (page-1)*20))
         for item in items:
-            plan = json.loads(item.pop('plan') or '{}')
+            raw_plan = item.pop('plan') or ''
+            cursor = item.pop('cursor', 0)
+            plan = json.loads(raw_plan) if raw_plan else {}
             item['retired'] = plan.get('retired', [])
             item['title'] = plan.get('title', '')
             item['tmdb'] = plan.get('tmdb')
+            item['retryable'] = (
+                item['state'] == 'review'
+                and (not raw_plan or (cursor == 0 and item['message'] == RETIRE_CONFLICT_ERROR))
+            )
         return {'settings': public, 'profile': profile, 'profiles': profiles,
                 'retirement': retirement_status(self.store, profile_id),
                 'active': profile['run_state'] in ('running', 'stopping'),
@@ -515,8 +545,11 @@ class Organizer:
         self.wake.set()
 
     def retry(self, job_id, profile_id=1):
-        changed = self.store.execute("""UPDATE organizer_files SET state='waiting',message='',updated=?
-            WHERE id=? AND profile_id=? AND state='review' AND plan=''""", (time.time(), job_id, profile_id)).rowcount
+        changed = self.store.execute("""UPDATE organizer_files
+            SET state='waiting',plan='',destination='',cursor=0,message='',updated=?
+            WHERE id=? AND profile_id=? AND state='review'
+              AND (plan='' OR (cursor=0 AND message=?))""",
+            (time.time(), job_id, profile_id, RETIRE_CONFLICT_ERROR)).rowcount
         if not changed:
             raise ValueError('只有尚未提交移动的记录可以重新识别')
         self.store.execute('UPDATE organizer_profiles SET next_scan=? WHERE id=? AND next_scan IS NOT NULL',
@@ -735,12 +768,17 @@ class Organizer:
                 if profile_id != 1:
                     identity.append(profile_id)
                 scope = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+                result = []
+                touched_folders = set()
+                ai_timeout_entries = []
                 if not preview:
                     for row in self.store.rows("""SELECT * FROM organizer_files WHERE scope=?
                         AND state IN ('planned','moving','uncertain') ORDER BY id""", (scope,)):
                         await self.apply(drive, row, config, run, lookup=lookup)
                         self.log_result(run, row['id'])
-                result = []
+                        top = self._source_top_folder(config['source'], row['source'])
+                        if top:
+                            touched_folders.add(top)
                 async for entry in self.walk(drive, source, run):
                     if run:
                         run.check()
@@ -778,13 +816,23 @@ class Organizer:
                         if record:
                             if run:
                                 run.check()
+                            if run and plan.get('reused_evidence'):
+                                ev = plan['reused_evidence']
+                                refs = ', '.join(f'#{rid}' for rid in ev['records'][:6])
+                                eps = '-'.join(f'E{ep:02d}' for ep in (ev['episodes'][0], ev['episodes'][-1])) if len(ev['episodes']) > 1 else f'E{ev["episodes"][0]:02d}'
+                                self.note(run, f'复用同批已确认记录 {refs} 的 TMDB {ev["tmdb"]} 核对 S{ev["season"]:02d}{eps} · {entry.path}')
                             self.update(record['id'], state='planned', message=plan['message'],
                                         destination=plan['destination'], plan=json.dumps(plan, ensure_ascii=False))
                             await self.apply(drive, {**record, 'state': 'planned', 'plan': json.dumps(plan)}, config, run, lookup=lookup)
+                            top = self._source_top_folder(config['source'], entry.path)
+                            if top:
+                                touched_folders.add(top)
                     except (Review, ValueError) as error:
                         item.update(state='review', message=str(error))
                         if record:
                             self.update(record['id'], state='review', message=str(error))
+                            if str(error) == AI_TIMEOUT_REVIEW and lookup is not None:
+                                ai_timeout_entries.append((record['id'], entry))
                     except (DriveError, LookupError) as error:
                         item.update(state='waiting', message=str(error))
                         if record:
@@ -801,7 +849,118 @@ class Organizer:
                         result.append(item)
                         if len(result) >= 10:
                             break
+                if not preview and ai_timeout_entries and lookup is not None:
+                    await self.backfill_ai_timeouts(drive, lookup, rules, config, scope, ai_timeout_entries, touched_folders, run)
+                if not preview and config.get('processed_dir') and touched_folders:
+                    await self.move_residual_folders(drive, scope, config, sorted(touched_folders), run)
             return result
+
+    async def backfill_ai_timeouts(self, drive, lookup, rules, config, scope, entries, touched_folders, run=None):
+        """Targeted one-shot recheck for AI-timeout items when later sibling episodes confirmed the show's TMDB ID."""
+        for record_id, entry in entries:
+            if run:
+                run.check()
+            rows = self.store.rows(
+                "SELECT * FROM organizer_files WHERE id=? AND state='review' AND plan='' AND cursor=0 AND message=?",
+                (record_id, AI_TIMEOUT_REVIEW),
+            )
+            if not rows:
+                continue
+            parent_dir = dirname(entry.path)
+            parent = basename(parent_dir)
+            series_folder = dirname(parent_dir) if SEASON.fullmatch(TMDB_TAG.sub('', parent).strip()) else parent_dir
+            if lookup.sibling_series_evidence(series_folder, entry.path) is None:
+                continue
+            record = rows[0]
+            try:
+                self.update(record_id, state='waiting', message='')
+                plan = await self.plan(drive, lookup, rules, config, entry, scope)
+                if run and plan.get('reused_evidence'):
+                    ev = plan['reused_evidence']
+                    refs = ', '.join(f'#{rid}' for rid in ev['records'][:6])
+                    eps = '-'.join(f'E{ep:02d}' for ep in (ev['episodes'][0], ev['episodes'][-1])) if len(ev['episodes']) > 1 else f'E{ev["episodes"][0]:02d}'
+                    self.note(run, f'本轮定向补核：复用同批已确认记录 {refs} 的 TMDB {ev["tmdb"]} 核对 S{ev["season"]:02d}{eps} · {entry.path}')
+                self.update(record_id, state='planned', message=plan['message'],
+                            destination=plan['destination'], plan=json.dumps(plan, ensure_ascii=False))
+                await self.apply(drive, {**record, 'state': 'planned', 'plan': json.dumps(plan)}, config, run, lookup=lookup)
+                self.log_result(run, record_id)
+                top = self._source_top_folder(config['source'], entry.path)
+                if top:
+                    touched_folders.add(top)
+            except (Review, ValueError) as error:
+                self.update(record_id, state='review', message=str(error))
+                self.log_result(run, record_id)
+            except (DriveError, LookupError) as error:
+                self.update(record_id, state='review', message=str(error))
+                self.log_result(run, record_id)
+
+    @staticmethod
+    def _source_top_folder(source_root, file_path):
+        prefix = source_root.rstrip('/') + '/'
+        if not file_path.startswith(prefix):
+            return None
+        rest = file_path[len(prefix):]
+        if '/' not in rest:
+            return None
+        return prefix + rest.split('/', 1)[0]
+
+    async def _folder_has_video(self, drive, folder_path, run=None):
+        entry = await drive.stat(folder_path)
+        if not entry or not entry.directory:
+            return None
+        visited = {entry.id}
+        pending = [folder_path]
+        while pending:
+            if run:
+                run.check()
+            current = pending.pop()
+            for child in await drive.children(current, refresh=True):
+                if child.directory and child.id not in visited and not child.name.startswith('.'):
+                    visited.add(child.id)
+                    pending.append(child.path)
+                elif video(child):
+                    return True
+        return False
+
+    async def move_residual_folders(self, drive, scope, config, folders, run=None):
+        target_dir = config['processed_dir']
+        mount = '/' + target_dir.split('/')[1]
+        for folder in folders:
+            if run:
+                run.check()
+            prefix = folder + '/'
+            unfinished = self.store.rows(
+                """SELECT 1 FROM organizer_files WHERE scope=?
+                   AND state IN ('waiting','planned','moving','uncertain','review')
+                   AND substr(source, 1, ?)=? LIMIT 1""",
+                (scope, len(prefix), prefix),
+            )
+            if unfinished:
+                continue
+            if self.active_deletion(folder + '/_'):
+                continue
+            try:
+                async with self.operation_lock:
+                    has_video = await self._folder_has_video(drive, folder, run)
+                    if has_video is not False:
+                        continue
+                    await self.require_folder(drive, mount, False)
+                    await self.folder(drive, mount, target_dir, create=True, run=run)
+                    name = basename(folder)
+                    existing = find_exact(await drive.children(target_dir, refresh=True), name)
+                    if existing is not None:
+                        if run:
+                            self.note(run, f'残留父目录目标已存在同名文件夹，跳过移动：{folder}', 'warning')
+                        continue
+                    moved = await drive.move(folder, target_dir)
+                    if run:
+                        if moved:
+                            self.note(run, f'已移走整理后残留父目录 {folder} → {target_dir}/{name}')
+                        else:
+                            self.note(run, f'残留父目录移动未确认，已保留：{folder}', 'warning')
+            except (DriveError, Review) as error:
+                if run:
+                    self.note(run, f'移动残留父目录失败 {folder} · {error}', 'warning')
 
     @staticmethod
     async def require_folder(drive, path, preview):
@@ -932,6 +1091,8 @@ class Organizer:
         score_notes = []
         plan = {'title': media['title'], 'tmdb': clues.tmdb, 'kind': clues.kind, 'year': media.get('year'),
                 'incoming': asdict(entry), 'settings': {k: config[k] for k in PLAN_SETTINGS}, 'quality': facts}
+        if media.get('reused_evidence'):
+            plan['reused_evidence'] = media['reused_evidence']
         if config['wash']:
             plan['wash_basis'] = {'folder': folder_path, 'videos': archive_video_key(children)}
         if config['wash'] and old:
@@ -964,9 +1125,6 @@ class Organizer:
                 comparison = rules.compare(quality, facts, resident_facts)
                 if not comparison.accepted:
                     return reject(WASH_SCORE + ' · ' + comparison.reason)
-                if await self.folder(drive, retired_mount, retired_folder) and find_exact(
-                        await drive.children(retired_folder), resident.name):
-                    raise Review('淘汰目录已存在同名文件')
                 score_notes.append(comparison.reason)
                 retired.append((resident, retired_folder + '/' + resident.name))
             max_versions = (quality.get('version') or {}).get('max_versions')
@@ -1095,18 +1253,9 @@ class Organizer:
                     if archive_video_key(entries) != basis['videos']:
                         self.update(jid, state='waiting', plan='', destination='', message='归档目录的版本已变化，将重新核对')
                         return
-                if unsubmitted and retire_steps and not rejection:
-                    names = [basename(step['destination']) for step in retire_steps]
-                    if len(set(name.casefold() for name in names)) != len(names):
-                        raise Review('待淘汰文件存在同名冲突')
-                    mount = '/' + retired_folder.split('/')[1]
-                    if await self.folder(drive, mount, retired_folder):
-                        entries = await drive.children(retired_folder, refresh=True)
-                        for step, name in zip(retire_steps, names):
-                            target = find_exact(entries, name)
-                            if target is not None and not matches(target, step['entry']):
-                                raise Review('淘汰目录已存在同名文件')
-                for step in plan['steps'][cursor:]:
+                reserved_retire_names = set()
+                while cursor < len(plan['steps']):
+                    step = plan['steps'][cursor]
                     if run:
                         run.check()
                     latest = self.config(profile_id)
@@ -1126,6 +1275,45 @@ class Organizer:
                         if step['retire']:
                             await self.require_folder(drive, '/' + config['retired'].split('/')[1], False)
                             await self.folder(drive, '/' + config['retired'].split('/')[1], dirname(destination), create=True, run=run)
+                            retired_entries = await drive.children(dirname(destination), refresh=True)
+                            identity = step['entry']
+                            same_case_conflict = [
+                                item for item in retired_entries
+                                if item.name.casefold() == basename(destination).casefold()
+                                and not matches(item, identity)
+                            ]
+                            if same_case_conflict:
+                                conflict_path = destination
+                                source_entries = await drive.children(dirname(source), refresh=True)
+                                new_name = resolve_retire_name(
+                                    basename(source), jid, source_entries, retired_entries, reserved_retire_names,
+                                )
+                                renamed_source = dirname(source) + '/' + new_name
+                                new_destination = dirname(destination) + '/' + new_name
+                                rename_step = {
+                                    'mode': 'rename', 'source': source, 'destination': renamed_source,
+                                    'entry': identity, 'retire': True, 'conflict_path': conflict_path,
+                                }
+                                move_step = {
+                                    'mode': 'move', 'source': renamed_source, 'destination': new_destination,
+                                    'entry': identity, 'retire': True, 'conflict_path': conflict_path,
+                                }
+                                plan['steps'][cursor:cursor + 1] = [rename_step, move_step]
+                                if plan.get('destination') == conflict_path:
+                                    plan['destination'] = new_destination
+                                for item in plan.get('retired', []):
+                                    if item.get('destination') == conflict_path:
+                                        item['destination'] = new_destination
+                                        item['conflict_path'] = conflict_path
+                                self.update(jid, state='planned', cursor=cursor,
+                                            destination=plan['destination'], plan=json.dumps(plan, ensure_ascii=False))
+                                if run:
+                                    self.note(
+                                        run,
+                                        f'淘汰重名自动加后缀：原淘汰原因 {plan["message"]} · 冲突路径 {conflict_path} · 最终路径 {new_destination}',
+                                    )
+                                continue
+                            reserved_retire_names.add(basename(destination).casefold())
                         else:
                             try:
                                 await self.folder(drive, config['archive'], dirname(destination), create=True, run=run)
