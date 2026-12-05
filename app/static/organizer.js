@@ -127,6 +127,7 @@ function renderOrganizerProfiles(profiles) {
       organizerButton('只读预览', 'preview', profile.id, isExternal || active),
       organizerButton('编辑', 'edit', profile.id),
       organizerButton('复制配置', 'copy', profile.id),
+      organizerButton('删除', 'delete', profile.id, active || profiles.length <= 1, 'danger'),
     );
     card.append(head, paths, text('p', times.join(' · '), 'hint'));
     if (profile.run_message && !active) {
@@ -617,6 +618,20 @@ $('organizer-profiles').addEventListener('click', async event => {
       await openOrganizerTab('logs', id, queued.run_id);
     }
     if (command === 'stop') await stopOrganizer(id);
+    if (command === 'delete') {
+      const profile = organizerUI.data?.profiles.find(p => p.id === id);
+      const label = profile?.name || ('#' + id);
+      if (!confirm(`确定删除整理方案「${label}」吗？\n\n仅删除该方案配置及本地历史记录，不会影响云盘中的任何文件。`)) return;
+      await api('/organizer/profiles/' + id, undefined, undefined, 'DELETE');
+      if (organizerUI.profileId === id) {
+        const remaining = (organizerUI.data?.profiles || []).filter(p => p.id !== id);
+        organizerUI.profileId = remaining[0]?.id || 1;
+        organizerUI.runId = organizerUI.focusRunId = null;
+      }
+      organizerUI.profileList = '';
+      toast('已删除整理方案「' + label + '」');
+      await loadOrganizer();
+    }
     if (command === 'preview') {
       const request = ++organizerUI.previewRequest;
       const result = await api('/organizer/preview?profile_id=' + id, {});

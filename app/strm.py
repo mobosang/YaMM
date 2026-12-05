@@ -16,7 +16,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from .cd2 import CD2, DriveError, drive_path, path_segment
-from .organizer import VIDEO_EXTENSIONS
+from .organizer import SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS, subtitle_suffix_for_video
 from .organizer_lookup import LookupError
 from .organizer_rules import Review
 from .om_cache import MAX_ASSET_BYTES, OMCache
@@ -24,6 +24,8 @@ from .strm_metadata import Probe, StrmMetadata, mediainfo
 
 
 log = logging.getLogger(__name__)
+MAX_SUBTITLE_BYTES = 64 * 1024 * 1024
+SUBTITLE_HEADERS = {'user-agent', 'referer', 'origin', 'cookie'}
 SECRET_FIELDS = ('push_token', 'emby_token')
 FLAG_FIELDS = ('EnableRealtimeMonitor', 'EnableChapterImageExtraction', 'ExtractChapterImagesDuringLibraryScan',
                'EnableMarkerDetection', 'EnableMarkerDetectionDuringLibraryScan')
@@ -94,7 +96,7 @@ class Exports:
             raise
         directory.chmod(0o755)
 
-    def write(self, rel, content, *, expected=None, shared=False):
+    def write(self, rel, content, *, expected=None, shared=False, max_bytes=8 * 1024 * 1024):
         path = self.file(rel)
         next_hash = hashlib.sha256(content).hexdigest()
         if path.exists():
@@ -102,7 +104,7 @@ class Exports:
                 raise Review('本地输出位置被同名目录占用')
             if shared:
                 return None
-            if path.stat().st_size > 8 * 1024 * 1024:
+            if path.stat().st_size > max_bytes:
                 raise Review('本地同名文件不属于本次生成')
             old_hash = checksum(path)
             if old_hash == next_hash:
@@ -127,7 +129,8 @@ class Exports:
 
     def remove(self, rel, expected):
         path = self.file(rel)
-        if path.is_file() and path.stat().st_size <= 8 * 1024 * 1024 and checksum(path) == expected:
+        limit = MAX_SUBTITLE_BYTES if PurePosixPath(rel).suffix.lower() in SUBTITLE_EXTENSIONS else 8 * 1024 * 1024
+        if path.is_file() and path.stat().st_size <= limit and checksum(path) == expected:
             path.unlink()
             return True
         return False
@@ -287,6 +290,25 @@ class Strm:
             self.pending.pop(plan_id, None)
         return plan_id
 
+    def delete(self, plan_id):
+        self.plan(plan_id)
+        if self.plan_running == plan_id:
+            raise ValueError('该 STRM 方案正在生成，请完成后再删除')
+        watcher = self.watchers.pop(plan_id, None)
+        if watcher is not None and not watcher.done():
+            watcher.cancel()
+        self.next_full.pop(plan_id, None)
+        self.pending.pop(plan_id, None)
+        self.connections.pop(plan_id, None)
+        with self.store.db:
+            self.store.db.execute(
+                'DELETE FROM strm_onemedia_reads WHERE run_id IN (SELECT id FROM strm_runs WHERE plan_id=?)',
+                (plan_id,),
+            )
+            self.store.db.execute('DELETE FROM strm_runs WHERE plan_id=?', (plan_id,))
+            self.store.db.execute('DELETE FROM strm_items WHERE plan_id=?', (plan_id,))
+            self.store.db.execute('DELETE FROM strm_plans WHERE id=?', (plan_id,))
+
     def status(self, plan_id=None, page=1):
         profiles = self.organizer.profiles()
         plans = self.plans()
@@ -314,17 +336,109 @@ class Strm:
         base = self.organizer.config(config['profile_id'])
         return CD2(base['cd2_url'], (config['push_token'] if push else '') or base['cd2_token'])
 
-    async def walk(self, drive, entry):
+    async def walk(self, drive, entry, dir_cache=None):
         stack = [entry]
         while stack:
             item = stack.pop()
             if item.directory:
-                for child in reversed(await drive.children(item.path)):
+                children = await drive.children(item.path)
+                if dir_cache is not None:
+                    dir_cache[item.path] = children
+                for child in reversed(children):
                     if str(PurePosixPath(child.path).parent) != item.path:
                         raise DriveError('CD2 目录条目越界')
                     stack.append(child)
             elif PurePosixPath(item.path).suffix.lower() in VIDEO_EXTENSIONS:
                 yield item
+
+    @staticmethod
+    def match_archive_subtitles(config, entry, dir_entries):
+        if not dir_entries:
+            return {}
+        prefix = config['source'] + '/'
+        subs = [e for e in dir_entries if not e.directory and PurePosixPath(e.path).suffix.lower() in SUBTITLE_EXTENSIONS]
+        if not subs:
+            return {}
+        video_count = sum(1 for e in dir_entries if not e.directory and PurePosixPath(e.path).suffix.lower() in VIDEO_EXTENSIONS)
+        matched = {}
+        for sub in subs:
+            if not sub.path.startswith(prefix):
+                continue
+            if subtitle_suffix_for_video(entry.name, sub.name) or video_count <= 1:
+                matched[sub.path[len(prefix):]] = sub
+        return matched
+
+    async def download_subtitle(self, drive, entry):
+        if entry.size < 0 or entry.size > MAX_SUBTITLE_BYTES:
+            raise ValueError(f'字幕文件超过大小上限（{MAX_SUBTITLE_BYTES // (1024 * 1024)} MB）')
+        if entry.size == 0:
+            return b''
+        link = await drive.download_link(entry.path)
+        headers = {}
+        url = ''
+        direct = getattr(link, 'directUrl', '') or ''
+        rel_url = getattr(link, 'downloadUrlPath', '') or ''
+        if direct:
+            parsed = urlsplit(direct)
+            if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+                raise DriveError('CD2 返回的字幕直链地址无效')
+            url = direct
+            for k, v in (getattr(link, 'additionalHeaders', None) or {}).items():
+                if k.lower() in SUBTITLE_HEADERS and '\r' not in v and '\n' not in v:
+                    headers[k.lower()] = v
+            ua = getattr(link, 'userAgent', '') or ''
+            if ua and '\r' not in ua and '\n' not in ua:
+                headers.setdefault('user-agent', ua)
+        elif rel_url and getattr(drive, 'address', ''):
+            url = drive.address.rstrip('/') + '/' + rel_url.lstrip('/')
+            for key, val in getattr(drive, 'metadata', ()) or ():
+                if key.lower() == 'authorization':
+                    headers['authorization'] = val
+        else:
+            raise DriveError('CD2 未返回字幕下载链接')
+        buf = bytearray()
+        async with self.http.stream('GET', url, headers=headers, follow_redirects=True) as response:
+            if response.status_code != 200:
+                raise DriveError(f'字幕下载失败（HTTP {response.status_code}）')
+            async for chunk in response.aiter_bytes(65536):
+                buf.extend(chunk)
+                if len(buf) > MAX_SUBTITLE_BYTES:
+                    raise ValueError(f'字幕文件超过大小上限（{MAX_SUBTITLE_BYTES // (1024 * 1024)} MB）')
+        return bytes(buf)
+
+    async def sync_subtitles(self, plan_id, config, drive, exports, entry, source, owned, prev_subs, dir_cache):
+        parent = str(PurePosixPath(source).parent)
+        dir_entries = dir_cache.get(parent)
+        if dir_entries is None:
+            try:
+                dir_entries = await drive.children(parent)
+                dir_cache[parent] = dir_entries
+            except DriveError:
+                return dict(prev_subs), False
+        matched = self.match_archive_subtitles(config, entry, dir_entries)
+        next_subs = dict(prev_subs)
+        changed = False
+        for old_rel in list(next_subs):
+            if old_rel not in matched:
+                if old_rel in owned:
+                    if exports.remove(old_rel, owned[old_rel]) or not exports.file(old_rel).exists():
+                        del owned[old_rel]
+                del next_subs[old_rel]
+                changed = True
+        for sub_rel, sub_entry in sorted(matched.items()):
+            fp = list(sub_entry.fingerprint)
+            if next_subs.get(sub_rel) == fp and exports.file(sub_rel).is_file():
+                continue
+            try:
+                content = await self.download_subtitle(drive, sub_entry)
+                sha = exports.write(sub_rel, content, expected=owned.get(sub_rel), max_bytes=MAX_SUBTITLE_BYTES)
+                if sha:
+                    owned[sub_rel] = sha
+                next_subs[sub_rel] = fp
+                changed = True
+            except (DriveError, Review, ValueError, OSError, httpx.HTTPError) as error:
+                log.warning('Subtitle download failed for %s: %s', sub_entry.path, error)
+        return next_subs, changed
 
     async def preview(self, plan_id):
         config = self.plan(plan_id)
@@ -441,7 +555,7 @@ class Strm:
             counts['probe_bytes'] += measured or 0
             counts['probe_unknown'] += int(measured is None)
 
-    async def generate(self, plan_id, config, drive, metadata, exports, entry, counts, run_id):
+    async def generate(self, plan_id, config, drive, metadata, exports, entry, counts, run_id, dir_cache=None):
         source = entry.path
         rel = PurePosixPath(source[len(config['source']) + 1:])
         pointer = str(rel.with_suffix('.strm'))
@@ -452,6 +566,8 @@ class Strm:
                            (plan_id, source, time.time()))
         row = self.store.rows('SELECT * FROM strm_items WHERE plan_id=? AND source=?', (plan_id, source))[0]
         owned = json.loads(row['artifacts'])
+        prev_subs = json.loads(row.get('subtitle_state') or '{}')
+        dir_cache = dir_cache if dir_cache is not None else {}
         previous_probe = json.loads(row['probe_result'] or '{}')
         probe_key = json.dumps([entry.fingerprint, config['probe_mib'], self.probe.available()])
         optical_hash = json.dumps(entry.optical_hash) if entry.optical_hash else ''
@@ -471,7 +587,15 @@ class Strm:
                         self.update(plan_id, source, om_hash=optical_hash, om_status='stored' if seeded else 'known')
                     except (Review, ValueError):
                         pass
-                counts['unchanged'] += 1
+                next_subs, sub_changed = await self.sync_subtitles(
+                    plan_id, config, drive, exports, entry, source, owned, prev_subs, dir_cache,
+                )
+                if sub_changed:
+                    self.update(plan_id, source, artifacts=json.dumps(owned, ensure_ascii=False),
+                                subtitle_state=json.dumps(next_subs, ensure_ascii=False))
+                    counts['generated'] += 1
+                else:
+                    counts['unchanged'] += 1
                 return
             if row['state'] == 'review' and same and time.time() - row['updated'] < 300:
                 counts['issues'] += 1
@@ -547,6 +671,9 @@ class Strm:
                 self.update(plan_id, source, probe_key='', probe_status='', probe_result='', probe_bytes=None)
             existed = path.is_file()
             write(pointer, (destination + '\n').encode())
+            next_subs, _ = await self.sync_subtitles(
+                plan_id, config, drive, exports, entry, source, owned, prev_subs, dir_cache,
+            )
             om_status = ''
             if key:
                 if cached:
@@ -567,6 +694,7 @@ class Strm:
             if config['emby_notify'] and not notify:
                 notice_status = '缺少独立的资源目录，已跳过' if nova else '缺少有效媒体流 JSON，已跳过'
             self.update(plan_id, source, fingerprint=fingerprint, artifacts=json.dumps(owned, ensure_ascii=False),
+                        subtitle_state=json.dumps(next_subs, ensure_ascii=False),
                         state='done', message='', om_hash=optical_hash, om_status=om_status,
                         notice_type='Modified' if existed else 'Created',
                         notice_path=notice_path,
@@ -603,7 +731,7 @@ class Strm:
                 if not removed and exports.file(path).exists():
                     conflict = True
             notify = removed_pointer and config['emby_notify'] and row['notice_status'] == 'Emby 已接收通知'
-            self.update(plan_id, source, artifacts='{}', state='removed', notice_type='Deleted', notice_path='',
+            self.update(plan_id, source, artifacts='{}', subtitle_state='{}', state='removed', notice_type='Deleted', notice_path='',
                         notice_due=time.time() + config['emby_delay'] if notify else None,
                         notice_status='等待通知' if notify else '', message='本地有手动改过的文件，已保留' if conflict else '')
             counts['removed'] += int(removed_pointer)
@@ -629,13 +757,14 @@ class Strm:
                 bound = self.store.rows('SELECT source_identity FROM strm_plans WHERE id=?', (plan_id,))[0]['source_identity']
                 if identity != bound:
                     raise DriveError('CD2 归档目录身份已变化，本地文件保留')
+                dir_cache = {}
                 for scope in paths or [config['source']]:
                     node = root if scope == root.path else await drive.stat(scope)
                     seen = set()
                     if node:
-                        async for entry in self.walk(drive, node):
+                        async for entry in self.walk(drive, node, dir_cache=dir_cache):
                             seen.add(entry.path)
-                            await self.generate(plan_id, config, drive, metadata, exports, entry, counts, run_id)
+                            await self.generate(plan_id, config, drive, metadata, exports, entry, counts, run_id, dir_cache=dir_cache)
                     await self.prune(plan_id, config, drive, exports, root, scope, seen, counts)
                 directory_bytes = drive.directory_bytes
         except asyncio.CancelledError:
@@ -665,8 +794,13 @@ class Strm:
                     path = drive_path(path)
                 except ValueError:
                     continue
-                if change.isDirectory or PurePosixPath(path).suffix.lower() in VIDEO_EXTENSIONS:
+                suffix = PurePosixPath(path).suffix.lower()
+                if change.isDirectory or suffix in VIDEO_EXTENSIONS:
                     paths[path] = time.time() + delay
+                elif suffix in SUBTITLE_EXTENSIONS:
+                    parent = str(PurePosixPath(path).parent)
+                    if under(parent, source):
+                        paths[parent] = time.time() + delay
         if len(paths) > 500:
             self.pending[plan_id] = {source: time.time() + delay}
 

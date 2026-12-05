@@ -59,13 +59,22 @@ async function loadStrm() {
     if (plan.connection) status.append(text('small', plan.connection));
     const actions = document.createElement('td');
     const buttons = text('div', '', 'actions');
+    const delBtn = strmButton('删除', async () => {
+      if (!confirm(`确定删除 STRM 方案「${plan.name}」吗？\n\n仅删除该方案配置及同步记录，不会删除本地已生成的 STRM 文件或云盘文件。`)) return;
+      await api('/strm/plans/' + plan.id, undefined, undefined, 'DELETE');
+      if (strmUI.selected === plan.id) strmUI.selected = null;
+      toast('已删除 STRM 方案「' + plan.name + '」');
+      await loadStrm();
+    }, plan.running);
+    delBtn.className = 'danger';
     buttons.append(strmButton('编辑', () => editStrm(plan.id), plan.running),
       strmButton('预览', () => previewStrm(plan.id)),
       strmButton('立即生成', async () => {
         await api('/strm/run?plan_id=' + plan.id, {});
         await strmHistory(plan.id);
       }, anyRunning),
-      strmButton('记录', () => strmHistory(plan.id)));
+      strmButton('记录', () => strmHistory(plan.id)),
+      delBtn);
     actions.append(buttons);
     return strmRow(name, status, actions);
   }));

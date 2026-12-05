@@ -227,6 +227,12 @@ async def strm_run(plan_id: int = Query(..., ge=1)):
     return {'id': app.state.strm.start(plan_id)}
 
 
+@app.delete('/api/strm/plans/{plan_id}')
+async def strm_delete(plan_id: int):
+    app.state.strm.delete(plan_id)
+    return {'ok': True}
+
+
 @app.get('/api/organizer')
 async def organizer_status(page: int = Query(1, ge=1, le=1_000_000), profile_id: int = Query(1, ge=1)):
     return app.state.organizer.status(page, profile_id)
@@ -235,6 +241,12 @@ async def organizer_status(page: int = Query(1, ge=1, le=1_000_000), profile_id:
 @app.post('/api/organizer/profiles')
 async def organizer_create(value: OrganizerProfileForm):
     return {'id': app.state.organizer.create(value.name or '', value.model_dump(exclude_unset=True), value.copy_from)}
+
+
+@app.delete('/api/organizer/profiles/{profile_id}')
+async def organizer_delete(profile_id: int):
+    app.state.organizer.delete(profile_id)
+    return {'ok': True}
 
 
 @app.post('/api/organizer/settings')

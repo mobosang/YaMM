@@ -78,7 +78,7 @@ class Store:
           probe_result TEXT NOT NULL DEFAULT '', probe_bytes INTEGER,
           om_hash TEXT NOT NULL DEFAULT '', om_status TEXT NOT NULL DEFAULT '',
           notice_type TEXT NOT NULL DEFAULT '', notice_due REAL, notice_status TEXT NOT NULL DEFAULT '',
-          notice_path TEXT NOT NULL DEFAULT '',
+          notice_path TEXT NOT NULL DEFAULT '', subtitle_state TEXT NOT NULL DEFAULT '{}',
           message TEXT NOT NULL DEFAULT '', updated REAL NOT NULL, PRIMARY KEY(plan_id,source));
         CREATE INDEX IF NOT EXISTS strm_item_history ON strm_items(plan_id,updated DESC);
         CREATE INDEX IF NOT EXISTS strm_notice_queue ON strm_items(notice_due) WHERE notice_due IS NOT NULL;
@@ -118,9 +118,10 @@ class Store:
                 self.db.execute(f'ALTER TABLE strm_runs ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0')
         self.db.execute('CREATE INDEX IF NOT EXISTS strm_run_probe_period ON strm_runs(finished) WHERE probe_bytes>0 OR probe_unknown>0')
         strm_columns = {row[1] for row in self.db.execute('PRAGMA table_info(strm_items)')}
-        for name in ('om_hash', 'om_status', 'notice_path'):
+        for name in ('om_hash', 'om_status', 'notice_path', 'subtitle_state'):
             if name not in strm_columns:
-                self.db.execute(f"ALTER TABLE strm_items ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+                default = "'{}'" if name == 'subtitle_state' else "''"
+                self.db.execute(f"ALTER TABLE strm_items ADD COLUMN {name} TEXT NOT NULL DEFAULT {default}")
         if 'media_kind' not in {row[1] for row in self.db.execute('PRAGMA table_info(strm_onemedia_reads)')}:
             self.db.execute("ALTER TABLE strm_onemedia_reads ADD COLUMN media_kind TEXT NOT NULL DEFAULT ''")
         if 'retirement_run_id' not in {row[1] for row in self.db.execute('PRAGMA table_info(directory_clears)')}:

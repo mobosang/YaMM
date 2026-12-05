@@ -1561,6 +1561,56 @@ tv:
         self.assertIn('缺少可信 SHA-1', by_src[no_sha]['message'])
         self.assertEqual([w for w in self.drive.writes if w[0] == 'move'], [])
 
+    async def test_archives_and_renames_multi_format_subtitles_alongside_video(self):
+        self.scan.save({'rename': True})
+        folder = SOURCE + '/电影包'
+        self.drive.add_folder(folder)
+        self.drive.add_folder(folder + '/Subs')
+        video_name = '哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        self.drive.add(folder + '/' + video_name, 'vid-1')
+        self.drive.add(folder + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.srt', 'sub-1')
+        self.drive.add(folder + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.zh-CN.ass', 'sub-2')
+        self.drive.add(folder + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.sup', 'sub-3')
+        self.drive.add(folder + '/Subs/chs.srt', 'sub-4')
+
+        await self.stabilize()
+
+        self.assertIn(MOVIE + '/哥斯拉vs碧奥兰蒂 (1989).mkv', self.drive.entries)
+        self.assertIn(MOVIE + '/哥斯拉vs碧奥兰蒂 (1989).srt', self.drive.entries)
+        self.assertIn(MOVIE + '/哥斯拉vs碧奥兰蒂 (1989).zh-CN.ass', self.drive.entries)
+        self.assertIn(MOVIE + '/哥斯拉vs碧奥兰蒂 (1989).sup', self.drive.entries)
+        self.assertIn(MOVIE + '/哥斯拉vs碧奥兰蒂 (1989).chs.srt', self.drive.entries)
+
+    async def test_delete_profile_guards_and_cascade_cleanup(self):
+        # Cannot delete the only remaining organizer profile
+        with self.assertRaisesRegex(ValueError, '至少保留一个整理方案'):
+            self.scan.delete(1)
+
+        p2 = self.scan.create('临时验收方案', {'source': '/115open/待整理2', 'archive': '/115open/Media2'}, copy_from=1)
+        # Bound STRM plan blocks organizer profile deletion
+        self.store.execute('INSERT INTO strm_plans(settings) VALUES (?)', (json.dumps({'profile_id': p2}),))
+        with self.assertRaisesRegex(ValueError, 'STRM 方案绑定'):
+            self.scan.delete(p2)
+        self.store.execute('DELETE FROM strm_plans')
+
+        # Active/queued run blocks deletion
+        self.scan.save({'enabled': True}, p2)
+        run_id = self.scan.start(p2)
+        with self.assertRaisesRegex(ValueError, '正在运行或排队中'):
+            self.scan.delete(p2)
+        self.store.execute("UPDATE organizer_runs SET state='done' WHERE id=?", (run_id,))
+
+        # Deleting p2 removes its runs/files/profile cleanly
+        self.scan.delete(p2)
+        self.assertEqual([p['id'] for p in self.scan.profiles()], [1])
+        self.assertEqual(self.store.rows('SELECT * FROM organizer_runs WHERE profile_id=?', (p2,)), [])
+
+        # Deleting profile #1 when another profile exists succeeds and status(profile_id=1) falls back cleanly
+        p3 = self.scan.create('主用方案', {'source': '/115open/待整理3', 'archive': '/115open/Media3'}, copy_from=1)
+        self.scan.delete(1)
+        status = self.scan.status(1, 1)
+        self.assertEqual(status['profile']['id'], p3)
+
 
 class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
     async def test_uses_native_rpc_and_skip_on_conflict(self):

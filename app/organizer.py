@@ -24,6 +24,14 @@ from .organizer_rules import RULE_SIZE, RULE_URLS, SEASON, TMDB_TAG, Review, Rul
 
 logger = logging.getLogger(__name__)
 VIDEO_EXTENSIONS = {'.mkv', '.mp4', '.m4v', '.avi', '.mov', '.webm', '.ts', '.m2ts', '.wmv', '.iso'}
+SUBTITLE_EXTENSIONS = {'.srt', '.ass', '.ssa', '.vtt', '.sub', '.idx', '.sup', '.smi', '.lrc'}
+SUBTITLE_DIR_NAMES = {'sub', 'subs', 'subtitle', 'subtitles', '字幕'}
+SUBTITLE_TAG_RE = re.compile(
+    r'^(?:zh|zh-cn|zh-tw|zh-hk|zh-hans|zh-hant|chs|cht|sc|tc|cn|tw|hk|en|eng|jp|jpn|ja|ko|kor|'
+    r'chs&eng|cht&eng|sc&en|tc&en|chs\.eng|cht\.eng|default|forced|sdh|hi|cc|commentary|'
+    r'简体|繁体|简中|繁中|简英|繁英|双语|中英|特效|国语|粤语)$',
+    re.I,
+)
 GUANGYA_MOUNT = '/光鸭云盘'
 SYNC_INTERVAL = 6 * 3600
 STABLE_SECONDS = 30
@@ -180,6 +188,98 @@ def _rewrite_plan_dir(plan, old_dir, new_dir):
     for step in plan.get('steps', []):
         step['source'] = _rewrite_path_prefix(step['source'], old_dir, new_dir)
         step['destination'] = _rewrite_path_prefix(step['destination'], old_dir, new_dir)
+
+
+def is_subtitle(entry):
+    return not entry.directory and splitext(entry.name)[1].lower() in SUBTITLE_EXTENSIONS
+
+
+def subtitle_suffix_for_video(video_name, sub_name):
+    """Return the suffix to append to a renamed video stem (including extension) if sub_name matches video_name."""
+    sub_stem, sub_ext = splitext(sub_name)
+    if sub_ext.lower() not in SUBTITLE_EXTENSIONS:
+        return ''
+    video_stem = splitext(video_name)[0]
+    if not video_stem:
+        return ''
+    if sub_stem.casefold() == video_stem.casefold():
+        return sub_ext
+    if sub_stem.casefold().startswith(video_stem.casefold()):
+        rest = sub_stem[len(video_stem):]
+        if rest and rest[0] in '._- ':
+            return rest + sub_ext
+    return ''
+
+
+def _subtitle_tag_suffix(sub_name):
+    sub_stem, sub_ext = splitext(sub_name)
+    parts = [p for p in re.split(r'[.\s_-]+', sub_stem) if p]
+    tags = []
+    for part in reversed(parts):
+        if SUBTITLE_TAG_RE.match(part):
+            tags.append(part)
+        else:
+            break
+    if tags:
+        return '.' + '.'.join(reversed(tags)) + sub_ext
+    return sub_ext
+
+
+def match_source_subtitles(video_name, dir_entries, sub_dir_entries, plan, final_dest_name):
+    """Match companion subtitle entries in source dir (and Subs subdirs) and compute target names."""
+    all_subs = [e for e in dir_entries if is_subtitle(e)] + [e for e in sub_dir_entries if is_subtitle(e)]
+    if not all_subs:
+        return []
+    other_videos = [e for e in dir_entries if video(e) and e.name.casefold() != video_name.casefold()]
+    matched = []
+    used_paths = set()
+    for sub in all_subs:
+        suffix = subtitle_suffix_for_video(video_name, sub.name)
+        if suffix:
+            matched.append((sub, suffix))
+            used_paths.add(sub.path)
+
+    remaining = [s for s in all_subs if s.path not in used_paths]
+    if remaining:
+        kind = plan.get('kind')
+        season = plan.get('season')
+        episodes = plan.get('episodes') or []
+        if kind == 'tv' and episodes:
+            other_eps = set()
+            for ov in other_videos:
+                op = parse_name(ov.name)
+                if op.episodes:
+                    other_eps.add((op.season, tuple(op.episodes)))
+            if (season, tuple(episodes)) not in other_eps and (None, tuple(episodes)) not in other_eps:
+                for sub in remaining:
+                    sp = parse_name(sub.name)
+                    if sp.episodes == episodes and (sp.season is None or sp.season == season):
+                        matched.append((sub, _subtitle_tag_suffix(sub.name)))
+                        used_paths.add(sub.path)
+        elif kind == 'movie' and not other_videos:
+            for sub in remaining:
+                suffix = _subtitle_tag_suffix(sub.name)
+                if suffix == splitext(sub.name)[1] and sub.name:
+                    stem, ext = splitext(sub.name)
+                    safe_tag = _safe_name(stem)
+                    suffix = ('.' + safe_tag + ext) if safe_tag and len(safe_tag) <= 24 else ext
+                matched.append((sub, suffix))
+                used_paths.add(sub.path)
+
+    dest_stem = splitext(final_dest_name)[0]
+    taken = set()
+    results = []
+    for sub, suffix in matched:
+        candidate = dest_stem + suffix
+        if candidate.casefold() in taken:
+            stem_part, ext_part = splitext(candidate)
+            seq = 2
+            while f'{stem_part}.{seq}{ext_part}'.casefold() in taken:
+                seq += 1
+            candidate = f'{stem_part}.{seq}{ext_part}'
+        taken.add(candidate.casefold())
+        results.append((sub, candidate))
+    return results
 
 
 def resolve_retire_name(original_name, job_id, source_entries, retired_entries, reserved_lower=None):
@@ -460,6 +560,31 @@ class Organizer:
         return self.store.execute('INSERT INTO organizer_profiles(name,settings) VALUES (?,?)',
                                   (self.profile_name(name), self.profile_json(config))).lastrowid
 
+    def delete(self, profile_id):
+        self.profile(profile_id)
+        if len(self.store.rows('SELECT id FROM organizer_profiles')) <= 1:
+            raise ValueError('至少保留一个整理方案')
+        if self.store.rows(
+            "SELECT 1 FROM organizer_runs WHERE profile_id=? AND state IN ('queued','running','stopping') LIMIT 1",
+            (profile_id,),
+        ):
+            raise ValueError('该整理方案正在运行或排队中，请先停止后再删除')
+        for row in self.store.rows('SELECT id, settings FROM strm_plans'):
+            if json.loads(row['settings']).get('profile_id') == profile_id:
+                raise ValueError('仍有 STRM 方案绑定此整理方案，请先删除或修改对应 STRM 方案')
+        with self.store.db:
+            self.store.db.execute(
+                'DELETE FROM organizer_events WHERE run_id IN (SELECT id FROM organizer_runs WHERE profile_id=?)',
+                (profile_id,),
+            )
+            self.store.db.execute('DELETE FROM organizer_lookup_calls WHERE profile_id=?', (profile_id,))
+            self.store.db.execute('DELETE FROM organizer_runs WHERE profile_id=?', (profile_id,))
+            self.store.db.execute('DELETE FROM organizer_files WHERE profile_id=?', (profile_id,))
+            self.store.db.execute('DELETE FROM organizer_retirement_runs WHERE profile_id=?', (profile_id,))
+            self.store.db.execute('DELETE FROM organizer_retirement_schedule WHERE profile_id=?', (profile_id,))
+            self.store.db.execute('DELETE FROM organizer_profiles WHERE id=?', (profile_id,))
+        self.wake.set()
+
     def save(self, values, profile_id=1, name=None):
         profile = self.profile(profile_id)
         current = self.config(profile_id)
@@ -505,6 +630,11 @@ class Organizer:
         return profiles
 
     def status(self, page=1, profile_id=1):
+        profiles = self.profiles()
+        if not profiles:
+            raise ValueError('整理配置不存在')
+        if not any(item['id'] == profile_id for item in profiles):
+            profile_id = profiles[0]['id']
         config = self.config(profile_id)
         public = {k: v for k, v in config.items() if k not in SECRET_KEYS}
         for key in SECRET_KEYS:
@@ -514,7 +644,6 @@ class Organizer:
             for p in (config.get('ai_providers') or [])
         ]
         rules = self.rules(config)
-        profiles = self.profiles()
         profile = next(item for item in profiles if item['id'] == profile_id)
         count = self.store.rows('SELECT COUNT(*) AS n FROM organizer_files WHERE profile_id=?', (profile_id,))[0]['n']
         items = self.store.rows("""SELECT id,source,destination,state,message,updated,plan,cursor FROM organizer_files
@@ -1506,9 +1635,72 @@ class Organizer:
                         self.note(run, f'淘汰 {source} → {destination}')
             self.update(jid, state='retired' if rejection else 'done', destination=plan['destination'],
                         plan=json.dumps(plan, ensure_ascii=False), message=plan['message'])
+            if not rejection:
+                await self.archive_companion_subtitles(drive, record['source'], plan['destination'], plan, run=run)
         except Review as error:
             self.update(jid, state='review', message=str(error))
         except DriveError as error:
             state = self.store.rows('SELECT state FROM organizer_files WHERE id=?', (jid,))[0]['state']
             self.update(jid, state='uncertain' if state in ('moving', 'uncertain') else 'planned',
                         message=str(error))
+
+    async def archive_companion_subtitles(self, drive, source_path, final_dest_path, plan, run=None):
+        """Move and rename companion subtitles alongside an archived video (best-effort, never fails main video)."""
+        src_dir = dirname(source_path)
+        dest_dir = dirname(final_dest_path)
+        if not src_dir or not dest_dir or src_dir == dest_dir:
+            return
+        try:
+            dir_entries = await drive.children(src_dir, refresh=False)
+        except DriveError:
+            return
+        sub_dir_entries = []
+        for item in dir_entries:
+            if item.directory and item.name.casefold() in SUBTITLE_DIR_NAMES:
+                try:
+                    sub_dir_entries.extend(await drive.children(item.path, refresh=False))
+                except DriveError:
+                    continue
+        pairs = match_source_subtitles(basename(source_path), dir_entries, sub_dir_entries, plan, basename(final_dest_path))
+        if not pairs:
+            return
+        try:
+            dest_entries = await drive.children(dest_dir, refresh=True)
+        except DriveError:
+            return
+        existing_lower = {e.name.casefold() for e in dest_entries}
+        archived_names = []
+        for sub, target_name in pairs:
+            if target_name.casefold() in existing_lower:
+                continue
+            try:
+                moved_name = sub.name
+                if moved_name.casefold() in existing_lower:
+                    # Rename in source before moving if raw subtitle name collides in destination
+                    if moved_name != target_name:
+                        if not await drive.rename(sub.path, target_name):
+                            continue
+                        sub_path = dirname(sub.path) + '/' + target_name
+                        moved_name = target_name
+                    else:
+                        continue
+                else:
+                    sub_path = sub.path
+                if not await drive.move(sub_path, dest_dir):
+                    continue
+                moved_dest = dest_dir + '/' + moved_name
+                if moved_name != target_name:
+                    try:
+                        await drive.rename(moved_dest, target_name)
+                    except DriveError as error:
+                        logger.warning('Subtitle rename failed (%s -> %s): %s', moved_dest, target_name, error)
+                        existing_lower.add(moved_name.casefold())
+                        archived_names.append(moved_name)
+                        continue
+                existing_lower.add(target_name.casefold())
+                archived_names.append(target_name)
+            except DriveError as error:
+                logger.warning('Subtitle archive failed (%s -> %s/%s): %s', sub.path, dest_dir, target_name, error)
+        if archived_names and run:
+            self.note(run, f'随视频归档字幕 {len(archived_names)} 个：{", ".join(archived_names[:4])}'
+                           + (f' 等' if len(archived_names) > 4 else ''))

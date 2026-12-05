@@ -444,3 +444,93 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
         audio_stream = json.loads(with_audio)[0]['MediaSourceInfo']['MediaStreams'][1]
         self.assertEqual(audio_stream['ChannelLayout'], '5.1')
         self.assertTrue(audio_stream['IsDefault'])
+
+    async def test_downloads_multi_format_subtitles_and_syncs_updates_and_prune(self):
+        sub_dir = SOURCE + '/' + MOVIE
+        sub_contents = {
+            sub_dir + '/作品.1080p.srt': b'1\n00:00:01,000 --> 00:00:02,000\nHello\n',
+            sub_dir + '/作品.1080p.zh-CN.ass': b'[Script Info]\nTitle: CN\n',
+            sub_dir + '/作品.1080p.sup': b'\x50\x47\x00\x01binary-pgs-subtitle',
+            sub_dir + '/作品.1080p.vtt': b'WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi\n',
+        }
+        for idx, (path, data) in enumerate(sub_contents.items(), 1):
+            self.drive.records[path] = Entry(path, f'sub-{idx}', size=len(data), modified='m1')
+
+        downloads = []
+
+        async def fake_download_link(path):
+            downloads.append(path)
+            return SimpleNamespace(
+                directUrl=f'https://cdn.example.test/dl/{Path(path).name}',
+                downloadUrlPath='',
+                additionalHeaders={'Referer': 'https://www.guangyapan.com/'},
+                userAgent='TestAgent/1.0',
+            )
+
+        self.drive.download_link = AsyncMock(side_effect=fake_download_link)
+        by_name = {Path(p).name: data for p, data in sub_contents.items()}
+        base_upstream = self.upstream
+
+        def upstream_with_subs(request):
+            if request.url.host == 'cdn.example.test':
+                name = request.url.path.rsplit('/', 1)[-1]
+                if name in by_name:
+                    return httpx.Response(200, content=by_name[name])
+                return httpx.Response(404)
+            return base_upstream(request)
+
+        await self.strm.http.aclose()
+        self.strm.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream_with_subs))
+
+        # 1. Initial scan downloads all multi-format subtitles to local STRM folder
+        run1 = await self.scan()
+        self.assertEqual(run1['generated'], 1)
+        for path, data in sub_contents.items():
+            local_sub = self.out / path[len(SOURCE) + 1:]
+            self.assertTrue(local_sub.is_file(), f'missing {local_sub}')
+            self.assertEqual(local_sub.read_bytes(), data)
+        self.assertEqual(len(downloads), 4)
+
+        # 2. Second scan with no changes downloads 0 subtitles
+        run2 = await self.scan()
+        self.assertEqual(run2['unchanged'], 1)
+        self.assertEqual(len(downloads), 4)
+
+        # 3. Add a new .ssa subtitle and remove .vtt in archive -> queue() enqueues parent dir & syncs incrementally
+        new_sub = sub_dir + '/作品.1080p.eng.ssa'
+        by_name['作品.1080p.eng.ssa'] = b'[Script Info]\nTitle: EN\n'
+        self.drive.records[new_sub] = Entry(new_sub, 'sub-5', size=len(by_name['作品.1080p.eng.ssa']), modified='m2')
+        del self.drive.records[sub_dir + '/作品.1080p.vtt']
+        self.strm.queue(self.plan, SOURCE, SimpleNamespace(path=new_sub, newPath='', isDirectory=False), 10)
+        self.assertIn(sub_dir, self.strm.pending[self.plan])
+
+        run3 = await self.scan(paths=(sub_dir,))
+        self.assertEqual(run3['generated'], 1)
+        self.assertEqual(len(downloads), 5)
+        self.assertTrue((self.out / MOVIE / '作品.1080p.eng.ssa').is_file())
+        self.assertFalse((self.out / MOVIE / '作品.1080p.vtt').exists())
+
+        # 4. Deleting the video prunes .strm AND all owned local subtitles
+        del self.drive.records[SOURCE + '/' + FILE]
+        run4 = await self.scan()
+        self.assertEqual(run4['removed'], 1)
+        self.assertFalse((self.out / STREAM).exists())
+        self.assertFalse((self.out / MOVIE / '作品.1080p.srt').exists())
+        self.assertFalse((self.out / MOVIE / '作品.1080p.zh-CN.ass').exists())
+        self.assertFalse((self.out / MOVIE / '作品.1080p.sup').exists())
+        self.assertFalse((self.out / MOVIE / '作品.1080p.eng.ssa').exists())
+
+    async def test_delete_plan_cleans_records_without_touching_local_files(self):
+        await self.scan()
+        self.assertTrue((self.out / STREAM).is_file())
+        self.strm.plan_running = self.plan
+        with self.assertRaisesRegex(ValueError, '正在生成'):
+            self.strm.delete(self.plan)
+        self.strm.plan_running = None
+
+        self.strm.delete(self.plan)
+        self.assertEqual(self.strm.plans(), {})
+        self.assertEqual(self.store.rows('SELECT * FROM strm_items WHERE plan_id=?', (self.plan,)), [])
+        self.assertEqual(self.store.rows('SELECT * FROM strm_runs WHERE plan_id=?', (self.plan,)), [])
+        # Local generated STRM file is preserved
+        self.assertTrue((self.out / STREAM).is_file())

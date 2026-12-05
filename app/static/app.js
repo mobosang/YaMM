@@ -25,9 +25,10 @@ window.addEventListener('hashchange',()=>showPage(location.hash.slice(1)));
 showPage(location.hash.slice(1));
 function text(tag, value, cls) { const e=document.createElement(tag); e.textContent=value; if(cls)e.className=cls; return e; }
 function toast(message) { $('notice').textContent=message; $('notice').hidden=false; clearTimeout(toastTimer); toastTimer=setTimeout(()=>$('notice').hidden=true,7000); }
-async function api(path, body, signal) {
+async function api(path, body, signal, method) {
   const options={headers:{'X-Sbtg-Client':'web'},signal};
-  if(body!==undefined){options.method='POST';options.headers['Content-Type']='application/json';options.body=JSON.stringify(body);}
+  if(body!==undefined){options.method=method||'POST';options.headers['Content-Type']='application/json';options.body=JSON.stringify(body);}
+  else if(method){options.method=method;}
   const response=await fetch('/api'+path,options), data=await response.json();
   if(!response.ok)throw new Error(typeof data.detail==='string'?data.detail:'输入格式有误，请检查填写内容');
   return data;
