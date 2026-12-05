@@ -425,8 +425,99 @@ async function loadOrganizer() {
   if (traffic) renderOrganizerTraffic(traffic, data.profiles);
   if (audit) renderTrafficAudit(audit);
   if (calls) renderOrganizerCalls(calls, data.profiles);
-  const shared = $(tab === 'tmdb' ? 'organizer-tmdb-form' : 'organizer-ai-form');
-  if ((tab === 'tmdb' || tab === 'ai') && shared.dataset.dirty !== 'true') fillOrganizerForm(shared, data.settings);
+  const tmdbForm = $('organizer-tmdb-form');
+  if (tab === 'tmdb' && tmdbForm.dataset.dirty !== 'true') fillOrganizerForm(tmdbForm, data.settings);
+  const aiForm = $('organizer-ai-form');
+  if (tab === 'ai' && aiForm.dataset.dirty !== 'true') renderAIProviders(data.settings.ai_providers || []);
+}
+
+function createAIProviderCard(entry, index, total) {
+  const card = document.createElement('article');
+  card.className = 'ai-provider-card';
+  const head = document.createElement('div');
+  head.className = 'section-head';
+  const title = text('h3', '第 ' + (index + 1) + ' 级 AI' + (index === 0 ? '（主力）' : '（兜底）'));
+  const btns = document.createElement('div');
+  btns.className = 'actions';
+  const up = text('button', '上移', 'secondary');
+  up.type = 'button';
+  up.disabled = index === 0;
+  up.onclick = () => moveAIProvider(index, -1);
+  const down = text('button', '下移', 'secondary');
+  down.type = 'button';
+  down.disabled = index === total - 1;
+  down.onclick = () => moveAIProvider(index, 1);
+  const remove = text('button', '删除', 'secondary');
+  remove.type = 'button';
+  remove.disabled = total <= 1;
+  remove.onclick = () => removeAIProvider(index);
+  btns.append(up, down, remove);
+  head.append(title, btns);
+
+  const fields = document.createElement('div');
+  fields.className = 'media-fields';
+  const addField = (labelText, name, type, value, placeholder, max) => {
+    const label = document.createElement('label');
+    label.textContent = labelText;
+    const input = document.createElement('input');
+    input.type = type;
+    input.dataset.aiField = name;
+    input.maxLength = max;
+    if (placeholder) input.placeholder = placeholder;
+    if (type === 'password') input.autocomplete = 'new-password';
+    else input.value = value || '';
+    label.append(input);
+    fields.append(label);
+  };
+  addField('服务名称（可选）', 'name', 'text', entry.name || '', '如：本地 Qwen / DeepSeek / OpenAI', 100);
+  addField('Chat Completions 地址', 'url', 'url', entry.url || '', 'https://example.com/v1/chat/completions', 2048);
+  addField('AI 模型', 'model', 'text', entry.model || '', '模型名称', 200);
+  addField('AI API Key', 'token', 'password', '', entry.token_set ? '已保存，留空沿用' : '可选，留空为无密钥', 8192);
+  card.dataset.tokenSet = entry.token_set ? 'true' : 'false';
+  card.append(head, fields);
+  return card;
+}
+
+function readAIProvidersFromDOM() {
+  return [...$('organizer-ai-providers').querySelectorAll('.ai-provider-card')].map(card => {
+    const get = key => (card.querySelector(`[data-ai-field="${key}"]`)?.value || '').trim();
+    const token = get('token');
+    return {
+      name: get('name'),
+      url: get('url'),
+      model: get('model'),
+      token: token || null,
+      token_set: card.dataset.tokenSet === 'true' || Boolean(token),
+    };
+  });
+}
+
+function renderAIProviders(saved) {
+  const list = Array.isArray(saved) ? saved.map(item => ({...item})) : [];
+  while (list.length < 3) list.push({name: '', url: '', model: '', token_set: false});
+  const container = $('organizer-ai-providers');
+  container.replaceChildren(...list.map((entry, idx) => createAIProviderCard(entry, idx, list.length)));
+  $('organizer-ai-add').disabled = list.length >= 10;
+}
+
+function moveAIProvider(index, delta) {
+  const list = readAIProvidersFromDOM();
+  const next = index + delta;
+  if (next < 0 || next >= list.length) return;
+  [list[index], list[next]] = [list[next], list[index]];
+  $('organizer-ai-form').dataset.dirty = 'true';
+  const container = $('organizer-ai-providers');
+  container.replaceChildren(...list.map((entry, idx) => createAIProviderCard(entry, idx, list.length)));
+}
+
+function removeAIProvider(index) {
+  const list = readAIProvidersFromDOM();
+  if (list.length <= 1) return;
+  list.splice(index, 1);
+  $('organizer-ai-form').dataset.dirty = 'true';
+  const container = $('organizer-ai-providers');
+  container.replaceChildren(...list.map((entry, idx) => createAIProviderCard(entry, idx, list.length)));
+  $('organizer-ai-add').disabled = list.length >= 10;
 }
 
 function refreshOrganizer() {
@@ -571,6 +662,16 @@ for (const [prefix, key] of [['organizer', 'recordPage'], ['organizer-run', 'run
   }
 }
 
+$('organizer-ai-add').addEventListener('click', () => {
+  const list = readAIProvidersFromDOM();
+  if (list.length >= 10) return;
+  list.push({name: '', url: '', model: '', token_set: false});
+  $('organizer-ai-form').dataset.dirty = 'true';
+  const container = $('organizer-ai-providers');
+  container.replaceChildren(...list.map((entry, idx) => createAIProviderCard(entry, idx, list.length)));
+  $('organizer-ai-add').disabled = list.length >= 10;
+});
+
 for (const id of ['organizer-tmdb-form', 'organizer-ai-form', 'organizer-traffic-form']) {
   const form = $(id);
   form.addEventListener('input', () => { form.dataset.dirty = 'true'; });
@@ -578,8 +679,10 @@ for (const id of ['organizer-tmdb-form', 'organizer-ai-form', 'organizer-traffic
     event.preventDefault();
     const button = event.submitter;
     button.disabled = true;
-    const values = organizerFormValues(form);
     const traffic = id === 'organizer-traffic-form';
+    const values = id === 'organizer-ai-form'
+      ? {ai_providers: readAIProvidersFromDOM().map(({name, url, model, token}) => ({name, url, model, token}))}
+      : organizerFormValues(form);
     if (traffic) values.profile_id = Number(values.profile_id);
     try {
       await api(traffic ? '/organizer/traffic' : '/organizer/recognition', values);

@@ -27,7 +27,7 @@ GUANGYA_MOUNT = '/光鸭云盘'
 SYNC_INTERVAL = 6 * 3600
 STABLE_SECONDS = 30
 SECRET_KEYS = ('cd2_token', 'tmdb_token', 'ai_token')
-RECOGNITION_KEYS = ('tmdb_token', 'ai_url', 'ai_model', 'ai_token')
+RECOGNITION_KEYS = ('tmdb_token', 'ai_url', 'ai_model', 'ai_token', 'ai_providers')
 PLAN_SETTINGS = ('cd2_url', 'source', 'archive', 'retired', 'wash', 'mode')
 WASH_EXCLUDED = '候选文件命中评分规则的排除条件'
 WASH_NO_SLOT = '候选文件未命中洗版版本槽位'
@@ -36,11 +36,19 @@ WASH_SLOT_LIMIT = '已经达到评分规则的版本数量上限'
 WAITING_CLOUD = '同目录暂停提交新转存，等待在途转存或清理完成后优先整理'
 
 
+class AIProvider(BaseModel):
+    name: str = Field(default='', max_length=100)
+    url: str = Field(default='', max_length=2048)
+    model: str = Field(default='', max_length=200)
+    token: str | None = Field(default=None, max_length=8192)
+
+
 class OrganizerRecognition(BaseModel):
     tmdb_token: str | None = Field(default=None, max_length=8192)
     ai_url: str = Field(default='', max_length=2048)
     ai_model: str = Field(default='', max_length=200)
     ai_token: str | None = Field(default=None, max_length=8192)
+    ai_providers: list[AIProvider] | None = Field(default=None, max_length=10)
 
 
 class OrganizerSettings(OrganizerRecognition):
@@ -229,7 +237,19 @@ class Organizer:
         return json.dumps({k: v for k, v in config.items() if k not in RECOGNITION_KEYS})
 
     def recognition_config(self):
-        return {**OrganizerRecognition().model_dump(), **self.store.get('organizer_recognition', {})}
+        saved = self.store.get('organizer_recognition', {})
+        config = {**OrganizerRecognition().model_dump(), **saved}
+        if not config.get('ai_providers'):
+            if config.get('ai_url'):
+                config['ai_providers'] = [{
+                    'name': 'AI #1',
+                    'url': config['ai_url'],
+                    'model': config.get('ai_model', ''),
+                    'token': config.get('ai_token') or '',
+                }]
+            else:
+                config['ai_providers'] = []
+        return config
 
     def config(self, profile_id=1):
         return {**self.profile_config(self.profile(profile_id)), **self.recognition_config()}
@@ -279,23 +299,57 @@ class Organizer:
             raise ValueError('接口令牌只能包含无空格的 ASCII 字符')
         return value
 
-    def validate_recognition(self, config):
-        config = {k: config[k] for k in RECOGNITION_KEYS}
-        for key in ('tmdb_token', 'ai_token'):
-            config[key] = self.token(config[key])
-        config['ai_url'] = config['ai_url'].strip()
-        config['ai_model'] = config['ai_model'].strip()
-        if config['ai_url']:
-            parsed = urlsplit(config['ai_url'])
+    def _validate_ai_endpoint(self, url, model, token, label='AI'):
+        url = (url or '').strip()
+        model = (model or '').strip()
+        token = self.token(token)
+        if url:
+            parsed = urlsplit(url)
             if (parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password
                     or parsed.query or parsed.fragment or not parsed.path.rstrip('/').endswith('/chat/completions')
-                    or not config['ai_model']):
-                raise ValueError('AI 选填完整的 Chat Completions 地址和模型名称')
+                    or not model):
+                raise ValueError(f'{label} 请填写完整的 Chat Completions 地址和模型名称')
+        elif model:
+            raise ValueError(f'{label} 已填写模型名称，请同时填写 Chat Completions 地址')
+        return url, model, token
+
+    def validate_recognition(self, config, existing_providers=None):
+        config = {k: config.get(k) for k in RECOGNITION_KEYS}
+        config['tmdb_token'] = self.token(config.get('tmdb_token'))
+        raw_providers = config.get('ai_providers')
+        if raw_providers is not None:
+            previous = existing_providers or []
+            cleaned = []
+            for idx, entry in enumerate(raw_providers):
+                item = entry.model_dump() if isinstance(entry, AIProvider) else dict(entry)
+                name = (item.get('name') or '').strip()[:100]
+                url = (item.get('url') or '').strip()
+                model = (item.get('model') or '').strip()
+                raw_token = item.get('token')
+                if not url and not model:
+                    continue
+                if raw_token is None or raw_token == '':
+                    prev_match = previous[idx] if idx < len(previous) and previous[idx].get('url') == url else next(
+                        (p for p in previous if p.get('url') == url and p.get('model') == model), None
+                    )
+                    raw_token = prev_match.get('token', '') if prev_match else ''
+                url, model, token = self._validate_ai_endpoint(url, model, raw_token, label=name or f'第 {idx + 1} 级 AI')
+                cleaned.append({'name': name or f'AI #{len(cleaned) + 1}', 'url': url, 'model': model, 'token': token})
+            config['ai_providers'] = cleaned
+            primary = cleaned[0] if cleaned else {'url': '', 'model': '', 'token': ''}
+            config['ai_url'], config['ai_model'], config['ai_token'] = primary['url'], primary['model'], primary['token']
+        else:
+            url, model, token = self._validate_ai_endpoint(config.get('ai_url'), config.get('ai_model'), config.get('ai_token'))
+            config['ai_url'], config['ai_model'], config['ai_token'] = url, model, token
+            config['ai_providers'] = [{'name': 'AI #1', 'url': url, 'model': model, 'token': token}] if url else []
         return config
 
     def save_recognition(self, values):
         current = self.recognition_config()
-        config = self.validate_recognition({**current, **{k: v for k, v in values.items() if v is not None}})
+        merged = {**current, **{k: v for k, v in values.items() if v is not None}}
+        if 'ai_providers' not in values and any(k in values for k in ('ai_url', 'ai_model', 'ai_token')):
+            merged['ai_providers'] = None
+        config = self.validate_recognition(merged, existing_providers=current.get('ai_providers'))
         if config != current:
             self.store.set('organizer_recognition', config)
             if self.active_run:
@@ -410,6 +464,10 @@ class Organizer:
         public = {k: v for k, v in config.items() if k not in SECRET_KEYS}
         for key in SECRET_KEYS:
             public[key + '_set'] = bool(config.get(key))
+        public['ai_providers'] = [
+            {'name': p.get('name', ''), 'url': p.get('url', ''), 'model': p.get('model', ''), 'token_set': bool(p.get('token'))}
+            for p in (config.get('ai_providers') or [])
+        ]
         rules = self.rules(config)
         profiles = self.profiles()
         profile = next(item for item in profiles if item['id'] == profile_id)

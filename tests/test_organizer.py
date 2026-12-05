@@ -1150,6 +1150,82 @@ tv:
         move_err = CD2.rpc_error(FakeRpcError(), operation='MoveFile')
         self.assertFalse(move_err.is_name_rejected)
 
+    async def test_multi_ai_providers_save_mask_tokens_and_failover_strictly_on_unavailability(self):
+        self.scan.save_recognition({'ai_providers': [
+            {'name': '主力Qwen', 'url': 'http://ai1.local/v1/chat/completions', 'model': 'qwen', 'token': 'sec-1'},
+            {'name': '备用DeepSeek', 'url': 'http://ai2.local/v1/chat/completions', 'model': 'ds', 'token': 'sec-2'},
+            {'name': '兜底OpenAI', 'url': 'http://ai3.local/v1/chat/completions', 'model': 'gpt', 'token': 'sec-3'},
+        ]})
+        public = self.scan.status()['settings']['ai_providers']
+        self.assertEqual(len(public), 3)
+        self.assertTrue(all(p['token_set'] and 'token' not in p for p in public))
+        # Re-saving with blank tokens keeps existing saved tokens
+        self.scan.save_recognition({'ai_providers': [
+            {'name': '主力Qwen', 'url': 'http://ai1.local/v1/chat/completions', 'model': 'qwen', 'token': None},
+            {'name': '备用DeepSeek', 'url': 'http://ai2.local/v1/chat/completions', 'model': 'ds', 'token': ''},
+            {'name': '兜底OpenAI', 'url': 'http://ai3.local/v1/chat/completions', 'model': 'gpt', 'token': None},
+        ]})
+        saved_providers = self.scan.recognition_config()['ai_providers']
+        self.assertEqual([p['token'] for p in saved_providers], ['sec-1', 'sec-2', 'sec-3'])
+
+        called = []
+        mode = {'scenario': 'primary_ok'}
+
+        def handler(request):
+            host = request.url.host
+            called.append(host)
+            if mode['scenario'] == 'primary_ok':
+                return httpx.Response(200, json={'choices': [{'message': {'content': json.dumps({
+                    'title': '沧元图', 'en_title': '', 'year': 2023, 'media_type': 'tv', 'season': 1, 'episodes': [1],
+                })}}]})
+            if mode['scenario'] == 'failover_to_third':
+                if host == 'ai1.local':
+                    raise httpx.ReadTimeout('timeout')
+                if host == 'ai2.local':
+                    return httpx.Response(503, text='unavailable')
+                return httpx.Response(200, json={'choices': [{'message': {'content': json.dumps({
+                    'title': '大主宰', 'en_title': '', 'year': 2023, 'media_type': 'tv', 'season': 2, 'episodes': [50],
+                })}}]})
+            if mode['scenario'] == 'disambiguate_healthy_null':
+                return httpx.Response(200, json={'choices': [{'message': {'content': json.dumps({
+                    'media_type': None, 'id': None,
+                })}}]})
+            if mode['scenario'] == 'disambiguate_failover':
+                if host == 'ai1.local':
+                    return httpx.Response(500, text='down')
+                return httpx.Response(200, json={'choices': [{'message': {'content': json.dumps({
+                    'media_type': 'movie', 'id': 2002,
+                })}}]})
+            return httpx.Response(404)
+
+        cfg = {'tmdb_token': 'test-token', 'ai_providers': saved_providers}
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            lookup = TMDB(client, cfg, Rules([RULES], '', ''))
+            # 1. Primary healthy -> never calls #2 or #3
+            clues = await lookup.ai('EP01.mp4', 'C倉○🤮', 'Media待刮削')
+            self.assertEqual(clues.title, '沧元图')
+            self.assertEqual(called, ['ai1.local'])
+
+            # 2. #1 timeout, #2 HTTP 503 -> falls back sequentially to #3
+            called.clear()
+            mode['scenario'] = 'failover_to_third'
+            clues = await lookup.ai('S02E50.mp4', 'DDA🐷崽', 'Media待刮削')
+            self.assertEqual((clues.title, clues.season, clues.episodes), ('大主宰', 2, (50,)))
+            self.assertEqual(called, ['ai1.local', 'ai2.local', 'ai3.local'])
+
+            # 3. Disambiguate: #1 healthy and returns null -> does NOT call #2/#3
+            called.clear()
+            mode['scenario'] = 'disambiguate_healthy_null'
+            candidates = [('movie', 2002, {'title': '沙丘', 'release_date': '2021-10-22'})]
+            self.assertIsNone(await lookup.ai_disambiguate('沙丘.mkv', parse_name('沙丘'), candidates))
+            self.assertEqual(called, ['ai1.local'])
+
+            # 4. Disambiguate: #1 HTTP 500 -> fails over to #2 and picks verified ID
+            called.clear()
+            mode['scenario'] = 'disambiguate_failover'
+            self.assertEqual(await lookup.ai_disambiguate('沙丘.mkv', parse_name('沙丘'), candidates), ('movie', 2002))
+            self.assertEqual(called, ['ai1.local', 'ai2.local'])
+
 
 class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
     async def test_uses_native_rpc_and_skip_on_conflict(self):

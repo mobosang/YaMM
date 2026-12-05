@@ -32,6 +32,30 @@ class TMDB:
         self.store = store
         self.profile_id, self.run_id, self.preview = profile_id, run_id, preview
 
+    def ai_providers(self):
+        providers = []
+        raw = self.config.get('ai_providers')
+        if isinstance(raw, list) and raw:
+            for idx, item in enumerate(raw, 1):
+                if isinstance(item, dict) and item.get('url') and item.get('model'):
+                    providers.append({
+                        'name': item.get('name') or f'AI #{idx}',
+                        'url': item['url'],
+                        'model': item['model'],
+                        'token': item.get('token') or '',
+                    })
+        if not providers and self.config.get('ai_url') and self.config.get('ai_model'):
+            providers.append({
+                'name': 'AI #1',
+                'url': self.config['ai_url'],
+                'model': self.config['ai_model'],
+                'token': self.config.get('ai_token') or '',
+            })
+        return providers
+
+    def has_ai(self):
+        return bool(self.ai_providers())
+
     @contextmanager
     def log_call(self, provider, operation, filename):
         result = LookupResult()
@@ -126,7 +150,7 @@ class TMDB:
                 by_year = [(kind, fid) for kind, fid, data in results if clues.year == self.year(data, kind)]
                 if len(by_year) == 1:
                     return by_year[0]
-            if len(results) > 1 and self.config.get('ai_url'):
+            if len(results) > 1 and self.has_ai():
                 picked = await self.ai_disambiguate(filename, clues, results)
                 if picked is not None:
                     return picked
@@ -178,7 +202,7 @@ class TMDB:
             await search_and_score(use_year=False)
 
         if not scored:
-            if fuzzy_items and self.config.get('ai_url'):
+            if fuzzy_items and self.has_ai():
                 top = [(k, fid, item) for (k, fid), item in list(fuzzy_items.items())[:6]]
                 picked = await self.ai_disambiguate(filename, clues, top)
                 if picked is not None:
@@ -187,7 +211,7 @@ class TMDB:
         ranked = sorted(scored.items(), key=lambda pair: pair[1], reverse=True)
         if len(ranked) == 1 or ranked[0][1] - ranked[1][1] >= 30:
             return ranked[0][0]
-        if self.config.get('ai_url'):
+        if self.has_ai():
             top = [(k, fid, candidate_items[(k, fid)]) for (k, fid), _ in ranked[:6]]
             picked = await self.ai_disambiguate(filename, clues, top)
             if picked is not None:
@@ -237,7 +261,7 @@ class TMDB:
             try:
                 kind, fid = await self.match(clues, file.name)
             except Review:
-                if not self.config.get('ai_url') or clues.tmdb:
+                if not self.has_ai() or clues.tmdb:
                     raise
                 suggested = await self.ai(file.name, parent, ancestor, '补全片名线索')
                 clues = replace(suggested, season=clues.season if clues.episodes else suggested.season,
@@ -249,7 +273,7 @@ class TMDB:
         clues = replace(clues, kind=kind, tmdb=fid)
         if kind == 'tv':
             if not clues.episodes or clues.season is None:
-                if self.config.get('ai_url'):
+                if self.has_ai():
                     proposed = await self.ai(file.name, parent, ancestor, '补全季集线索')
                     clues = replace(clues, season=proposed.season, episodes=proposed.episodes)
                 if not clues.episodes or clues.season is None:
@@ -285,7 +309,9 @@ class TMDB:
         return clues, media
 
     async def ai(self, filename, parent, ancestor, operation='文件名辅助识别'):
-        config = self.config
+        providers = self.ai_providers()
+        if not providers:
+            raise Review('尚未配置可用的 AI 识别服务')
         prompt = (
             '你是专业的影视与国漫媒体库命名识别助手。请根据给定的文件名、父目录和上层目录，还原并提取准确的影视作品信息。\n'
             '规则：\n'
@@ -305,47 +331,57 @@ class TMDB:
             'title（字符串）、en_title（字符串）、year（4位年份整数或 null）、media_type（movie 或 tv）、'
             'season（季号整数或 null）、episodes（连续集号整数列表，电影为空列表 []）。禁止猜测 TMDB 编号。'
         )
-        headers = {'Authorization': 'Bearer ' + config['ai_token']} if config.get('ai_token') else {}
         content = json.dumps({'filename': filename, 'directory': parent, 'parent': ancestor}, ensure_ascii=False)
-        with self.log_call('ai', operation, filename) as result:
-            try:
-                response = await self.http.post(config['ai_url'], headers=headers, json={
-                    'model': config['ai_model'], 'temperature': 0,
-                    'messages': [{'role': 'system', 'content': prompt}, {'role': 'user', 'content': content}],
-                })
-                result.http_status = response.status_code
-                if not response.is_success:
-                    result.state = 'http_error'
-                    raise LookupError(f'AI 文件名识别失败（HTTP {response.status_code}）')
-                answer = response.json()['choices'][0]['message']['content'].strip()
-                data = json.loads(re.sub(r'^\x60{3}(?:json)?\s*|\s*\x60{3}$', '', answer))
-                title, kind = data['title'].strip(), data['media_type']
-                en_title = (data.get('en_title') or '').strip() if isinstance(data.get('en_title'), str) else ''
-                year, season, episodes = data.get('year'), data.get('season'), data.get('episodes') or []
-                if (not title or len(title) > 255 or len(en_title) > 255 or kind not in ('movie', 'tv')
-                        or not isinstance(episodes, list)
-                        or (year is not None and (type(year) is not int or not 1888 <= year <= 2049))
-                        or (season is not None and (type(season) is not int or not 0 <= season <= 999))
-                        or any(type(ep) is not int or not 1 <= ep <= 9999 for ep in episodes)
-                        or (episodes and episodes != list(range(episodes[0], episodes[-1]+1)))):
-                    raise ValueError
-                if kind == 'tv' and episodes and season is None:
-                    season = 1
-            except httpx.TimeoutException:
-                result.state = 'timeout'
-                raise Review(AI_TIMEOUT_REVIEW) from None
-            except httpx.HTTPError:
-                result.state = 'network_error'
-                raise LookupError('连接 AI 识别服务失败或超时') from None
-            except (AttributeError, IndexError, KeyError, TypeError, ValueError):
-                result.state = 'invalid_response'
-                raise Review('AI 未提供可核实的文件名识别结果') from None
-            result.state = 'success'
-        return Clues(title, year, kind, None, season, tuple(episodes), en_title)
+        last_error = None
+        for index, provider in enumerate(providers, 1):
+            op_label = operation if len(providers) == 1 else f'{operation}（第{index}级 {provider["name"]}）'
+            headers = {'Authorization': 'Bearer ' + provider['token']} if provider['token'] else {}
+            with self.log_call('ai', op_label, filename) as result:
+                try:
+                    response = await self.http.post(provider['url'], headers=headers, json={
+                        'model': provider['model'], 'temperature': 0,
+                        'messages': [{'role': 'system', 'content': prompt}, {'role': 'user', 'content': content}],
+                    })
+                    result.http_status = response.status_code
+                    if not response.is_success:
+                        result.state = 'http_error'
+                        last_error = LookupError(f'AI 文件名识别失败（HTTP {response.status_code}）')
+                        continue
+                    answer = response.json()['choices'][0]['message']['content'].strip()
+                    data = json.loads(re.sub(r'^\x60{3}(?:json)?\s*|\s*\x60{3}$', '', answer))
+                    title, kind = data['title'].strip(), data['media_type']
+                    en_title = (data.get('en_title') or '').strip() if isinstance(data.get('en_title'), str) else ''
+                    year, season, episodes = data.get('year'), data.get('season'), data.get('episodes') or []
+                    if (not title or len(title) > 255 or len(en_title) > 255 or kind not in ('movie', 'tv')
+                            or not isinstance(episodes, list)
+                            or (year is not None and (type(year) is not int or not 1888 <= year <= 2049))
+                            or (season is not None and (type(season) is not int or not 0 <= season <= 999))
+                            or any(type(ep) is not int or not 1 <= ep <= 9999 for ep in episodes)
+                            or (episodes and episodes != list(range(episodes[0], episodes[-1]+1)))):
+                        raise ValueError
+                    if kind == 'tv' and episodes and season is None:
+                        season = 1
+                except httpx.TimeoutException:
+                    result.state = 'timeout'
+                    last_error = Review(AI_TIMEOUT_REVIEW)
+                    continue
+                except httpx.HTTPError:
+                    result.state = 'network_error'
+                    last_error = LookupError('连接 AI 识别服务失败或超时')
+                    continue
+                except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+                    result.state = 'invalid_response'
+                    last_error = Review('AI 未提供可核实的文件名识别结果')
+                    continue
+                result.state = 'success'
+            return Clues(title, year, kind, None, season, tuple(episodes), en_title)
+        raise last_error or Review('AI 未提供可核实的文件名识别结果')
 
     async def ai_disambiguate(self, filename, clues, candidates):
-        """Ask AI to pick one verified TMDB candidate when multiple exact-title matches collide."""
-        config = self.config
+        """Ask AI to verify/pick one TMDB candidate; only failover to next AI if previous service is unavailable."""
+        providers = self.ai_providers()
+        if not providers:
+            return None
         allowed = {(kind, fid) for kind, fid, _ in candidates}
         choices = [{
             'media_type': kind,
@@ -361,35 +397,44 @@ class TMDB:
             '仅返回严格 JSON：{"media_type": "movie" 或 "tv" 或 null, "id": 候选整数id 或 null}。'
             '若无法确认匹配，两者都返回 null，严禁编造不在列表中的 id。'
         )
-        headers = {'Authorization': 'Bearer ' + config['ai_token']} if config.get('ai_token') else {}
         payload = {
             'filename': filename,
             'clues': {'title': clues.title, 'en_title': getattr(clues, 'en_title', ''),
                       'year': clues.year, 'kind': clues.kind, 'season': clues.season, 'episodes': list(clues.episodes)},
             'candidates': choices,
         }
-        with self.log_call('ai', 'TMDB 多候选消歧', filename) as result:
-            try:
-                response = await self.http.post(config['ai_url'], headers=headers, json={
-                    'model': config['ai_model'], 'temperature': 0,
-                    'messages': [{'role': 'system', 'content': prompt},
-                                 {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}],
-                })
-                result.http_status = response.status_code
-                if not response.is_success:
-                    result.state = 'http_error'
-                    return None
-                answer = response.json()['choices'][0]['message']['content'].strip()
-                data = json.loads(re.sub(r'^\x60{3}(?:json)?\s*|\s*\x60{3}$', '', answer))
+        user_content = json.dumps(payload, ensure_ascii=False)
+        for index, provider in enumerate(providers, 1):
+            op_label = 'TMDB 多候选消歧' if len(providers) == 1 else f'TMDB 多候选消歧（第{index}级 {provider["name"]}）'
+            headers = {'Authorization': 'Bearer ' + provider['token']} if provider['token'] else {}
+            with self.log_call('ai', op_label, filename) as result:
+                try:
+                    response = await self.http.post(provider['url'], headers=headers, json={
+                        'model': provider['model'], 'temperature': 0,
+                        'messages': [{'role': 'system', 'content': prompt}, {'role': 'user', 'content': user_content}],
+                    })
+                    result.http_status = response.status_code
+                    if not response.is_success:
+                        result.state = 'http_error'
+                        continue
+                    answer = response.json()['choices'][0]['message']['content'].strip()
+                    data = json.loads(re.sub(r'^\x60{3}(?:json)?\s*|\s*\x60{3}$', '', answer))
+                    if not isinstance(data, dict) or 'media_type' not in data or 'id' not in data:
+                        raise ValueError
+                except httpx.TimeoutException:
+                    result.state = 'timeout'
+                    continue
+                except httpx.HTTPError:
+                    result.state = 'network_error'
+                    continue
+                except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+                    result.state = 'invalid_response'
+                    continue
                 picked = (data.get('media_type'), data.get('id'))
                 if picked in allowed:
                     result.state = 'success'
                     return picked
+                # Service is healthy and explicitly returned uncertain/unmatched: do NOT failover.
                 result.state = 'no_result'
                 return None
-            except httpx.TimeoutException:
-                result.state = 'timeout'
-                return None
-            except (httpx.HTTPError, AttributeError, IndexError, KeyError, TypeError, ValueError):
-                result.state = 'invalid_response'
-                return None
+        return None
