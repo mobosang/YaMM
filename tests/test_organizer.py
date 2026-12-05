@@ -810,6 +810,50 @@ tv:
                 return rows[0]['id']
             await asyncio.sleep(.01)
 
+    async def test_mp_wash_mode_skips_tmdb_lookup_and_runs_mediatidy_wash_scoring(self):
+        self.scan.save({'mode': 'mp_wash', 'tmdb_token': '', 'enabled': True, 'wash': True,
+                        'retired': RETIRED, 'source': SOURCE, 'archive': ARCHIVE})
+        rel = '电影/流浪地球 (2019) [tmdbid-535167]'
+        for base in (SOURCE, ARCHIVE):
+            self.drive.add_folder(f'{base}/电影')
+            self.drive.add_folder(f'{base}/{rel}')
+        old_path = f'{ARCHIVE}/{rel}/流浪地球.1080p.WEB-DL.mkv'
+        new_path = f'{SOURCE}/{rel}/流浪地球.2160p.BluRay.REMUX.mkv'
+        self.drive.entries[old_path] = Entry(old_path, 'old-id', size=2_000_000_000, modified='1')
+        self.drive.entries[new_path] = Entry(new_path, 'new-id', size=20_000_000_000, modified='2')
+        await self.scan.scan()
+        self.store.execute('UPDATE organizer_files SET created=created-60')
+        await self.scan.scan()
+        self.assertEqual(self.store.rows('SELECT * FROM organizer_lookup_calls'), [])
+        self.assertIn(f'{ARCHIVE}/{rel}/流浪地球.2160p.BluRay.REMUX.mkv', self.drive.entries)
+        self.assertNotIn(old_path, self.drive.entries)
+        self.assertTrue(any(p.startswith(RETIRED + '/') and p.endswith('/流浪地球.1080p.WEB-DL.mkv') for p in self.drive.entries))
+
+    async def test_mp_wash_mode_sends_untagged_file_to_review(self):
+        self.scan.save({'mode': 'mp_wash', 'tmdb_token': '', 'enabled': True,
+                        'source': SOURCE, 'archive': ARCHIVE, 'retired': RETIRED})
+        self.drive.add_folder(f'{SOURCE}/电影')
+        self.drive.add_folder(f'{SOURCE}/电影/无编号电影 (2025)')
+        untagged = f'{SOURCE}/电影/无编号电影 (2025)/movie.mkv'
+        self.drive.add(untagged, 'untagged-id')
+        await self.scan.scan()
+        self.store.execute('UPDATE organizer_files SET created=created-60')
+        await self.scan.scan()
+        item = self.scan.status()['items'][0]
+        self.assertEqual(item['state'], 'review')
+        self.assertIn('TMDB', item['message'])
+        self.assertIn(untagged, self.drive.entries)
+
+    async def test_external_mode_protects_cleanup_without_blocking_transfers_or_scanning(self):
+        self.scan.save({'mode': 'external', 'tmdb_token': '', 'enabled': True, 'wash': False,
+                        'retired': '', 'source': '/光鸭云盘/待整理', 'archive': '/光鸭云盘/Media'})
+        with self.assertRaisesRegex(ValueError, '外部整理模式'):
+            self.scan.start(1)
+        self.assertFalse(self.scan.holds_transfer('/待整理'))
+        job = {'target_name': '/待整理', 'cleanup_folder': 'f1', 'cleanup_name': '未移走.mkv', 'cleanup_targets': ''}
+        manifest = json.dumps(['parent', 'f1', 1, '未移走.mkv', 100, ''])
+        self.assertTrue(self.scan.protects_cleanup(job, manifest))
+
 
 class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
     async def test_uses_native_rpc_and_skip_on_conflict(self):

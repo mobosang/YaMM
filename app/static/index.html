@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>鸭妈妈 · 自动转存</title><link rel="stylesheet" href="/static/style.css"><script defer src="/static/app.js"></script><script defer src="/static/organizer.js"></script><script defer src="/static/strm.js"></script></head>
 <body>
-<header><div><span class="eyebrow">LOCAL · UNRAID</span><h1>鸭妈妈 <span id="app-version" class="version-tag">v2026.12.05.2</span></h1><p>把关注的分享，收进自己的云盘。</p></div><span class="badge">仅监听新消息</span></header>
+<header><div><span class="eyebrow">LOCAL · UNRAID</span><h1>鸭妈妈 <span id="app-version" class="version-tag">v2026.12.05.3</span></h1><p>把关注的分享，收进自己的云盘。</p></div><span class="badge">仅监听新消息</span></header>
 <div class="app-shell">
 <aside class="sidebar"><nav aria-label="功能导航"><a id="nav-overview" href="#overview" aria-controls="page-overview" aria-current="page">概览</a><a id="nav-telegram" href="#telegram" aria-controls="page-telegram">Telegram</a><a id="nav-cloud" href="#cloud" aria-controls="page-cloud">光鸭云盘</a><a id="nav-sources" href="#sources" aria-controls="page-sources">监听来源</a><a id="nav-jobs" href="#jobs" aria-controls="page-jobs">转存记录</a><a id="nav-organizer" href="#organizer" aria-controls="page-organizer">自动整理</a><a id="nav-strm" href="#strm" aria-controls="page-strm">STRM 生成</a><a id="nav-cleanup" href="#cleanup" aria-controls="page-cleanup">自动清理</a><a id="nav-media" href="#media" aria-controls="page-media">直链缓存</a></nav></aside>
 <main id="page-content" tabindex="-1">
@@ -252,7 +252,15 @@
   <h2 id="organizer-editor-heading">整理方案</h2>
   <form id="organizer-form" class="organizer-form">
     <label>方案名称<input name="name" maxlength="100" required autofocus></label>
-    <label id="organizer-enable" class="media-toggle"><input name="enabled" type="checkbox">启用定时整理</label>
+    <label>整理模式
+      <select name="mode">
+        <option value="builtin">内置完整整理（自动识别 + 分类 + 洗版）</option>
+        <option value="mp_wash">MoviePilot V3 协同 · 仅洗版入库（MP 识别命名 → 本程序 MediaTidy 洗版）</option>
+        <option value="external">MoviePilot V3 外部整理（MP 直接归档，本程序仅提供 CD2 连接与防误删保护）</option>
+      </select>
+    </label>
+    <p class="hint">MoviePilot V3 协同建议：在 MP V3 中使用「移动」模式、关闭 MP 刮削与媒体库通知，并在重命名模板中保留 <code>[tmdbid-{{tmdbid}}]</code>。选择「仅洗版入库」时，MP 整理到本方案待整理目录后，由本程序免识别直接按 MediaTidy 评分洗版入库与淘汰清理。</p>
+    <label id="organizer-enable" class="media-toggle"><input name="enabled" type="checkbox">启用定时整理 / 协同保护</label>
     <div class="media-fields">
       <label>CD2 地址<input name="cd2_url" type="url" placeholder="http://192.168.1.100:19798" maxlength="2048" autocomplete="off"></label>
       <label>CD2 API 令牌<input name="cd2_token" type="password" autocomplete="new-password" maxlength="8192"></label>

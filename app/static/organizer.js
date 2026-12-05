@@ -105,21 +105,26 @@ function renderOrganizerProfiles(profiles) {
     card.className = 'organizer-profile';
     const head = document.createElement('div');
     head.className = 'section-head';
+    const modeLabels = {builtin: '内置整理', mp_wash: 'MoviePilot 协同洗版', external: 'MoviePilot 外部整理'};
+    const mode = profile.mode || 'builtin';
+    const isExternal = mode === 'external';
     const active = ['queued', 'running', 'stopping'].includes(profile.run_state);
-    const state = active ? organizerRunLabels[profile.run_state] : profile.enabled ? '已启用' : '已暂停';
-    head.append(text('h3', profile.name), text('span', state, 'status'));
-    const paths = text('p', (profile.source || '待配置待整理目录') + ' → ' + (profile.archive || '待配置归档目录'), 'organizer-paths');
-    const times = ['每 ' + profile.minutes + ' 分钟'];
-    if (profile.last_scan) times.push('上次 ' + organizerTime(profile.last_scan));
-    if (profile.next_scan && !active) times.push('下次 ' + organizerTime(profile.next_scan));
+    const state = isExternal
+      ? (profile.enabled ? '外部整理 · 保护中' : '外部整理 · 未启用')
+      : active ? organizerRunLabels[profile.run_state] : profile.enabled ? '已启用' : '已暂停';
+    head.append(text('h3', profile.name + ' · ' + (modeLabels[mode] || mode)), text('span', state, 'status'));
+    const paths = text('p', (profile.source || (isExternal ? '（未设防误删源目录）' : '待配置待整理目录')) + ' → ' + (profile.archive || '待配置归档目录'), 'organizer-paths');
+    const times = isExternal ? ['由 MoviePilot V3 外部整理，仅提供 CD2 连接与清理防误删保护'] : ['每 ' + profile.minutes + ' 分钟'];
+    if (!isExternal && profile.last_scan) times.push('上次 ' + organizerTime(profile.last_scan));
+    if (!isExternal && profile.next_scan && !active) times.push('下次 ' + organizerTime(profile.next_scan));
     if (profile.next_retired_cleanup) times.push('淘汰清理 ' + organizerTime(profile.next_retired_cleanup));
     const controls = document.createElement('div');
     controls.className = 'actions';
     controls.append(
-      organizerButton('立即开始', 'run', profile.id, !profile.enabled || active, 'primary'),
+      organizerButton('立即开始', 'run', profile.id, isExternal || !profile.enabled || active, 'primary'),
       organizerButton('停止', 'stop', profile.id, !active || profile.run_state === 'stopping'),
       organizerButton('查看日志', 'logs', profile.id),
-      organizerButton('只读预览', 'preview', profile.id, active),
+      organizerButton('只读预览', 'preview', profile.id, isExternal || active),
       organizerButton('编辑', 'edit', profile.id),
       organizerButton('复制配置', 'copy', profile.id),
     );

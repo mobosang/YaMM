@@ -5,8 +5,9 @@ import logging
 import time
 from collections import Counter
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from posixpath import basename, dirname, splitext
+from typing import Literal
 from urllib.parse import urlsplit
 
 import httpx
@@ -26,7 +27,7 @@ SYNC_INTERVAL = 6 * 3600
 STABLE_SECONDS = 30
 SECRET_KEYS = ('cd2_token', 'tmdb_token', 'ai_token')
 RECOGNITION_KEYS = ('tmdb_token', 'ai_url', 'ai_model', 'ai_token')
-PLAN_SETTINGS = ('cd2_url', 'source', 'archive', 'retired', 'wash')
+PLAN_SETTINGS = ('cd2_url', 'source', 'archive', 'retired', 'wash', 'mode')
 WASH_EXCLUDED = '候选文件命中评分规则的排除条件'
 WASH_NO_SLOT = '候选文件未命中洗版版本槽位'
 WASH_SCORE = '未达到 MediaTidy 洗版条件'
@@ -43,6 +44,7 @@ class OrganizerRecognition(BaseModel):
 
 class OrganizerSettings(OrganizerRecognition):
     enabled: bool = Field(default=False, strict=True)
+    mode: Literal['builtin', 'mp_wash', 'external'] = Field(default='builtin')
     cd2_url: str = Field(default='', max_length=2048)
     cd2_token: str | None = Field(default=None, max_length=8192)
     source: str = Field(default='', max_length=4096)
@@ -98,6 +100,33 @@ def find_exact(entries, name):
 
 def matches(entry, identity):
     return bool(entry and not entry.directory and entry.id == identity['id'] and entry.size == identity['size'])
+
+
+def mp_handoff_plan(config, entry):
+    """Trust MoviePilot V3's classified path and filename; extract TMDB and season/episode for MediaTidy wash."""
+    source = config['source']
+    rel_dir = dirname(entry.path)[len(source) + 1:].strip('/')
+    if not rel_dir:
+        raise Review('MoviePilot 协同模式要求视频位于分类或作品子目录下')
+    tags = {int(value) for value in TMDB_TAG.findall(rel_dir + '/' + entry.name)}
+    if len(tags) != 1:
+        raise Review('MoviePilot 输出路径缺少唯一 TMDB 编号，请在 MP 模板中保留 [tmdbid-{{tmdbid}}]')
+    tmdb_id = tags.pop()
+    parent_name = basename(rel_dir)
+    season_match = SEASON.fullmatch(parent_name)
+    parsed = parse_name(splitext(entry.name)[0], parent_name)
+    kind = 'tv' if (parsed.episodes or season_match) else 'movie'
+    season = parsed.season
+    if kind == 'tv':
+        if season is None and season_match:
+            season = int(season_match[1] or season_match[2])
+        if not parsed.episodes:
+            raise Review('剧集文件缺少季集号，无法按洗版槽位比对')
+    clues = replace(parsed, kind=kind, tmdb=tmdb_id, season=season)
+    resource_dir = basename(dirname(rel_dir)) if season_match else parent_name
+    title = TMDB_TAG.sub('', resource_dir).strip() or parsed.title or splitext(entry.name)[0]
+    category = rel_dir.split('/', 1)[0]
+    return clues, {'title': title}, rel_dir, entry.name, category
 
 
 def wash_rule_key(rule_id, rule):
@@ -163,6 +192,8 @@ class Organizer:
         sources = set()
         for row in profiles:
             config = json.loads(row['settings'])
+            if holding and config.get('mode') == 'external':
+                continue
             source = config.get('source', '')
             if config.get('enabled') and source.startswith(GUANGYA_MOUNT + '/'):
                 sources.add(source[len(GUANGYA_MOUNT):].rstrip('/'))
@@ -237,8 +268,16 @@ class Organizer:
             config['cd2_url'] = cd2_address(config['cd2_url'])
         config['cd2_token'] = self.token(config['cd2_token'])
         config.update(self.validate_recognition(config))
-        if config['enabled'] and any(not config[k] for k in ('source', 'archive', 'cd2_url', 'cd2_token', 'tmdb_token')):
-            raise ValueError('启用前请填写待整理和归档目录，以及 CD2 和 TMDB 凭据')
+        mode = config.get('mode', 'builtin')
+        if config['enabled']:
+            if mode == 'external':
+                if any(not config[k] for k in ('archive', 'cd2_url', 'cd2_token')):
+                    raise ValueError('外部整理模式启用前请填写归档目录和 CD2 凭据')
+            elif mode == 'mp_wash':
+                if any(not config[k] for k in ('source', 'archive', 'cd2_url', 'cd2_token')):
+                    raise ValueError('MoviePilot 协同洗版模式启用前请填写待入库目录、归档目录和 CD2 凭据')
+            elif any(not config[k] for k in ('source', 'archive', 'cd2_url', 'cd2_token', 'tmdb_token')):
+                raise ValueError('启用前请填写待整理和归档目录，以及 CD2 和 TMDB 凭据')
         if config['wash'] and not config['retired']:
             raise ValueError('开启洗版前请指定淘汰目录')
         if config['retired_cleanup'] and not config['retired'].startswith('/光鸭云盘/'):
@@ -252,10 +291,10 @@ class Organizer:
         if address != current['cd2_url'] and not values.get('cd2_token'):
             config['cd2_token'] = ''
         config = self.validate(config)
-        if config['enabled']:
+        if config['enabled'] and config['source']:
             for profile in self.store.rows('SELECT * FROM organizer_profiles WHERE id!=?', (profile_id or 0,)):
                 other = self.profile_config(profile)
-                if (other['enabled'] and config['cd2_url'] == other['cd2_url']
+                if (other['enabled'] and other['source'] and config['cd2_url'] == other['cd2_url']
                         and overlaps(config['source'], other['source'])):
                     raise ValueError(f'待整理目录与已启用的「{profile["name"]}」重叠')
         return config
@@ -278,7 +317,7 @@ class Organizer:
         current = self.config(profile_id)
         config = self.checked_config(current, values, profile_id)
         due = profile['next_scan']
-        if not config['enabled']:
+        if not config['enabled'] or config.get('mode') == 'external':
             due = None
         elif due is None or config['minutes'] != current['minutes']:
             due = time.time() + config['minutes'] * 60
@@ -314,7 +353,7 @@ class Organizer:
         for item in profiles:
             config = self.profile_config(item)
             del item['settings']
-            item.update({key: config[key] for key in ('source', 'archive', 'enabled', 'minutes', 'retired_cleanup')})
+            item.update({key: config[key] for key in ('source', 'archive', 'enabled', 'minutes', 'retired_cleanup', 'mode')})
         return profiles
 
     def status(self, page=1, profile_id=1):
@@ -378,7 +417,10 @@ class Organizer:
         self.wake.set()
 
     def start(self, profile_id, trigger='manual'):
-        if not self.config(profile_id)['enabled']:
+        config = self.config(profile_id)
+        if config.get('mode') == 'external':
+            raise ValueError('当前方案为 MoviePilot V3 外部整理模式，由 MoviePilot 执行整理')
+        if not config['enabled']:
             raise ValueError('请先启用这条整理配置')
         if self.store.rows("""SELECT 1 FROM organizer_runs WHERE profile_id=?
             AND state IN ('queued','running','stopping')""", (profile_id,)):
@@ -556,20 +598,25 @@ class Organizer:
             if run:
                 run.check()
             config = self.validate(self.config(profile_id))
-            if not all(config[k] for k in ('cd2_url', 'cd2_token', 'source', 'archive', 'tmdb_token')):
-                raise ValueError('请先保存 CD2、TMDB 和整理目录配置')
+            mode = config.get('mode', 'builtin')
+            if mode == 'external':
+                raise ValueError('当前方案为 MoviePilot V3 外部整理模式，由 MoviePilot 执行整理')
+            required = ('cd2_url', 'cd2_token', 'source', 'archive') if mode == 'mp_wash' else ('cd2_url', 'cd2_token', 'source', 'archive', 'tmdb_token')
+            if not all(config[k] for k in required):
+                raise ValueError('请先保存 CD2 和整理目录配置' if mode == 'mp_wash' else '请先保存 CD2、TMDB 和整理目录配置')
             if not preview and not config['enabled']:
                 if run:
                     raise ScanStopped
                 return []
             rules = self.rules(config)
-            if config['naming'] not in rules.naming:
+            if mode == 'builtin' and config['naming'] not in rules.naming:
                 raise ValueError('请先同步 MediaTidy 规则并选择命名规则')
             started = time.time()
             if run:
                 run.unstable = 0
-            lookup = TMDB(self.http, config, rules, store=self.store, profile_id=profile_id,
-                          run_id=run.id if run else None, preview=preview)
+            lookup = None if mode == 'mp_wash' else TMDB(
+                self.http, config, rules, store=self.store, profile_id=profile_id,
+                run_id=run.id if run else None, preview=preview)
             async with self.scan_drive(config, run) as drive:
                 source = await self.require_folder(drive, config['source'], preview)
                 if run:
@@ -748,10 +795,13 @@ class Organizer:
         return seasons[0] if seasons else candidates[0].path + '/' + basename(path)
 
     async def plan(self, drive, lookup, rules, config, entry, scope):
-        clues, media = await lookup.recognize(entry)
         facts = filename_quality(entry.name, rules)
         facts['file_size'] = entry.size
-        relative, final_name, category = rules.destination(config['naming'], clues.kind, media, clues, entry.name, facts, config['rename'])
+        if config.get('mode') == 'mp_wash':
+            clues, media, relative, final_name, category = mp_handoff_plan(config, entry)
+        else:
+            clues, media = await lookup.recognize(entry)
+            relative, final_name, category = rules.destination(config['naming'], clues.kind, media, clues, entry.name, facts, config['rename'])
         archive = config['archive']
         folder_path = await self.archive_path(drive, archive, relative, clues)
         if config['retired'] and overlaps(folder_path, config['retired']):
