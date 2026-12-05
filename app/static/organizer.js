@@ -96,6 +96,89 @@ function organizerButton(label, actionName, id, disabled = false, className = 's
   return button;
 }
 
+function formatLiveDuration(seconds) {
+  const s = Math.max(0, Math.floor(seconds || 0));
+  const m = Math.floor(s / 60);
+  const h = Math.floor(m / 60);
+  if (h > 0) return `${h}小时${m % 60}分${s % 60}秒`;
+  if (m > 0) return `${m}分${s % 60}秒`;
+  return `${s}秒`;
+}
+
+function renderOrganizerLive(live) {
+  const card = $('organizer-live-card');
+  if (!card) return;
+  const running = live?.running || null;
+  const queued = live?.queued || [];
+  card.hidden = !running && !queued.length;
+  if (card.hidden) return;
+  const dot = card.querySelector('.live-dot');
+  const stepsEl = $('organizer-live-steps');
+  const currentEl = card.querySelector('.live-current');
+  const metricsEl = $('organizer-live-metrics');
+  const feedWrap = $('organizer-live-feed-wrap');
+  const stopBtn = $('organizer-live-stop');
+  const logsBtn = $('organizer-live-logs');
+  if (running) {
+    dot.classList.toggle('is-stopping', running.state === 'stopping');
+    $('organizer-live-heading').textContent = '正在执行 · ' + running.profile_name;
+    const metaParts = ['任务 #' + running.run_id, '已运行 ' + formatLiveDuration(running.elapsed)];
+    if (running.source && running.archive) metaParts.push(running.source + ' → ' + running.archive);
+    $('organizer-live-meta').textContent = metaParts.join(' · ');
+    $('organizer-live-phase').textContent = running.state === 'stopping' ? '停止中' : (running.phase_label || '运行中');
+    stopBtn.hidden = false;
+    stopBtn.disabled = running.state === 'stopping';
+    stopBtn.dataset.profileId = running.profile_id;
+    logsBtn.hidden = false;
+    logsBtn.dataset.profileId = running.profile_id;
+    logsBtn.dataset.runId = running.run_id;
+    stepsEl.hidden = false;
+    currentEl.hidden = false;
+    metricsEl.hidden = false;
+    const phaseGroup = {scanning: 0, resuming: 2, planning: 1, applying: 2, backfill: 3, cleanup: 3, waiting_stable: 3};
+    const activeIdx = phaseGroup[running.phase] ?? 0;
+    stepsEl.querySelectorAll('li').forEach((li, idx) => {
+      li.classList.toggle('is-done', idx < activeIdx);
+      li.classList.toggle('is-active', idx === activeIdx);
+    });
+    $('organizer-live-action').textContent = running.current_action || running.phase_label || '正在执行…';
+    $('organizer-live-file').textContent = running.current_file || '—';
+    $('live-count-scanned').textContent = running.scanned ?? 0;
+    $('live-count-done').textContent = running.counts?.done ?? 0;
+    $('live-count-retired').textContent = running.counts?.retired ?? 0;
+    $('live-count-review').textContent = running.counts?.review ?? 0;
+    $('live-count-unstable').textContent = running.counts?.unstable ?? 0;
+    const recent = (running.recent || []).slice(0, 6);
+    feedWrap.hidden = !recent.length;
+    $('organizer-live-feed').replaceChildren(...recent.map(ev => {
+      const li = document.createElement('li');
+      if (ev.level === 'warning' || ev.level === 'error') li.className = 'is-warn';
+      const ts = new Date(ev.at * 1000).toLocaleTimeString();
+      li.append(text('time', ts), text('span', ev.message));
+      return li;
+    }));
+  } else {
+    dot.classList.remove('is-stopping');
+    $('organizer-live-heading').textContent = '排队等待执行';
+    $('organizer-live-meta').textContent = `当前有 ${queued.length} 个整理方案正在排队`;
+    $('organizer-live-phase').textContent = '排队中';
+    stopBtn.hidden = true;
+    logsBtn.hidden = true;
+    stepsEl.hidden = true;
+    currentEl.hidden = true;
+    metricsEl.hidden = true;
+    feedWrap.hidden = true;
+  }
+  const queuedEl = $('organizer-live-queued');
+  queuedEl.hidden = !queued.length;
+  if (queued.length) {
+    queuedEl.replaceChildren(
+      text('span', '排队中：', 'live-label'),
+      ...queued.map(item => text('span', `${item.profile_name}（${item.message}）`, 'live-queue-pill')),
+    );
+  }
+}
+
 function renderOrganizerProfiles(profiles) {
   const version = JSON.stringify(profiles);
   if (version === organizerUI.profileList) return;
@@ -412,6 +495,7 @@ async function loadOrganizer() {
   if (request !== organizerUI.request) return;
   organizerUI.data = data;
   showOrganizerError('organizer-error', '');
+  renderOrganizerLive(data.live);
   renderOrganizerProfiles(data.profiles);
   renderOrganizerPickers(data.profiles, profileId);
   renderOrganizerRules(data.rules);
@@ -614,8 +698,10 @@ $('organizer-profiles').addEventListener('click', async event => {
     if (command === 'edit' || command === 'copy') await editOrganizerProfile(command, id);
     if (command === 'logs') await openOrganizerTab('logs', id);
     if (command === 'run') {
-      const queued = await api('/organizer/run?profile_id=' + id, {});
-      await openOrganizerTab('logs', id, queued.run_id);
+      await api('/organizer/run?profile_id=' + id, {});
+      organizerUI.profileList = '';
+      await loadOrganizer();
+      $('organizer-live-card')?.scrollIntoView({block: 'nearest'});
     }
     if (command === 'stop') await stopOrganizer(id);
     if (command === 'delete') {
@@ -651,6 +737,26 @@ $('organizer-stop-current').onclick = async () => {
   try { await stopOrganizer(organizerUI.profileId); }
   catch (error) { toast(error.message); await refreshOrganizer(); }
 };
+
+if ($('organizer-live-stop')) {
+  $('organizer-live-stop').onclick = async () => {
+    const btn = $('organizer-live-stop');
+    const id = Number(btn.dataset.profileId);
+    if (!id) return;
+    btn.disabled = true;
+    try { await stopOrganizer(id); }
+    catch (error) { toast(error.message); await refreshOrganizer(); }
+  };
+}
+
+if ($('organizer-live-logs')) {
+  $('organizer-live-logs').onclick = async () => {
+    const btn = $('organizer-live-logs');
+    const id = Number(btn.dataset.profileId);
+    const runId = Number(btn.dataset.runId) || null;
+    if (id) await openOrganizerTab('logs', id, runId);
+  };
+}
 
 $('organizer-runs').addEventListener('click', event => {
   const button = event.target.closest('[data-organizer-run]');
@@ -740,5 +846,11 @@ function organizerVisible() {
   if (location.hash === '#organizer' && !document.hidden) refreshOrganizer();
 }
 window.addEventListener('hashchange', organizerVisible);
+setInterval(() => {
+  if (location.hash === '#organizer' && !document.hidden) {
+    const active = Boolean(organizerUI.data?.live?.running || organizerUI.data?.live?.queued?.length);
+    if (active) refreshOrganizer();
+  }
+}, 2000);
 setInterval(organizerVisible, 4000);
 organizerVisible();

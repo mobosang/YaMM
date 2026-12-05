@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>鸭妈妈 · 自动转存</title><link rel="stylesheet" href="/static/style.css"><script defer src="/static/app.js"></script><script defer src="/static/organizer.js"></script><script defer src="/static/strm.js"></script></head>
 <body>
-<header><div><span class="eyebrow">LOCAL · UNRAID</span><h1>鸭妈妈 <span id="app-version" class="version-tag">v2026.12.05.10</span></h1><p>把关注的分享，收进自己的云盘。</p></div><span class="badge">仅监听新消息</span></header>
+<header><div><span class="eyebrow">LOCAL · UNRAID</span><h1>鸭妈妈 <span id="app-version" class="version-tag">v2026.12.05.11</span></h1><p>把关注的分享，收进自己的云盘。</p></div><span class="badge">仅监听新消息</span></header>
 <div class="app-shell">
 <aside class="sidebar"><nav aria-label="功能导航"><a id="nav-overview" href="#overview" aria-controls="page-overview" aria-current="page">概览</a><a id="nav-telegram" href="#telegram" aria-controls="page-telegram">Telegram</a><a id="nav-cloud" href="#cloud" aria-controls="page-cloud">光鸭云盘</a><a id="nav-sources" href="#sources" aria-controls="page-sources">监听来源</a><a id="nav-jobs" href="#jobs" aria-controls="page-jobs">转存记录</a><a id="nav-organizer" href="#organizer" aria-controls="page-organizer">自动整理</a><a id="nav-strm" href="#strm" aria-controls="page-strm">STRM 生成</a><a id="nav-cleanup" href="#cleanup" aria-controls="page-cleanup">自动清理</a><a id="nav-media" href="#media" aria-controls="page-media">直链缓存</a></nav></aside>
 <main id="page-content" tabindex="-1">
@@ -153,6 +153,44 @@
 </nav>
 <p id="organizer-error" class="error" role="status" hidden></p>
 <div data-organizer-panel="profiles">
+  <section id="organizer-live-card" class="card organizer-live" hidden>
+    <div class="section-head">
+      <div class="organizer-live-title">
+        <span class="live-dot" aria-hidden="true"></span>
+        <div>
+          <h2 id="organizer-live-heading">正在执行整理</h2>
+          <p id="organizer-live-meta" class="hint"></p>
+        </div>
+      </div>
+      <div class="actions">
+        <span id="organizer-live-phase" class="status">运行中</span>
+        <button id="organizer-live-logs" type="button" class="secondary">查看完整日志</button>
+        <button id="organizer-live-stop" type="button" class="danger">停止任务</button>
+      </div>
+    </div>
+    <ol id="organizer-live-steps" class="live-steps" aria-label="整理执行阶段">
+      <li data-step="scanning"><span>1</span>扫描目录</li>
+      <li data-step="planning"><span>2</span>识别规划</li>
+      <li data-step="applying"><span>3</span>移动归档</li>
+      <li data-step="finish"><span>4</span>收尾核对</li>
+    </ol>
+    <div class="live-current">
+      <div class="live-current-row"><span class="live-label">当前状态</span><strong id="organizer-live-action">正在准备…</strong></div>
+      <div class="live-current-row"><span class="live-label">当前文件</span><code id="organizer-live-file">—</code></div>
+    </div>
+    <div id="organizer-live-metrics" class="live-metrics">
+      <div><strong id="live-count-scanned">0</strong><span>已发现</span></div>
+      <div><strong id="live-count-done">0</strong><span>已整理</span></div>
+      <div><strong id="live-count-retired">0</strong><span>已淘汰</span></div>
+      <div><strong id="live-count-review">0</strong><span>待核对</span></div>
+      <div><strong id="live-count-unstable">0</strong><span>等待稳定</span></div>
+    </div>
+    <div id="organizer-live-feed-wrap" class="live-feed-wrap" hidden>
+      <p class="live-feed-title">实时动态</p>
+      <ul id="organizer-live-feed" class="live-feed"></ul>
+    </div>
+    <div id="organizer-live-queued" class="live-queued" hidden></div>
+  </section>
   <section class="card">
     <div class="section-head"><h2>整理方案</h2><button id="organizer-add" type="button">新增方案</button></div>
     <div id="organizer-profiles"></div>

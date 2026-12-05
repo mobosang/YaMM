@@ -86,6 +86,17 @@ class ScanStopped(Exception):
     pass
 
 
+RUN_PHASE_LABELS = {
+    'scanning': '扫描目录',
+    'resuming': '续跑未完成任务',
+    'planning': '识别与规划',
+    'applying': '移动与重命名',
+    'backfill': '同批补核',
+    'cleanup': '清理残留目录',
+    'waiting_stable': '等待文件稳定',
+}
+
+
 @dataclass
 class ScanRun:
     id: int
@@ -93,10 +104,27 @@ class ScanRun:
     stop: asyncio.Event = field(default_factory=asyncio.Event)
     results: dict = field(default_factory=dict)
     unstable: int = 0
+    started: float = field(default_factory=time.time)
+    phase: str = 'scanning'
+    scanned: int = 0
+    processed: int = 0
+    current_file: str = ''
+    current_action: str = ''
+    recent: list = field(default_factory=list)
 
     def check(self):
         if self.stop.is_set():
             raise ScanStopped
+
+    def set_stage(self, phase, action='', file=''):
+        self.phase = phase
+        self.current_action = action
+        self.current_file = file
+
+    def push_event(self, level, message):
+        self.recent.append({'at': time.time(), 'level': level, 'message': message})
+        if len(self.recent) > 8:
+            del self.recent[:-8]
 
 
 def overlaps(a, b):
@@ -660,6 +688,7 @@ class Organizer:
                 and (not raw_plan or (cursor == 0 and item['message'] == RETIRE_CONFLICT_ERROR))
             )
         return {'settings': public, 'profile': profile, 'profiles': profiles,
+                'live': self.live_status(profiles),
                 'retirement': retirement_status(self.store, profile_id),
                 'active': profile['run_state'] in ('running', 'stopping'),
                 'error': profile['run_message'] if profile['run_state'] == 'failed' else '',
@@ -734,7 +763,52 @@ class Organizer:
                     WHERE id=?""", (self.active_run.id,))
         self.wake.set()
 
+    def live_status(self, profiles=None):
+        profiles = profiles if profiles is not None else self.profiles()
+        by_id = {p['id']: p for p in profiles}
+        running = None
+        run = self.active_run
+        if run is not None:
+            prof = by_id.get(run.profile_id, {})
+            counts = Counter(run.results.values())
+            running = {
+                'run_id': run.id,
+                'profile_id': run.profile_id,
+                'profile_name': prof.get('name', f'方案 #{run.profile_id}'),
+                'source': prof.get('source', ''),
+                'archive': prof.get('archive', ''),
+                'state': 'stopping' if run.stop.is_set() else 'running',
+                'phase': run.phase,
+                'phase_label': RUN_PHASE_LABELS.get(run.phase, run.phase),
+                'started': run.started,
+                'elapsed': max(0, int(time.time() - run.started)),
+                'scanned': run.scanned,
+                'processed': run.processed,
+                'current_file': run.current_file,
+                'current_action': run.current_action,
+                'counts': {
+                    'done': counts['done'],
+                    'retired': counts['retired'],
+                    'review': counts['review'] + counts['uncertain'],
+                    'waiting': counts['waiting'] + counts['planned'],
+                    'unstable': run.unstable,
+                },
+                'recent': list(reversed(run.recent)),
+            }
+        queued_rows = self.store.rows(
+            "SELECT id, profile_id, started, message FROM organizer_runs WHERE state='queued' ORDER BY id"
+        )
+        queued = [{
+            'run_id': row['id'],
+            'profile_id': row['profile_id'],
+            'profile_name': by_id.get(row['profile_id'], {}).get('name', f'方案 #{row["profile_id"]}'),
+            'started': row['started'],
+            'message': row['message'] or '排队等待执行',
+        } for row in queued_rows]
+        return {'running': running, 'queued': queued}
+
     def note(self, run, message, level='info'):
+        run.push_event(level, message)
         self.store.execute('INSERT INTO organizer_events(run_id,created,level,message) VALUES (?,?,?,?)',
                            (run.id, time.time(), level, message))
 
@@ -784,7 +858,9 @@ class Organizer:
             await self.scan(profile_id=run.profile_id, run=run)
             run.check()
             if run.unstable and (record['trigger'] == 'manual' or guangya):
-                self.note(run, f'{run.unstable} 个文件等待稳定，{STABLE_SECONDS} 秒后复查')
+                wait_msg = f'{run.unstable} 个文件等待稳定，{STABLE_SECONDS} 秒后复查'
+                run.set_stage('waiting_stable', wait_msg)
+                self.note(run, wait_msg)
                 settle_at = time.time() + STABLE_SECONDS
                 while (remaining := settle_at - time.time()) > 0:
                     try:
@@ -923,16 +999,23 @@ class Organizer:
                 ai_timeout_entries = []
                 refreshed_parents = {}
                 if not preview:
-                    for row in self.store.rows("""SELECT * FROM organizer_files WHERE scope=?
-                        AND state IN ('planned','moving','uncertain') ORDER BY id""", (scope,)):
+                    pending_rows = self.store.rows("""SELECT * FROM organizer_files WHERE scope=?
+                        AND state IN ('planned','moving','uncertain') ORDER BY id""", (scope,))
+                    for row in pending_rows:
+                        if run:
+                            run.set_stage('resuming', f'续跑未完成移动：{basename(row["source"])}', basename(row['source']))
                         await self.apply(drive, row, config, run, lookup=lookup)
                         self.log_result(run, row['id'])
                         top = self._source_top_folder(config['source'], row['source'])
                         if top:
                             touched_folders.add(top)
+                if run:
+                    run.set_stage('scanning', f'正在扫描 {config["source"]}')
                 async for entry in self.walk(drive, source, run):
                     if run:
                         run.check()
+                        run.scanned += 1
+                        run.set_stage('scanning', f'已发现 {run.scanned} 个视频，正在核对', entry.name)
                     if not preview and not self.config(profile_id)['enabled']:
                         raise ScanStopped
                     record = None if preview else self.discover(scope, entry, profile_id)
@@ -982,6 +1065,7 @@ class Organizer:
                     item = {'source': entry.path, 'title': '', 'tmdb': None, 'destination': '', 'retired': []}
                     try:
                         if run:
+                            run.set_stage('planning', f'正在识别与规划：{entry.name}', entry.name)
                             self.note(run, f'核对 {entry.path}')
                         plan = await self.plan(drive, lookup, rules, config, entry, scope)
                         item.update({k: plan[k] for k in ('title', 'tmdb', 'destination', 'retired')})
@@ -998,6 +1082,8 @@ class Organizer:
                                 self.note(run, f'复用同批已确认记录 {refs} 的 TMDB {ev["tmdb"]} 核对 S{ev["season"]:02d}{eps} · {entry.path}')
                             self.update(record['id'], state='planned', message=plan['message'],
                                         destination=plan['destination'], plan=json.dumps(plan, ensure_ascii=False))
+                            if run:
+                                run.set_stage('applying', f'正在移动至 {basename(plan["destination"])}', entry.name)
                             await self.apply(drive, {**record, 'state': 'planned', 'plan': json.dumps(plan)}, config, run, lookup=lookup)
                             top = self._source_top_folder(config['source'], entry.path)
                             if top:
@@ -1019,14 +1105,20 @@ class Organizer:
                             result.append(item)
                         return result
                     if record:
+                        if run:
+                            run.processed += 1
                         self.log_result(run, record['id'])
                     if preview:
                         result.append(item)
                         if len(result) >= 10:
                             break
                 if not preview and ai_timeout_entries and lookup is not None:
+                    if run:
+                        run.set_stage('backfill', f'正在对 {len(ai_timeout_entries)} 条 AI 超时记录同批补核')
                     await self.backfill_ai_timeouts(drive, lookup, rules, config, scope, ai_timeout_entries, touched_folders, run)
                 if not preview and config.get('processed_dir') and touched_folders:
+                    if run:
+                        run.set_stage('cleanup', f'正在检查 {len(touched_folders)} 个残留源目录')
                     await self.move_residual_folders(drive, scope, config, sorted(touched_folders), run)
             return result
 

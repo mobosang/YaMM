@@ -1611,6 +1611,41 @@ tv:
         status = self.scan.status(1, 1)
         self.assertEqual(status['profile']['id'], p3)
 
+    async def test_live_status_reports_running_and_queued_progress(self):
+        from app.organizer import ScanRun
+        idle = self.scan.status()['live']
+        self.assertIsNone(idle['running'])
+        self.assertEqual(idle['queued'], [])
+
+        run_id = self.scan.start(1)
+        queued = self.scan.status()['live']
+        self.assertIsNone(queued['running'])
+        self.assertEqual(len(queued['queued']), 1)
+        self.assertEqual(queued['queued'][0]['run_id'], run_id)
+
+        run = ScanRun(run_id, 1)
+        run.scanned = 5
+        run.processed = 3
+        run.unstable = 1
+        run.results = {10: 'done', 11: 'done', 12: 'review'}
+        run.set_stage('applying', '正在移动至 电影.mkv', '电影.mkv')
+        run.push_event('info', '已整理 电影.mkv')
+        self.scan.active_run = run
+        self.store.execute("UPDATE organizer_runs SET state='running' WHERE id=?", (run_id,))
+        try:
+            live = self.scan.status()['live']['running']
+            self.assertEqual(live['run_id'], run_id)
+            self.assertEqual(live['phase'], 'applying')
+            self.assertEqual(live['phase_label'], '移动与重命名')
+            self.assertEqual(live['current_file'], '电影.mkv')
+            self.assertEqual(live['scanned'], 5)
+            self.assertEqual(live['counts']['done'], 2)
+            self.assertEqual(live['counts']['review'], 1)
+            self.assertEqual(live['counts']['unstable'], 1)
+            self.assertEqual(live['recent'][0]['message'], '已整理 电影.mkv')
+        finally:
+            self.scan.active_run = None
+
 
 class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
     async def test_uses_native_rpc_and_skip_on_conflict(self):
