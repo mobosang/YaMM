@@ -36,7 +36,7 @@ GUANGYA_MOUNT = '/光鸭云盘'
 SYNC_INTERVAL = 6 * 3600
 STABLE_SECONDS = 30
 SECRET_KEYS = ('cd2_token', 'tmdb_token', 'ai_token')
-RECOGNITION_KEYS = ('tmdb_token', 'ai_url', 'ai_model', 'ai_token', 'ai_providers')
+RECOGNITION_KEYS = ('tmdb_token', 'ai_url', 'ai_model', 'ai_token', 'ai_providers', 'ai_timeout')
 PLAN_SETTINGS = ('cd2_url', 'source', 'archive', 'retired', 'wash', 'mode')
 WASH_EXCLUDED = '候选文件命中评分规则的排除条件'
 WASH_NO_SLOT = '候选文件未命中洗版版本槽位'
@@ -59,6 +59,7 @@ class OrganizerRecognition(BaseModel):
     ai_model: str = Field(default='', max_length=200)
     ai_token: str | None = Field(default=None, max_length=8192)
     ai_providers: list[AIProvider] | None = Field(default=None, max_length=10)
+    ai_timeout: int = Field(default=30, ge=5, le=300)
 
 
 class OrganizerSettings(OrganizerRecognition):
@@ -513,6 +514,12 @@ class Organizer:
             url, model, token = self._validate_ai_endpoint(config.get('ai_url'), config.get('ai_model'), config.get('ai_token'))
             config['ai_url'], config['ai_model'], config['ai_token'] = url, model, token
             config['ai_providers'] = [{'name': 'AI #1', 'url': url, 'model': model, 'token': token}] if url else []
+        raw_timeout = config.get('ai_timeout')
+        if raw_timeout is None:
+            raw_timeout = 30
+        if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, int) or not 5 <= raw_timeout <= 300:
+            raise ValueError('AI 请求超时须为 5～300 秒之间的整数')
+        config['ai_timeout'] = raw_timeout
         return config
 
     def save_recognition(self, values):

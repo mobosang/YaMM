@@ -1,5 +1,12 @@
 # 更新记录
 
+## v2026.12.05.14
+
+### AI 设置支持自定义单次请求超时时间
+
+- **可配置 AI 超时（`organizer.py` / `organizer_lookup.py` / `index.html` / `organizer.js`）**：
+  - 「自动整理 → AI 设置」新增「单次 AI 请求超时（秒）」配置项（范围 5～300 秒，默认 30 秒）；`TMDB.ai()` 与 `TMDB.ai_disambiguate()` 按配置对每级 AI 独立计时，超时后自动顺次切换下一级兜底 AI。
+
 ## v2026.12.05.13
 
 ### 流量统计纳入剧集 OneMedia 提取次数

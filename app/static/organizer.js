@@ -513,7 +513,10 @@ async function loadOrganizer() {
   const tmdbForm = $('organizer-tmdb-form');
   if (tab === 'tmdb' && tmdbForm.dataset.dirty !== 'true') fillOrganizerForm(tmdbForm, data.settings);
   const aiForm = $('organizer-ai-form');
-  if (tab === 'ai' && aiForm.dataset.dirty !== 'true') renderAIProviders(data.settings.ai_providers || []);
+  if (tab === 'ai' && aiForm.dataset.dirty !== 'true') {
+    aiForm.elements.ai_timeout.value = data.settings.ai_timeout ?? 30;
+    renderAIProviders(data.settings.ai_providers || []);
+  }
 }
 
 function createAIProviderCard(entry, index, total) {
@@ -802,7 +805,10 @@ for (const id of ['organizer-tmdb-form', 'organizer-ai-form', 'organizer-traffic
     button.disabled = true;
     const traffic = id === 'organizer-traffic-form';
     const values = id === 'organizer-ai-form'
-      ? {ai_providers: readAIProvidersFromDOM().map(({name, url, model, token}) => ({name, url, model, token}))}
+      ? {
+          ai_timeout: Number(form.elements.ai_timeout.value),
+          ai_providers: readAIProvidersFromDOM().map(({name, url, model, token}) => ({name, url, model, token})),
+        }
       : organizerFormValues(form);
     if (traffic) values.profile_id = Number(values.profile_id);
     try {

@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>鸭妈妈 · 自动转存</title><link rel="stylesheet" href="/static/style.css"><script defer src="/static/app.js"></script><script defer src="/static/organizer.js"></script><script defer src="/static/strm.js"></script></head>
 <body>
-<header><div><span class="eyebrow">LOCAL · UNRAID</span><h1>鸭妈妈 <span id="app-version" class="version-tag">v2026.12.05.13</span></h1><p>把关注的分享，收进自己的云盘。</p></div><span class="badge">仅监听新消息</span></header>
+<header><div><span class="eyebrow">LOCAL · UNRAID</span><h1>鸭妈妈 <span id="app-version" class="version-tag">v2026.12.05.14</span></h1><p>把关注的分享，收进自己的云盘。</p></div><span class="badge">仅监听新消息</span></header>
 <div class="app-shell">
 <aside class="sidebar"><nav aria-label="功能导航"><a id="nav-overview" href="#overview" aria-controls="page-overview" aria-current="page">概览</a><a id="nav-telegram" href="#telegram" aria-controls="page-telegram">Telegram</a><a id="nav-cloud" href="#cloud" aria-controls="page-cloud">光鸭云盘</a><a id="nav-sources" href="#sources" aria-controls="page-sources">监听来源</a><a id="nav-jobs" href="#jobs" aria-controls="page-jobs">转存记录</a><a id="nav-organizer" href="#organizer" aria-controls="page-organizer">自动整理</a><a id="nav-strm" href="#strm" aria-controls="page-strm">STRM 生成</a><a id="nav-cleanup" href="#cleanup" aria-controls="page-cleanup">自动清理</a><a id="nav-media" href="#media" aria-controls="page-media">直链缓存</a></nav></aside>
 <main id="page-content" tabindex="-1">
@@ -243,6 +243,8 @@
   <div class="section-head"><h2>AI 设置</h2><button id="organizer-ai-calls" type="button" class="secondary">查看 AI 调用</button></div>
   <p class="hint">按第 1、第 2、第 3 顺序依次执行，仅当前级 AI 服务超时、连接失败或接口不可用时，才自动切换至下一级兜底。留空地址的槽位不启用，可随时继续添加更多 AI 服务。</p>
   <form id="organizer-ai-form" class="organizer-form">
+    <label>单次 AI 请求超时（秒）<input name="ai_timeout" type="number" min="5" max="300" step="1" value="30" required></label>
+    <p class="hint">范围 5～300 秒，默认 30 秒；每级 AI 独立计时，超时后自动切换下一级兜底。本地推理模型建议设为 45～90 秒。</p>
     <div id="organizer-ai-providers" class="ai-provider-list"></div>
     <div class="actions">
       <button id="organizer-ai-add" type="button" class="secondary">+ 添加 AI 服务</button>

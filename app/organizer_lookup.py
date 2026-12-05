@@ -56,6 +56,12 @@ class TMDB:
     def has_ai(self):
         return bool(self.ai_providers())
 
+    def ai_timeout(self):
+        raw = self.config.get('ai_timeout')
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return max(5, min(300, raw))
+        return 30
+
     @contextmanager
     def log_call(self, provider, operation, filename):
         result = LookupResult()
@@ -404,7 +410,7 @@ class TMDB:
             headers = {'Authorization': 'Bearer ' + provider['token']} if provider['token'] else {}
             with self.log_call('ai', op_label, filename) as result:
                 try:
-                    response = await self.http.post(provider['url'], headers=headers, json={
+                    response = await self.http.post(provider['url'], headers=headers, timeout=self.ai_timeout(), json={
                         'model': provider['model'], 'temperature': 0,
                         'messages': [{'role': 'system', 'content': prompt}, {'role': 'user', 'content': content}],
                     })
@@ -475,7 +481,7 @@ class TMDB:
             headers = {'Authorization': 'Bearer ' + provider['token']} if provider['token'] else {}
             with self.log_call('ai', op_label, filename) as result:
                 try:
-                    response = await self.http.post(provider['url'], headers=headers, json={
+                    response = await self.http.post(provider['url'], headers=headers, timeout=self.ai_timeout(), json={
                         'model': provider['model'], 'temperature': 0,
                         'messages': [{'role': 'system', 'content': prompt}, {'role': 'user', 'content': user_content}],
                     })

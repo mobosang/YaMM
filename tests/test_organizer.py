@@ -5,6 +5,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from posixpath import basename, dirname, splitext
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import asyncio
@@ -1682,6 +1683,29 @@ tv:
         # Pre-existing retired file and unrelated archive subtitle preserved
         self.assertEqual(self.drive.entries[RETIRED + '/哥斯拉vs碧奥兰蒂 (1989) 1080p.srt'].id, 'pre-existing-retired-sub')
         self.assertIn(MOVIE + '/other-movie.srt', self.drive.entries)
+
+    async def test_ai_timeout_is_configurable_and_applied_to_requests(self):
+        self.assertEqual(self.scan.status()['settings']['ai_timeout'], 30)
+        with self.assertRaisesRegex(ValueError, '5～300'):
+            self.scan.save_recognition({'ai_timeout': 4})
+        with self.assertRaisesRegex(ValueError, '5～300'):
+            self.scan.save_recognition({'ai_timeout': 301})
+        self.scan.save_recognition({
+            'ai_timeout': 60,
+            'ai_providers': [{'name': '本地主力', 'url': 'http://ai.local/v1/chat/completions', 'model': 'qwen', 'token': 'k'}],
+        })
+        self.assertEqual(self.scan.status()['settings']['ai_timeout'], 60)
+
+        seen_timeouts = []
+
+        async def fake_post(url, *, headers=None, timeout=None, json=None):
+            seen_timeouts.append(timeout)
+            return httpx.Response(200, json={'choices': [{'message': {'content': '{"title":"测试片","en_title":"Test","year":2025,"media_type":"movie","season":null,"episodes":[]}'}}]})
+
+        lookup = TMDB(SimpleNamespace(post=fake_post), self.scan.config(1), self.scan.rules(self.scan.config(1)))
+        clues = await lookup.ai('mystery.mkv', 'dir', 'parent')
+        self.assertEqual(clues.title, '测试片')
+        self.assertEqual(seen_timeouts, [60])
 
 
 class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
