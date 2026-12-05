@@ -534,3 +534,13 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.rows('SELECT * FROM strm_runs WHERE plan_id=?', (self.plan,)), [])
         # Local generated STRM file is preserved
         self.assertTrue((self.out / STREAM).is_file())
+
+    async def test_status_reports_today_month_and_total_strm_counts(self):
+        await self.scan()
+        st = self.strm.status()
+        self.assertEqual(st['stats'], {'today': 1, 'month': 1, 'total': 1})
+        self.assertEqual((st['plans'][0]['today'], st['plans'][0]['month'], st['plans'][0]['total']), (1, 1, 1))
+        # Backdate item to last year -> today/month become 0 while total stays 1
+        self.store.execute('UPDATE strm_items SET updated=? WHERE plan_id=?', (time.time() - 400 * 86400, self.plan))
+        st2 = self.strm.status()
+        self.assertEqual(st2['stats'], {'today': 0, 'month': 0, 'total': 1})

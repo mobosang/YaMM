@@ -8,6 +8,7 @@ import tempfile
 import time
 from collections import Counter
 from contextlib import suppress
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Literal
 from urllib.parse import urlsplit
@@ -309,14 +310,38 @@ class Strm:
             self.store.db.execute('DELETE FROM strm_items WHERE plan_id=?', (plan_id,))
             self.store.db.execute('DELETE FROM strm_plans WHERE id=?', (plan_id,))
 
+    def strm_counts(self):
+        now = datetime.now().astimezone()
+        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
+        rows = self.store.rows('''
+            SELECT plan_id,
+                   COUNT(*) AS total,
+                   COALESCE(SUM(CASE WHEN updated >= ? THEN 1 ELSE 0 END), 0) AS today,
+                   COALESCE(SUM(CASE WHEN updated >= ? THEN 1 ELSE 0 END), 0) AS month
+            FROM strm_items
+            WHERE state = 'done'
+            GROUP BY plan_id
+        ''', (day_start, month_start))
+        by_plan = {r['plan_id']: {'today': r['today'], 'month': r['month'], 'total': r['total']} for r in rows}
+        totals = {
+            'today': sum(v['today'] for v in by_plan.values()),
+            'month': sum(v['month'] for v in by_plan.values()),
+            'total': sum(v['total'] for v in by_plan.values()),
+        }
+        return totals, by_plan
+
     def status(self, plan_id=None, page=1):
         profiles = self.organizer.profiles()
         plans = self.plans()
+        stats, by_plan = self.strm_counts()
         summary = [{'id': i, 'name': c['name'], 'mode': c['mode'], 'source': c['source'], 'output': c['output'],
                     'output_path': self.output_path(c['output']).as_posix(),
-                    'connection': self.connections.get(i, ''), 'running': i == self.plan_running}
+                    'connection': self.connections.get(i, ''), 'running': i == self.plan_running,
+                    **by_plan.get(i, {'today': 0, 'month': 0, 'total': 0})}
                    for i, c in plans.items()]
         public = {'root': str(self.root), 'probe_available': self.probe.available(),
+                  'stats': stats,
                   'profiles': [{'id': p['id'], 'name': p['name'], 'archive': p['archive']} for p in profiles],
                   'plans': summary}
         if plan_id is not None:

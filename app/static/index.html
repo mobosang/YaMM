@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>鸭妈妈 · 自动转存</title><link rel="stylesheet" href="/static/style.css"><script defer src="/static/app.js"></script><script defer src="/static/organizer.js"></script><script defer src="/static/strm.js"></script></head>
 <body>
-<header><div><span class="eyebrow">LOCAL · UNRAID</span><h1>鸭妈妈 <span id="app-version" class="version-tag">v2026.12.05.15</span></h1><p>把关注的分享，收进自己的云盘。</p></div><span class="badge">仅监听新消息</span></header>
+<header><div><span class="eyebrow">LOCAL · UNRAID</span><h1>鸭妈妈 <span id="app-version" class="version-tag">v2026.12.05.16</span></h1><p>把关注的分享，收进自己的云盘。</p></div><span class="badge">仅监听新消息</span></header>
 <div class="app-shell">
 <aside class="sidebar"><nav aria-label="功能导航"><a id="nav-overview" href="#overview" aria-controls="page-overview" aria-current="page">概览</a><a id="nav-telegram" href="#telegram" aria-controls="page-telegram">Telegram</a><a id="nav-cloud" href="#cloud" aria-controls="page-cloud">光鸭云盘</a><a id="nav-sources" href="#sources" aria-controls="page-sources">监听来源</a><a id="nav-jobs" href="#jobs" aria-controls="page-jobs">转存记录</a><a id="nav-organizer" href="#organizer" aria-controls="page-organizer">自动整理</a><a id="nav-strm" href="#strm" aria-controls="page-strm">STRM 生成</a><a id="nav-cleanup" href="#cleanup" aria-controls="page-cleanup">自动清理</a><a id="nav-media" href="#media" aria-controls="page-media">直链缓存</a></nav></aside>
 <main id="page-content" tabindex="-1">
@@ -50,6 +50,11 @@
     <div class="section-head"><h2>STRM 生成</h2><button id="strm-add" type="button">新增方案</button></div>
     <p class="hint">监听或定时检查 CD2 归档目录，在本地生成 STRM、NFO 和 TMDB 图片。</p>
     <p id="strm-root" class="hint"></p><p id="strm-error" class="error" role="status" hidden></p>
+    <section class="stats" aria-label="STRM 生成统计">
+      <div><strong id="strm-stat-today">0</strong><span>今日 STRM</span></div>
+      <div><strong id="strm-stat-month">0</strong><span>本月 STRM</span></div>
+      <div><strong id="strm-stat-total">0</strong><span>当前有效总计</span></div>
+    </section>
     <div class="table-wrap"><table><thead><tr><th>方案 / 目录</th><th>同步状态</th><th>操作</th></tr></thead><tbody id="strm-plans"></tbody></table></div>
   </section>
   <section id="strm-preview-card" class="card" hidden>

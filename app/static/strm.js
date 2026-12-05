@@ -50,6 +50,9 @@ async function loadStrm() {
   strmUI.data = data;
   showOrganizerError('strm-error', '');
   $('strm-root').textContent = '默认本地输出目录 ' + data.root + (data.probe_available ? '' : ' · OneMedia 运行组件未安装');
+  if ($('strm-stat-today')) $('strm-stat-today').textContent = (data.stats?.today ?? 0).toLocaleString();
+  if ($('strm-stat-month')) $('strm-stat-month').textContent = (data.stats?.month ?? 0).toLocaleString();
+  if ($('strm-stat-total')) $('strm-stat-total').textContent = (data.stats?.total ?? 0).toLocaleString();
   const plans = $('strm-plans');
   const anyRunning = data.plans.some(plan => plan.running);
   plans.replaceChildren(...data.plans.map(plan => {
@@ -57,6 +60,7 @@ async function loadStrm() {
     name.append(text('small', '源目录 ' + plan.source), text('small', '输出目录 ' + plan.output_path));
     const status = text('td', plan.running ? '正在生成' : strmModes[plan.mode]);
     if (plan.connection) status.append(text('small', plan.connection));
+    status.append(text('small', `今日 ${(plan.today ?? 0).toLocaleString()} · 本月 ${(plan.month ?? 0).toLocaleString()} · 总计 ${(plan.total ?? 0).toLocaleString()}`));
     const actions = document.createElement('td');
     const buttons = text('div', '', 'actions');
     const delBtn = strmButton('删除', async () => {
