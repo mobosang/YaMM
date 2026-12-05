@@ -1811,6 +1811,51 @@ tv:
         # Even though TMDB has no match for "未收录测试剧", AI is called only ONCE for the whole folder!
         self.assertEqual(len(ai_calls), 1)
 
+    async def test_rag_injects_memory_hints_into_ai_prompt_for_moderate_variants(self):
+        self.scan.save({'rename': True})
+        self.scan.save_recognition({
+            'ai_providers': [{'name': '本地AI', 'url': 'http://ai.local/v1/chat/completions', 'model': 'qwen', 'token': 'k'}],
+        })
+        # Seed verified alias memory for "谷月封滑路" -> "古月风华录"
+        self.store.remember_name('谷月封滑路', '谷月封滑路', 'tv', 99001, '古月风华录', '', 2026, 'ai')
+        captured_inputs = []
+
+        def handler(request: httpx.Request):
+            if request.url.host == 'ai.local':
+                body = json.loads(request.content.decode())
+                user_msg = json.loads(body['messages'][1]['content'])
+                captured_inputs.append(user_msg)
+                return httpx.Response(200, json={'choices': [{'message': {'content': json.dumps({
+                    'title': '古月风华录', 'en_title': '', 'year': 2026,
+                    'media_type': 'tv', 'season': 1, 'episodes': [3],
+                }, ensure_ascii=False)}}]})
+            if request.url.path == '/3/search/tv':
+                if request.url.params.get('query') == '古月风华录':
+                    return httpx.Response(200, json={'results': [{'id': 99001, 'name': '古月风华录', 'first_air_date': '2026-03-01'}]})
+                return httpx.Response(200, json={'results': []})
+            if request.url.path == '/3/tv/99001/season/1':
+                return httpx.Response(200, json={'episodes': [{'episode_number': i} for i in range(1, 6)]})
+            if request.url.path == '/3/tv/99001':
+                return httpx.Response(200, json={'id': 99001, 'name': '古月风华录', 'original_name': '古月风华录', 'first_air_date': '2026-03-01'})
+            return httpx.Response(200, json={'results': []})
+
+        await self.scan.http.aclose()
+        self.scan.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+        # New moderate variant "谷月风滑" (below 0.78 direct bypass, above 0.35 RAG hint threshold)
+        f = SOURCE + '/谷月风滑'
+        self.drive.add_folder(f)
+        self.drive.add(f + '/03.mkv', 'ep3')
+        await self.stabilize()
+
+        self.assertEqual(len(captured_inputs), 1)
+        self.assertIn('memory_hints', captured_inputs[0])
+        self.assertEqual(captured_inputs[0]['memory_hints'][0]['raw_alias'], '谷月封滑路')
+        self.assertEqual(captured_inputs[0]['memory_hints'][0]['title'], '古月风华录')
+        # The new variant "谷月风滑" is also learned into persistent memory after TMDB verification!
+        aliases = {m['raw_alias'] for m in self.store.list_name_memory()['items']}
+        self.assertIn('谷月风滑', aliases)
+
 
 class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
     async def test_uses_native_rpc_and_skip_on_conflict(self):

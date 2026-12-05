@@ -415,7 +415,12 @@ class TMDB:
                     if ai_cache_key is not None and ai_cache_key in self.ai_folder_cache:
                         suggested = self.ai_folder_cache[ai_cache_key]
                     else:
-                        suggested = await self.ai(file.name, parent, ancestor, '补全片名线索')
+                        rag_hints = self.store.retrieve_name_hints(
+                            [raw_title_key, folder_alias_key],
+                            kind_hint='tv' if clues.episodes else clues.kind,
+                            limit=3,
+                        ) if self.store is not None else []
+                        suggested = await self.ai(file.name, parent, ancestor, '补全片名线索', memory_hints=rag_hints)
                         used_ai = True
                         if ai_cache_key is not None:
                             self.ai_folder_cache[ai_cache_key] = suggested
@@ -478,7 +483,7 @@ class TMDB:
             self.series_cache[series_folder] = {'tmdb': fid, 'names': known_names}
         return clues, media
 
-    async def ai(self, filename, parent, ancestor, operation='文件名辅助识别'):
+    async def ai(self, filename, parent, ancestor, operation='文件名辅助识别', *, memory_hints=()):
         providers = self.ai_providers()
         if not providers:
             raise Review('尚未配置可用的 AI 识别服务')
@@ -497,11 +502,15 @@ class TMDB:
             '   - 将缩写、俗称或港台译名还原为 TMDB 官方简体中文正式片名填入 title，英文/原语言片名填入 en_title（无则留空字符串）。\n'
             '3. 区分电影续集（如“流浪地球2”是 movie）与剧集分季（如“第二季”是 tv 且 season=2）；SP/OVA/OAD 归入 season=0。\n'
             '4. 若文件位于作品目录下且文件名仅为纯数字集号（如 "10 4K.mkv"、"01.mkv"）或仅有集号（如 "EP98.4K.mp4"），判定为 media_type="tv"，未明确标注季号时默认 season=1。\n'
-            '5. 仅返回严格 JSON，不要包含 Markdown 代码块或任何解释文字。字段固定为：'
+            '5. 若输入包含 memory_hints（历史已通过 TMDB 核实的还原参考），仅当当前文件名或目录明显是其中某条的变体或同一作品时直接采用其正式片名，否则忽略并独立判断。\n'
+            '6. 仅返回严格 JSON，不要包含 Markdown 代码块或任何解释文字。字段固定为：'
             'title（字符串）、en_title（字符串）、year（4位年份整数或 null）、media_type（movie 或 tv）、'
             'season（季号整数或 null）、episodes（连续集号整数列表，电影为空列表 []）。禁止猜测 TMDB 编号。'
         )
-        content = json.dumps({'filename': filename, 'directory': parent, 'parent': ancestor}, ensure_ascii=False)
+        input_payload = {'filename': filename, 'directory': parent, 'parent': ancestor}
+        if memory_hints:
+            input_payload['memory_hints'] = list(memory_hints)
+        content = json.dumps(input_payload, ensure_ascii=False)
         last_error = None
         for index, provider in enumerate(providers, 1):
             op_label = operation if len(providers) == 1 else f'{operation}（第{index}级 {provider["name"]}）'
@@ -510,7 +519,7 @@ class TMDB:
                 result.request_payload = _truncate_detail({
                     'model': provider['model'],
                     'timeout_seconds': self.ai_timeout(),
-                    'input': {'filename': filename, 'directory': parent, 'parent': ancestor},
+                    'input': input_payload,
                 })
                 try:
                     response = await self.http.post(provider['url'], headers=headers, timeout=self.ai_timeout(), json={

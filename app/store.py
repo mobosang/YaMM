@@ -351,6 +351,49 @@ class Store:
             return None
         return {**top_row, 'match_mode': 'fuzzy', 'score': round(top_score, 3)}
 
+    @staticmethod
+    def _rag_similarity(a, b):
+        base = Store._bigram_similarity(a, b)
+        if not a or not b or min(len(a), len(b)) < 2:
+            return base
+        sa, sb = set(a), set(b)
+        char_dice = (2.0 * len(sa & sb)) / (len(sa) + len(sb))
+        return max(base, char_dice * 0.85)
+
+    def retrieve_name_hints(self, alias_keys, kind_hint=None, limit=3, min_score=0.35):
+        """Retrieve top-K similar verified alias memories as RAG context for AI prompts."""
+        keys = [k for k in dict.fromkeys(alias_keys) if k and len(k) >= 2]
+        if not keys:
+            return []
+        candidates = self.rows('SELECT * FROM organizer_name_memory ORDER BY hits DESC, updated DESC')
+        scored = []
+        for row in candidates:
+            best = max(self._rag_similarity(k, row['alias_key']) for k in keys)
+            if kind_hint in ('movie', 'tv') and row['media_type'] == kind_hint:
+                best += 0.03
+            if best >= min_score:
+                scored.append((best, row))
+        if not scored:
+            return []
+        scored.sort(key=lambda pair: (pair[0], pair[1]['hits']), reverse=True)
+        hints = []
+        seen_works = set()
+        for _, row in scored:
+            work = (row['media_type'], row['tmdb_id'])
+            if work in seen_works:
+                continue
+            seen_works.add(work)
+            hints.append({
+                'raw_alias': row['raw_alias'],
+                'title': row['title'],
+                'en_title': row['en_title'],
+                'year': row['year'],
+                'media_type': row['media_type'],
+            })
+            if len(hints) >= limit:
+                break
+        return hints
+
     def list_name_memory(self, page=1, query=''):
         page = max(1, int(page))
         q = (query or '').strip().lower()
