@@ -319,12 +319,64 @@ function renderOrganizerLogs(data, profile) {
   }
 }
 
+const organizerCallStates = {
+  running: '调用中', success: '请求成功', no_result: '无结果', http_error: '接口拒绝',
+  timeout: '请求超时', network_error: '连接失败', invalid_response: '返回格式异常',
+  interrupted: '已中断', failed: '调用失败',
+};
+
+function formatCallDetailText(raw, emptyText) {
+  if (!raw) return emptyText;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && typeof parsed.content === 'string') {
+      try {
+        const inner = JSON.parse(parsed.content.replace(/^```(?:json)?\s*|\s*```$/g, ''));
+        return JSON.stringify({...parsed, parsed_content: inner}, null, 2);
+      } catch { /* keep raw content */ }
+    }
+    return JSON.stringify(parsed, null, 2);
+  } catch {
+    return raw;
+  }
+}
+
+async function openOrganizerCallDetail(callId) {
+  const dialog = $('organizer-call-detail');
+  if (!dialog) return;
+  try {
+    const call = await api('/organizer/calls/' + callId);
+    $('organizer-call-detail-title').textContent = `调用详情 #${call.id} · ${call.provider === 'tmdb' ? 'TMDB' : 'AI'}`;
+    const meta = $('organizer-call-detail-meta');
+    meta.replaceChildren();
+    const stateLabel = (organizerCallStates[call.state] || call.state)
+      + (call.http_status != null ? ` (HTTP ${call.http_status})` : '');
+    const context = call.preview ? '只读预览' : call.run_id ? '整理任务 #' + call.run_id : '整理';
+    for (const [label, value] of [
+      ['调用时间', organizerTime(call.started)],
+      ['操作', call.operation || '—'],
+      ['文件 / 来源', `${call.filename || '—'}（${call.profile_name || '方案 #' + call.profile_id} · ${context}）`],
+      ['结果', stateLabel],
+      ['耗时', call.elapsed_ms == null ? '—' : call.elapsed_ms.toLocaleString() + ' ms'],
+    ]) {
+      const item = document.createElement('div');
+      item.append(text('dt', label), text('dd', value));
+      meta.append(item);
+    }
+    $('organizer-call-detail-req').textContent = formatCallDetailText(
+      call.request_payload, '该条为旧版本记录，未保存请求参数。',
+    );
+    $('organizer-call-detail-res').textContent = formatCallDetailText(
+      call.response_detail, '该条为旧版本记录，未保存详细返回结果。',
+    );
+    if (!dialog.open) dialog.showModal();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
 function renderOrganizerCalls(data, profiles) {
-  const states = {
-    running: '调用中', success: '请求成功', no_result: '无结果', http_error: '接口拒绝',
-    timeout: '请求超时', network_error: '连接失败', invalid_response: '返回格式异常',
-    interrupted: '已中断', failed: '调用失败',
-  };
+  const states = organizerCallStates;
   const picker = $('organizer-call-profile');
   const options = [['', '全部方案'], ...profiles.map(profile => [String(profile.id), profile.name])];
   if (picker.options.length !== options.length
@@ -339,6 +391,10 @@ function renderOrganizerCalls(data, profiles) {
   rows.replaceChildren();
   for (const call of data.items) {
     const row = document.createElement('tr');
+    row.className = 'call-row';
+    row.dataset.callId = call.id;
+    row.tabIndex = 0;
+    row.title = '点击查看详细请求与返回结果';
     const service = text('td', call.provider === 'tmdb' ? 'TMDB' : 'AI');
     service.append(text('small', call.operation));
     const source = text('td', call.filename || '—');
@@ -775,6 +831,20 @@ $('organizer-run-calls').onclick = () => openOrganizerCalls('', organizerUI.prof
 $('organizer-call-provider').onchange = event => openOrganizerCalls(event.target.value, organizerUI.callProfile, organizerUI.callRun);
 $('organizer-call-profile').onchange = event => openOrganizerCalls(organizerUI.callProvider, event.target.value);
 $('organizer-call-all').onclick = () => openOrganizerCalls(organizerUI.callProvider, organizerUI.callProfile);
+$('organizer-calls').addEventListener('click', event => {
+  const row = event.target.closest('tr[data-call-id]');
+  if (row) openOrganizerCallDetail(Number(row.dataset.callId));
+});
+$('organizer-calls').addEventListener('keydown', event => {
+  if (event.key !== 'Enter' && event.key !== ' ') return;
+  const row = event.target.closest('tr[data-call-id]');
+  if (!row) return;
+  event.preventDefault();
+  openOrganizerCallDetail(Number(row.dataset.callId));
+});
+if ($('organizer-call-detail-close')) {
+  $('organizer-call-detail-close').onclick = () => $('organizer-call-detail').close();
+}
 
 for (const [prefix, key] of [['organizer', 'recordPage'], ['organizer-run', 'runPage'], ['organizer-event', 'eventPage'], ['organizer-call', 'callPage']]) {
   for (const [direction, delta] of [['prev', -1], ['next', 1]]) {

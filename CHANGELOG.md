@@ -1,5 +1,14 @@
 # 更新记录
 
+## v2026.12.05.15
+
+### 识别调用记录支持点击查看详细请求与返回结果
+
+- **持久化调用详情（`store.py` / `organizer_lookup.py` / `main.py`）**：
+  - `organizer_lookup_calls` 新增 `request_payload` 与 `response_detail` 字段（自动迁移，绝不保存令牌），记录 AI 原始回复（含推理内容）、超时/HTTP 错误详情及 TMDB 脱敏查询参数与响应摘要；新增 `GET /api/organizer/calls/{call_id}` 按需查询接口。
+- **点击弹窗查看（`index.html` / `organizer.js` / `style.css`）**：
+  - 「识别调用记录」每条记录支持点击打开「调用详情」弹窗，格式化展示元信息、请求参数与详细返回结果。
+
 ## v2026.12.05.14
 
 ### AI 设置支持自定义单次请求超时时间

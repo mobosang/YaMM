@@ -51,7 +51,8 @@ class Store:
         CREATE TABLE IF NOT EXISTS organizer_lookup_calls (
           id INTEGER PRIMARY KEY, profile_id INTEGER NOT NULL, run_id INTEGER, preview INTEGER NOT NULL,
           provider TEXT NOT NULL, operation TEXT NOT NULL, filename TEXT NOT NULL, started REAL NOT NULL,
-          state TEXT NOT NULL DEFAULT 'running', http_status INTEGER, elapsed_ms INTEGER);
+          state TEXT NOT NULL DEFAULT 'running', http_status INTEGER, elapsed_ms INTEGER,
+          request_payload TEXT NOT NULL DEFAULT '', response_detail TEXT NOT NULL DEFAULT '');
         CREATE INDEX IF NOT EXISTS organizer_call_provider ON organizer_lookup_calls(provider,id DESC);
         CREATE INDEX IF NOT EXISTS organizer_call_profile ON organizer_lookup_calls(profile_id,id DESC);
         CREATE INDEX IF NOT EXISTS organizer_call_run ON organizer_lookup_calls(run_id,id DESC);
@@ -126,6 +127,10 @@ class Store:
             self.db.execute("ALTER TABLE strm_onemedia_reads ADD COLUMN media_kind TEXT NOT NULL DEFAULT ''")
         if 'retirement_run_id' not in {row[1] for row in self.db.execute('PRAGMA table_info(directory_clears)')}:
             self.db.execute('ALTER TABLE directory_clears ADD COLUMN retirement_run_id INTEGER')
+        call_columns = {row[1] for row in self.db.execute('PRAGMA table_info(organizer_lookup_calls)')}
+        for name in ('request_payload', 'response_detail'):
+            if name not in call_columns:
+                self.db.execute(f"ALTER TABLE organizer_lookup_calls ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
         self.db.execute('CREATE INDEX IF NOT EXISTS directory_clears_retirement ON directory_clears(retirement_run_id)')
         self.db.execute('CREATE INDEX IF NOT EXISTS organizer_profile_history ON organizer_files(profile_id,updated DESC,id DESC)')
         if 'resource_name' not in {row[1] for row in self.db.execute('PRAGMA table_info(jobs)')}:
@@ -248,10 +253,20 @@ class Store:
         where = ' WHERE ' + ' AND '.join(filters) if filters else ''
         total = self.rows('SELECT COUNT(*) AS n FROM organizer_lookup_calls c' + where, values)[0]['n']
         page = min(page, max(1, (total + 19) // 20))
-        items = self.rows('''SELECT c.*,p.name AS profile_name FROM organizer_lookup_calls c
+        items = self.rows('''SELECT c.id,c.profile_id,c.run_id,c.preview,c.provider,c.operation,c.filename,
+            c.started,c.state,c.http_status,c.elapsed_ms,
+            (c.response_detail != '' OR c.request_payload != '') AS has_detail,
+            p.name AS profile_name FROM organizer_lookup_calls c
             LEFT JOIN organizer_profiles p ON p.id=c.profile_id''' + where + ' ORDER BY c.id DESC LIMIT 20 OFFSET ?',
                           (*values, (page - 1) * 20))
         return {'items':items, 'page':page, 'total':total}
+
+    def organizer_call_detail(self, call_id):
+        rows = self.rows('''SELECT c.*,p.name AS profile_name FROM organizer_lookup_calls c
+            LEFT JOIN organizer_profiles p ON p.id=c.profile_id WHERE c.id=?''', (call_id,))
+        if not rows:
+            raise ValueError('调用记录不存在')
+        return rows[0]
 
     def update_job(self, job_id, **fields):
         allowed = {'status', 'attempts', 'next_at', 'remote_task', 'error', 'code', 'resource_name',

@@ -1707,6 +1707,31 @@ tv:
         self.assertEqual(clues.title, '测试片')
         self.assertEqual(seen_timeouts, [60])
 
+    async def test_lookup_call_detail_records_request_and_response_without_secrets(self):
+        self.scan.save_recognition({
+            'ai_timeout': 45,
+            'ai_providers': [{'name': '本地主力', 'url': 'http://ai.local/v1/chat/completions', 'model': 'qwen', 'token': 'super-secret-token'}],
+        })
+
+        async def fake_post(url, *, headers=None, timeout=None, json=None):
+            return httpx.Response(200, json={'choices': [{'message': {
+                'reasoning_content': '分析文件名得出片名',
+                'content': '{"title":"测试片","en_title":"Test","year":2025,"media_type":"movie","season":null,"episodes":[]}',
+            }}]})
+
+        lookup = TMDB(SimpleNamespace(post=fake_post), self.scan.config(1), self.scan.rules(self.scan.config(1)),
+                      store=self.store, profile_id=1, run_id=9)
+        await lookup.ai('mystery.mkv', 'dir', 'parent')
+
+        calls = self.store.organizer_calls('ai', 1, 9, 1)['items']
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0]['has_detail'])
+        detail = self.store.organizer_call_detail(calls[0]['id'])
+        self.assertIn('mystery.mkv', detail['request_payload'])
+        self.assertNotIn('super-secret-token', detail['request_payload'])
+        self.assertIn('分析文件名得出片名', detail['response_detail'])
+        self.assertIn('测试片', detail['response_detail'])
+
 
 class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
     async def test_uses_native_rpc_and_skip_on_conflict(self):

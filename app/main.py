@@ -301,6 +301,11 @@ async def organizer_calls(provider: Literal['tmdb', 'ai'] | None = None, profile
     return app.state.store.organizer_calls(provider, profile_id, run_id, page)
 
 
+@app.get('/api/organizer/calls/{call_id}')
+async def organizer_call_detail(call_id: int):
+    return app.state.store.organizer_call_detail(call_id)
+
+
 @app.get('/api/organizer/traffic')
 async def organizer_traffic_status():
     return app.state.organizer_traffic.status()

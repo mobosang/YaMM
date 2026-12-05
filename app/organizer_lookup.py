@@ -12,6 +12,38 @@ from .organizer_rules import Clues, Review, SEASON, TMDB_TAG, category_field, na
 
 
 AI_TIMEOUT_REVIEW = 'AI 识别超时，待核对'
+MAX_CALL_DETAIL_CHARS = 16000
+
+
+def _truncate_detail(value, limit=MAX_CALL_DETAIL_CHARS):
+    if value is None:
+        return ''
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2)
+    return text if len(text) <= limit else text[:limit] + '\n…（已截断）'
+
+
+def _summarize_tmdb_response(path, data):
+    if not isinstance(data, dict):
+        return _truncate_detail(data)
+    if path.startswith('/search/'):
+        results = data.get('results') or []
+        summary = {
+            'total_results': data.get('total_results', len(results)),
+            'results': [{
+                'id': item.get('id'),
+                'title': item.get('title') or item.get('name') or '',
+                'original_title': item.get('original_title') or item.get('original_name') or '',
+                'date': item.get('release_date') or item.get('first_air_date') or '',
+            } for item in results[:10] if isinstance(item, dict)],
+        }
+        return _truncate_detail(summary)
+    summary = {k: data[k] for k in ('id', 'title', 'name', 'original_title', 'original_name',
+                                    'release_date', 'first_air_date', 'number_of_seasons', 'season_number')
+               if k in data}
+    if isinstance(data.get('episodes'), list):
+        summary['episodes_count'] = len(data['episodes'])
+        summary['episode_numbers'] = [ep.get('episode_number') for ep in data['episodes'][:50] if isinstance(ep, dict)]
+    return _truncate_detail(summary or data)
 
 
 class LookupError(Exception):
@@ -22,6 +54,8 @@ class LookupError(Exception):
 class LookupResult:
     state: str = 'failed'
     http_status: int | None = None
+    request_payload: str = ''
+    response_detail: str = ''
 
 
 class TMDB:
@@ -79,8 +113,11 @@ class TMDB:
             raise
         finally:
             if call_id is not None:
-                self.store.execute('UPDATE organizer_lookup_calls SET state=?,http_status=?,elapsed_ms=? WHERE id=?',
-                                   (result.state, result.http_status, round((time.monotonic() - start) * 1000), call_id))
+                self.store.execute(
+                    'UPDATE organizer_lookup_calls SET state=?,http_status=?,elapsed_ms=?,request_payload=?,response_detail=? WHERE id=?',
+                    (result.state, result.http_status, round((time.monotonic() - start) * 1000),
+                     _truncate_detail(result.request_payload), _truncate_detail(result.response_detail), call_id),
+                )
 
     async def request(self, path, filename='', *, expected_id=None, language='zh-CN', **parameters):
         token = self.config['tmdb_token']
@@ -94,23 +131,32 @@ class TMDB:
         if key in self.cache:
             return self.cache[key]
         with self.log_call('tmdb', path, filename) as result:
+            safe_params = {k: v for k, v in parameters.items() if k != 'api_key'}
+            result.request_payload = _truncate_detail({'path': path, 'params': safe_params})
             try:
                 response = await self.http.get('https://api.themoviedb.org/3' + path, params=parameters, headers=headers)
                 result.http_status = response.status_code
                 if response.status_code == 404:
                     result.state = 'no_result'
+                    result.response_detail = 'HTTP 404 Not Found'
                     return None
                 if not response.is_success:
                     result.state = 'http_error'
+                    result.response_detail = _truncate_detail(response.text)
                     raise LookupError(f'TMDB 请求失败（HTTP {response.status_code}）')
                 data = response.json()
                 if not isinstance(data, dict):
+                    result.response_detail = _truncate_detail(response.text)
                     raise ValueError
+                result.response_detail = _summarize_tmdb_response(path, data)
             except httpx.HTTPError as error:
                 result.state = 'timeout' if isinstance(error, httpx.TimeoutException) else 'network_error'
+                result.response_detail = str(error) or type(error).__name__
                 raise LookupError('连接 TMDB 失败或超时') from None
             except ValueError:
                 result.state = 'invalid_response'
+                if not result.response_detail:
+                    result.response_detail = 'TMDB 返回非 JSON 对象'
                 raise LookupError('TMDB 返回格式无法识别') from None
             if expected_id is not None and data.get('id') != expected_id:
                 result.state = 'invalid_response'
@@ -409,6 +455,11 @@ class TMDB:
             op_label = operation if len(providers) == 1 else f'{operation}（第{index}级 {provider["name"]}）'
             headers = {'Authorization': 'Bearer ' + provider['token']} if provider['token'] else {}
             with self.log_call('ai', op_label, filename) as result:
+                result.request_payload = _truncate_detail({
+                    'model': provider['model'],
+                    'timeout_seconds': self.ai_timeout(),
+                    'input': {'filename': filename, 'directory': parent, 'parent': ancestor},
+                })
                 try:
                     response = await self.http.post(provider['url'], headers=headers, timeout=self.ai_timeout(), json={
                         'model': provider['model'], 'temperature': 0,
@@ -417,9 +468,16 @@ class TMDB:
                     result.http_status = response.status_code
                     if not response.is_success:
                         result.state = 'http_error'
+                        result.response_detail = _truncate_detail(response.text)
                         last_error = LookupError(f'AI 文件名识别失败（HTTP {response.status_code}）')
                         continue
-                    answer = response.json()['choices'][0]['message']['content'].strip()
+                    body = response.json()
+                    msg = body['choices'][0]['message']
+                    answer = msg['content'].strip()
+                    reasoning = (msg.get('reasoning_content') or msg.get('reasoning') or '').strip() if isinstance(msg, dict) else ''
+                    result.response_detail = _truncate_detail(
+                        {'content': answer, 'reasoning': reasoning} if reasoning else answer
+                    )
                     data = json.loads(re.sub(r'^\x60{3}(?:json)?\s*|\s*\x60{3}$', '', answer))
                     title, kind = data['title'].strip(), data['media_type']
                     en_title = (data.get('en_title') or '').strip() if isinstance(data.get('en_title'), str) else ''
@@ -435,14 +493,18 @@ class TMDB:
                         season = 1
                 except httpx.TimeoutException:
                     result.state = 'timeout'
+                    result.response_detail = f'请求超时（超过 {self.ai_timeout()} 秒）'
                     last_error = Review(AI_TIMEOUT_REVIEW)
                     continue
-                except httpx.HTTPError:
+                except httpx.HTTPError as error:
                     result.state = 'network_error'
+                    result.response_detail = str(error) or type(error).__name__
                     last_error = LookupError('连接 AI 识别服务失败或超时')
                     continue
                 except (AttributeError, IndexError, KeyError, TypeError, ValueError):
                     result.state = 'invalid_response'
+                    if not result.response_detail:
+                        result.response_detail = _truncate_detail(response.text if 'response' in locals() else '返回格式异常')
                     last_error = Review('AI 未提供可核实的文件名识别结果')
                     continue
                 result.state = 'success'
@@ -480,6 +542,11 @@ class TMDB:
             op_label = 'TMDB 多候选消歧' if len(providers) == 1 else f'TMDB 多候选消歧（第{index}级 {provider["name"]}）'
             headers = {'Authorization': 'Bearer ' + provider['token']} if provider['token'] else {}
             with self.log_call('ai', op_label, filename) as result:
+                result.request_payload = _truncate_detail({
+                    'model': provider['model'],
+                    'timeout_seconds': self.ai_timeout(),
+                    'input': payload,
+                })
                 try:
                     response = await self.http.post(provider['url'], headers=headers, timeout=self.ai_timeout(), json={
                         'model': provider['model'], 'temperature': 0,
@@ -488,19 +555,30 @@ class TMDB:
                     result.http_status = response.status_code
                     if not response.is_success:
                         result.state = 'http_error'
+                        result.response_detail = _truncate_detail(response.text)
                         continue
-                    answer = response.json()['choices'][0]['message']['content'].strip()
+                    body = response.json()
+                    msg = body['choices'][0]['message']
+                    answer = msg['content'].strip()
+                    reasoning = (msg.get('reasoning_content') or msg.get('reasoning') or '').strip() if isinstance(msg, dict) else ''
+                    result.response_detail = _truncate_detail(
+                        {'content': answer, 'reasoning': reasoning} if reasoning else answer
+                    )
                     data = json.loads(re.sub(r'^\x60{3}(?:json)?\s*|\s*\x60{3}$', '', answer))
                     if not isinstance(data, dict) or 'media_type' not in data or 'id' not in data:
                         raise ValueError
                 except httpx.TimeoutException:
                     result.state = 'timeout'
+                    result.response_detail = f'请求超时（超过 {self.ai_timeout()} 秒）'
                     continue
-                except httpx.HTTPError:
+                except httpx.HTTPError as error:
                     result.state = 'network_error'
+                    result.response_detail = str(error) or type(error).__name__
                     continue
                 except (AttributeError, IndexError, KeyError, TypeError, ValueError):
                     result.state = 'invalid_response'
+                    if not result.response_detail:
+                        result.response_detail = _truncate_detail(response.text if 'response' in locals() else '返回格式异常')
                     continue
                 picked = (data.get('media_type'), data.get('id'))
                 if picked in allowed:
