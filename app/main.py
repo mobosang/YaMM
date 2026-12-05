@@ -306,6 +306,17 @@ async def organizer_call_detail(call_id: int):
     return app.state.store.organizer_call_detail(call_id)
 
 
+@app.get('/api/organizer/memory')
+async def organizer_memory(page: int = Query(1, ge=1, le=1_000_000), q: str = Query('', max_length=200)):
+    return app.state.store.list_name_memory(page, q)
+
+
+@app.delete('/api/organizer/memory/{memory_id}')
+async def organizer_memory_delete(memory_id: int):
+    app.state.store.delete_name_memory(memory_id)
+    return {'ok': True}
+
+
 @app.get('/api/organizer/traffic')
 async def organizer_traffic_status():
     return app.state.organizer_traffic.status()

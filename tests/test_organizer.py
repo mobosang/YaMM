@@ -1732,6 +1732,85 @@ tv:
         self.assertIn('分析文件名得出片名', detail['response_detail'])
         self.assertIn('测试片', detail['response_detail'])
 
+    async def test_rag_name_memory_persists_across_scans_and_fuzzy_recalls(self):
+        self.scan.save({'rename': True})
+        self.scan.save_recognition({
+            'ai_providers': [{'name': '本地AI', 'url': 'http://ai.local/v1/chat/completions', 'model': 'qwen', 'token': 'k'}],
+        })
+        ai_calls = []
+
+        def handler(request: httpx.Request):
+            if request.url.host == 'ai.local':
+                body = json.loads(request.content.decode())
+                user_msg = json.loads(body['messages'][1]['content'])
+                ai_calls.append((user_msg['directory'], user_msg['filename']))
+                return httpx.Response(200, json={'choices': [{'message': {'content': json.dumps({
+                    'title': '古月风华录', 'en_title': '', 'year': 2026,
+                    'media_type': 'tv', 'season': 1, 'episodes': [1],
+                }, ensure_ascii=False)}}]})
+            if request.url.path == '/3/search/tv':
+                q = request.url.params.get('query', '')
+                if q == '古月风华录':
+                    return httpx.Response(200, json={'results': [{'id': 99001, 'name': '古月风华录', 'first_air_date': '2026-03-01'}]})
+                return httpx.Response(200, json={'results': []})
+            if request.url.path == '/3/tv/99001/season/1':
+                return httpx.Response(200, json={'episodes': [{'episode_number': i} for i in range(1, 6)]})
+            if request.url.path == '/3/tv/99001':
+                return httpx.Response(200, json={'id': 99001, 'name': '古月风华录', 'original_name': '古月风华录', 'first_air_date': '2026-03-01'})
+            return httpx.Response(200, json={'results': []})
+
+        await self.scan.http.aclose()
+        self.scan.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+        # Round 1: obfuscated folder "谷月封滑路" -> AI decodes once, verified on TMDB, persisted to memory
+        f1 = SOURCE + '/谷月封滑路'
+        self.drive.add_folder(f1)
+        self.drive.add(f1 + '/01.mkv', 'ep1')
+        await self.stabilize()
+        self.assertEqual(len(ai_calls), 1)
+        mem = self.store.list_name_memory()['items']
+        self.assertTrue(any(m['raw_alias'] == '谷月封滑路' and m['tmdb_id'] == 99001 for m in mem))
+
+        # Round 2 (new batch in slightly different folder name "谷月封滑路4K", fresh TMDB instance): 0 AI calls via RAG recall!
+        f2 = SOURCE + '/谷月封滑路4K'
+        self.drive.add_folder(f2)
+        self.drive.add(f2 + '/02.mkv', 'ep2')
+        await self.stabilize()
+        self.assertEqual(len(ai_calls), 1)
+        self.assertIn(ARCHIVE + '/电视剧/古月风华录 (2026) [tmdbid-99001]/Season 01/古月风华录 - S01E02.mkv', self.drive.entries)
+        mem_after = self.store.list_name_memory()['items']
+        self.assertEqual(mem_after[0]['hits'], 1)
+        self.store.delete_name_memory(mem_after[0]['id'])
+        self.assertEqual(self.store.list_name_memory()['total'], 0)
+
+    async def test_same_scan_folder_ai_cache_avoids_repeat_inference_on_tmdb_miss(self):
+        self.scan.save_recognition({
+            'ai_providers': [{'name': '本地AI', 'url': 'http://ai.local/v1/chat/completions', 'model': 'qwen', 'token': 'k'}],
+        })
+        ai_calls = []
+
+        def handler(request: httpx.Request):
+            if request.url.host == 'ai.local':
+                body = json.loads(request.content.decode())
+                user_msg = json.loads(body['messages'][1]['content'])
+                ai_calls.append(user_msg['filename'])
+                return httpx.Response(200, json={'choices': [{'message': {'content': json.dumps({
+                    'title': '未收录测试剧', 'en_title': '', 'year': None,
+                    'media_type': 'tv', 'season': 1, 'episodes': [1],
+                }, ensure_ascii=False)}}]})
+            return httpx.Response(200, json={'results': []})
+
+        await self.scan.http.aclose()
+        self.scan.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+        folder = SOURCE + '/谷月封滑路'
+        self.drive.add_folder(folder)
+        for idx in (1, 2, 3):
+            self.drive.add(f'{folder}/0{idx}.mkv', f'ep-{idx}')
+        await self.stabilize()
+        # Even though TMDB has no match for "未收录测试剧", AI is called only ONCE for the whole folder!
+        self.assertEqual(len(ai_calls), 1)
+
 
 class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
     async def test_uses_native_rpc_and_skip_on_conflict(self):

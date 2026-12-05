@@ -1087,6 +1087,10 @@ class Organizer:
                                 refs = ', '.join(f'#{rid}' for rid in ev['records'][:6])
                                 eps = '-'.join(f'E{ep:02d}' for ep in (ev['episodes'][0], ev['episodes'][-1])) if len(ev['episodes']) > 1 else f'E{ev["episodes"][0]:02d}'
                                 self.note(run, f'复用同批已确认记录 {refs} 的 TMDB {ev["tmdb"]} 核对 S{ev["season"]:02d}{eps} · {entry.path}')
+                            if run and plan.get('memory_hit'):
+                                mh = plan['memory_hit']
+                                mode_text = '模糊召回' if mh.get('mode') == 'fuzzy' else '精确命中'
+                                self.note(run, f'命中识别记忆库（{mode_text}）：「{mh["raw_alias"]}」→《{mh["title"]}》(TMDB {mh["tmdb"]}) · {entry.path}')
                             self.update(record['id'], state='planned', message=plan['message'],
                                         destination=plan['destination'], plan=json.dumps(plan, ensure_ascii=False))
                             if run:
@@ -1367,6 +1371,8 @@ class Organizer:
                 'incoming': asdict(entry), 'settings': {k: config[k] for k in PLAN_SETTINGS}, 'quality': facts}
         if media.get('reused_evidence'):
             plan['reused_evidence'] = media['reused_evidence']
+        if media.get('memory_hit'):
+            plan['memory_hit'] = media['memory_hit']
         if config['wash']:
             plan['wash_basis'] = {'folder': folder_path, 'videos': archive_video_key(children)}
         if config['wash'] and old:

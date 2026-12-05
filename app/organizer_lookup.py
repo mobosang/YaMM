@@ -8,7 +8,7 @@ from posixpath import basename, dirname, splitext
 
 import httpx
 
-from .organizer_rules import Clues, Review, SEASON, TMDB_TAG, category_field, name_key
+from .organizer_rules import Clues, Review, SEASON, TMDB_TAG, category_field, name_key, parse_name
 
 
 AI_TIMEOUT_REVIEW = 'AI 识别超时，待核对'
@@ -63,6 +63,7 @@ class TMDB:
         self.http, self.config, self.rules = http, config, rules
         self.cache = {}
         self.series_cache = {}
+        self.ai_folder_cache = {}
         self.store = store
         self.profile_id, self.run_id, self.preview = profile_id, run_id, preview
 
@@ -336,12 +337,18 @@ class TMDB:
         ancestor = basename(ancestor_dir)
         stem = splitext(file.name)[0]
         clues = self.rules.name_rules(stem, parent, ancestor)
-        raw_title_key = name_key(clues.title)
+        raw_title = clues.title or ''
+        raw_title_key = name_key(raw_title)
         is_season_folder = bool(SEASON.fullmatch(TMDB_TAG.sub('', parent).strip()))
         series_folder = ancestor_dir if is_season_folder else parent_dir
         # Only use folder-level series cache for nested show folders (not the top-level inbox).
         can_cache_series = series_folder.count('/') >= 3
+        folder_alias_raw = TMDB_TAG.sub('', basename(series_folder)).strip() if can_cache_series else ''
+        folder_alias_key = name_key(folder_alias_raw)
+        folder_driven_file = can_cache_series and bool(folder_alias_key) and (raw_title_key == folder_alias_key or not raw_title_key)
         reused_evidence = None
+        memory_hit = None
+        used_ai = False
         verified_season = False
         cached_series = self.series_cache.get(series_folder) if (can_cache_series and clues.episodes and not clues.tmdb) else None
         if cached_series and (not raw_title_key or raw_title_key in cached_series['names']):
@@ -357,7 +364,7 @@ class TMDB:
             except Review:
                 if clues.tmdb:
                     raise
-                # Before calling AI, try reusing unanimous confirmed sibling TV TMDB ID in the same show folder.
+                # 1. Before calling AI, try reusing unanimous confirmed sibling TV TMDB ID in the same show folder.
                 evidence = self.sibling_series_evidence(series_folder, source) if (can_cache_series and clues.episodes) else None
                 if evidence is not None:
                     candidate = replace(
@@ -376,10 +383,42 @@ class TMDB:
                             'season': clues.season,
                             'episodes': list(clues.episodes),
                         }
-                if reused_evidence is None:
+                # 2. Persistent RAG / alias memory recall (cross-scan, cross-folder, survives restarts).
+                if reused_evidence is None and self.store is not None:
+                    kind_hint = 'tv' if clues.episodes else clues.kind
+                    recalled = self.store.recall_name_memory([raw_title_key, folder_alias_key], kind_hint=kind_hint)
+                    if recalled is not None:
+                        if recalled['media_type'] == 'tv' and clues.episodes:
+                            candidate = replace(
+                                clues, kind='tv', tmdb=recalled['tmdb_id'],
+                                season=clues.season if clues.season is not None else 1,
+                            )
+                            remapped = self.rules.remap(candidate)
+                            season_data = await self.request(f'/tv/{remapped.tmdb}/season/{remapped.season}', file.name)
+                            if season_data and set(remapped.episodes) <= {e.get('episode_number') for e in season_data.get('episodes', [])}:
+                                clues = remapped
+                                kind, fid = 'tv', remapped.tmdb
+                                verified_season = True
+                                memory_hit = recalled
+                                if not self.preview:
+                                    self.store.touch_name_memory(recalled['id'])
+                        elif recalled['media_type'] == 'movie' and not clues.episodes:
+                            kind, fid = 'movie', recalled['tmdb_id']
+                            memory_hit = recalled
+                            if not self.preview:
+                                self.store.touch_name_memory(recalled['id'])
+                # 3. Same-scan folder-level AI decode cache (prevents 01..05.mkv in same folder from repeating AI).
+                if reused_evidence is None and memory_hit is None:
                     if not self.has_ai():
                         raise
-                    suggested = await self.ai(file.name, parent, ancestor, '补全片名线索')
+                    ai_cache_key = (series_folder, parent, ancestor) if folder_driven_file else None
+                    if ai_cache_key is not None and ai_cache_key in self.ai_folder_cache:
+                        suggested = self.ai_folder_cache[ai_cache_key]
+                    else:
+                        suggested = await self.ai(file.name, parent, ancestor, '补全片名线索')
+                        used_ai = True
+                        if ai_cache_key is not None:
+                            self.ai_folder_cache[ai_cache_key] = suggested
                     clues = replace(suggested, season=clues.season if clues.episodes else suggested.season,
                                     episodes=clues.episodes or suggested.episodes)
                     if clues.episodes:
@@ -418,6 +457,19 @@ class TMDB:
                  'year': year, 'id': fid}
         if reused_evidence is not None:
             media['reused_evidence'] = reused_evidence
+        if memory_hit is not None:
+            media['memory_hit'] = {
+                'id': memory_hit['id'], 'raw_alias': memory_hit['raw_alias'],
+                'title': memory_hit['title'], 'tmdb': memory_hit['tmdb_id'], 'mode': memory_hit['match_mode'],
+            }
+        if self.store is not None and not self.preview:
+            canonical_key = name_key(title)
+            en_title = getattr(clues, 'en_title', '') or ''
+            source_tag = 'ai' if used_ai else 'verified'
+            if raw_title_key and raw_title_key != canonical_key and (used_ai or reused_evidence is not None):
+                self.store.remember_name(raw_title_key, raw_title, kind, fid, title, en_title, year, source_tag)
+            if folder_alias_key and folder_alias_key != canonical_key and (used_ai or reused_evidence is not None):
+                self.store.remember_name(folder_alias_key, folder_alias_raw, kind, fid, title, en_title, year, source_tag)
         if kind == 'tv' and can_cache_series:
             known_names = self.names(detail, 'tv') | {name_key(title), name_key(clues.title), raw_title_key}
             if getattr(clues, 'en_title', ''):

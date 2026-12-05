@@ -56,6 +56,13 @@ class Store:
         CREATE INDEX IF NOT EXISTS organizer_call_provider ON organizer_lookup_calls(provider,id DESC);
         CREATE INDEX IF NOT EXISTS organizer_call_profile ON organizer_lookup_calls(profile_id,id DESC);
         CREATE INDEX IF NOT EXISTS organizer_call_run ON organizer_lookup_calls(run_id,id DESC);
+        CREATE TABLE IF NOT EXISTS organizer_name_memory (
+          id INTEGER PRIMARY KEY, alias_key TEXT NOT NULL, raw_alias TEXT NOT NULL,
+          media_type TEXT NOT NULL, tmdb_id INTEGER NOT NULL, title TEXT NOT NULL,
+          en_title TEXT NOT NULL DEFAULT '', year INTEGER, source_kind TEXT NOT NULL DEFAULT 'ai',
+          hits INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL, updated REAL NOT NULL,
+          UNIQUE(alias_key, media_type));
+        CREATE INDEX IF NOT EXISTS organizer_memory_tmdb ON organizer_name_memory(media_type, tmdb_id);
         CREATE TABLE IF NOT EXISTS strm_plans (
           id INTEGER PRIMARY KEY, settings TEXT NOT NULL, source_identity TEXT NOT NULL DEFAULT '');
         CREATE TABLE IF NOT EXISTS strm_runs (
@@ -267,6 +274,103 @@ class Store:
         if not rows:
             raise ValueError('调用记录不存在')
         return rows[0]
+
+    def remember_name(self, alias_key, raw_alias, media_type, tmdb_id, title, en_title='', year=None, source_kind='ai'):
+        if not alias_key or len(alias_key) < 2 or media_type not in ('movie', 'tv') or not tmdb_id or not title:
+            return
+        now = time.time()
+        with self.db:
+            self.db.execute(
+                '''INSERT INTO organizer_name_memory
+                   (alias_key, raw_alias, media_type, tmdb_id, title, en_title, year, source_kind, hits, created, updated)
+                   VALUES (?,?,?,?,?,?,?,?,0,?,?)
+                   ON CONFLICT(alias_key, media_type) DO UPDATE SET
+                     raw_alias=excluded.raw_alias, tmdb_id=excluded.tmdb_id, title=excluded.title,
+                     en_title=CASE WHEN excluded.en_title!='' THEN excluded.en_title ELSE organizer_name_memory.en_title END,
+                     year=COALESCE(excluded.year, organizer_name_memory.year),
+                     source_kind=excluded.source_kind, updated=excluded.updated''',
+                (alias_key, raw_alias, media_type, tmdb_id, title, en_title or '', year, source_kind, now, now),
+            )
+
+    def touch_name_memory(self, memory_id):
+        with self.db:
+            self.db.execute('UPDATE organizer_name_memory SET hits=hits+1, updated=? WHERE id=?', (time.time(), memory_id))
+
+    @staticmethod
+    def _bigram_similarity(a, b):
+        if not a or not b:
+            return 0.0
+        if a == b:
+            return 1.0
+        if min(len(a), len(b)) >= 4 and (a in b or b in a):
+            ratio = min(len(a), len(b)) / max(len(a), len(b))
+            if ratio >= 0.72:
+                return max(ratio, 0.82)
+        if len(a) < 2 or len(b) < 2:
+            return 0.0
+        ga = {a[i:i + 2] for i in range(len(a) - 1)}
+        gb = {b[i:i + 2] for i in range(len(b) - 1)}
+        return (2.0 * len(ga & gb)) / (len(ga) + len(gb))
+
+    def recall_name_memory(self, alias_keys, kind_hint=None):
+        keys = [k for k in dict.fromkeys(alias_keys) if k and len(k) >= 2]
+        if not keys:
+            return None
+        placeholders = ','.join('?' for _ in keys)
+        if kind_hint in ('movie', 'tv'):
+            exact = self.rows(
+                f'SELECT * FROM organizer_name_memory WHERE alias_key IN ({placeholders}) AND media_type=?',
+                (*keys, kind_hint),
+            )
+        else:
+            exact = self.rows(f'SELECT * FROM organizer_name_memory WHERE alias_key IN ({placeholders})', keys)
+        if exact:
+            targets = {(r['media_type'], r['tmdb_id']) for r in exact}
+            if len(targets) == 1:
+                return {**exact[0], 'match_mode': 'exact'}
+            return None
+        # Fuzzy RAG recall for slight obfuscation / suffix variations (only for keys >= 3 chars)
+        long_keys = [k for k in keys if len(k) >= 3]
+        if not long_keys:
+            return None
+        if kind_hint in ('movie', 'tv'):
+            candidates = self.rows('SELECT * FROM organizer_name_memory WHERE media_type=?', (kind_hint,))
+        else:
+            candidates = self.rows('SELECT * FROM organizer_name_memory')
+        scored = []
+        for row in candidates:
+            best = max(self._bigram_similarity(k, row['alias_key']) for k in long_keys)
+            if best >= 0.78:
+                scored.append((best, row))
+        if not scored:
+            return None
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        top_score, top_row = scored[0]
+        close_targets = {(r['media_type'], r['tmdb_id']) for s, r in scored if top_score - s <= 0.08}
+        if len(close_targets) != 1:
+            return None
+        return {**top_row, 'match_mode': 'fuzzy', 'score': round(top_score, 3)}
+
+    def list_name_memory(self, page=1, query=''):
+        page = max(1, int(page))
+        q = (query or '').strip().lower()
+        where, params = '', []
+        if q:
+            where = ' WHERE instr(lower(raw_alias), ?)>0 OR instr(lower(title), ?)>0 OR CAST(tmdb_id AS TEXT)=?'
+            params = [q, q, q]
+        total = self.rows('SELECT COUNT(*) AS n FROM organizer_name_memory' + where, params)[0]['n']
+        page = min(page, max(1, (total + 19) // 20))
+        items = self.rows(
+            'SELECT * FROM organizer_name_memory' + where + ' ORDER BY hits DESC, updated DESC, id DESC LIMIT 20 OFFSET ?',
+            (*params, (page - 1) * 20),
+        )
+        return {'items': items, 'page': page, 'total': total}
+
+    def delete_name_memory(self, memory_id):
+        with self.db:
+            deleted = self.db.execute('DELETE FROM organizer_name_memory WHERE id=?', (memory_id,)).rowcount
+        if not deleted:
+            raise ValueError('记忆条目不存在')
 
     def update_job(self, job_id, **fields):
         allowed = {'status', 'attempts', 'next_at', 'remote_task', 'error', 'code', 'resource_name',

@@ -1,5 +1,15 @@
 # 更新记录
 
+## v2026.12.05.17
+
+### 持久化片名/别名 RAG 记忆库与同目录 AI 推理去重
+
+- **持久化识别记忆库（`store.py` / `organizer_lookup.py` / `organizer.py` / `main.py`）**：
+  - 新增 `organizer_name_memory` 表，仅持久化保存已通过 TMDB 核实的别名/防和谐名映射（原始别名、规范键、媒体类型、TMDB ID、正式片名、年份与命中次数）；调用 AI 前优先做精确键与字符二元组相似度模糊召回并核验 TMDB 季集，命中后 0 次 AI 调用并记录日志。
+  - 新增 `GET /api/organizer/memory` 与 `DELETE /api/organizer/memory/{memory_id}` 管理接口。
+- **同轮目录级 AI 推理去重（`organizer_lookup.py`）**：
+  - 同一目录下纯集号文件（如 `01.mkv`～`05.mkv`）在单轮扫描内共享已解码的目录片名线索，避免反复对同一目录名耗时推理。
+
 ## v2026.12.05.16
 
 ### STRM 今日/本月统计与 NovaEmby 路径前缀分流代理
