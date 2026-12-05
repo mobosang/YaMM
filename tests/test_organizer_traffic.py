@@ -101,7 +101,11 @@ class TrafficTests(unittest.TestCase):
         self.assertEqual((periods['day']['onemedia_bytes'], periods['day']['onemedia_unknown']), (243, 1))
         self.assertEqual((periods['month']['onemedia_bytes'], periods['month']['onemedia_unknown']), (360, 2))
         self.assertEqual(periods['day']['onemedia_movie_reads'], 2)
+        self.assertEqual(periods['day']['onemedia_tv_reads'], 1)
+        self.assertEqual(periods['day']['onemedia_reads'], 3)
         self.assertEqual(periods['month']['onemedia_movie_reads'], 3)
+        self.assertEqual(periods['month']['onemedia_tv_reads'], 1)
+        self.assertEqual(periods['month']['onemedia_reads'], 4)
         self.assertIsNone(periods['day']['bytes'])
 
     def test_incomplete_media_read_retains_unknown_usage_after_restart(self):
@@ -115,7 +119,8 @@ class TrafficTests(unittest.TestCase):
             try:
                 monitor = OrganizerTraffic(store, None)
                 self.assertEqual(monitor.onemedia_usage('http://cd2:19798', '/光鸭云盘', when, when + 60),
-                                 {'onemedia_bytes': 0, 'onemedia_unknown': 1, 'onemedia_movie_reads': 0})
+                                 {'onemedia_bytes': 0, 'onemedia_unknown': 1, 'onemedia_movie_reads': 0,
+                                  'onemedia_tv_reads': 0, 'onemedia_reads': 0})
             finally:
                 store.db.close()
 

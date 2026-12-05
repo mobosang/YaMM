@@ -385,7 +385,7 @@ function renderOrganizerTraffic(traffic, profiles) {
     for (const [label, value] of [
       ['光鸭读取估算', organizerBytes(period.bytes)], ['其中 ffprobe / MediaInfo', organizerBytes(period.probe_bytes)],
       ['OneMedia 实际读取', onemedia],
-      ['OneMedia 电影提取次数', (period.onemedia_movie_reads ?? 0).toLocaleString() + ' 次'],
+      ['OneMedia 提取次数', `${(period.onemedia_reads ?? ((period.onemedia_movie_reads ?? 0) + (period.onemedia_tv_reads ?? 0))).toLocaleString()} 次（电影 ${(period.onemedia_movie_reads ?? 0).toLocaleString()} · 剧集 ${(period.onemedia_tv_reads ?? 0).toLocaleString()}）`],
       ['CD2 目录元数据', organizerBytes(period.directory_bytes)],
     ]) {
       const row = document.createElement('div');

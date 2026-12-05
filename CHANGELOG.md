@@ -1,5 +1,12 @@
 # 更新记录
 
+## v2026.12.05.13
+
+### 流量统计纳入剧集 OneMedia 提取次数
+
+- **电影与剧集全量统计（`organizer_traffic.py` / `organizer.js`）**：
+  - `onemedia_usage()` 新增 `onemedia_tv_reads`（剧集提取次数）与 `onemedia_reads`（总提取次数），前端「流量统计」展示为 `OneMedia 提取次数：总计（电影 · 剧集）`。
+
 ## v2026.12.05.12
 
 ### 洗版替换同步淘汰旧版本配套字幕

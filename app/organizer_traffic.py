@@ -160,16 +160,21 @@ class OrganizerTraffic:
         # Older runs only have byte totals. Older per-read rows can use the movie directory.
         return self.store.rows('''
             SELECT COALESCE(SUM(bytes),0) AS onemedia_bytes, COALESCE(SUM(unknown),0) AS onemedia_unknown,
-                   COALESCE(SUM(movie_read),0) AS onemedia_movie_reads
+                   COALESCE(SUM(movie_read),0) AS onemedia_movie_reads,
+                   COALESCE(SUM(tv_read),0) AS onemedia_tv_reads,
+                   COALESCE(SUM(total_read),0) AS onemedia_reads
             FROM (
               SELECT COALESCE(bytes,0) AS bytes, bytes IS NULL AS unknown,
                      CASE WHEN bytes>0 AND (media_kind='movie' OR (media_kind='' AND instr(source,'/电影/')>0))
-                          THEN 1 ELSE 0 END AS movie_read
+                          THEN 1 ELSE 0 END AS movie_read,
+                     CASE WHEN bytes>0 AND (media_kind='tv' OR (media_kind='' AND instr(source,'/电影/')=0))
+                          THEN 1 ELSE 0 END AS tv_read,
+                     CASE WHEN bytes>0 THEN 1 ELSE 0 END AS total_read
               FROM strm_onemedia_reads
               WHERE cd2_address=? AND finished>=? AND finished<?
                 AND (source=? OR substr(source,1,?)=?)
               UNION ALL
-              SELECT r.probe_bytes, r.probe_unknown, 0
+              SELECT r.probe_bytes, r.probe_unknown, 0, 0, 0
               FROM strm_runs r
               JOIN strm_plans p ON p.id=r.plan_id
               JOIN organizer_profiles o ON o.id=json_extract(p.settings,'$.profile_id')
