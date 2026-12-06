@@ -75,11 +75,18 @@ type Sample struct {
 
 // Status reports live sampler state back to the Python control plane.
 type Status struct {
-	Enabled bool    `json:"enabled"`
-	Running bool    `json:"running"`
-	Source  string  `json:"source"`
-	Current *Sample `json:"current"`
-	Error   string  `json:"error"`
+	Enabled    bool    `json:"enabled"`
+	Running    bool    `json:"running"`
+	Source     string  `json:"source"`
+	ConfigHash string  `json:"config_hash"`
+	Current    *Sample `json:"current"`
+	Error      string  `json:"error"`
+}
+
+// ConfigHash returns a one-way SHA-256 fingerprint of (address, root, token) without exposing the token.
+func ConfigHash(address, root, token string) string {
+	h := sha256.Sum256([]byte(address + "\n" + root + "\n" + token))
+	return hex.EncodeToString(h[:])
 }
 
 // DownloadInfo represents a decoded entry from CD2 GetDownloadFileListResult.
@@ -298,6 +305,7 @@ type Sampler struct {
 	running      bool
 	cfg          Config
 	source       string
+	configHash   string
 	current      *Sample
 	lastErr      string
 	cancelFn     context.CancelFunc
@@ -330,7 +338,36 @@ func (s *Sampler) openDB() (*sql.DB, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS organizer_cd2_traffic_lease (
+		source TEXT PRIMARY KEY, owner TEXT NOT NULL, config_hash TEXT NOT NULL, expires_at REAL NOT NULL
+	)`)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return db, nil
+}
+
+func upsertTrafficLease(db *sql.DB, source, cfgHash string, now float64) {
+	if db == nil || source == "" || cfgHash == "" {
+		return
+	}
+	expiresAt := now + 3.0*SampleInterval.Seconds()
+	_, _ = db.Exec(`
+		INSERT INTO organizer_cd2_traffic_lease(source, owner, config_hash, expires_at)
+		VALUES (?, 'go', ?, ?)
+		ON CONFLICT(source) DO UPDATE SET
+			owner=excluded.owner,
+			config_hash=excluded.config_hash,
+			expires_at=excluded.expires_at
+	`, source, cfgHash, expiresAt)
+}
+
+func clearTrafficLease(db *sql.DB, source, cfgHash string) {
+	if db == nil || source == "" || cfgHash == "" {
+		return
+	}
+	_, _ = db.Exec(`DELETE FROM organizer_cd2_traffic_lease WHERE source=? AND owner='go' AND config_hash=?`, source, cfgHash)
 }
 
 // RecordSample integrates (prev -> now) via trapezoidal rule and writes per-minute buckets to SQLite.
@@ -405,6 +442,7 @@ func (s *Sampler) UpdateConfig(cfg Config) error {
 	s.cfg = cfg
 	s.current = nil
 	s.lastErr = ""
+	s.configHash = ""
 	if cfg.CD2URL != "" && cfg.CloudPath != "" {
 		s.source = SourceKey(cfg.CD2URL, cfg.CloudPath)
 	} else {
@@ -434,21 +472,28 @@ func (s *Sampler) UpdateConfig(cfg Config) error {
 		return nil
 	}
 
+	source := SourceKey(cfg.CD2URL, cfg.CloudPath)
+	cfgHash := ConfigHash(cfg.CD2URL, cfg.CloudPath, cfg.CD2Token)
+	now := float64(time.Now().UnixNano()) / 1e9
+	upsertTrafficLease(db, source, cfgHash, now)
+
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	s.mu.Lock()
 	if s.gen != myGen {
 		s.mu.Unlock()
 		cancel()
+		clearTrafficLease(db, source, cfgHash)
 		_ = db.Close()
 		return nil
 	}
 	s.running = true
+	s.configHash = cfgHash
 	s.cancelFn = cancel
 	s.doneCh = done
 	s.mu.Unlock()
 
-	go s.loop(ctx, done, myGen, cfg, SourceKey(cfg.CD2URL, cfg.CloudPath), db)
+	go s.loop(ctx, done, myGen, cfg, source, cfgHash, db)
 	return nil
 }
 
@@ -458,12 +503,14 @@ func (s *Sampler) isCurrentGen(gen uint64) bool {
 	return s.gen == gen
 }
 
-func (s *Sampler) loop(ctx context.Context, done chan struct{}, gen uint64, cfg Config, source string, db *sql.DB) {
+func (s *Sampler) loop(ctx context.Context, done chan struct{}, gen uint64, cfg Config, source, cfgHash string, db *sql.DB) {
 	defer func() {
+		clearTrafficLease(db, source, cfgHash)
 		_ = db.Close()
 		s.mu.Lock()
 		if s.gen == gen {
 			s.running = false
+			s.configHash = ""
 			s.cancelFn = nil
 			s.doneCh = nil
 		}
@@ -479,6 +526,8 @@ func (s *Sampler) loop(ctx context.Context, done chan struct{}, gen uint64, cfg 
 		if ctx.Err() != nil || !s.isCurrentGen(gen) {
 			return
 		}
+		nowLease := float64(time.Now().UnixNano()) / 1e9
+		upsertTrafficLease(db, source, cfgHash, nowLease)
 		items, ferr := s.fetch(ctx, cfg.CD2URL, cfg.CD2Token)
 		if ctx.Err() != nil || !s.isCurrentGen(gen) {
 			return
@@ -495,6 +544,7 @@ func (s *Sampler) loop(ctx context.Context, done chan struct{}, gen uint64, cfg 
 		}
 		total, probe := DownloadRates(items, cfg.CloudPath)
 		now := float64(time.Now().UnixNano()) / 1e9
+		upsertTrafficLease(db, source, cfgHash, now)
 		if rerr := recordSampleWithState(db, state, source, now, total, probe); rerr != nil {
 			log.Printf("traffic: sqlite write failed: %v", rerr)
 		}
@@ -545,10 +595,11 @@ func (s *Sampler) Status() Status {
 		cur = &cp
 	}
 	return Status{
-		Enabled: s.cfg.Enabled,
-		Running: s.running,
-		Source:  s.source,
-		Current: cur,
-		Error:   s.lastErr,
+		Enabled:    s.cfg.Enabled,
+		Running:    s.running,
+		Source:     s.source,
+		ConfigHash: s.configHash,
+		Current:    cur,
+		Error:      s.lastErr,
 	}
 }

@@ -563,7 +563,9 @@ class NovaPlayRouterService:
         try:
             st = self.dataplane.post('/control/play-router', payload)
             if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
-                running = bool(st.get('running'))
+                running = bool(st.get('running')) and (
+                    not cfg.get('enabled') or int(st.get('bound_port') or 0) == payload['listen_port']
+                )
                 self._dp_running = running
                 self._dp_instance_id = inst
                 self._dp_bound_target = target if running else None
@@ -644,7 +646,9 @@ class NovaPlayRouterService:
             try:
                 st = await asyncio.to_thread(self.dataplane.post, '/control/play-router', payload)
                 if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
-                    running = bool(st.get('running'))
+                    running = bool(st.get('running')) and (
+                        not cfg.get('enabled') or int(st.get('bound_port') or 0) == payload['listen_port']
+                    )
                     self._dp_running = running
                     self._dp_instance_id = inst
                     self._dp_bound_target = target if running else None

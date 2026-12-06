@@ -782,6 +782,62 @@ class GoDataplaneBridgeTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     setattr(main_mod.app.state, key, val)
 
+    async def test_traffic_sqlite_lease_prevents_double_count_when_all_control_fails_and_rejects_old_token(self):
+        class DeadControlDataplane(FakeGoDataplane):
+            def __init__(self):
+                super().__init__()
+                self.fail_all = True
+                self.stale_token_status = False
+
+            def post(self, path, payload, *, timeout=None):
+                if path == '/control/traffic' and (self.fail_all or self.stale_token_status):
+                    raise TimeoutError('control post lost')
+                return super().post(path, payload, timeout=timeout)
+
+            def get(self, path, *, timeout=None):
+                if path == '/control/status':
+                    if self.fail_all:
+                        raise TimeoutError('control status lost')
+                    if self.stale_token_status:
+                        return {
+                            'engine': 'go',
+                            'traffic': {
+                                'enabled': True,
+                                'running': True,
+                                'source': OrganizerTraffic.key('http://127.0.0.1:19798', '/光鸭云盘'),
+                                'config_hash': OrganizerTraffic.config_hash('http://127.0.0.1:19798', '/光鸭云盘', 'cd2-tok'),
+                                'error': '',
+                            },
+                        }
+                return super().get(path, timeout=timeout)
+
+        dp = DeadControlDataplane()
+        traffic = OrganizerTraffic(self.store, self.organizer, dataplane=dp)
+        traffic.save({'enabled': True, 'profile_id': 1, 'cloud_path': '/光鸭云盘'})
+
+        src = OrganizerTraffic.key('http://127.0.0.1:19798', '/光鸭云盘')
+        old_hash = OrganizerTraffic.config_hash('http://127.0.0.1:19798', '/光鸭云盘', 'cd2-tok')
+        self.store.db.execute('''CREATE TABLE IF NOT EXISTS organizer_cd2_traffic_lease (
+            source TEXT PRIMARY KEY, owner TEXT NOT NULL, config_hash TEXT NOT NULL, expires_at REAL NOT NULL
+        )''')
+        self.store.db.execute(
+            'INSERT OR REPLACE INTO organizer_cd2_traffic_lease VALUES (?, ?, ?, ?)',
+            (src, 'go', old_hash, time.time() + 15.0),
+        )
+        self.store.db.commit()
+
+        # 1. Both POST /control/traffic AND GET /control/status fail, but Go holds live SQLite lease -> Go owns it!
+        self.assertTrue(await traffic.async_dataplane())
+        self.assertTrue(traffic._go_ready_for(src, old_hash))
+
+        # 2. Switch token on the SAME (cd2_url, cloud_path): Go still holds old_hash in status & lease -> NOT taken over!
+        dp.fail_all = False
+        dp.stale_token_status = True
+        traffic.save({'enabled': True, 'profile_id': 1, 'cloud_path': '/光鸭云盘', 'monitor_token': 'new-token-xyz'})
+        new_hash = OrganizerTraffic.config_hash('http://127.0.0.1:19798', '/光鸭云盘', 'new-token-xyz')
+        self.assertFalse(await traffic.async_dataplane())
+        self.assertFalse(traffic._go_ready_for(src, new_hash))
+
 
 if __name__ == '__main__':
     unittest.main()

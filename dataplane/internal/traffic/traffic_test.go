@@ -253,3 +253,62 @@ func TestSamplerConcurrentUpdateConfigDoesNotStartSupersededSource(t *testing.T)
 	}
 	t.Fatalf("expected C source active with 0 B/s, got %+v", s.Status())
 }
+
+func TestSamplerWritesAndClearsSQLiteLeaseAndConfigHash(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "state.sqlite3")
+	s := NewSampler(dbPath, func(ctx context.Context, address, token string) ([]DownloadInfo, error) {
+		return nil, nil
+	})
+	defer s.Stop()
+
+	cfgOld := Config{Enabled: true, CD2URL: "http://cd2:19798", CD2Token: "tok-old", CloudPath: "/光鸭云盘"}
+	if err := s.UpdateConfig(cfgOld); err != nil {
+		t.Fatalf("start old: %v", err)
+	}
+	wantHashOld := ConfigHash("http://cd2:19798", "/光鸭云盘", "tok-old")
+	if st := s.Status(); !st.Running || st.ConfigHash != wantHashOld {
+		t.Fatalf("unexpected status for old token: %+v", st)
+	}
+
+	db, err := s.openDB()
+	if err != nil {
+		t.Fatalf("openDB: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	src := SourceKey("http://cd2:19798", "/光鸭云盘")
+	var owner, gotHash string
+	var expires float64
+	if err := db.QueryRow(`SELECT owner, config_hash, expires_at FROM organizer_cd2_traffic_lease WHERE source=?`, src).Scan(&owner, &gotHash, &expires); err != nil {
+		t.Fatalf("expected lease row: %v", err)
+	}
+	if owner != "go" || gotHash != wantHashOld || expires <= float64(time.Now().Unix()) {
+		t.Fatalf("unexpected lease: owner=%q hash=%q expires=%v", owner, gotHash, expires)
+	}
+
+	// Switch token on same (url, path) -> ConfigHash and SQLite lease must update.
+	cfgNew := Config{Enabled: true, CD2URL: "http://cd2:19798", CD2Token: "tok-new", CloudPath: "/光鸭云盘"}
+	if err := s.UpdateConfig(cfgNew); err != nil {
+		t.Fatalf("switch token: %v", err)
+	}
+	wantHashNew := ConfigHash("http://cd2:19798", "/光鸭云盘", "tok-new")
+	if st := s.Status(); !st.Running || st.ConfigHash != wantHashNew {
+		t.Fatalf("unexpected status for new token: %+v", st)
+	}
+	if err := db.QueryRow(`SELECT config_hash FROM organizer_cd2_traffic_lease WHERE source=?`, src).Scan(&gotHash); err != nil {
+		t.Fatalf("expected updated lease row: %v", err)
+	}
+	if gotHash != wantHashNew {
+		t.Fatalf("expected lease hash %q, got %q", wantHashNew, gotHash)
+	}
+
+	// Stop -> lease must be cleared.
+	s.Stop()
+	var cnt int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM organizer_cd2_traffic_lease WHERE source=?`, src).Scan(&cnt); err != nil {
+		t.Fatalf("count lease: %v", err)
+	}
+	if cnt != 0 {
+		t.Fatalf("expected lease cleared on Stop, got count=%d", cnt)
+	}
+}

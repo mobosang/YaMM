@@ -71,6 +71,7 @@ class OrganizerTraffic:
         self.current = None
         self.error = ''
         self._go_source = None
+        self._go_config_hash = None
         self._go_instance_id = None
 
     def config(self):
@@ -103,20 +104,60 @@ class OrganizerTraffic:
             'cloud_path': root or self.store.guangya_mount(),
         }
 
-    def _go_ready_for(self, source):
+    @staticmethod
+    def config_hash(address, root, token):
+        return hashlib.sha256((address + '\n' + root + '\n' + token).encode()).hexdigest()
+
+    def _go_lease_active(self, source, cfg_hash):
+        if not source or not cfg_hash:
+            return False
+        try:
+            rows = self.store.rows(
+                'SELECT owner, config_hash, expires_at FROM organizer_cd2_traffic_lease WHERE source=?',
+                (source,),
+            )
+        except sqlite3.OperationalError:
+            return False
+        if not rows:
+            return False
+        row = rows[0]
+        return (row.get('owner') == 'go'
+                and row.get('config_hash') == cfg_hash
+                and float(row.get('expires_at') or 0) > time.time())
+
+    def _go_ready_for(self, source, cfg_hash=None):
         if not source or self.dataplane is None or not self.dataplane.active:
             return False
         inst = getattr(self.dataplane, 'instance_id', 0)
-        return self._go_source == source and self._go_instance_id == inst
+        if (self._go_source == source
+                and self._go_instance_id == inst
+                and (cfg_hash is None or self._go_config_hash == cfg_hash)):
+            return True
+        if cfg_hash is not None and self._go_lease_active(source, cfg_hash):
+            self._go_source = source
+            self._go_config_hash = cfg_hash
+            self._go_instance_id = inst
+            return True
+        return False
 
     def _record_go_sync(self, payload, inst, resp):
         if isinstance(resp, dict) and payload.get('enabled') and resp.get('running'):
+            expected_source = self.key(payload['cd2_url'], payload['cloud_path'])
+            expected_hash = self.config_hash(payload['cd2_url'], payload['cloud_path'], payload['cd2_token'])
+            remote_hash = resp.get('config_hash') or ''
+            remote_source = resp.get('source') or ''
+            if remote_source and remote_source != expected_source:
+                return False
+            if remote_hash and remote_hash != expected_hash:
+                return False
             if inst == getattr(self.dataplane, 'instance_id', 0):
-                self._go_source = self.key(payload['cd2_url'], payload['cloud_path'])
+                self._go_source = expected_source
+                self._go_config_hash = expected_hash
                 self._go_instance_id = inst
                 return True
         if inst == getattr(self.dataplane, 'instance_id', 0):
             self._go_source = None
+            self._go_config_hash = None
             self._go_instance_id = None
         return False
 
@@ -125,10 +166,14 @@ class OrganizerTraffic:
         if not payload.get('enabled') or self.dataplane is None or not self.dataplane.active:
             return False
         expected_source = self.key(payload['cd2_url'], payload['cloud_path'])
+        expected_hash = self.config_hash(payload['cd2_url'], payload['cloud_path'], payload['cd2_token'])
         try:
             st = self.dataplane.get('/control/status')
             remote = (st or {}).get('traffic') or {}
-            if remote.get('running') and remote.get('source') == expected_source:
+            remote_hash = remote.get('config_hash') or ''
+            if (remote.get('running')
+                    and remote.get('source') == expected_source
+                    and (not remote_hash or remote_hash == expected_hash)):
                 return self._record_go_sync(payload, inst, remote)
         except Exception:
             pass
@@ -137,6 +182,7 @@ class OrganizerTraffic:
     def sync_dataplane(self):
         if self.dataplane is None or not self.dataplane.active:
             self._go_source = None
+            self._go_config_hash = None
             self._go_instance_id = None
             return False
         inst = getattr(self.dataplane, 'instance_id', 0)
@@ -147,7 +193,16 @@ class OrganizerTraffic:
         except Exception as exc:
             if self._probe_go_traffic(payload, inst):
                 return True
+            if payload.get('enabled'):
+                expected_source = self.key(payload['cd2_url'], payload['cloud_path'])
+                expected_hash = self.config_hash(payload['cd2_url'], payload['cloud_path'], payload['cd2_token'])
+                if self._go_lease_active(expected_source, expected_hash):
+                    self._go_source = expected_source
+                    self._go_config_hash = expected_hash
+                    self._go_instance_id = inst
+                    return True
             self._go_source = None
+            self._go_config_hash = None
             self._go_instance_id = None
             self.error = f'Go 流量采样配置同步失败：{exc}'
             return False
@@ -155,6 +210,7 @@ class OrganizerTraffic:
     async def async_dataplane(self):
         if self.dataplane is None or not self.dataplane.active:
             self._go_source = None
+            self._go_config_hash = None
             self._go_instance_id = None
             return False
         inst = getattr(self.dataplane, 'instance_id', 0)
@@ -165,7 +221,16 @@ class OrganizerTraffic:
         except Exception as exc:
             if await asyncio.to_thread(self._probe_go_traffic, payload, inst):
                 return True
+            if payload.get('enabled'):
+                expected_source = self.key(payload['cd2_url'], payload['cloud_path'])
+                expected_hash = self.config_hash(payload['cd2_url'], payload['cloud_path'], payload['cd2_token'])
+                if self._go_lease_active(expected_source, expected_hash):
+                    self._go_source = expected_source
+                    self._go_config_hash = expected_hash
+                    self._go_instance_id = inst
+                    return True
             self._go_source = None
+            self._go_config_hash = None
             self._go_instance_id = None
             self.error = f'Go 流量采样配置同步失败：{exc}'
             return False
@@ -242,10 +307,11 @@ class OrganizerTraffic:
                 await self.wait()
                 continue
             source = self.key(address, root)
+            cfg_hash = self.config_hash(address, root, token)
             async with self.drive(address, token) as drive:
                 while True:
                     if self.dataplane is not None and self.dataplane.active:
-                        if self._go_ready_for(source) or await self.async_dataplane():
+                        if self._go_ready_for(source, cfg_hash) or await self.async_dataplane():
                             self.previous, self.current = None, None
                             break
                     live = self.config()
@@ -254,7 +320,7 @@ class OrganizerTraffic:
                     self.source = source
                     try:
                         rates = download_rates(await drive.downloads(), root)
-                        if self._go_ready_for(source):
+                        if self._go_ready_for(source, cfg_hash):
                             self.previous, self.current = None, None
                             break
                         seen = time.time()
