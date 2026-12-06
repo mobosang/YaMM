@@ -191,12 +191,21 @@ class GoDataplaneBridgeTests(unittest.IsolatedAsyncioTestCase):
             mode='push',
             push_delay=15,
         ))
-        dp.queued_events[str(plan_id)] = [{'path': '/光鸭云盘/Media/Movie/A.mkv', 'new_path': ''}]
+        dp.queued_events[str(plan_id)] = [
+            {'path': '/光鸭云盘/Media/Movie/A.mkv', 'new_path': '/光鸭云盘/Media/Movie/B.mkv', 'is_directory': False},
+            {'path': '/光鸭云盘/Media/Movie/poster.jpg', 'new_path': '', 'is_directory': False},
+            {'path': '/光鸭云盘/Media/SubDir/S.zh.srt', 'new_path': '', 'is_directory': False},
+        ]
         strm._sync_go_watchers(strm.plans())
         self.assertEqual(len(dp.watchers), 1)
         self.assertEqual(dp.watchers[0]['plan_id'], plan_id)
         self.assertEqual(strm.connections[plan_id], '已监听 CD2 推送（Go）')
-        self.assertIn('/光鸭云盘/Media/Movie', strm.pending[plan_id])
+        # Single video rename queues only video paths (not parent dir); poster ignored; subtitle queues parent dir.
+        self.assertIn('/光鸭云盘/Media/Movie/A.mkv', strm.pending[plan_id])
+        self.assertIn('/光鸭云盘/Media/Movie/B.mkv', strm.pending[plan_id])
+        self.assertNotIn('/光鸭云盘/Media/Movie', strm.pending[plan_id])
+        self.assertNotIn('/光鸭云盘/Media/Movie/poster.jpg', strm.pending[plan_id])
+        self.assertIn('/光鸭云盘/Media/SubDir', strm.pending[plan_id])
 
         # Streaming subtitle offload
         class FakeDrive:
@@ -296,6 +305,50 @@ class GoDataplaneBridgeTests(unittest.IsolatedAsyncioTestCase):
                         delattr(main_mod.app.state, key)
                 else:
                     setattr(main_mod.app.state, key, val)
+
+    async def test_manual_subtitle_ownership_idle_polling_and_url_log_sanitization(self):
+        from app.strm import _sanitize_error_urls
+
+        class TrackingDataplane(FakeGoDataplane):
+            def __init__(self):
+                super().__init__()
+                self.calls = []
+
+            def post(self, path, payload, *, timeout=None):
+                self.calls.append(('POST', path))
+                if path == '/control/strm/download-to-file':
+                    # Simulate Go finding an existing identical unowned local file (returns empty sha256)
+                    return {'sha256': payload.get('expected_sha256', ''), 'bytes': 512, 'written': False}
+                return super().post(path, payload, timeout=timeout)
+
+            def get(self, path, *, timeout=None):
+                self.calls.append(('GET', path))
+                return super().get(path, timeout=timeout)
+
+        dp = TrackingDataplane()
+        strm = Strm(self.store, self.organizer, self.data / 'strm', dataplane=dp)
+
+        # 1. With no push plans configured, _async_sync_go_watchers must not poll Go at all.
+        await strm._async_sync_go_watchers(strm.plans())
+        self.assertEqual(dp.calls, [])
+
+        # 2. Manually placed identical local subtitle must NOT return a sha256 / become owned.
+        class FakeDrive:
+            async def download_link(self, path):
+                return SimpleNamespace(directUrl='https://cdn.example/sub.srt?token=secret', userAgent='UA/1', additionalHeaders={})
+
+        out_dir = (self.data / 'strm' / 'manual-sub').resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        exports = Exports(out_dir)
+        sub_entry = Entry('/光鸭云盘/Media/Movie/A.zh.srt', 's1', False, 512, '2026-01-01T00:00:00Z', False, 'acc1', None)
+        sha = await strm.write_subtitle_entry(FakeDrive(), exports, 'Movie/A.zh.srt', sub_entry, None)
+        self.assertIsNone(sha)
+
+        # 3. Signed URL query parameters must be stripped from error log messages.
+        sanitized = _sanitize_error_urls('Get "https://cdn.example/sub.srt?token=secret&sig=123": connection refused')
+        self.assertNotIn('token=secret', sanitized)
+        self.assertNotIn('sig=123', sanitized)
+        self.assertIn('https://cdn.example/sub.srt', sanitized)
 
 
 if __name__ == '__main__':

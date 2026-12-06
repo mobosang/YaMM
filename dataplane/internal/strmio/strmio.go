@@ -68,8 +68,34 @@ type DownloadRequest struct {
 
 // DownloadResult returns the written file's SHA-256 and byte count.
 type DownloadResult struct {
-	SHA256 string `json:"sha256"`
-	Bytes  int64  `json:"bytes"`
+	SHA256  string `json:"sha256"`
+	Bytes   int64  `json:"bytes"`
+	Written bool   `json:"written"`
+}
+
+func sanitizeURLString(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		if idx := strings.IndexAny(raw, "?#"); idx >= 0 {
+			return raw[:idx]
+		}
+		return raw
+	}
+	parsed.User = nil
+	parsed.RawQuery = ""
+	parsed.ForceQuery = false
+	parsed.Fragment = ""
+	return parsed.String()
+}
+
+func sanitizeURLError(err error) string {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		clean := *ue
+		clean.URL = sanitizeURLString(ue.URL)
+		return clean.Error()
+	}
+	return err.Error()
 }
 
 // Downloader streams remote subtitles/images directly to disk with constant memory overhead.
@@ -180,7 +206,7 @@ func (d *Downloader) DownloadToFile(ctx context.Context, req DownloadRequest) (D
 	}
 	resp, err := d.client.Do(httpReq)
 	if err != nil {
-		return DownloadResult{}, fmt.Errorf("流式下载失败：%v", err)
+		return DownloadResult{}, fmt.Errorf("流式下载失败：%s", sanitizeURLError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
@@ -203,7 +229,7 @@ func (d *Downloader) DownloadToFile(ctx context.Context, req DownloadRequest) (D
 	h := sha256.New()
 	written, copyErr := io.Copy(io.MultiWriter(tmpFile, h), io.LimitReader(resp.Body, maxBytes+1))
 	if copyErr != nil {
-		return DownloadResult{}, fmt.Errorf("读取下载流失败：%v", copyErr)
+		return DownloadResult{}, fmt.Errorf("读取下载流失败：%s", sanitizeURLError(copyErr))
 	}
 	if written > maxBytes {
 		return DownloadResult{}, fmt.Errorf("文件超过大小上限（%d MB）", maxBytes/(1024*1024))
@@ -222,7 +248,8 @@ func (d *Downloader) DownloadToFile(ctx context.Context, req DownloadRequest) (D
 			return DownloadResult{}, herr
 		}
 		if oldHash == nextHash {
-			return DownloadResult{SHA256: nextHash, Bytes: written}, nil
+			// Preserve existing ownership: only return expected_sha256 (empty if user-placed).
+			return DownloadResult{SHA256: req.ExpectedSHA256, Bytes: written, Written: false}, nil
 		}
 		if req.ExpectedSHA256 == "" || oldHash != req.ExpectedSHA256 {
 			return DownloadResult{}, errors.New("本地同名文件已有其他内容，请核对输出目录")
@@ -233,7 +260,7 @@ func (d *Downloader) DownloadToFile(ctx context.Context, req DownloadRequest) (D
 		return DownloadResult{}, fmt.Errorf("原子落盘失败：%v", err)
 	}
 	cleanupTmp = false
-	return DownloadResult{SHA256: nextHash, Bytes: written}, nil
+	return DownloadResult{SHA256: nextHash, Bytes: written, Written: true}, nil
 }
 
 // --- CD2 PushMessage long-lived gRPC stream watcher ---
@@ -248,8 +275,9 @@ type WatcherSpec struct {
 
 // ChangeEvent represents a decoded CD2 FileSystemChange path pair.
 type ChangeEvent struct {
-	Path    string `json:"path"`
-	NewPath string `json:"new_path"`
+	Path        string `json:"path"`
+	NewPath     string `json:"new_path"`
+	IsDirectory bool   `json:"is_directory"`
 }
 
 func decodeVarint(b []byte) (uint64, int) {
@@ -341,6 +369,12 @@ func decodeFileSystemChange(msg []byte) ChangeEvent {
 		}
 		val := msg[pos : pos+vlen]
 		pos += vlen
+		if wireType == 0 && fieldNum == 2 {
+			if v, vn := decodeVarint(val); vn > 0 {
+				ev.IsDirectory = v != 0
+			}
+			continue
+		}
 		if wireType == 2 && (fieldNum == 3 || fieldNum == 4) {
 			l, ln := decodeVarint(val)
 			if ln > 0 && uint64(len(val)-ln) == l {
@@ -367,6 +401,7 @@ type WatcherManager struct {
 	watchers    map[int]*managedWatcher
 	connections map[int]string
 	events      map[int][]ChangeEvent
+	overflowed  map[int]bool
 }
 
 // NewWatcherManager constructs an empty CD2 push watcher manager.
@@ -375,6 +410,7 @@ func NewWatcherManager() *WatcherManager {
 		watchers:    make(map[int]*managedWatcher),
 		connections: make(map[int]string),
 		events:      make(map[int][]ChangeEvent),
+		overflowed:  make(map[int]bool),
 	}
 }
 
@@ -399,6 +435,7 @@ func (m *WatcherManager) SyncWatchers(specs []WatcherSpec) {
 			delete(m.connections, id)
 			if !ok {
 				delete(m.events, id)
+				delete(m.overflowed, id)
 			}
 		}
 	}
@@ -431,15 +468,24 @@ func (m *WatcherManager) setConn(planID int, text string) {
 	m.mu.Unlock()
 }
 
+const maxQueuedEventsPerPlan = 500
+
 func (m *WatcherManager) pushEvent(planID int, ev ChangeEvent) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.watchers[planID]; !ok {
+	w, ok := m.watchers[planID]
+	if !ok {
+		return
+	}
+	if m.overflowed[planID] {
 		return
 	}
 	q := m.events[planID]
-	if len(q) >= 2000 {
-		q = q[len(q)-1000:]
+	if len(q) >= maxQueuedEventsPerPlan {
+		// Collapse burst overflow into a full source directory rescan instead of dropping earlier events.
+		m.overflowed[planID] = true
+		m.events[planID] = []ChangeEvent{{Path: w.spec.Source, IsDirectory: true}}
+		return
 	}
 	m.events[planID] = append(q, ev)
 }
@@ -487,7 +533,7 @@ func (m *WatcherManager) streamOnce(ctx context.Context, sp WatcherSpec) error {
 	} else {
 		dialOpt = grpc.WithTransportCredentials(insecure.NewCredentials())
 	}
-	conn, err := grpc.NewClient(host, dialOpt)
+	conn, err := grpc.NewClient(host, dialOpt, grpc.WithNoProxy())
 	if err != nil {
 		return fmt.Errorf("连接 CD2 失败：%v", err)
 	}
@@ -541,6 +587,7 @@ func (m *WatcherManager) DrainEvents() (map[int][]ChangeEvent, map[int]string) {
 			evs[id] = list
 			delete(m.events, id)
 		}
+		delete(m.overflowed, id)
 	}
 	conns := make(map[int]string, len(m.connections))
 	for id, c := range m.connections {

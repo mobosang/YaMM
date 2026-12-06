@@ -3,6 +3,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import tempfile
 import time
@@ -10,6 +11,7 @@ from collections import Counter
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -30,6 +32,13 @@ SUBTITLE_HEADERS = {'user-agent', 'referer', 'origin', 'cookie'}
 SECRET_FIELDS = ('push_token', 'emby_token')
 FLAG_FIELDS = ('EnableRealtimeMonitor', 'EnableChapterImageExtraction', 'ExtractChapterImagesDuringLibraryScan',
                'EnableMarkerDetection', 'EnableMarkerDetectionDuringLibraryScan')
+
+
+_URL_QUERY_RE = re.compile(r'(https?://[^\s?#"\'<>]+)\?[^\s"\'<>]+')
+
+
+def _sanitize_error_urls(text):
+    return _URL_QUERY_RE.sub(r'\1', str(text))
 
 
 class StrmSettings(BaseModel):
@@ -519,7 +528,7 @@ class Strm:
                 },
                 timeout=120.0,
             )
-            return result.get('sha256') or expected_sha
+            return result.get('sha256') or None
         content = await self.download_subtitle(drive, sub_entry)
         return exports.write(sub_rel, content, expected=expected_sha, max_bytes=MAX_SUBTITLE_BYTES)
 
@@ -553,7 +562,7 @@ class Strm:
                 next_subs[sub_rel] = fp
                 changed = True
             except (DriveError, Review, ValueError, OSError, httpx.HTTPError) as error:
-                log.warning('Subtitle download failed for %s: %s', sub_entry.path, error)
+                log.warning('Subtitle download failed for %s: %s', sub_entry.path, _sanitize_error_urls(error))
         return next_subs, changed
 
     async def preview(self, plan_id):
@@ -1169,25 +1178,26 @@ class Strm:
             config = plans.get(plan_id)
             if not config or config.get('mode') != 'push':
                 continue
-            due = time.time() + config['push_delay']
-            pending = self.pending.setdefault(plan_id, {})
             for ev in ev_list or ():
-                for raw_path in (ev.get('path'), ev.get('new_path')):
-                    if not raw_path or not under(raw_path, config['source']):
-                        continue
-                    scope = raw_path if raw_path == config['source'] else str(PurePosixPath(raw_path).parent)
-                    if not under(scope, config['source']):
-                        scope = config['source']
-                    pending[scope] = due
+                change = SimpleNamespace(
+                    path=ev.get('path') or '',
+                    newPath=ev.get('new_path') or '',
+                    isDirectory=bool(ev.get('is_directory')),
+                )
+                self.queue(plan_id, config['source'], change, config['push_delay'])
 
     def _sync_go_watchers(self, plans):
         specs = self._build_go_watcher_specs(plans)
-        if specs != self._go_watcher_specs:
+        if self._go_watcher_specs is None and not specs:
+            self._go_watcher_specs = []
+        elif specs != self._go_watcher_specs:
             try:
                 self.dataplane.post('/control/strm/watchers', {'watchers': specs})
                 self._go_watcher_specs = specs
             except Exception as exc:
                 log.warning('Failed to sync Go STRM push watchers: %s', exc)
+        if not specs and not self.connections:
+            return
         try:
             data = self.dataplane.get('/control/strm/events')
         except Exception:
@@ -1196,12 +1206,16 @@ class Strm:
 
     async def _async_sync_go_watchers(self, plans):
         specs = self._build_go_watcher_specs(plans)
-        if specs != self._go_watcher_specs:
+        if self._go_watcher_specs is None and not specs:
+            self._go_watcher_specs = []
+        elif specs != self._go_watcher_specs:
             try:
                 await asyncio.to_thread(self.dataplane.post, '/control/strm/watchers', {'watchers': specs})
                 self._go_watcher_specs = specs
             except Exception as exc:
                 log.warning('Failed to sync Go STRM push watchers: %s', exc)
+        if not specs and not self.connections:
+            return
         try:
             data = await asyncio.to_thread(self.dataplane.get, '/control/strm/events')
         except Exception:

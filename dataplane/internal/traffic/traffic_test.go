@@ -1,10 +1,13 @@
 package traffic
 
 import (
+	"context"
 	"encoding/binary"
 	"math"
+	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func putVarint(v uint64) []byte {
@@ -92,4 +95,100 @@ func TestRecordSampleSplitsMinuteBoundaryInSQLite(t *testing.T) {
 	if len(got) != 2 || got[0].min != 60 || got[0].b != 300 || got[0].sec != 2 || got[1].min != 120 || got[1].b != 450 || got[1].sec != 3 {
 		t.Fatalf("unexpected buckets: %+v", got)
 	}
+}
+
+func TestSamplerClearsRunningOnDBOpenFailureAndAllowsRestart(t *testing.T) {
+	// Point stateDBPath at a directory so SQLite open/exec fails.
+	badDir := filepath.Join(t.TempDir(), "not-a-file")
+	if err := os.MkdirAll(badDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	s := NewSampler(badDir, func(ctx context.Context, address, token string) ([]DownloadInfo, error) {
+		return nil, nil
+	})
+	defer s.Stop()
+
+	cfg := Config{Enabled: true, CD2URL: "http://cd2:19798", CD2Token: "tok", CloudPath: "/光鸭云盘"}
+	if err := s.UpdateConfig(cfg); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st := s.Status()
+		if !st.Running && st.Error != "" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	st := s.Status()
+	if st.Running {
+		t.Fatalf("expected Running=false after DB open failure, got %+v", st)
+	}
+	if st.Error == "" {
+		t.Fatalf("expected non-empty error after DB open failure")
+	}
+
+	// Replace with valid file path and re-apply the exact same cfg -> must start cleanly.
+	if err := os.Remove(badDir); err != nil {
+		t.Fatalf("remove dir: %v", err)
+	}
+	if err := s.UpdateConfig(cfg); err != nil {
+		t.Fatalf("UpdateConfig retry: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st = s.Status()
+		if st.Running && st.Current != nil && st.Error == "" {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("expected sampler to recover after re-applying same cfg, got %+v", s.Status())
+}
+
+func TestSamplerSwitchSourceDoesNotBleedPreviousSample(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "state.sqlite3")
+	oldStarted := make(chan struct{})
+	releaseOld := make(chan struct{})
+	fetch := func(ctx context.Context, address, token string) ([]DownloadInfo, error) {
+		if address == "http://old-cd2:19798" {
+			select {
+			case <-oldStarted:
+			default:
+				close(oldStarted)
+			}
+			<-releaseOld
+			return []DownloadInfo{{FilePath: "/光鸭云盘/a.mkv", TransferBytesPerSecond: 1000.0}}, nil
+		}
+		return []DownloadInfo{}, nil
+	}
+	s := NewSampler(dbPath, fetch)
+	defer s.Stop()
+
+	if err := s.UpdateConfig(Config{Enabled: true, CD2URL: "http://old-cd2:19798", CD2Token: "tok", CloudPath: "/光鸭云盘"}); err != nil {
+		t.Fatalf("UpdateConfig old: %v", err)
+	}
+	<-oldStarted
+
+	switched := make(chan error, 1)
+	go func() {
+		switched <- s.UpdateConfig(Config{Enabled: true, CD2URL: "http://new-cd2:19798", CD2Token: "tok", CloudPath: "/光鸭云盘"})
+	}()
+	time.Sleep(50 * time.Millisecond)
+	close(releaseOld)
+	if err := <-switched; err != nil {
+		t.Fatalf("UpdateConfig new: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st := s.Status()
+		if st.Current != nil {
+			if st.Current.TotalBPS != 0 {
+				t.Fatalf("new source contaminated with old rate: %+v", st.Current)
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("new source never produced a sample: %+v", s.Status())
 }

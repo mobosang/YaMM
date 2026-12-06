@@ -259,7 +259,7 @@ func grpcFetchDownloads(ctx context.Context, address, token string) ([]DownloadI
 	} else {
 		dialOpt = grpc.WithTransportCredentials(insecure.NewCredentials())
 	}
-	conn, err := grpc.NewClient(host, dialOpt)
+	conn, err := grpc.NewClient(host, dialOpt, grpc.WithNoProxy())
 	if err != nil {
 		return nil, fmt.Errorf("连接 CD2 失败：%v", err)
 	}
@@ -282,21 +282,27 @@ func grpcFetchDownloads(ctx context.Context, address, token string) ([]DownloadI
 	return DecodeDownloadFileList(reply), nil
 }
 
+type sampleState struct {
+	prevTime float64
+	prevRate [2]float64
+	hasPrev  bool
+}
+
 // Sampler periodically polls CD2 download speeds and writes trapezoidal buckets into state.sqlite3.
 type Sampler struct {
 	stateDBPath string
 	fetch       FetchFunc
 
-	mu       sync.RWMutex
-	cfg      Config
-	source   string
-	current  *Sample
-	lastErr  string
-	cancelFn context.CancelFunc
-	doneCh   chan struct{}
-	prevTime float64
-	prevRate [2]float64
-	hasPrev  bool
+	mu           sync.RWMutex
+	gen          uint64
+	running      bool
+	cfg          Config
+	source       string
+	current      *Sample
+	lastErr      string
+	cancelFn     context.CancelFunc
+	doneCh       chan struct{}
+	defaultState sampleState
 }
 
 // NewSampler creates a managed traffic sampler writing to state.sqlite3.
@@ -329,16 +335,20 @@ func (s *Sampler) openDB() (*sql.DB, error) {
 
 // RecordSample integrates (prev -> now) via trapezoidal rule and writes per-minute buckets to SQLite.
 func (s *Sampler) RecordSample(db *sql.DB, source string, now float64, total, probe float64) error {
-	if !s.hasPrev {
-		s.prevTime = now
-		s.prevRate = [2]float64{total, probe}
-		s.hasPrev = true
+	return recordSampleWithState(db, &s.defaultState, source, now, total, probe)
+}
+
+func recordSampleWithState(db *sql.DB, st *sampleState, source string, now float64, total, probe float64) error {
+	if !st.hasPrev {
+		st.prevTime = now
+		st.prevRate = [2]float64{total, probe}
+		st.hasPrev = true
 		return nil
 	}
-	start := s.prevTime
-	old := s.prevRate
-	s.prevTime = now
-	s.prevRate = [2]float64{total, probe}
+	start := st.prevTime
+	old := st.prevRate
+	st.prevTime = now
+	st.prevRate = [2]float64{total, probe}
 
 	maxGap := 3.0 * SampleInterval.Seconds()
 	if now <= start || now-start > maxGap {
@@ -381,18 +391,19 @@ func (s *Sampler) UpdateConfig(cfg Config) error {
 	if cfg.CloudPath == "" {
 		cfg.CloudPath = "/光鸭云盘"
 	}
-	if s.cancelFn != nil && s.cfg == cfg {
+	if s.running && s.cancelFn != nil && s.cfg == cfg {
 		s.mu.Unlock()
 		return nil
 	}
+	s.gen++
 	oldCancel := s.cancelFn
 	oldDone := s.doneCh
+	s.running = false
 	s.cancelFn = nil
 	s.doneCh = nil
 	s.cfg = cfg
 	s.current = nil
 	s.lastErr = ""
-	s.hasPrev = false
 	if cfg.CD2URL != "" && cfg.CloudPath != "" {
 		s.source = SourceKey(cfg.CD2URL, cfg.CloudPath)
 	} else {
@@ -414,20 +425,40 @@ func (s *Sampler) UpdateConfig(cfg Config) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	s.mu.Lock()
+	s.gen++
+	gen := s.gen
+	s.running = true
 	s.cancelFn = cancel
 	s.doneCh = done
 	s.mu.Unlock()
 
-	go s.loop(ctx, done, cfg, SourceKey(cfg.CD2URL, cfg.CloudPath))
+	go s.loop(ctx, done, gen, cfg, SourceKey(cfg.CD2URL, cfg.CloudPath))
 	return nil
 }
 
-func (s *Sampler) loop(ctx context.Context, done chan struct{}, cfg Config, source string) {
-	defer close(done)
+func (s *Sampler) isCurrentGen(gen uint64) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.gen == gen
+}
+
+func (s *Sampler) loop(ctx context.Context, done chan struct{}, gen uint64, cfg Config, source string) {
+	defer func() {
+		s.mu.Lock()
+		if s.gen == gen {
+			s.running = false
+			s.cancelFn = nil
+			s.doneCh = nil
+		}
+		s.mu.Unlock()
+		close(done)
+	}()
 	db, err := s.openDB()
 	if err != nil {
 		s.mu.Lock()
-		s.lastErr = fmt.Sprintf("打开流量数据库失败：%v", err)
+		if s.gen == gen {
+			s.lastErr = fmt.Sprintf("打开流量数据库失败：%v", err)
+		}
 		s.mu.Unlock()
 		return
 	}
@@ -436,24 +467,35 @@ func (s *Sampler) loop(ctx context.Context, done chan struct{}, cfg Config, sour
 	ticker := time.NewTicker(SampleInterval)
 	defer ticker.Stop()
 
+	state := &sampleState{}
 	sampleOnce := func() {
+		if ctx.Err() != nil || !s.isCurrentGen(gen) {
+			return
+		}
 		items, ferr := s.fetch(ctx, cfg.CD2URL, cfg.CD2Token)
+		if ctx.Err() != nil || !s.isCurrentGen(gen) {
+			return
+		}
 		if ferr != nil {
+			state.hasPrev = false
 			s.mu.Lock()
-			s.hasPrev = false
-			s.current = nil
-			s.lastErr = ferr.Error()
+			if s.gen == gen && ctx.Err() == nil {
+				s.current = nil
+				s.lastErr = ferr.Error()
+			}
 			s.mu.Unlock()
 			return
 		}
 		total, probe := DownloadRates(items, cfg.CloudPath)
 		now := float64(time.Now().UnixNano()) / 1e9
-		if rerr := s.RecordSample(db, source, now, total, probe); rerr != nil {
+		if rerr := recordSampleWithState(db, state, source, now, total, probe); rerr != nil {
 			log.Printf("traffic: sqlite write failed: %v", rerr)
 		}
 		s.mu.Lock()
-		s.current = &Sample{Timestamp: now, TotalBPS: total, ProbeBPS: probe}
-		s.lastErr = ""
+		if s.gen == gen && ctx.Err() == nil {
+			s.current = &Sample{Timestamp: now, TotalBPS: total, ProbeBPS: probe}
+			s.lastErr = ""
+		}
 		s.mu.Unlock()
 	}
 
@@ -471,8 +513,10 @@ func (s *Sampler) loop(ctx context.Context, done chan struct{}, cfg Config, sour
 // Stop halts the background sampling loop.
 func (s *Sampler) Stop() {
 	s.mu.Lock()
+	s.gen++
 	cancel := s.cancelFn
 	done := s.doneCh
+	s.running = false
 	s.cancelFn = nil
 	s.doneCh = nil
 	s.mu.Unlock()
@@ -495,7 +539,7 @@ func (s *Sampler) Status() Status {
 	}
 	return Status{
 		Enabled: s.cfg.Enabled,
-		Running: s.cancelFn != nil,
+		Running: s.running,
 		Source:  s.source,
 		Current: cur,
 		Error:   s.lastErr,
