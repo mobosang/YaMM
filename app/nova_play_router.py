@@ -4,7 +4,7 @@ import logging
 import os
 import re
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from urllib.parse import urlsplit
 
 import httpx
@@ -97,14 +97,16 @@ class RouterRuntime:
         self.prefixes = normalize_prefixes(direct_prefixes)
         self.nova_api_key = nova_api_key or ''
         self.cache: dict[str, tuple[bool, float]] = {}
+        self.generation = 0
         self.direct_hits = 0
         self.default_hits = 0
 
     def update(self, default_upstream: str, direct_upstream: str, direct_prefixes: tuple[str, ...], nova_api_key: str = ''):
         new_prefixes = normalize_prefixes(direct_prefixes)
         new_direct = direct_upstream.rstrip('/')
-        if new_prefixes != self.prefixes or new_direct != self.direct_base:
+        if new_prefixes != self.prefixes or new_direct != self.direct_base or (nova_api_key or '') != self.nova_api_key:
             self.cache.clear()
+            self.generation += 1
         self.default_base = default_upstream.rstrip('/')
         self.direct_base = new_direct
         self.prefixes = new_prefixes
@@ -113,6 +115,7 @@ class RouterRuntime:
     def clear_cache(self):
         cleared = len(self.cache)
         self.cache.clear()
+        self.generation += 1
         return cleared
 
 
@@ -146,8 +149,10 @@ def create_app(
     app.state.runtime = rt
 
     async def should_route_direct(item_id: str, request: Request) -> bool:
+        gen = rt.generation
         prefixes = rt.prefixes
-        if not prefixes or not rt.direct_base:
+        direct_base = rt.direct_base
+        if not prefixes or not direct_base:
             return False
         now = time.monotonic()
         cached = rt.cache.get(item_id)
@@ -157,7 +162,7 @@ def create_app(
         headers = {'X-Emby-Token': token} if token else {}
         try:
             resp = await app.state.client.get(
-                f'{rt.direct_base}/emby/Items',
+                f'{direct_base}/emby/Items',
                 params={'Ids': item_id, 'Fields': 'Path,MediaSources'},
                 headers=headers,
                 timeout=5.0,
@@ -170,9 +175,10 @@ def create_app(
             if not items or not isinstance(items[0], dict):
                 return False
             matched = item_matches_prefixes(items[0], prefixes)
-            if len(rt.cache) >= CACHE_MAX_ENTRIES:
-                rt.cache.clear()
-            rt.cache[item_id] = (matched, now + cache_ttl)
+            if rt.generation == gen:
+                if len(rt.cache) >= CACHE_MAX_ENTRIES:
+                    rt.cache.clear()
+                rt.cache[item_id] = (matched, now + cache_ttl)
             log.info(
                 'Classified item_id=%s route=%s path=%s',
                 item_id,
@@ -274,13 +280,18 @@ class NovaPlayRouterService:
             saved = {}
         return {**defaults, **saved}
 
+    def _is_guangya_plan(self, plan):
+        mount = self.store.guangya_mount()
+        source = (plan.get('source') or '').strip()
+        return source == mount or source.startswith(mount + '/')
+
     def effective_direct_upstream(self, config=None):
         cfg = config if config is not None else self.config()
         explicit = (cfg.get('direct_upstream') or '').strip()
         if explicit:
             return explicit
         for plan in self.strm.plans().values():
-            if plan.get('notify_target') == 'novaemby' and plan.get('emby_url'):
+            if self._is_guangya_plan(plan) and plan.get('notify_target') == 'novaemby' and plan.get('emby_url'):
                 return plan['emby_url'].rstrip('/')
         return ''
 
@@ -289,8 +300,12 @@ class NovaPlayRouterService:
         explicit = (cfg.get('nova_api_key') or '').strip()
         if explicit:
             return explicit
+        direct_up = self.effective_direct_upstream(cfg).rstrip('/')
+        if not direct_up:
+            return ''
         for plan in self.strm.plans().values():
-            if plan.get('notify_target') == 'novaemby' and plan.get('emby_token'):
+            if (self._is_guangya_plan(plan) and plan.get('notify_target') == 'novaemby'
+                    and (plan.get('emby_url') or '').rstrip('/') == direct_up and plan.get('emby_token')):
                 return plan['emby_token'].strip()
         return ''
 
@@ -298,12 +313,18 @@ class NovaPlayRouterService:
         cfg = config if config is not None else self.config()
         raw = []
         if cfg.get('auto_sync_strm_prefixes', True):
+            direct_up = self.effective_direct_upstream(cfg).rstrip('/')
             for plan in self.strm.plans().values():
+                if not self._is_guangya_plan(plan):
+                    continue
+                plan_url = (plan.get('emby_url') or '').rstrip('/')
+                if direct_up and plan_url and plan_url != direct_up:
+                    continue
                 for key in ('emby_root', 'mount', 'nova_series_index'):
                     val = (plan.get(key) or '').strip()
                     if val:
                         raw.append(val)
-            if self.strm.nova_index:
+            if raw and self.strm.nova_index:
                 raw.append(self.strm.nova_index.as_posix())
         raw.extend(cfg.get('extra_direct_prefixes') or [])
         return normalize_prefixes(raw)
@@ -322,6 +343,8 @@ class NovaPlayRouterService:
             if any(ord(c) < 32 for c in api_key):
                 raise ValueError('NovaEmby API 令牌包含无效字符')
             cfg['nova_api_key'] = api_key
+        elif cfg['direct_upstream'] != (current.get('direct_upstream') or ''):
+            cfg['nova_api_key'] = ''
         else:
             cfg['nova_api_key'] = current.get('nova_api_key', '')
         cfg['extra_direct_prefixes'] = list(normalize_prefixes(cfg['extra_direct_prefixes']))
@@ -383,6 +406,7 @@ class NovaPlayRouterService:
             )
             server = uvicorn.Server(uv_config)
             server.install_signal_handlers = lambda: None
+            server.capture_signals = nullcontext
             self._server = server
             self._runtime = runtime
             self._bound = target_bind

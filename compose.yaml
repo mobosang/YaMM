@@ -8,9 +8,10 @@ services:
     user: "${PUID:-99}:${PGID:-100}"
     ports:
       - "${BIND_IP:-0.0.0.0}:8080:8080"
-      # Optional: built-in NovaEmby CD2 direct-link compat/cache & play path-prefix router (enabled in WebUI)
-      - "${BIND_IP:-0.0.0.0}:19799:19799"
-      - "${BIND_IP:-0.0.0.0}:29991:29991"
+      # Optional: uncomment only if you enable the built-in NovaEmby services in WebUI
+      # (stop any legacy standalone novaemby-cd2-compat / nova_play_router containers first to avoid port conflicts).
+      # - "${BIND_IP:-0.0.0.0}:19799:19799"
+      # - "${BIND_IP:-0.0.0.0}:29991:29991"
     environment:
       TZ: Asia/Shanghai
       DATA_DIR: /data

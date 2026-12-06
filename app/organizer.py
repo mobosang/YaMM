@@ -1162,7 +1162,12 @@ class Organizer:
                         pdir = dirname(entry.path)
                         pname = basename(pdir)
                         sfolder = dirname(pdir) if SEASON.fullmatch(TMDB_TAG.sub('', pname).strip()) else pdir
-                        if sfolder.count('/') >= 3 and parse_name(splitext(entry.name)[0], pname).episodes:
+                        try:
+                            has_episodes = bool(sfolder.count('/') >= 3 and parse_name(splitext(entry.name)[0], pname).episodes)
+                        except (Review, ValueError):
+                            # Defer malformed episode/name entries to per-file handling so one bad file never aborts the run.
+                            continue
+                        if has_episodes:
                             if sfolder in seen_folders:
                                 continue
                             seen_folders.add(sfolder)
@@ -1389,10 +1394,7 @@ class Organizer:
         for directory in parents:
             if run:
                 run.check()
-            try:
-                entries = await drive.children(directory, refresh=True)
-            except DriveError:
-                continue
+            entries = await drive.children(directory, refresh=True)
             for entry in entries:
                 if entry.path in only_paths and video(entry):
                     yield entry
@@ -1697,6 +1699,8 @@ class Organizer:
                         return
                 reserved_retire_names = set()
                 fresh_dirs = {}
+                latest_src_entries = None
+                src_dir = dirname(record['source'])
                 while cursor < len(plan['steps']):
                     step = plan['steps'][cursor]
                     if run:
@@ -1830,6 +1834,7 @@ class Organizer:
                                     self.update(jid, state='skipped', message='已有更新快照记录')
                                 if run:
                                     run.unstable += 1
+                                    run.unstable_paths.add(source)
                                     self.note(run, f'{source} · 仅写入时间变化（ID/大小/SHA-1 一致），等待稳定后重新核对')
                                 return
                             if sha_check is False:
@@ -1892,6 +1897,10 @@ class Organizer:
                                 if run:
                                     self.note(run, f'光鸭 166 文件名回退英文名：{old_name} → {en_name}')
                         current, target, fresh_dirs = await self.applying_entries_fresh(drive, step)
+                        if src_dir in fresh_dirs:
+                            latest_src_entries = fresh_dirs[src_dir]
+                            if refreshed_parents is not None:
+                                refreshed_parents[src_dir] = latest_src_entries
                         if not matches(target, identity) or current is not None:
                             if not accepted and matches(current, identity) and target is None:
                                 raise Review(f'CD2 拒绝操作，文件仍位于 {source}')
@@ -1915,9 +1924,8 @@ class Organizer:
                         old_path = retired_item.get('source', '')
                         if old_path:
                             await self.retire_companion_subtitles(drive, old_path, config['retired'], jid, run=run)
-                src_entries = refreshed_parents.get(dirname(record['source'])) if refreshed_parents else None
                 await self.archive_companion_subtitles(
-                    drive, record['source'], plan['destination'], plan, run=run, src_entries=src_entries,
+                    drive, record['source'], plan['destination'], plan, run=run, src_entries=latest_src_entries,
                 )
         except Review as error:
             self.update(jid, state='review', message=str(error))

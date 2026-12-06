@@ -1,5 +1,20 @@
 # 更新记录
 
+## v2026.12.06.2
+
+### 审查问题修复（4 项 P1 + 5 项 P2）与回归测试加固
+
+- **[P1] 光鸭挂载根变更保护（`app/main.py`）**：`POST /api/settings/guangya-mount` 切换根路径前先检查是否有进行中的整理/淘汰清理任务，或仍有整理方案的 `source` / `archive` / `retired` 引用旧挂载根，存在引用时拒绝修改，防止转存与清理保护失效。
+- **[P1] Compose 端口默认不冲突（`compose.yaml` / `README.md`）**：默认仅发布 `8080:8080`，`19799` 与 `29991` 改为显式取消注释后启用，并补充旧独立服务平滑切换顺序，避免升级旧部署时端口占用导致主容器启动失败。
+- **[P1] 预识别隔离异常集号（`app/organizer.py`）**：预识别分组循环捕获 `parse_name()` 的 `(Review, ValueError)`（如 `S01E10-E08`），交回主循环逐文件标记 `review`，不再中断整轮自动整理。
+- **[P1] 播放分流自动前缀排除非光鸭方案（`app/nova_play_router.py`）**：`effective_prefixes()` 仅同步 `source` 属于当前光鸭挂载根且匹配当前 `direct_upstream` 的 STRM 方案，防止 115 方案被误加入直连名单而绕过 `resource-tool`。
+- **[P2] 定向复查错误上抛与时间戳重试补记（`app/organizer.py`）**：`walk_targeted()` 不再静默吞掉 `DriveError`；仅写入时间变化回退 `waiting` 时同步登记 `run.unstable_paths.add(source)`。
+- **[P2] 旧 STRM 方案保存不误取消通知（`app/strm.py`）**：对比规范化后的 `nova_series_index`，修复旧方案缺失字段（`None`）与新表单空字符串（`''`）被误判为变更而清空 `notice_due` 的问题。
+- **[P2] 分流代理跨实例凭据隔离与缓存代际防竞态（`app/nova_play_router.py`）**：仅在同 `emby_url` 时复用 STRM 方案令牌，切换 `direct_upstream` 且留空时清空旧令牌；引入 `RouterRuntime.generation` 丢弃旧配置下飞行中查询的缓存写回。
+- **[P2] 内置代理不接管主进程停止信号（`app/nova_play_router.py`）**：覆盖 Uvicorn 0.34.2+ 的 `server.capture_signals = nullcontext`，由主服务统一接收 `SIGTERM`/`SIGINT`。
+- **[P2] 字幕归档使用移动后最新源目录快照（`app/organizer.py`）**：`apply()` 使用移动后强刷得到的源目录清单传给 `archive_companion_subtitles()` 并更新 `refreshed_parents`，修复同目录多部电影依次移走时漏归档通用字幕的问题。
+- **回归测试**：新增 `tests/test_review_fixes.py`（8 项全覆盖），关联模块 Python 89/89 与前端 `tests/test_clear_ui.cjs` 24/24 全部通过。
+
 ## v2026.12.06.1
 
 ### 架构调整：单容器即插即用（纯 WebUI 全量配置）与自动整理性能优化

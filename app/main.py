@@ -198,7 +198,30 @@ class GuangyaMountSetting(BaseModel):
 
 @app.post('/api/settings/guangya-mount')
 async def save_guangya_mount(value: GuangyaMountSetting):
-    cleaned = app.state.store.set_guangya_mount(value.path)
+    store = app.state.store
+    old_mount = store.guangya_mount()
+    raw = value.path.strip()
+    parts = [part for part in raw.split('/') if part]
+    new_mount = '/' + '/'.join(parts) if parts else ''
+    if new_mount and new_mount != old_mount:
+        active_runs = store.rows("SELECT 1 FROM organizer_runs WHERE state IN ('queued','running','stopping') LIMIT 1")
+        active_retire = store.rows(
+            "SELECT 1 FROM directory_clears WHERE retirement_run_id IS NOT NULL AND state IN ('queued','running','uncertain') LIMIT 1"
+        )
+        if active_runs or active_retire:
+            raise ValueError('当前存在进行中的整理或淘汰清理任务，请等待完成后再修改光鸭挂载根路径')
+        old_prefix = old_mount + '/'
+        referencing = []
+        for profile in app.state.organizer.profiles():
+            cfg = app.state.organizer.config(profile['id'])
+            if (cfg.get('source', '').startswith(old_prefix)
+                    or cfg.get('retired', '').startswith(old_prefix)
+                    or cfg.get('archive', '').startswith(old_prefix)):
+                referencing.append(profile['name'])
+        if referencing:
+            names = '、'.join(referencing[:3]) + (' 等' if len(referencing) > 3 else '')
+            raise ValueError(f'整理方案「{names}」仍在使用旧挂载根 {old_mount}，请先更新方案路径后再修改')
+    cleaned = store.set_guangya_mount(value.path)
     app.state.nova_cd2.refresh_runtime()
     return {'guangya_mount': cleaned}
 

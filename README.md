@@ -134,6 +134,8 @@ services:
 
 NovaEmby 的 CD2 兼容入口现已内置在 `sbtg2cloud` 主服务中，可在 WebUI「NovaEmby 集成」页一键启停并自动同步整理方案的归档目录前缀（不再限定 `/Media` 和 `/test-end`）。原有独立容器脚本 `scripts/nova_cd2_compat.py` 仍保留向后兼容。
 
+> **旧部署平滑切换顺序**：如果你此前已运行独立容器 `novaemby-cd2-compat`（占用 `19799`）或独立 `nova_play_router`（占用 `29991`），升级 `sbtg2cloud` 主容器时默认 `compose.yaml` **仅发布 `8080` 端口**，不会与旧服务冲突。如需切换为内置服务，请按顺序操作：1) 先停止并移除旧独立容器；2) 在 `compose.yaml` 中取消注释 `19799` / `29991` 端口映射并重建主容器；3) 在 WebUI「NovaEmby 集成」页开启对应服务。
+
 兼容服务随 sbtg2cloud 镜像提供。NovaEmby 使用主机网络时，可在同一台主机上另起一个兼容容器。将示例的宿主机数据目录和 CD2 服务地址替换为自己的配置，并让两个 sbtg2cloud 容器以同一 UID/GID 访问缓存目录。
 
 ```bash

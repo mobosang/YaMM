@@ -337,8 +337,11 @@ class Strm:
         else:
             self.store.execute('UPDATE strm_plans SET settings=? WHERE id=?',
                                (json.dumps(config, ensure_ascii=False), plan_id))
+            old_index = (current.get('nova_series_index') or '').strip()
+            new_index = (config.get('nova_series_index') or '').strip()
             if (config['notify_target'] != current.get('notify_target', 'emby')
-                    or any(config.get(k) != current.get(k) for k in ('emby_notify', 'emby_url', 'emby_token', 'emby_root', 'nova_series_index', 'mount'))):
+                    or old_index != new_index
+                    or any(config.get(k) != current.get(k) for k in ('emby_notify', 'emby_url', 'emby_token', 'emby_root', 'mount'))):
                 self.store.execute("""UPDATE strm_items SET notice_due=NULL,notice_status='配置已变化，已取消'
                     WHERE plan_id=? AND notice_due IS NOT NULL""", (plan_id,))
         if config['mode'] != 'manual':
