@@ -108,7 +108,7 @@ class OrganizerTraffic:
             self.store.set('organizer_traffic', config)
             ver = self.bump_version()
             self.sync_dataplane(config_ver=ver)
-            if not config['enabled']:
+            if not config['enabled'] and ver == self._config_ver and not self.config()['enabled']:
                 old_addr, _, old_root = self.target(prev_cfg)
                 self._clear_cursor(
                     self.key(address, root) if address else None,
@@ -311,7 +311,7 @@ class OrganizerTraffic:
             self.store.set('organizer_traffic', config)
             ver = self.bump_version()
             await self.async_dataplane(config_ver=ver)
-            if not config['enabled']:
+            if not config['enabled'] and ver == self._config_ver and not self.config()['enabled']:
                 old_addr, _, old_root = self.target(prev_cfg)
                 self._clear_cursor(
                     self.key(address, root) if address else None,

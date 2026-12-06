@@ -1480,6 +1480,7 @@ class Organizer:
         # so wash/max_versions decisions never depend on CD2 response timing.
         stop_task = asyncio.create_task(run.stop.wait()) if run else None
         tasks = {}  # path -> asyncio.Task
+        current_task = None
 
         async def _fetch_dir(directory):
             return await drive.children(directory, refresh=(directory == root.path))
@@ -1501,14 +1502,13 @@ class Organizer:
                 task = tasks.pop(directory, None)
                 if task is None:
                     task = asyncio.create_task(_fetch_dir(directory))
+                current_task = task
                 if stop_task is not None:
                     done, _ = await asyncio.wait({task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
                     if stop_task in done:
-                        if not task.done():
-                            task.cancel()
-                            await asyncio.gather(task, return_exceptions=True)
                         raise ScanStopped
                 entries = await task
+                current_task = None
                 for entry in entries:
                     if entry.directory and entry.id not in visited and not entry.name.startswith('.'):
                         visited.add(entry.id)
@@ -1523,10 +1523,14 @@ class Organizer:
         finally:
             if stop_task is not None and not stop_task.done():
                 stop_task.cancel()
-            for task in tasks.values():
-                if not task.done():
-                    task.cancel()
-            cleanup = list(tasks.values()) + ([stop_task] if stop_task is not None else [])
+            cleanup = list(tasks.values())
+            if current_task is not None and current_task not in cleanup:
+                cleanup.append(current_task)
+            for t in cleanup:
+                if not t.done():
+                    t.cancel()
+            if stop_task is not None:
+                cleanup.append(stop_task)
             if cleanup:
                 await asyncio.gather(*cleanup, return_exceptions=True)
 

@@ -898,6 +898,39 @@ class GoDataplaneBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row_after['s'], 5.0)
         self.assertEqual(row_after['b'], 5000.0)
 
+        # 9. Late-returning asave(enabled=False) after a concurrent asave(enabled=True) must NOT clear the new cursor!
+        disable_entered = threading.Event()
+        release_disable = threading.Event()
+
+        class PausingDisableDataplane(FakeGoDataplane):
+            def post(self, path, payload, *, timeout=None):
+                if path == '/control/traffic' and not payload.get('enabled'):
+                    disable_entered.set()
+                    release_disable.wait(timeout=3.0)
+                return super().post(path, payload, timeout=timeout)
+
+        dp2 = PausingDisableDataplane()
+        traffic2 = OrganizerTraffic(self.store, self.organizer, dataplane=dp2)
+        await traffic2.asave({'enabled': True, 'profile_id': 1, 'cloud_path': '/光鸭云盘'})
+        disable_task = asyncio.create_task(traffic2.asave({'enabled': False}))
+        dl = time.monotonic() + 3.0
+        while not disable_entered.is_set() and time.monotonic() < dl:
+            await asyncio.sleep(0.02)
+        self.assertTrue(disable_entered.is_set())
+
+        # Re-enable and seed a fresh cursor while disable_task is still waiting on Go.
+        await traffic2.asave({'enabled': True})
+        self.store.db.execute(
+            'INSERT OR REPLACE INTO organizer_cd2_traffic_cursor VALUES (?, ?, ?, ?)',
+            (src, 3000.0, 1000.0, 0.0),
+        )
+        self.store.db.commit()
+
+        release_disable.set()
+        await disable_task
+        # Cursor seeded after re-enable must still exist!
+        self.assertEqual(self.store.rows('SELECT COUNT(*) AS n FROM organizer_cd2_traffic_cursor WHERE source=?', (src,))[0]['n'], 1)
+
     async def test_same_port_api_key_update_degrades_healthz_until_go_applies_new_version(self):
         import app.main as main_mod
 

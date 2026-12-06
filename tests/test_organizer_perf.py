@@ -274,6 +274,35 @@ class OrganizerPerformanceTests(unittest.IsolatedAsyncioTestCase):
                 run.stop.set()
         self.assertEqual(inflight, 0)
 
+        # Verify asyncio.CancelledError on walk() ALSO cancels and awaits the active current_task!
+        entered = asyncio.Event()
+        gate = asyncio.Event()
+        active_children = 0
+
+        class HangingRootDrive(CountingFakeDrive):
+            async def children(self, path, refresh=False):
+                nonlocal active_children
+                active_children += 1
+                entered.set()
+                try:
+                    await gate.wait()
+                    return []
+                finally:
+                    active_children -= 1
+
+        hang_drive = HangingRootDrive(tree)
+
+        async def _consume():
+            async for _ in self.organizer.walk(hang_drive, root, concurrency=4):
+                pass
+
+        walk_task = asyncio.create_task(_consume())
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        walk_task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await walk_task
+        self.assertEqual(active_children, 0)
+
     async def test_streaming_scan_starts_organizing_first_batch_before_full_walk_finishes(self):
         # Create 25 videos across 2 folders (DirA: 21 videos, DirB: 4 videos);
         # DirA must start planning/organizing BEFORE DirB is even finished!
