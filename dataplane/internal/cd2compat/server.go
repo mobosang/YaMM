@@ -18,7 +18,10 @@ import (
 	"time"
 )
 
-const rpcPrefix = "/clouddrive.CloudDriveFileSrv/"
+const (
+	rpcPrefix         = "/clouddrive.CloudDriveFileSrv/"
+	streamIdleTimeout = 14 * time.Second
+)
 
 var (
 	allowedMethods = map[string]bool{
@@ -103,9 +106,12 @@ type Service struct {
 	cache       *LinkCache
 	httpClient  *http.Client
 	server      *http.Server
+	reqHost     string
+	reqPort     int
 	boundHost   string
 	boundPort   int
 	lastErr     string
+	idleTimeout time.Duration
 	linkLocks   [64]sync.Mutex
 }
 
@@ -118,19 +124,38 @@ func NewService(cache *LinkCache, transport http.RoundTripper) *Service {
 			MaxIdleConns:          64,
 			IdleConnTimeout:       60 * time.Second,
 			TLSHandshakeTimeout:   4 * time.Second,
+			ResponseHeaderTimeout: streamIdleTimeout,
 			ExpectContinueTimeout: 1 * time.Second,
 		}
 	}
 	return &Service{
-		cache: cache,
+		cache:       cache,
+		idleTimeout: streamIdleTimeout,
 		httpClient: &http.Client{
 			Transport: transport,
-			Timeout:   14 * time.Second,
+			// Do NOT set a total Client.Timeout: long GetSubFiles streams may legitimately exceed 14s
+			// as long as chunks keep arriving within idleTimeout.
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
 		},
 	}
+}
+
+type idleTimeoutReader struct {
+	r       io.Reader
+	cancel  context.CancelFunc
+	timeout time.Duration
+}
+
+func (ir *idleTimeoutReader) Read(p []byte) (int, error) {
+	if ir.timeout <= 0 {
+		return ir.r.Read(p)
+	}
+	timer := time.AfterFunc(ir.timeout, ir.cancel)
+	n, err := ir.r.Read(p)
+	timer.Stop()
+	return n, err
 }
 
 // Handler returns the HTTP handler for gRPC-Web requests, sample probes, and /healthz.
@@ -267,7 +292,9 @@ func (s *Service) handlePOST(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, upstream+r.URL.RequestURI(), bytes.NewReader(body))
+	upCtx, upCancel := context.WithCancel(r.Context())
+	defer upCancel()
+	upReq, err := http.NewRequestWithContext(upCtx, http.MethodPost, upstream+r.URL.RequestURI(), bytes.NewReader(body))
 	if err != nil {
 		http.Error(w, "Bad Gateway", http.StatusBadGateway)
 		return
@@ -290,12 +317,13 @@ func (s *Service) handlePOST(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = upResp.Body.Close() }()
 
+	idleBody := &idleTimeoutReader{r: upResp.Body, cancel: upCancel, timeout: s.idleTimeout}
 	replyType := strings.ToLower(strings.TrimSpace(strings.SplitN(upResp.Header.Get("Content-Type"), ";", 2)[0]))
 	grpcStatus := upResp.Header.Get("Grpc-Status")
 	canAdapt := path != "" && upResp.StatusCode == http.StatusOK && grpcWebTypes[replyType] && (grpcStatus == "" || grpcStatus == "0")
 
 	if canAdapt {
-		buf, rerr := io.ReadAll(io.LimitReader(upResp.Body, MaxMessageBytes+1))
+		buf, rerr := io.ReadAll(io.LimitReader(idleBody, MaxMessageBytes+1))
 		if rerr != nil {
 			http.Error(w, "Bad Gateway", http.StatusBadGateway)
 			return
@@ -329,8 +357,13 @@ func (s *Service) handlePOST(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		w.WriteHeader(upResp.StatusCode)
-		_, _ = w.Write(buf)
-		_, _ = io.Copy(w, upResp.Body)
+		if _, werr := w.Write(buf); werr != nil {
+			return
+		}
+		if _, cerr := io.Copy(w, idleBody); cerr != nil {
+			log.Printf("nova_cd2_compat: stream copy failed method=%s err=%v", method, cerr)
+			panic(http.ErrAbortHandler)
+		}
 		return
 	}
 
@@ -341,7 +374,10 @@ func (s *Service) handlePOST(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.WriteHeader(upResp.StatusCode)
-	_, _ = io.Copy(w, upResp.Body)
+	if _, cerr := io.Copy(w, idleBody); cerr != nil {
+		log.Printf("nova_cd2_compat: stream copy failed method=%s err=%v", method, cerr)
+		panic(http.ErrAbortHandler)
+	}
 }
 
 // UpdateConfig hot-reloads upstream/source roots and starts/stops the listener.
@@ -365,6 +401,8 @@ func (s *Service) UpdateConfig(cfg Config) error {
 	if !cfg.Enabled {
 		srv := s.server
 		s.server = nil
+		s.reqHost = ""
+		s.reqPort = 0
 		s.boundHost = ""
 		s.boundPort = 0
 		s.lastErr = ""
@@ -385,7 +423,7 @@ func (s *Service) UpdateConfig(cfg Config) error {
 	if port == 0 {
 		port = 19799
 	}
-	if s.server != nil && s.boundHost == host && s.boundPort == port {
+	if s.server != nil && s.reqHost == host && s.reqPort == port {
 		s.lastErr = ""
 		s.mu.Unlock()
 		return nil
@@ -393,6 +431,8 @@ func (s *Service) UpdateConfig(cfg Config) error {
 
 	oldSrv := s.server
 	s.server = nil
+	s.reqHost = ""
+	s.reqPort = 0
 	s.boundHost = ""
 	s.boundPort = 0
 	s.mu.Unlock()
@@ -417,6 +457,8 @@ func (s *Service) UpdateConfig(cfg Config) error {
 	}
 	s.mu.Lock()
 	s.server = srv
+	s.reqHost = host
+	s.reqPort = port
 	s.boundHost = addr.IP.String()
 	s.boundPort = addr.Port
 	s.lastErr = ""
@@ -435,6 +477,8 @@ func (s *Service) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	srv := s.server
 	s.server = nil
+	s.reqHost = ""
+	s.reqPort = 0
 	s.boundHost = ""
 	s.boundPort = 0
 	s.mu.Unlock()

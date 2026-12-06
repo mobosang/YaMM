@@ -1,5 +1,6 @@
 """Managed gRPC-Web adapter & direct-link cache service for NovaEmby's Guangya CD2 playback."""
 
+import asyncio
 from contextlib import nullcontext
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -345,19 +346,42 @@ class NovaCD2CompatService:
         self.apply(cfg)
         return self.status()
 
-    def _push_dataplane(self, cfg):
-        payload = {
+    def _build_dataplane_payload(self, cfg):
+        return {
             'enabled': bool(cfg.get('enabled')),
             'listen_host': cfg.get('listen_host') or '0.0.0.0',
             'listen_port': int(cfg.get('listen_port') or 19799),
             'upstream_cd2_url': self.effective_upstream(cfg),
             'source_roots': list(self.effective_source_roots(cfg)),
         }
+
+    def _push_dataplane(self, cfg):
+        payload = self._build_dataplane_payload(cfg)
         try:
             st = self.dataplane.post('/control/cd2-compat', payload)
             self.error = st.get('error', '')
         except Exception as exc:
             self.error = str(exc)
+
+    async def aapply(self, config=None):
+        cfg = config if config is not None else self.config()
+        if self.dataplane is not None and self.dataplane.active:
+            with self._lock:
+                self._stop_locked()
+            payload = self._build_dataplane_payload(cfg)
+            try:
+                st = await asyncio.to_thread(self.dataplane.post, '/control/cd2-compat', payload)
+                self.error = st.get('error', '')
+            except Exception as exc:
+                self.error = str(exc)
+            return
+        self.apply(cfg)
+
+    async def asave(self, settings: NovaCD2CompatSettings):
+        cfg = self.validate(settings)
+        self.store.set('nova_cd2_compat', cfg)
+        await self.aapply(cfg)
+        return await self.astatus()
 
     def refresh_runtime(self):
         with self._lock:
@@ -434,23 +458,20 @@ class NovaCD2CompatService:
         with self._lock:
             self._stop_locked()
 
-    def status(self):
-        cfg = self.config()
-        if self.dataplane is not None and self.dataplane.active:
-            try:
-                remote = self.dataplane.get('/control/status').get('cd2_compat') or {}
-                return {
-                    **cfg,
-                    'engine': 'go',
-                    'running': bool(remote.get('running')),
-                    'bound_host': remote.get('bound_host', ''),
-                    'bound_port': int(remote.get('bound_port') or 0),
-                    'effective_upstream': self.effective_upstream(cfg),
-                    'effective_source_roots': list(self.effective_source_roots(cfg)),
-                    'error': remote.get('error') or self.error,
-                }
-            except Exception as exc:
-                self.error = f'Go 数据面通信失败：{exc}'
+    def _format_status(self, cfg, *, remote=None):
+        effective_upstream = self.effective_upstream(cfg)
+        effective_roots = list(self.effective_source_roots(cfg))
+        if remote is not None:
+            return {
+                **cfg,
+                'engine': 'go',
+                'running': bool(remote.get('running')),
+                'bound_host': remote.get('bound_host', ''),
+                'bound_port': int(remote.get('bound_port') or 0),
+                'effective_upstream': effective_upstream,
+                'effective_source_roots': effective_roots,
+                'error': remote.get('error') or self.error,
+            }
         running = bool(self._server is not None and self._thread is not None and self._thread.is_alive())
         return {
             **cfg,
@@ -458,7 +479,28 @@ class NovaCD2CompatService:
             'running': running,
             'bound_host': self._bound[0] if self._bound else '',
             'bound_port': self._bound[1] if self._bound else 0,
-            'effective_upstream': self.effective_upstream(cfg),
-            'effective_source_roots': list(self.effective_source_roots(cfg)),
+            'effective_upstream': effective_upstream,
+            'effective_source_roots': effective_roots,
             'error': self.error,
         }
+
+    def status(self):
+        cfg = self.config()
+        if self.dataplane is not None and self.dataplane.active:
+            try:
+                remote = self.dataplane.get('/control/status').get('cd2_compat') or {}
+                return self._format_status(cfg, remote=remote)
+            except Exception as exc:
+                self.error = f'Go 数据面通信失败：{exc}'
+        return self._format_status(cfg)
+
+    async def astatus(self):
+        cfg = self.config()
+        if self.dataplane is not None and self.dataplane.active:
+            try:
+                data = await asyncio.to_thread(self.dataplane.get, '/control/status')
+                remote = data.get('cd2_compat') or {}
+                return self._format_status(cfg, remote=remote)
+            except Exception as exc:
+                self.error = f'Go 数据面通信失败：{exc}'
+        return self._format_status(cfg)

@@ -506,14 +506,19 @@ class Strm:
         if self.dataplane is not None and self.dataplane.active and sub_entry.size > 0:
             url, headers = await self._subtitle_download_target(drive, sub_entry)
             dest = exports.file(sub_rel)
-            result = await asyncio.to_thread(self.dataplane.post, '/control/strm/download-to-file', {
-                'url': url,
-                'headers': headers,
-                'root_path': exports.root.as_posix(),
-                'dest_path': dest.as_posix(),
-                'expected_sha256': expected_sha or '',
-                'max_bytes': MAX_SUBTITLE_BYTES,
-            })
+            result = await asyncio.to_thread(
+                self.dataplane.post,
+                '/control/strm/download-to-file',
+                {
+                    'url': url,
+                    'headers': headers,
+                    'root_path': exports.root.as_posix(),
+                    'dest_path': dest.as_posix(),
+                    'expected_sha256': expected_sha or '',
+                    'max_bytes': MAX_SUBTITLE_BYTES,
+                },
+                timeout=120.0,
+            )
             return result.get('sha256') or expected_sha
         content = await self.download_subtitle(drive, sub_entry)
         return exports.write(sub_rel, content, expected=expected_sha, max_bytes=MAX_SUBTITLE_BYTES)
@@ -1126,7 +1131,7 @@ class Strm:
         self.store.execute('UPDATE strm_items SET notice_due=?,notice_status=? WHERE plan_id=? AND source=? AND notice_due=?',
                            (next_due, message, plan_id, row['source'], row['notice_due']))
 
-    def _sync_go_watchers(self, plans):
+    def _build_go_watcher_specs(self, plans):
         specs = []
         for plan_id, config in sorted(plans.items()):
             if config.get('mode') != 'push':
@@ -1144,16 +1149,9 @@ class Strm:
                     'cd2_token': token,
                     'source': config['source'],
                 })
-        if specs != self._go_watcher_specs:
-            try:
-                self.dataplane.post('/control/strm/watchers', {'watchers': specs})
-                self._go_watcher_specs = specs
-            except Exception as exc:
-                log.warning('Failed to sync Go STRM push watchers: %s', exc)
-        try:
-            data = self.dataplane.get('/control/strm/events')
-        except Exception:
-            return
+        return specs
+
+    def _apply_go_watcher_events(self, plans, data):
         conns = data.get('connections') or {}
         for plan_id in list(self.connections):
             if str(plan_id) not in conns and plan_id not in conns:
@@ -1182,6 +1180,34 @@ class Strm:
                         scope = config['source']
                     pending[scope] = due
 
+    def _sync_go_watchers(self, plans):
+        specs = self._build_go_watcher_specs(plans)
+        if specs != self._go_watcher_specs:
+            try:
+                self.dataplane.post('/control/strm/watchers', {'watchers': specs})
+                self._go_watcher_specs = specs
+            except Exception as exc:
+                log.warning('Failed to sync Go STRM push watchers: %s', exc)
+        try:
+            data = self.dataplane.get('/control/strm/events')
+        except Exception:
+            return
+        self._apply_go_watcher_events(plans, data)
+
+    async def _async_sync_go_watchers(self, plans):
+        specs = self._build_go_watcher_specs(plans)
+        if specs != self._go_watcher_specs:
+            try:
+                await asyncio.to_thread(self.dataplane.post, '/control/strm/watchers', {'watchers': specs})
+                self._go_watcher_specs = specs
+            except Exception as exc:
+                log.warning('Failed to sync Go STRM push watchers: %s', exc)
+        try:
+            data = await asyncio.to_thread(self.dataplane.get, '/control/strm/events')
+        except Exception:
+            return
+        self._apply_go_watcher_events(plans, data)
+
     async def run(self):
         try:
             while True:
@@ -1192,7 +1218,7 @@ class Strm:
                         watcher, _ = self.watchers.pop(pid)
                         watcher.cancel()
                         await asyncio.gather(watcher, return_exceptions=True)
-                    self._sync_go_watchers(plans)
+                    await self._async_sync_go_watchers(plans)
                 for plan_id, config in plans.items():
                     if not go_push:
                         watcher, old = self.watchers.get(plan_id, (None, None))

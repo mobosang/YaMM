@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func encodeVarint(v uint64) []byte {
@@ -144,5 +145,45 @@ func TestConcurrentPlaybackReusesSingleUpstreamCallAndSharesSQLiteCache(t *testi
 	h.ServeHTTP(probeRec, probeReq)
 	if probeRec.Code != 307 || probeRec.Header().Get("Location") != "http://cd2.local:19798/media/asset?sig=1" {
 		t.Fatalf("unexpected probe response: %d %s", probeRec.Code, probeRec.Header().Get("Location"))
+	}
+}
+
+func TestLongStreamingGetSubFilesSurvivesPastSingleIdleWindow(t *testing.T) {
+	pr, pw := io.Pipe()
+	go func() {
+		defer func() { _ = pw.Close() }()
+		for i := 0; i < 3; i++ {
+			time.Sleep(55 * time.Millisecond)
+			_, _ = pw.Write([]byte("chunk"))
+		}
+		_, _ = pw.Write([]byte("END"))
+	}()
+
+	tr := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: 200,
+			Header: http.Header{
+				"Content-Type": []string{"application/grpc-web+proto"},
+				"Grpc-Status":  []string{"0"},
+			},
+			Body: pr,
+		}, nil
+	})
+	svc := NewService(nil, tr)
+	// Total stream time ~165ms > idleTimeout (120ms), but each chunk arrives within 55ms < 120ms.
+	svc.idleTimeout = 120 * time.Millisecond
+	if err := svc.UpdateConfig(Config{
+		Enabled:        false,
+		UpstreamCD2URL: "http://cd2.local:19798",
+	}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	req := httptest.NewRequest("POST", rpcPrefix+"GetSubFiles", bytes.NewReader([]byte{0, 0, 0, 0, 0}))
+	req.Header.Set("Content-Type", "application/grpc-web+proto")
+	req.Header.Set("Authorization", "Bearer tok")
+	rec := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(rec, req)
+	if rec.Code != 200 || rec.Body.String() != "chunkchunkchunkEND" {
+		t.Fatalf("expected full stream, got code=%d body=%q", rec.Code, rec.Body.String())
 	}
 }

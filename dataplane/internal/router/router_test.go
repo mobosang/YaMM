@@ -202,3 +202,65 @@ func TestDefaultPrimaryAndStrictResponseIdentityAndInflightSwitch(t *testing.T) 
 		t.Fatalf("unknown multi-version result must not be cached, got size=%d", svcBad.Status().CacheSize)
 	}
 }
+
+func TestPreservesForwardedHeadersAndAvoidsRebindOnSameRequestedHost(t *testing.T) {
+	var gotFwd, gotXFF, gotXFH, gotXFP string
+	tr := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		gotFwd = req.Header.Get("Forwarded")
+		gotXFF = req.Header.Get("X-Forwarded-For")
+		gotXFH = req.Header.Get("X-Forwarded-Host")
+		gotXFP = req.Header.Get("X-Forwarded-Proto")
+		return &http.Response{
+			StatusCode: 200,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader("ok")),
+		}, nil
+	})
+	svc := NewService(tr)
+	_ = svc.UpdateConfig(Config{
+		Enabled:         false,
+		DefaultUpstream: "http://rt:29990",
+		DirectUpstream:  "http://nova:8098",
+	})
+
+	req := httptest.NewRequest("GET", "/emby/System/Info", nil)
+	req.RemoteAddr = "10.0.0.5:12345"
+	req.Header.Set("Forwarded", "for=203.0.113.10;proto=https;host=media.example.com")
+	req.Header.Set("X-Forwarded-For", "203.0.113.10")
+	req.Header.Set("X-Forwarded-Host", "media.example.com")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	rec := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(rec, req)
+
+	if gotFwd != "for=203.0.113.10;proto=https;host=media.example.com" ||
+		!strings.Contains(gotXFF, "203.0.113.10") ||
+		gotXFH != "media.example.com" ||
+		gotXFP != "https" {
+		t.Fatalf("forwarded headers lost: Forwarded=%q XFF=%q XFH=%q XFP=%q", gotFwd, gotXFF, gotXFH, gotXFP)
+	}
+
+	// Re-applying identical requested host/port must keep the exact same *http.Server instance without rebinding
+	if err := svc.UpdateConfig(Config{
+		Enabled:         true,
+		ListenHost:      "127.0.0.1",
+		ListenPort:      0,
+		DefaultUpstream: "http://rt:29990",
+	}); err != nil {
+		t.Fatalf("start listener: %v", err)
+	}
+	defer func() { _ = svc.UpdateConfig(Config{Enabled: false}) }()
+	firstSrv := svc.server
+	firstPort := svc.reqPort
+	if err := svc.UpdateConfig(Config{
+		Enabled:         true,
+		ListenHost:      "127.0.0.1",
+		ListenPort:      firstPort,
+		DefaultUpstream: "http://rt:29990",
+		DirectPrefixes:  []string{"/new/"},
+	}); err != nil {
+		t.Fatalf("reload config: %v", err)
+	}
+	if svc.server != firstSrv {
+		t.Fatalf("expected server instance to be preserved without rebind on same requested host/port")
+	}
+}

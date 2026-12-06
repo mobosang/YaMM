@@ -81,9 +81,16 @@ async def lifespan(app):
     app.state.nova_cd2.apply()
     app.state.nova_router = NovaPlayRouterService(store, app.state.strm, dataplane=app.state.dataplane)
     await app.state.nova_router.apply()
+    async def recover_dataplane():
+        await app.state.nova_cd2.aapply()
+        await app.state.nova_router.apply()
+        await app.state.organizer_traffic.async_dataplane()
+        app.state.strm._go_watcher_specs = None
+
     tasks = [asyncio.create_task(tg.run()), asyncio.create_task(app.state.worker.run()),
              asyncio.create_task(app.state.organizer.run()), asyncio.create_task(app.state.organizer_traffic.run()),
-             asyncio.create_task(app.state.organizer_retirement.run()), asyncio.create_task(app.state.strm.run())]
+             asyncio.create_task(app.state.organizer_retirement.run()), asyncio.create_task(app.state.strm.run()),
+             asyncio.create_task(app.state.dataplane.supervise(recover_dataplane))]
     yield
     await app.state.nova_router.stop()
     app.state.nova_cd2.stop()
@@ -151,6 +158,13 @@ async def index():
 
 @app.get('/healthz')
 async def health():
+    dp = getattr(app.state, 'dataplane', None)
+    if dp is not None and dp.configured and not dp.active:
+        cd2_on = bool(app.state.nova_cd2.config().get('enabled'))
+        router_on = bool(app.state.nova_router.config().get('enabled'))
+        traffic_on = bool(app.state.organizer_traffic.config().get('enabled'))
+        if cd2_on or router_on or traffic_on:
+            return JSONResponse({'status': 'degraded', 'dataplane': 'down'}, status_code=503)
     return {'status': 'ok'}
 
 
@@ -251,15 +265,19 @@ async def strm_mounts(value: StrmMountsSetting):
 
 @app.get('/api/nova/status')
 async def nova_status():
+    cd2_st, rt_st = await asyncio.gather(
+        app.state.nova_cd2.astatus(),
+        app.state.nova_router.astatus(),
+    )
     return {
-        'cd2_compat': app.state.nova_cd2.status(),
-        'play_router': app.state.nova_router.status(),
+        'cd2_compat': cd2_st,
+        'play_router': rt_st,
     }
 
 
 @app.post('/api/nova/cd2-compat')
 async def nova_cd2_save(value: NovaCD2CompatSettings):
-    return app.state.nova_cd2.save(value)
+    return await app.state.nova_cd2.asave(value)
 
 
 @app.post('/api/nova/play-router')
@@ -269,7 +287,7 @@ async def nova_router_save(value: NovaPlayRouterSettings):
 
 @app.post('/api/nova/play-router/clear-cache')
 async def nova_router_clear_cache():
-    return {'cleared': app.state.nova_router.clear_cache()}
+    return {'cleared': await app.state.nova_router.aclear_cache()}
 
 
 class OrganizerRuleFile(BaseModel):
@@ -416,12 +434,12 @@ async def organizer_memory_delete(memory_id: int):
 
 @app.get('/api/organizer/traffic')
 async def organizer_traffic_status():
-    return app.state.organizer_traffic.status()
+    return await app.state.organizer_traffic.astatus()
 
 
 @app.post('/api/organizer/traffic')
 async def organizer_traffic_settings(value: TrafficSettings):
-    app.state.organizer_traffic.save(value.model_dump(exclude_unset=True))
+    await app.state.organizer_traffic.asave(value.model_dump(exclude_unset=True))
     return {'ok': True}
 
 

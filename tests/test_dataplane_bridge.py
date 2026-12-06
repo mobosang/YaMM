@@ -1,11 +1,14 @@
 import asyncio
 import tempfile
+import time
 import unittest
 from pathlib import Path
-
 from types import SimpleNamespace
 
+import httpx
+
 from app.cd2 import Entry
+from app.dataplane_client import GoDataplaneClient
 from app.nova_cd2_service import NovaCD2CompatService, NovaCD2CompatSettings
 from app.nova_play_router import NovaPlayRouterService, NovaPlayRouterSettings
 from app.organizer import Organizer
@@ -27,7 +30,7 @@ class FakeGoDataplane:
         self.queued_events = {}
         self.clear_calls = 0
 
-    def post(self, path, payload):
+    def post(self, path, payload, *, timeout=None):
         if path == '/control/cd2-compat':
             self.cd2_cfg = dict(payload)
             return {
@@ -61,7 +64,7 @@ class FakeGoDataplane:
             return {'ok': True}
         raise AssertionError(f'Unexpected POST {path}')
 
-    def get(self, path):
+    def get(self, path, *, timeout=None):
         if path == '/control/status':
             return {
                 'engine': 'go',
@@ -208,6 +211,91 @@ class GoDataplaneBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sha, 'a' * 64)
         self.assertEqual(len(dp.downloads), 1)
         self.assertEqual(dp.downloads[0]['url'], 'https://cdn.guangyacdn.com/sub.srt')
+
+    async def test_supervisor_recovers_after_exit(self):
+        client = GoDataplaneClient(self.data / 'links.sqlite3', state_db_path=self.data / 'state.sqlite3')
+        client.configured = True
+        client._active = False
+        restarts = 0
+        recovered = asyncio.Event()
+
+        def fake_restart():
+            nonlocal restarts
+            restarts += 1
+            client._proc = SimpleNamespace(poll=lambda: None)
+            client._base_url = 'http://127.0.0.1:18080'
+            return True
+
+        async def on_recovered():
+            recovered.set()
+
+        client.restart = fake_restart
+        task = asyncio.create_task(client.supervise(on_recovered, interval=0.05))
+        try:
+            await asyncio.wait_for(recovered.wait(), timeout=2.0)
+            self.assertGreaterEqual(restarts, 1)
+            self.assertTrue(client.active)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_slow_dataplane_control_call_does_not_block_healthz_and_healthz_degrades(self):
+        import app.main as main_mod
+
+        class SlowDataplane(FakeGoDataplane):
+            def __init__(self):
+                super().__init__()
+                self.configured = True
+                self.delay = 0.35
+
+            def get(self, path, *, timeout=None):
+                if path == '/control/status' and self.delay > 0:
+                    time.sleep(self.delay)
+                return super().get(path, timeout=timeout)
+
+        dp = SlowDataplane()
+        cd2_svc = NovaCD2CompatService(self.store, self.organizer, None, dataplane=dp)
+        router_svc = NovaPlayRouterService(self.store, self.strm, dataplane=dp)
+        traffic_svc = OrganizerTraffic(self.store, self.organizer, dataplane=dp)
+        cd2_svc.save(NovaCD2CompatSettings(enabled=True, listen_host='0.0.0.0', listen_port=19799))
+
+        orig_state = {
+            'dataplane': getattr(main_mod.app.state, 'dataplane', None),
+            'nova_cd2': getattr(main_mod.app.state, 'nova_cd2', None),
+            'nova_router': getattr(main_mod.app.state, 'nova_router', None),
+            'organizer_traffic': getattr(main_mod.app.state, 'organizer_traffic', None),
+        }
+        main_mod.app.state.dataplane = dp
+        main_mod.app.state.nova_cd2 = cd2_svc
+        main_mod.app.state.nova_router = router_svc
+        main_mod.app.state.organizer_traffic = traffic_svc
+        try:
+            transport = httpx.ASGITransport(app=main_mod.app)
+            async with httpx.AsyncClient(transport=transport, base_url='http://testserver') as http:
+                slow_task = asyncio.create_task(
+                    http.get('/api/nova/status', headers={'x-sbtg-client': 'web'})
+                )
+                await asyncio.sleep(0.05)
+                t0 = time.monotonic()
+                hz = await http.get('/healthz')
+                elapsed = time.monotonic() - t0
+                self.assertEqual(hz.status_code, 200)
+                self.assertLess(elapsed, 0.25)
+                st = await slow_task
+                self.assertEqual(st.status_code, 200)
+
+                # When Go dataplane crashes while an entrypoint is enabled, /healthz must degrade to 503.
+                dp.active = False
+                hz_down = await http.get('/healthz')
+                self.assertEqual(hz_down.status_code, 503)
+                self.assertEqual(hz_down.json().get('status'), 'degraded')
+        finally:
+            for key, val in orig_state.items():
+                if val is None:
+                    if hasattr(main_mod.app.state, key):
+                        delattr(main_mod.app.state, key)
+                else:
+                    setattr(main_mod.app.state, key, val)
 
 
 if __name__ == '__main__':

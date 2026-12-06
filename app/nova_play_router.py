@@ -511,10 +511,10 @@ class NovaPlayRouterService:
         cfg = self.validate(settings)
         self.store.set('nova_play_router', cfg)
         await self.apply(cfg)
-        return self.status()
+        return await self.astatus()
 
-    def _push_dataplane(self, cfg):
-        payload = {
+    def _build_dataplane_payload(self, cfg):
+        return {
             'enabled': bool(cfg.get('enabled')),
             'listen_host': cfg.get('listen_host') or '0.0.0.0',
             'listen_port': int(cfg.get('listen_port') or 29991),
@@ -523,6 +523,9 @@ class NovaPlayRouterService:
             'nova_api_key': self.effective_api_key(cfg),
             'direct_prefixes': list(self.effective_prefixes(cfg)),
         }
+
+    def _push_dataplane(self, cfg):
+        payload = self._build_dataplane_payload(cfg)
         try:
             st = self.dataplane.post('/control/play-router', payload)
             self.error = st.get('error', '')
@@ -553,12 +556,29 @@ class NovaPlayRouterService:
             return 0
         return self._runtime.clear_cache()
 
+    async def aclear_cache(self):
+        if self.dataplane is not None and self.dataplane.active:
+            try:
+                res = await asyncio.to_thread(self.dataplane.post, '/control/play-router/clear-cache', {})
+                return int(res.get('cleared', 0))
+            except Exception as exc:
+                self.error = f'Go 数据面清缓存失败：{exc}'
+                return 0
+        if self._runtime is None:
+            return 0
+        return self._runtime.clear_cache()
+
     async def apply(self, config=None):
         cfg = config if config is not None else self.config()
         async with self._lock:
             if self.dataplane is not None and self.dataplane.active:
                 await self._stop_locked()
-                self._push_dataplane(cfg)
+                payload = self._build_dataplane_payload(cfg)
+                try:
+                    st = await asyncio.to_thread(self.dataplane.post, '/control/play-router', payload)
+                    self.error = st.get('error', '')
+                except Exception as exc:
+                    self.error = str(exc)
                 return
             if not cfg.get('enabled'):
                 await self._stop_locked()
@@ -632,28 +652,25 @@ class NovaPlayRouterService:
         async with self._lock:
             await self._stop_locked()
 
-    def status(self):
-        cfg = self.config()
+    def _format_status(self, cfg, *, remote=None):
         public = {k: v for k, v in cfg.items() if k != 'nova_api_key'}
-        if self.dataplane is not None and self.dataplane.active:
-            try:
-                remote = self.dataplane.get('/control/status').get('play_router') or {}
-                return {
-                    **public,
-                    'engine': 'go',
-                    'nova_api_key_saved': bool(cfg.get('nova_api_key')),
-                    'running': bool(remote.get('running')),
-                    'bound_host': remote.get('bound_host', ''),
-                    'bound_port': int(remote.get('bound_port') or 0),
-                    'effective_direct_upstream': self.effective_direct_upstream(cfg),
-                    'effective_prefixes': list(self.effective_prefixes(cfg)),
-                    'cache_size': int(remote.get('cache_size') or 0),
-                    'direct_hits': int(remote.get('direct_hits') or 0),
-                    'default_hits': int(remote.get('default_hits') or 0),
-                    'error': remote.get('error') or self.error,
-                }
-            except Exception as exc:
-                self.error = f'Go 数据面通信失败：{exc}'
+        effective_direct = self.effective_direct_upstream(cfg)
+        effective_prefixes = list(self.effective_prefixes(cfg))
+        if remote is not None:
+            return {
+                **public,
+                'engine': 'go',
+                'nova_api_key_saved': bool(cfg.get('nova_api_key')),
+                'running': bool(remote.get('running')),
+                'bound_host': remote.get('bound_host', ''),
+                'bound_port': int(remote.get('bound_port') or 0),
+                'effective_direct_upstream': effective_direct,
+                'effective_prefixes': effective_prefixes,
+                'cache_size': int(remote.get('cache_size') or 0),
+                'direct_hits': int(remote.get('direct_hits') or 0),
+                'default_hits': int(remote.get('default_hits') or 0),
+                'error': remote.get('error') or self.error,
+            }
         running = bool(self._server is not None and self._server.started
                        and self._task is not None and not self._task.done())
         return {
@@ -663,13 +680,34 @@ class NovaPlayRouterService:
             'running': running,
             'bound_host': self._bound[0] if self._bound else '',
             'bound_port': self._bound[1] if self._bound else 0,
-            'effective_direct_upstream': self.effective_direct_upstream(cfg),
-            'effective_prefixes': list(self.effective_prefixes(cfg)),
+            'effective_direct_upstream': effective_direct,
+            'effective_prefixes': effective_prefixes,
             'cache_size': len(self._runtime.cache) if self._runtime else 0,
             'direct_hits': self._runtime.direct_hits if self._runtime else 0,
             'default_hits': self._runtime.default_hits if self._runtime else 0,
             'error': self.error,
         }
+
+    def status(self):
+        cfg = self.config()
+        if self.dataplane is not None and self.dataplane.active:
+            try:
+                remote = self.dataplane.get('/control/status').get('play_router') or {}
+                return self._format_status(cfg, remote=remote)
+            except Exception as exc:
+                self.error = f'Go 数据面通信失败：{exc}'
+        return self._format_status(cfg)
+
+    async def astatus(self):
+        cfg = self.config()
+        if self.dataplane is not None and self.dataplane.active:
+            try:
+                data = await asyncio.to_thread(self.dataplane.get, '/control/status')
+                remote = data.get('play_router') or {}
+                return self._format_status(cfg, remote=remote)
+            except Exception as exc:
+                self.error = f'Go 数据面通信失败：{exc}'
+        return self._format_status(cfg)
 
 
 def main():

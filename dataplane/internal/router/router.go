@@ -306,6 +306,8 @@ type Service struct {
 	httpClient  *http.Client
 	transport   http.RoundTripper
 	server      *http.Server
+	reqHost     string
+	reqPort     int
 	boundHost   string
 	boundPort   int
 	lastErr     string
@@ -524,6 +526,17 @@ func (s *Service) handleProxy(w http.ResponseWriter, r *http.Request) {
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(targetURL)
+			pr.SetXForwarded()
+			// Preserve trusted reverse-proxy headers from upstream HTTPS proxies (e.g. Nginx/Caddy).
+			if fwd := pr.In.Header.Get("Forwarded"); fwd != "" {
+				pr.Out.Header.Set("Forwarded", fwd)
+			}
+			if xfh := pr.In.Header.Get("X-Forwarded-Host"); xfh != "" {
+				pr.Out.Header.Set("X-Forwarded-Host", xfh)
+			}
+			if xfp := pr.In.Header.Get("X-Forwarded-Proto"); xfp != "" {
+				pr.Out.Header.Set("X-Forwarded-Proto", xfp)
+			}
 			pr.Out.Host = targetURL.Host
 			if pr.In.Header.Get("X-Real-Ip") == "" {
 				if host, _, err := net.SplitHostPort(pr.In.RemoteAddr); err == nil && host != "" {
@@ -590,6 +603,8 @@ func (s *Service) UpdateConfig(cfg Config) error {
 	if !cfg.Enabled {
 		srv := s.server
 		s.server = nil
+		s.reqHost = ""
+		s.reqPort = 0
 		s.boundHost = ""
 		s.boundPort = 0
 		s.lastErr = ""
@@ -610,7 +625,7 @@ func (s *Service) UpdateConfig(cfg Config) error {
 	if port == 0 {
 		port = 29991
 	}
-	if s.server != nil && s.boundHost == host && s.boundPort == port {
+	if s.server != nil && s.reqHost == host && s.reqPort == port {
 		s.lastErr = ""
 		s.mu.Unlock()
 		return nil
@@ -618,6 +633,8 @@ func (s *Service) UpdateConfig(cfg Config) error {
 
 	oldSrv := s.server
 	s.server = nil
+	s.reqHost = ""
+	s.reqPort = 0
 	s.boundHost = ""
 	s.boundPort = 0
 	s.mu.Unlock()
@@ -642,6 +659,8 @@ func (s *Service) UpdateConfig(cfg Config) error {
 	}
 	s.mu.Lock()
 	s.server = srv
+	s.reqHost = host
+	s.reqPort = port
 	s.boundHost = addr.IP.String()
 	s.boundPort = addr.Port
 	s.lastErr = ""
@@ -660,6 +679,8 @@ func (s *Service) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	srv := s.server
 	s.server = nil
+	s.reqHost = ""
+	s.reqPort = 0
 	s.boundHost = ""
 	s.boundPort = 0
 	s.mu.Unlock()
