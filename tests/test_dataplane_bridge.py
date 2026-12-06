@@ -547,6 +547,151 @@ class GoDataplaneBridgeTests(unittest.IsolatedAsyncioTestCase):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
+    async def test_out_of_order_cd2_config_and_go_restart_invalidates_healthz_until_rebound(self):
+        import app.main as main_mod
+
+        b_entered = threading.Event()
+        release_b = threading.Event()
+
+        class VersionedDataplane(FakeGoDataplane):
+            def __init__(self):
+                super().__init__()
+                self.configured = True
+                self.instance_id = 1
+                self.applied_cd2_ver = 0
+
+            def post(self, path, payload, *, timeout=None):
+                if path == '/control/cd2-compat':
+                    ver = int(payload.get('config_version') or 0)
+                    if payload.get('listen_port') == 19801:
+                        b_entered.set()
+                        release_b.wait(timeout=3.0)
+                    if ver > 0 and ver < self.applied_cd2_ver:
+                        # Mirror Go's ConfigVersion guard: ignore stale out-of-order config
+                        return {
+                            'running': bool(self.cd2_cfg.get('enabled')),
+                            'bound_host': self.cd2_cfg.get('listen_host', '0.0.0.0'),
+                            'bound_port': self.cd2_cfg.get('listen_port', 0),
+                            'error': '',
+                        }
+                    self.applied_cd2_ver = max(self.applied_cd2_ver, ver)
+                return super().post(path, payload, timeout=timeout)
+
+        dp = VersionedDataplane()
+        cd2_svc = NovaCD2CompatService(self.store, self.organizer, None, dataplane=dp)
+        router_svc = NovaPlayRouterService(self.store, self.strm, dataplane=dp)
+        traffic_svc = OrganizerTraffic(self.store, self.organizer, dataplane=dp)
+
+        orig_state = {
+            'dataplane': getattr(main_mod.app.state, 'dataplane', None),
+            'nova_cd2': getattr(main_mod.app.state, 'nova_cd2', None),
+            'nova_router': getattr(main_mod.app.state, 'nova_router', None),
+            'organizer_traffic': getattr(main_mod.app.state, 'organizer_traffic', None),
+        }
+        main_mod.app.state.dataplane = dp
+        main_mod.app.state.nova_cd2 = cd2_svc
+        main_mod.app.state.nova_router = router_svc
+        main_mod.app.state.organizer_traffic = traffic_svc
+        try:
+            # Part A: Out-of-order config delivery (save B paused -> save C completes -> release B).
+            task_b = asyncio.create_task(cd2_svc.asave(NovaCD2CompatSettings(enabled=True, listen_host='0.0.0.0', listen_port=19801)))
+            deadline = time.monotonic() + 3.0
+            while not b_entered.is_set() and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            self.assertTrue(b_entered.is_set())
+
+            st_c = await cd2_svc.asave(NovaCD2CompatSettings(enabled=True, listen_host='0.0.0.0', listen_port=19802))
+            self.assertEqual(st_c['bound_port'], 19802)
+
+            release_b.set()
+            await task_b
+            self.assertEqual(dp.cd2_cfg['listen_port'], 19802)
+            self.assertEqual(cd2_svc.config()['listen_port'], 19802)
+
+            # Part B: Go process restarts (instance_id increments) before recovery pushes configs -> /healthz must be 503.
+            await router_svc.save(NovaPlayRouterSettings(
+                enabled=True, listen_host='0.0.0.0', listen_port=29991,
+                default_upstream='http://rt:29990', direct_upstream='http://nova:8098',
+            ))
+            transport = httpx.ASGITransport(app=main_mod.app)
+            async with httpx.AsyncClient(transport=transport, base_url='http://testserver') as http:
+                self.assertEqual((await http.get('/healthz')).status_code, 200)
+
+                # Simulate new Go subprocess coming up with empty listener state before recover_dataplane() runs.
+                dp.instance_id += 1
+                hz_pre_recover = await http.get('/healthz')
+                self.assertEqual(hz_pre_recover.status_code, 503)
+
+                # Only after BOTH enabled services finish applying on the new instance does /healthz return 200.
+                await cd2_svc.aapply()
+                self.assertEqual((await http.get('/healthz')).status_code, 503)
+                await router_svc.apply()
+                self.assertEqual((await http.get('/healthz')).status_code, 200)
+        finally:
+            release_b.set()
+            for key, val in orig_state.items():
+                if val is None:
+                    if hasattr(main_mod.app.state, key):
+                        delattr(main_mod.app.state, key)
+                else:
+                    setattr(main_mod.app.state, key, val)
+
+    async def test_traffic_continues_python_sampling_when_go_control_traffic_fails_then_hands_off(self):
+        class RejectTrafficDataplane(FakeGoDataplane):
+            def __init__(self):
+                super().__init__()
+                self.reject_traffic = True
+
+            def post(self, path, payload, *, timeout=None):
+                if path == '/control/traffic' and self.reject_traffic:
+                    raise ValueError('traffic control temporarily unavailable')
+                return super().post(path, payload, timeout=timeout)
+
+        dp = RejectTrafficDataplane()
+        traffic = OrganizerTraffic(self.store, self.organizer, dataplane=dp)
+        traffic.save({'enabled': True, 'profile_id': 1, 'cloud_path': '/光鸭云盘'})
+
+        sample_count = 0
+        two_samples = asyncio.Event()
+
+        class FakeDrive:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def downloads(self):
+                nonlocal sample_count
+                sample_count += 1
+                if sample_count >= 2:
+                    two_samples.set()
+                return [SimpleNamespace(filePath='/光鸭云盘/Media/a.mkv', bytesPerSecond=3000.0, process=['emby'])]
+
+        traffic.drive = lambda addr, tok: FakeDrive()
+        # Speed up wait() for the unit test so two fallback samples complete quickly.
+        async def fast_wait():
+            await asyncio.sleep(0.05)
+        traffic.wait = fast_wait
+
+        task = asyncio.create_task(traffic.run())
+        try:
+            # While POST /control/traffic fails, Python must keep sampling (not drop to 0 samples).
+            await asyncio.wait_for(two_samples.wait(), timeout=2.0)
+            self.assertGreaterEqual(sample_count, 2)
+            self.assertIsNotNone(traffic.current)
+
+            # Once POST /control/traffic recovers, Go takes over and Python stops sampling.
+            dp.reject_traffic = False
+            await asyncio.sleep(0.2)
+            count_after_handoff = sample_count
+            await asyncio.sleep(0.2)
+            self.assertEqual(sample_count, count_after_handoff)
+            self.assertTrue(dp.traffic_cfg.get('enabled'))
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
 
 if __name__ == '__main__':
     unittest.main()

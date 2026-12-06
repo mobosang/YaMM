@@ -50,6 +50,7 @@ type Config struct {
 	ListenPort     int      `json:"listen_port"`
 	UpstreamCD2URL string   `json:"upstream_cd2_url"`
 	SourceRoots    []string `json:"source_roots"`
+	ConfigVersion  uint64   `json:"config_version,omitempty"`
 }
 
 // Status reports live state back to the control plane.
@@ -102,6 +103,7 @@ func NormalizeSourceRoots(raw []string) ([]string, error) {
 type Service struct {
 	mu          sync.RWMutex
 	cfgGen      uint64
+	appliedVer  uint64
 	upstream    string
 	sourceRoots []string
 	cache       *LinkCache
@@ -396,6 +398,13 @@ func (s *Service) UpdateConfig(cfg Config) error {
 	}
 
 	s.mu.Lock()
+	if cfg.ConfigVersion > 0 && cfg.ConfigVersion < s.appliedVer {
+		s.mu.Unlock()
+		return nil
+	}
+	if cfg.ConfigVersion > s.appliedVer {
+		s.appliedVer = cfg.ConfigVersion
+	}
 	s.cfgGen++
 	myGen := s.cfgGen
 	s.upstream = upstream

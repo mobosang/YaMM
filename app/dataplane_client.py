@@ -43,6 +43,7 @@ class GoDataplaneClient:
         self._lock = threading.Lock()
         self._proc = None
         self._base_url = ''
+        self.instance_id = 0
         self._stopped = False
         self._http = httpx.Client(trust_env=False, timeout=httpx.Timeout(5.0, connect=2.0))
 
@@ -59,6 +60,7 @@ class GoDataplaneClient:
             if self._proc is not None and self._proc.poll() is None and self._base_url:
                 return True
             self._cleanup_proc_locked()
+            self.instance_id += 1
             port = _pick_loopback_port()
             addr = f'127.0.0.1:{port}'
             self._base_url = f'http://{addr}'

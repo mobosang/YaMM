@@ -70,6 +70,8 @@ class OrganizerTraffic:
         self.previous = None
         self.current = None
         self.error = ''
+        self._go_source = None
+        self._go_instance_id = None
 
     def config(self):
         defaults = TrafficSettings().model_dump()
@@ -101,23 +103,54 @@ class OrganizerTraffic:
             'cloud_path': root or self.store.guangya_mount(),
         }
 
+    def _go_ready_for(self, source):
+        if not source or self.dataplane is None or not self.dataplane.active:
+            return False
+        inst = getattr(self.dataplane, 'instance_id', 0)
+        return self._go_source == source and self._go_instance_id == inst
+
+    def _record_go_sync(self, payload, inst, resp):
+        if isinstance(resp, dict) and payload.get('enabled') and resp.get('running'):
+            if inst == getattr(self.dataplane, 'instance_id', 0):
+                self._go_source = self.key(payload['cd2_url'], payload['cloud_path'])
+                self._go_instance_id = inst
+                return True
+        if inst == getattr(self.dataplane, 'instance_id', 0):
+            self._go_source = None
+            self._go_instance_id = None
+        return False
+
     def sync_dataplane(self):
         if self.dataplane is None or not self.dataplane.active:
-            return
+            self._go_source = None
+            self._go_instance_id = None
+            return False
+        inst = getattr(self.dataplane, 'instance_id', 0)
         payload = self._dataplane_payload()
         try:
-            self.dataplane.post('/control/traffic', payload)
+            resp = self.dataplane.post('/control/traffic', payload)
+            return self._record_go_sync(payload, inst, resp)
         except Exception as exc:
+            self._go_source = None
+            self._go_instance_id = None
             self.error = f'Go 流量采样配置同步失败：{exc}'
+            return False
 
     async def async_dataplane(self):
         if self.dataplane is None or not self.dataplane.active:
-            return
+            self._go_source = None
+            self._go_instance_id = None
+            return False
+        inst = getattr(self.dataplane, 'instance_id', 0)
         payload = self._dataplane_payload()
         try:
-            await asyncio.to_thread(self.dataplane.post, '/control/traffic', payload)
+            resp = await asyncio.to_thread(self.dataplane.post, '/control/traffic', payload)
+            return self._record_go_sync(payload, inst, resp)
         except Exception as exc:
+            self._go_source = None
+            self._go_instance_id = None
             self.error = f'Go 流量采样配置同步失败：{exc}'
+            return False
 
     async def asave(self, values):
         config = {**self.config(), **{k: v for k, v in values.items() if v is not None}}
@@ -174,12 +207,18 @@ class OrganizerTraffic:
 
     async def run(self):
         while True:
-            if self.dataplane is not None and self.dataplane.active:
-                await self.async_dataplane()
-                await self.wait()
-                continue
             config = self.config()
             address, token, root = self.target(config)
+            if self.dataplane is not None and self.dataplane.active:
+                if not config['enabled'] or not address or not token:
+                    await self.async_dataplane()
+                    await self.wait()
+                    continue
+                if await self.async_dataplane():
+                    self.previous, self.current = None, None
+                    await self.wait()
+                    continue
+                # Go control call failed or Go sampler did not start: fall back to Python sampling.
             self.source, self.current, self.previous, self.error = None, None, None, ''
             if not config['enabled'] or not address or not token:
                 await self.wait()
@@ -188,15 +227,16 @@ class OrganizerTraffic:
             async with self.drive(address, token) as drive:
                 while True:
                     if self.dataplane is not None and self.dataplane.active:
-                        self.previous, self.current = None, None
-                        break
+                        if self._go_ready_for(source) or await self.async_dataplane():
+                            self.previous, self.current = None, None
+                            break
                     live = self.config()
                     if not live['enabled'] or self.target(live) != (address, token, root):
                         break
                     self.source = source
                     try:
                         rates = download_rates(await drive.downloads(), root)
-                        if self.dataplane is not None and self.dataplane.active:
+                        if self._go_ready_for(source):
                             self.previous, self.current = None, None
                             break
                         seen = time.time()

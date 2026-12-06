@@ -292,7 +292,9 @@ class NovaCD2CompatService:
         self._thread = None
         self._client = None
         self._bound = None
+        self._config_ver = 0
         self._dp_running = None
+        self._dp_instance_id = None
         self.error = ''
 
     def config(self):
@@ -344,47 +346,68 @@ class NovaCD2CompatService:
     def save(self, settings: NovaCD2CompatSettings):
         cfg = self.validate(settings)
         self.store.set('nova_cd2_compat', cfg)
+        self._config_ver += 1
         self.apply(cfg)
         return self.status()
 
-    def _build_dataplane_payload(self, cfg):
+    def _build_dataplane_payload(self, cfg, *, config_ver=None):
         return {
             'enabled': bool(cfg.get('enabled')),
             'listen_host': cfg.get('listen_host') or '0.0.0.0',
             'listen_port': int(cfg.get('listen_port') or 19799),
             'upstream_cd2_url': self.effective_upstream(cfg),
             'source_roots': list(self.effective_source_roots(cfg)),
+            'config_version': int(self._config_ver if config_ver is None else config_ver),
         }
 
+    def is_dataplane_ready(self):
+        if self.dataplane is None or not self.dataplane.active:
+            return False
+        inst = getattr(self.dataplane, 'instance_id', 0)
+        return self._dp_running is True and self._dp_instance_id == inst
+
     def _push_dataplane(self, cfg):
-        payload = self._build_dataplane_payload(cfg)
+        ver = self._config_ver
+        inst = getattr(self.dataplane, 'instance_id', 0)
+        payload = self._build_dataplane_payload(cfg, config_ver=ver)
         try:
             st = self.dataplane.post('/control/cd2-compat', payload)
-            self._dp_running = bool(st.get('running'))
-            self.error = st.get('error', '')
+            if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
+                self._dp_running = bool(st.get('running'))
+                self._dp_instance_id = inst
+                self.error = st.get('error', '')
         except Exception as exc:
-            self._dp_running = False
-            self.error = str(exc)
+            if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
+                self._dp_running = False
+                self._dp_instance_id = inst
+                self.error = str(exc)
 
     async def aapply(self, config=None):
         cfg = config if config is not None else self.config()
         if self.dataplane is not None and self.dataplane.active:
             with self._lock:
                 self._stop_locked()
-            payload = self._build_dataplane_payload(cfg)
+            ver = self._config_ver
+            inst = getattr(self.dataplane, 'instance_id', 0)
+            payload = self._build_dataplane_payload(cfg, config_ver=ver)
             try:
                 st = await asyncio.to_thread(self.dataplane.post, '/control/cd2-compat', payload)
-                self._dp_running = bool(st.get('running'))
-                self.error = st.get('error', '')
+                if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
+                    self._dp_running = bool(st.get('running'))
+                    self._dp_instance_id = inst
+                    self.error = st.get('error', '')
             except Exception as exc:
-                self._dp_running = False
-                self.error = str(exc)
+                if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
+                    self._dp_running = False
+                    self._dp_instance_id = inst
+                    self.error = str(exc)
             return
         self.apply(cfg)
 
     async def asave(self, settings: NovaCD2CompatSettings):
         cfg = self.validate(settings)
         self.store.set('nova_cd2_compat', cfg)
+        self._config_ver += 1
         await self.aapply(cfg)
         return await self.astatus()
 

@@ -92,25 +92,39 @@ async def lifespan(app):
         dp = app.state.dataplane
         if not dp.active:
             return
-        cd2_on = bool(app.state.nova_cd2.config().get('enabled'))
-        router_on = bool(app.state.nova_router.config().get('enabled'))
+        inst = getattr(dp, 'instance_id', 0)
+        cd2_cfg = app.state.nova_cd2.config()
+        rt_cfg = app.state.nova_router.config()
+        cd2_on = bool(cd2_cfg.get('enabled'))
+        router_on = bool(rt_cfg.get('enabled'))
         if not cd2_on and not router_on:
             return
         try:
             st = await asyncio.to_thread(dp.get, '/control/status')
         except Exception:
-            if cd2_on:
-                app.state.nova_cd2._dp_running = False
-            if router_on:
-                app.state.nova_router._dp_running = False
+            if inst == getattr(dp, 'instance_id', 0):
+                if cd2_on:
+                    app.state.nova_cd2._dp_running = False
+                    app.state.nova_cd2._dp_instance_id = inst
+                if router_on:
+                    app.state.nova_router._dp_running = False
+                    app.state.nova_router._dp_instance_id = inst
             return
-        cd2_running = bool((st.get('cd2_compat') or {}).get('running'))
-        router_running = bool((st.get('play_router') or {}).get('running'))
-        app.state.nova_cd2._dp_running = cd2_running
-        app.state.nova_router._dp_running = router_running
-        if cd2_on and not cd2_running:
+        if inst != getattr(dp, 'instance_id', 0):
+            return
+        cd2_st = st.get('cd2_compat') or {}
+        rt_st = st.get('play_router') or {}
+        cd2_expected_port = int(cd2_cfg.get('listen_port') or 19799)
+        rt_expected_port = int(rt_cfg.get('listen_port') or 29991)
+        cd2_ok = bool(cd2_st.get('running')) and int(cd2_st.get('bound_port') or 0) == cd2_expected_port
+        rt_ok = bool(rt_st.get('running')) and int(rt_st.get('bound_port') or 0) == rt_expected_port
+        app.state.nova_cd2._dp_running = cd2_ok
+        app.state.nova_cd2._dp_instance_id = inst
+        app.state.nova_router._dp_running = rt_ok
+        app.state.nova_router._dp_instance_id = inst
+        if cd2_on and not cd2_ok:
             await app.state.nova_cd2.aapply()
-        if router_on and not router_running:
+        if router_on and not rt_ok:
             await app.state.nova_router.apply()
 
     tasks = [asyncio.create_task(tg.run()), asyncio.create_task(app.state.worker.run()),
@@ -193,9 +207,9 @@ async def health():
             if cd2_on or router_on or traffic_on:
                 return JSONResponse({'status': 'degraded', 'dataplane': 'down'}, status_code=503)
         else:
-            if cd2_on and app.state.nova_cd2._dp_running is False:
+            if cd2_on and not app.state.nova_cd2.is_dataplane_ready():
                 return JSONResponse({'status': 'degraded', 'cd2_compat': 'down'}, status_code=503)
-            if router_on and app.state.nova_router._dp_running is False:
+            if router_on and not app.state.nova_router.is_dataplane_ready():
                 return JSONResponse({'status': 'degraded', 'play_router': 'down'}, status_code=503)
     return {'status': 'ok'}
 

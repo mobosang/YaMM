@@ -37,6 +37,7 @@ type Config struct {
 	DirectUpstream  string   `json:"direct_upstream"`
 	NovaAPIKey      string   `json:"nova_api_key"`
 	DirectPrefixes  []string `json:"direct_prefixes"`
+	ConfigVersion   uint64   `json:"config_version,omitempty"`
 }
 
 // Status reports live state and counters back to the control plane.
@@ -301,6 +302,7 @@ func classifyItemSync(item *itemDTO, prefixes []string, mediaSourceID string) cl
 type Service struct {
 	mu          sync.RWMutex
 	cfgGen      uint64
+	appliedVer  uint64
 	snap        snapshot
 	cache       map[cacheKey]cacheEntry
 	cacheTTL    time.Duration
@@ -593,6 +595,13 @@ func (s *Service) UpdateConfig(cfg Config) error {
 	}
 
 	s.mu.Lock()
+	if cfg.ConfigVersion > 0 && cfg.ConfigVersion < s.appliedVer {
+		s.mu.Unlock()
+		return nil
+	}
+	if cfg.ConfigVersion > s.appliedVer {
+		s.appliedVer = cfg.ConfigVersion
+	}
 	s.cfgGen++
 	myGen := s.cfgGen
 	changed := s.snap.directBase != directBase || s.snap.novaAPIKey != cfg.NovaAPIKey || !equalStrings(s.snap.prefixes, prefixes)

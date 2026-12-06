@@ -239,17 +239,26 @@ func TestOverlappingPortSwitchesKeepOnlyFinalPortAndCleanOnDisable(t *testing.T)
 
 	// Start an active GetSubFiles stream on port A so shutting down A blocks until releaseInFlight is closed.
 	reqDone := make(chan struct{})
+	var reqStatus atomic.Int32
 	go func() {
 		defer close(reqDone)
 		req, _ := http.NewRequest("POST", fmt.Sprintf("http://127.0.0.1:%d%sGetSubFiles", portA, rpcPrefix), bytes.NewReader([]byte{0, 0, 0, 0, 0}))
 		req.Header.Set("Content-Type", "application/grpc-web+proto")
+		req.Header.Set("Authorization", "Bearer test-overlap-token")
 		resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
 		if err == nil && resp != nil {
+			reqStatus.Store(int32(resp.StatusCode))
 			_, _ = io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
 		}
 	}()
-	<-inFlightStarted
+	select {
+	case <-inFlightStarted:
+	case <-reqDone:
+		t.Fatalf("GetSubFiles request ended before reaching upstream (status=%d)", reqStatus.Load())
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for GetSubFiles request to reach upstream")
+	}
 
 	// Switch A -> B (blocks in A.Shutdown), then while waiting switch to C.
 	bDone := make(chan error, 1)
@@ -293,5 +302,31 @@ func TestOverlappingPortSwitchesKeepOnlyFinalPortAndCleanOnDisable(t *testing.T)
 	if resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/healthz", portC)); err == nil {
 		_ = resp.Body.Close()
 		t.Fatalf("port C (%d) still listening after disable", portC)
+	}
+}
+
+func TestStaleConfigVersionDoesNotOverwriteNewerPort(t *testing.T) {
+	svc := NewService(nil, nil)
+	defer func() { _ = svc.UpdateConfig(Config{Enabled: false, ConfigVersion: 10}) }()
+
+	portB := pickFreePort(t)
+	portC := pickFreePort(t)
+
+	// Newer config C (version 2) arrives first.
+	if err := svc.UpdateConfig(Config{
+		Enabled: true, ListenHost: "127.0.0.1", ListenPort: portC,
+		UpstreamCD2URL: "http://cd2.local:19798", ConfigVersion: 2,
+	}); err != nil {
+		t.Fatalf("bind C: %v", err)
+	}
+	// Stale config B (version 1) arrives late -> must be ignored without touching C.
+	if err := svc.UpdateConfig(Config{
+		Enabled: true, ListenHost: "127.0.0.1", ListenPort: portB,
+		UpstreamCD2URL: "http://cd2.local:19798", ConfigVersion: 1,
+	}); err != nil {
+		t.Fatalf("stale B returned error: %v", err)
+	}
+	if st := svc.Status(); !st.Running || st.BoundPort != portC {
+		t.Fatalf("expected C (%d) to remain bound after stale B, got %+v", portC, st)
 	}
 }
