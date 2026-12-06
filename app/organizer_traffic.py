@@ -338,7 +338,7 @@ class OrganizerTraffic:
         # Use BEGIN IMMEDIATE so lease check, cursor read, integration, and cursor update are atomic across Go & Python.
         self.store.db.execute('BEGIN IMMEDIATE')
         try:
-            if self._go_source_owned(source):
+            if self._go_source_owned(source) or not self.config()['enabled']:
                 self.store.db.rollback()
                 return
             row = self.store.db.execute(
@@ -424,12 +424,13 @@ class OrganizerTraffic:
                             self.previous, self.current = None, None
                             break
                     live = self.config()
+                    sample_ver = self._config_ver
                     if not live['enabled'] or self.target(live) != (address, token, root):
                         break
                     self.source = source
                     try:
                         rates = download_rates(await drive.downloads(), root)
-                        if self._go_source_owned(source):
+                        if sample_ver != self._config_ver or not self.config()['enabled'] or self._go_source_owned(source):
                             self.previous, self.current = None, None
                             break
                         seen = time.time()

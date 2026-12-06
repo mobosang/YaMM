@@ -540,13 +540,15 @@ func (s *Sampler) UpdateConfig(cfg Config) error {
 	}
 
 	if !cfg.Enabled {
-		if s.stateDBPath != "" && (oldSource != "" || nextSource != "") {
+		if s.isCurrentGen(myGen) && s.stateDBPath != "" && (oldSource != "" || nextSource != "") {
 			if db, err := s.openDB(); err == nil {
-				if oldSource != "" {
-					_, _ = db.Exec(`DELETE FROM organizer_cd2_traffic_cursor WHERE source=?`, oldSource)
-				}
-				if nextSource != "" && nextSource != oldSource {
-					_, _ = db.Exec(`DELETE FROM organizer_cd2_traffic_cursor WHERE source=?`, nextSource)
+				if s.isCurrentGen(myGen) {
+					if oldSource != "" {
+						_, _ = db.Exec(`DELETE FROM organizer_cd2_traffic_cursor WHERE source=?`, oldSource)
+					}
+					if nextSource != "" && nextSource != oldSource {
+						_, _ = db.Exec(`DELETE FROM organizer_cd2_traffic_cursor WHERE source=?`, nextSource)
+					}
 				}
 				_ = db.Close()
 			}

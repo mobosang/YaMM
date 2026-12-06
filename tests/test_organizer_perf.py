@@ -244,10 +244,26 @@ class OrganizerPerformanceTests(unittest.IsolatedAsyncioTestCase):
 
         drive = SlowFakeDrive(tree)
         root = await drive.stat('/光鸭云盘/in')
-        found = sorted([e.path async for e in self.organizer.walk(drive, root, concurrency=4)])
-        self.assertEqual(len(found), 8)
+        serial_order = [e.path async for e in self.organizer.walk(drive, root, concurrency=1)]
+        concurrent_order = [e.path async for e in self.organizer.walk(drive, root, concurrency=4)]
+        self.assertEqual(concurrent_order, serial_order)
+        self.assertEqual(len(concurrent_order), 8)
         self.assertGreater(peak, 1)
         self.assertLessEqual(peak, 4)
+
+        # Even when an earlier DFS directory responds much slower than a later directory,
+        # concurrent walk MUST preserve exact DFS yield order (so wash/max_versions never flips!).
+        class SkewedLatencyDrive(CountingFakeDrive):
+            async def children(self, path, refresh=False):
+                if path.endswith('/Dir7'):
+                    await asyncio.sleep(0.08)
+                elif path.endswith('/Dir6'):
+                    await asyncio.sleep(0.005)
+                return await super().children(path, refresh=refresh)
+
+        skewed = SkewedLatencyDrive(tree)
+        skewed_order = [e.path async for e in self.organizer.walk(skewed, root, concurrency=4)]
+        self.assertEqual(skewed_order, serial_order)
 
         # Verify ScanStopped cancels in-flight walk tasks cleanly
         run = ScanRun(id=99, profile_id=1)
@@ -277,6 +293,8 @@ class OrganizerPerformanceTests(unittest.IsolatedAsyncioTestCase):
             '/光鸭云盘/Media': [],
         }
         events = []
+        dir_a_applied = 0
+        release_dir_b = asyncio.Event()
 
         class OrderTrackingDrive(CountingFakeDrive):
             async def __aenter__(self):
@@ -287,13 +305,16 @@ class OrganizerPerformanceTests(unittest.IsolatedAsyncioTestCase):
 
             async def children(self, path, refresh=False):
                 events.append(('children', path))
+                if path == '/光鸭云盘/in/DirB':
+                    # Stall DirB until DirA's 21-video batch has ALREADY finished applying!
+                    await asyncio.wait_for(release_dir_b.wait(), timeout=3.0)
                 return await super().children(path, refresh=refresh)
 
         from types import SimpleNamespace
         drive = OrderTrackingDrive(tree)
         self.organizer.save_recognition({'tmdb_token': 'tmdb-tok'})
         self.organizer.save({
-            'enabled': True, 'stable_seconds': 0, 'scan_concurrency': 1,
+            'enabled': True, 'stable_seconds': 0, 'scan_concurrency': 2,
             'cd2_url': 'http://127.0.0.1:19798', 'cd2_token': 'tok',
             'source': '/光鸭云盘/in', 'archive': '/光鸭云盘/Media',
         }, 1)
@@ -311,14 +332,19 @@ class OrganizerPerformanceTests(unittest.IsolatedAsyncioTestCase):
             }
 
         async def fake_apply(drv, rec, cfg, run=None, lookup=None, refreshed_parents=None):
+            nonlocal dir_a_applied
             events.append(('apply', rec['source']))
+            if 'DirA' in rec['source']:
+                dir_a_applied += 1
+                if dir_a_applied >= 21:
+                    release_dir_b.set()
 
         self.organizer.plan = fake_plan
         self.organizer.apply = fake_apply
         await self.organizer.scan(preview=False, profile_id=1)
 
+        self.assertTrue(release_dir_b.is_set())
         first_apply_idx = next(i for i, ev in enumerate(events) if ev[0] == 'apply')
-        # DirA batch (21 videos) must start applying before the last DirB video is even discovered/planned!
         dir_b_plans = [i for i, ev in enumerate(events) if ev[0] == 'plan' and 'DirB' in ev[1]]
         self.assertTrue(dir_b_plans)
         self.assertLess(first_apply_idx, dir_b_plans[0])

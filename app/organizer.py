@@ -1099,7 +1099,7 @@ class Organizer:
                 scan_concurrency = int(config.get('scan_concurrency') or 4)
                 walker = (
                     self.walk_targeted(drive, source, only_paths, run, failures=targeted_failures, refreshed_parents=refreshed_parents)
-                    if only_paths else self.walk(drive, source, run, concurrency=scan_concurrency)
+                    if only_paths else self.walk(drive, source, run, concurrency=scan_concurrency, yield_dir_end=not preview)
                 )
 
                 async def _process_batch(batch_items):
@@ -1235,6 +1235,16 @@ class Organizer:
                 early_return = False
                 async with aclosing(walker):
                     async for entry in walker:
+                        if entry is None:
+                            # Directory finished: flush immediately if we already have enough ready items
+                            # without waiting for the next directory's CD2 response.
+                            if not preview and len(ready_items) >= STREAM_BATCH_SIZE:
+                                batch = ready_items
+                                ready_items = []
+                                if await _process_batch(batch):
+                                    early_return = True
+                                    break
+                            continue
                         if run:
                             run.check()
                             if not only_paths:
@@ -1447,7 +1457,7 @@ class Organizer:
             raise DriveError(f'CD2 将目录标记为只读 {path}')
         return folder
 
-    async def walk(self, drive, root, run=None, concurrency=1):
+    async def walk(self, drive, root, run=None, concurrency=1, *, yield_dir_end=False):
         limit = max(1, int(concurrency or 1))
         visited = {root.id}
         pending = [root.path]
@@ -1462,45 +1472,61 @@ class Organizer:
                         pending.append(entry.path)
                     elif video(entry):
                         yield entry
+                if yield_dir_end:
+                    yield None
             return
 
-        inflight = set()
+        # Concurrent prefetch with strictly deterministic DFS yield order (identical to serial walk)
+        # so wash/max_versions decisions never depend on CD2 response timing.
         stop_task = asyncio.create_task(run.stop.wait()) if run else None
+        tasks = {}  # path -> asyncio.Task
 
         async def _fetch_dir(directory):
-            entries = await drive.children(directory, refresh=(directory == root.path))
-            return directory, entries
+            return await drive.children(directory, refresh=(directory == root.path))
+
+        def _schedule_prefetch():
+            # Prefetch from the top of the DFS stack (end of pending list) up to concurrency limit.
+            for directory in reversed(pending):
+                if len(tasks) >= limit:
+                    break
+                if directory not in tasks:
+                    tasks[directory] = asyncio.create_task(_fetch_dir(directory))
 
         try:
-            while pending or inflight:
+            while pending:
                 if run:
                     run.check()
-                while pending and len(inflight) < limit:
-                    inflight.add(asyncio.create_task(_fetch_dir(pending.pop())))
-                wait_set = set(inflight)
+                _schedule_prefetch()
+                directory = pending.pop()
+                task = tasks.pop(directory, None)
+                if task is None:
+                    task = asyncio.create_task(_fetch_dir(directory))
                 if stop_task is not None:
-                    wait_set.add(stop_task)
-                done, _ = await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
-                if stop_task is not None and stop_task in done:
-                    raise ScanStopped
-                for task in done:
-                    if task is stop_task:
-                        continue
-                    inflight.discard(task)
-                    _, entries = task.result()
-                    for entry in entries:
-                        if entry.directory and entry.id not in visited and not entry.name.startswith('.'):
-                            visited.add(entry.id)
-                            pending.append(entry.path)
-                        elif video(entry):
-                            yield entry
+                    done, _ = await asyncio.wait({task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+                    if stop_task in done:
+                        if not task.done():
+                            task.cancel()
+                            await asyncio.gather(task, return_exceptions=True)
+                        raise ScanStopped
+                entries = await task
+                for entry in entries:
+                    if entry.directory and entry.id not in visited and not entry.name.startswith('.'):
+                        visited.add(entry.id)
+                        pending.append(entry.path)
+                    elif video(entry):
+                        yield entry
+                # Start prefetching newly discovered subdirectories before yielding dir_end,
+                # so next dirs fetch in background while any flushed batch is being organized.
+                _schedule_prefetch()
+                if yield_dir_end:
+                    yield None
         finally:
             if stop_task is not None and not stop_task.done():
                 stop_task.cancel()
-            for task in inflight:
+            for task in tasks.values():
                 if not task.done():
                     task.cancel()
-            cleanup = list(inflight) + ([stop_task] if stop_task is not None else [])
+            cleanup = list(tasks.values()) + ([stop_task] if stop_task is not None else [])
             if cleanup:
                 await asyncio.gather(*cleanup, return_exceptions=True)
 

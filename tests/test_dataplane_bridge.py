@@ -889,6 +889,9 @@ class GoDataplaneBridgeTests(unittest.IsolatedAsyncioTestCase):
         # 8. Manually disabling traffic clears cursor so quickly re-enabling does NOT backfill the paused interval.
         traffic.save({'enabled': False})
         self.assertEqual(self.store.rows('SELECT COUNT(*) AS n FROM organizer_cd2_traffic_cursor WHERE source=?', (src,))[0]['n'], 0)
+        # While disabled, record() must be a no-op.
+        traffic.record(src, 2007.0, (1000.0, 0.0))
+        self.assertEqual(self.store.rows('SELECT COUNT(*) AS n FROM organizer_cd2_traffic_cursor WHERE source=?', (src,))[0]['n'], 0)
         traffic.save({'enabled': True})
         traffic.record(src, 2008.0, (1000.0, 0.0))
         row_after = self.store.rows('SELECT SUM(bytes) AS b, SUM(sampled_seconds) AS s FROM organizer_cd2_traffic WHERE source=?', (src,))[0]
