@@ -396,3 +396,30 @@ func TestSamplerRejectsStaleConfigVersion(t *testing.T) {
 		t.Fatalf("stale config overwrote traffic sampler: %+v", st)
 	}
 }
+
+func TestRecordSampleContinuesFromSharedSQLiteCursorAcrossHandoff(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "state.sqlite3")
+	s := NewSampler(dbPath, nil)
+	db, err := s.openDB()
+	if err != nil {
+		t.Fatalf("openDB: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	src := SourceKey("http://cd2:19798", "/光鸭云盘")
+	// Simulate Python having written the previous cursor at t=100s with rate=200 B/s.
+	if _, err := db.Exec(`INSERT INTO organizer_cd2_traffic_cursor(source, sampled_at, total_bps, probe_bps) VALUES (?,?,?,?)`, src, 100.0, 200.0, 40.0); err != nil {
+		t.Fatalf("seed cursor: %v", err)
+	}
+	// Brand-new Go sampler (hasPrev=false) receives its first sample at t=105s -> must integrate 100..105s immediately.
+	if err := s.RecordSample(db, src, 105.0, 200.0, 40.0); err != nil {
+		t.Fatalf("RecordSample: %v", err)
+	}
+	var bytesSum, secSum float64
+	if err := db.QueryRow(`SELECT COALESCE(SUM(bytes),0), COALESCE(SUM(sampled_seconds),0) FROM organizer_cd2_traffic WHERE source=?`, src).Scan(&bytesSum, &secSum); err != nil {
+		t.Fatalf("query traffic: %v", err)
+	}
+	if bytesSum != 1000.0 || secSum != 5.0 {
+		t.Fatalf("expected seamless 5s/1000B integration across handoff, got bytes=%v sec=%v", bytesSum, secSum)
+	}
+}

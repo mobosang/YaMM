@@ -121,14 +121,20 @@ async def lifespan(app):
             cd2_cfg = app.state.nova_cd2.config()
             cd2_on = bool(cd2_cfg.get('enabled'))
             cd2_running = bool(cd2_st.get('running'))
-            if cd2_on:
+            cd2_applied_ver = int(cd2_st.get('config_version') or 0)
+            cd2_stale_status = (
+                app.state.nova_cd2._dp_instance_id == inst
+                and cd2_applied_ver < app.state.nova_cd2._dp_applied_ver
+            )
+            if cd2_stale_status:
+                pass
+            elif cd2_on:
                 cd2_expected_port = int(cd2_cfg.get('listen_port') or 19799)
                 cd2_expected_roots = list(app.state.nova_cd2.effective_source_roots(cd2_cfg))
                 cd2_expected_up = (app.state.nova_cd2.effective_upstream(cd2_cfg) or '').rstrip('/')
                 cd2_actual_up = (cd2_st.get('upstream_cd2_url') or '').rstrip('/')
                 cd2_actual_roots = list(cd2_st.get('source_roots') or [])
                 cd2_port_ok = cd2_running and int(cd2_st.get('bound_port') or 0) == cd2_expected_port
-                cd2_applied_ver = int(cd2_st.get('config_version') or 0)
                 cd2_ver_ok = cd2_applied_ver == cd2_ver_now
                 cd2_ok = cd2_port_ok and cd2_ver_ok and cd2_actual_roots == cd2_expected_roots and cd2_actual_up == cd2_expected_up
                 app.state.nova_cd2._dp_running = cd2_ok
@@ -145,7 +151,14 @@ async def lifespan(app):
             rt_cfg = app.state.nova_router.config()
             router_on = bool(rt_cfg.get('enabled'))
             rt_running = bool(rt_st.get('running'))
-            if router_on:
+            rt_applied_ver = int(rt_st.get('config_version') or 0)
+            rt_stale_status = (
+                app.state.nova_router._dp_instance_id == inst
+                and rt_applied_ver < app.state.nova_router._dp_applied_ver
+            )
+            if rt_stale_status:
+                pass
+            elif router_on:
                 rt_expected_port = int(rt_cfg.get('listen_port') or 29991)
                 rt_expected_prefixes = list(app.state.nova_router.effective_prefixes(rt_cfg))
                 rt_expected_direct = (app.state.nova_router.effective_direct_upstream(rt_cfg) or '').rstrip('/')
@@ -154,7 +167,6 @@ async def lifespan(app):
                 rt_actual_default = (rt_st.get('default_upstream') or '').rstrip('/')
                 rt_actual_prefixes = list(rt_st.get('direct_prefixes') or [])
                 rt_port_ok = rt_running and int(rt_st.get('bound_port') or 0) == rt_expected_port
-                rt_applied_ver = int(rt_st.get('config_version') or 0)
                 rt_ver_ok = rt_applied_ver == rt_ver_now
                 rt_ok = (rt_port_ok and rt_ver_ok and rt_actual_prefixes == rt_expected_prefixes
                          and rt_actual_direct == rt_expected_direct and rt_actual_default == rt_expected_default)

@@ -861,6 +861,27 @@ class GoDataplaneBridgeTests(unittest.IsolatedAsyncioTestCase):
             {'enabled': True, 'running': True, 'source': src, 'config_hash': new_hash, 'error': 'CD2 令牌拒绝'},
         ))
 
+        # 6. If Go returns running=True with current=None (first fetch not done yet, no lease), Python must NOT yield yet!
+        self.assertFalse(traffic._record_go_sync(
+            traffic._dataplane_payload(), 2,
+            {'enabled': True, 'running': True, 'source': src, 'config_hash': new_hash, 'current': None, 'error': ''},
+        ))
+
+        # 7. Shared SQLite cursor preserves continuity when Go and Python alternate samples!
+        self.store.db.execute('''CREATE TABLE IF NOT EXISTS organizer_cd2_traffic_cursor (
+            source TEXT PRIMARY KEY, sampled_at REAL NOT NULL, total_bps REAL NOT NULL, probe_bps REAL NOT NULL
+        )''')
+        self.store.db.execute(
+            'INSERT OR REPLACE INTO organizer_cd2_traffic_cursor VALUES (?, ?, ?, ?)',
+            (src, 2000.0, 1000.0, 0.0),
+        )
+        self.store.db.commit()
+        traffic.previous = None
+        traffic.record(src, 2005.0, (1000.0, 0.0))
+        row = self.store.rows('SELECT SUM(bytes) AS b, SUM(sampled_seconds) AS s FROM organizer_cd2_traffic WHERE source=?', (src,))[0]
+        self.assertEqual(row['s'], 5.0)
+        self.assertEqual(row['b'], 5000.0)
+
     async def test_same_port_api_key_update_degrades_healthz_until_go_applies_new_version(self):
         import app.main as main_mod
 

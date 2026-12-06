@@ -180,6 +180,14 @@ class OrganizerTraffic:
                 return False
             if remote_hash and remote_hash != expected_hash:
                 return False
+            # Real Go responses include 'current' (null until first fetch completes); do not yield
+            # ownership before Go's first sample succeeds and acquires the lease.
+            if 'current' in resp and resp.get('current') is None and not self._go_lease_active(expected_source, expected_hash):
+                if inst == getattr(self.dataplane, 'instance_id', 0):
+                    self._go_source = None
+                    self._go_config_hash = None
+                    self._go_instance_id = None
+                return False
             if inst == getattr(self.dataplane, 'instance_id', 0):
                 self._go_source = expected_source
                 self._go_config_hash = expected_hash
@@ -299,26 +307,43 @@ class OrganizerTraffic:
         return hashlib.sha256((address + '\n' + root).encode()).hexdigest()
 
     def record(self, source, now, rates):
-        previous = self.previous
-        self.previous = (now, rates)
-        if previous is None:
-            return
-        start, old = previous
-        if not 0 < now - start <= 3 * SAMPLE_SECONDS:
-            return
-        average, probes = ((old[i] + rates[i]) / 2 for i in range(2))
         with self.store.db:
             if self._go_source_owned(source):
                 return
-            while start < now:
-                minute = int(start // 60) * 60
-                stop = min(now, minute + 60)
-                duration = stop - start
-                self.store.db.execute('''INSERT INTO organizer_cd2_traffic VALUES (?,?,?,?,?)
-                    ON CONFLICT(source,minute) DO UPDATE SET bytes=bytes+excluded.bytes,
-                    probe_bytes=probe_bytes+excluded.probe_bytes,sampled_seconds=sampled_seconds+excluded.sampled_seconds''',
-                    (source, minute, average * duration, probes * duration, duration))
-                start = stop
+            self.store.db.execute('''CREATE TABLE IF NOT EXISTS organizer_cd2_traffic_cursor (
+                source TEXT PRIMARY KEY, sampled_at REAL NOT NULL, total_bps REAL NOT NULL, probe_bps REAL NOT NULL
+            )''')
+            row = self.store.db.execute(
+                'SELECT sampled_at, total_bps, probe_bps FROM organizer_cd2_traffic_cursor WHERE source=?',
+                (source,),
+            ).fetchone()
+            if row is not None:
+                previous = (float(row[0]), (float(row[1]), float(row[2])))
+            else:
+                previous = self.previous
+            self.previous = (now, rates)
+            if previous is not None:
+                start, old = previous
+                if 0 < now - start <= 3 * SAMPLE_SECONDS:
+                    average, probes = ((old[i] + rates[i]) / 2 for i in range(2))
+                    cur = start
+                    while cur < now:
+                        minute = int(cur // 60) * 60
+                        stop = min(now, minute + 60)
+                        duration = stop - cur
+                        self.store.db.execute('''INSERT INTO organizer_cd2_traffic VALUES (?,?,?,?,?)
+                            ON CONFLICT(source,minute) DO UPDATE SET bytes=bytes+excluded.bytes,
+                            probe_bytes=probe_bytes+excluded.probe_bytes,sampled_seconds=sampled_seconds+excluded.sampled_seconds''',
+                            (source, minute, average * duration, probes * duration, duration))
+                        cur = stop
+            if previous is None or now > previous[0]:
+                self.store.db.execute('''INSERT INTO organizer_cd2_traffic_cursor(source, sampled_at, total_bps, probe_bps)
+                    VALUES (?,?,?,?)
+                    ON CONFLICT(source) DO UPDATE SET
+                        sampled_at=excluded.sampled_at,
+                        total_bps=excluded.total_bps,
+                        probe_bps=excluded.probe_bps''',
+                    (source, now, rates[0], rates[1]))
 
     async def wait(self):
         try:

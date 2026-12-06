@@ -354,6 +354,13 @@ func (s *Sampler) openDB() (*sql.DB, error) {
 		return nil, err
 	}
 	_, _ = db.Exec(`ALTER TABLE organizer_cd2_traffic_lease ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''`)
+	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS organizer_cd2_traffic_cursor (
+		source TEXT PRIMARY KEY, sampled_at REAL NOT NULL, total_bps REAL NOT NULL, probe_bps REAL NOT NULL
+	)`)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return db, nil
 }
 
@@ -386,45 +393,61 @@ func (s *Sampler) RecordSample(db *sql.DB, source string, now float64, total, pr
 }
 
 func recordSampleWithState(db *sql.DB, st *sampleState, source string, now float64, total, probe float64) error {
-	if !st.hasPrev {
-		st.prevTime = now
-		st.prevRate = [2]float64{total, probe}
-		st.hasPrev = true
-		return nil
-	}
-	start := st.prevTime
-	old := st.prevRate
-	st.prevTime = now
-	st.prevRate = [2]float64{total, probe}
-
-	maxGap := 3.0 * SampleInterval.Seconds()
-	if now <= start || now-start > maxGap {
-		return nil
-	}
-	avgTotal := (old[0] + total) / 2.0
-	avgProbe := (old[1] + probe) / 2.0
-
 	tx, err := db.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	for start < now {
-		minute := int64(start/60.0) * 60
-		stop := math.Min(now, float64(minute+60))
-		duration := stop - start
-		_, err := tx.Exec(`
-			INSERT INTO organizer_cd2_traffic VALUES (?,?,?,?,?)
-			ON CONFLICT(source,minute) DO UPDATE SET
-				bytes=bytes+excluded.bytes,
-				probe_bytes=probe_bytes+excluded.probe_bytes,
-				sampled_seconds=sampled_seconds+excluded.sampled_seconds
-		`, source, minute, avgTotal*duration, avgProbe*duration, duration)
-		if err != nil {
+	var hasPrev bool
+	var start float64
+	var old [2]float64
+	if err := tx.QueryRow(`SELECT sampled_at, total_bps, probe_bps FROM organizer_cd2_traffic_cursor WHERE source=?`, source).
+		Scan(&start, &old[0], &old[1]); err == nil {
+		hasPrev = true
+	} else if st.hasPrev {
+		hasPrev = true
+		start = st.prevTime
+		old = st.prevRate
+	}
+
+	st.prevTime = now
+	st.prevRate = [2]float64{total, probe}
+	st.hasPrev = true
+
+	maxGap := 3.0 * SampleInterval.Seconds()
+	if hasPrev && now > start && now-start <= maxGap {
+		avgTotal := (old[0] + total) / 2.0
+		avgProbe := (old[1] + probe) / 2.0
+		cur := start
+		for cur < now {
+			minute := int64(cur/60.0) * 60
+			stop := math.Min(now, float64(minute+60))
+			duration := stop - cur
+			_, err := tx.Exec(`
+				INSERT INTO organizer_cd2_traffic VALUES (?,?,?,?,?)
+				ON CONFLICT(source,minute) DO UPDATE SET
+					bytes=bytes+excluded.bytes,
+					probe_bytes=probe_bytes+excluded.probe_bytes,
+					sampled_seconds=sampled_seconds+excluded.sampled_seconds
+			`, source, minute, avgTotal*duration, avgProbe*duration, duration)
+			if err != nil {
+				return err
+			}
+			cur = stop
+		}
+	}
+	if !hasPrev || now > start {
+		if _, err := tx.Exec(`
+			INSERT INTO organizer_cd2_traffic_cursor(source, sampled_at, total_bps, probe_bps)
+			VALUES (?,?,?,?)
+			ON CONFLICT(source) DO UPDATE SET
+				sampled_at=excluded.sampled_at,
+				total_bps=excluded.total_bps,
+				probe_bps=excluded.probe_bps
+		`, source, now, total, probe); err != nil {
 			return err
 		}
-		start = stop
 	}
 	return tx.Commit()
 }
