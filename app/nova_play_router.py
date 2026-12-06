@@ -411,9 +411,10 @@ class NovaPlayRouterSettings(BaseModel):
 
 
 class NovaPlayRouterService:
-    def __init__(self, store, strm):
+    def __init__(self, store, strm, dataplane=None):
         self.store = store
         self.strm = strm
+        self.dataplane = dataplane
         self._lock = asyncio.Lock()
         self._server = None
         self._task = None
@@ -512,7 +513,26 @@ class NovaPlayRouterService:
         await self.apply(cfg)
         return self.status()
 
+    def _push_dataplane(self, cfg):
+        payload = {
+            'enabled': bool(cfg.get('enabled')),
+            'listen_host': cfg.get('listen_host') or '0.0.0.0',
+            'listen_port': int(cfg.get('listen_port') or 29991),
+            'default_upstream': cfg.get('default_upstream') or '',
+            'direct_upstream': self.effective_direct_upstream(cfg),
+            'nova_api_key': self.effective_api_key(cfg),
+            'direct_prefixes': list(self.effective_prefixes(cfg)),
+        }
+        try:
+            st = self.dataplane.post('/control/play-router', payload)
+            self.error = st.get('error', '')
+        except Exception as exc:
+            self.error = str(exc)
+
     def refresh_runtime(self):
+        if self.dataplane is not None and self.dataplane.active:
+            self._push_dataplane(self.config())
+            return
         if self._runtime is not None:
             cfg = self.config()
             self._runtime.update(
@@ -523,6 +543,12 @@ class NovaPlayRouterService:
             )
 
     def clear_cache(self):
+        if self.dataplane is not None and self.dataplane.active:
+            try:
+                return int(self.dataplane.post('/control/play-router/clear-cache', {}).get('cleared', 0))
+            except Exception as exc:
+                self.error = f'Go 数据面清缓存失败：{exc}'
+                return 0
         if self._runtime is None:
             return 0
         return self._runtime.clear_cache()
@@ -530,6 +556,10 @@ class NovaPlayRouterService:
     async def apply(self, config=None):
         cfg = config if config is not None else self.config()
         async with self._lock:
+            if self.dataplane is not None and self.dataplane.active:
+                await self._stop_locked()
+                self._push_dataplane(cfg)
+                return
             if not cfg.get('enabled'):
                 await self._stop_locked()
                 self.error = ''
@@ -604,11 +634,31 @@ class NovaPlayRouterService:
 
     def status(self):
         cfg = self.config()
+        public = {k: v for k, v in cfg.items() if k != 'nova_api_key'}
+        if self.dataplane is not None and self.dataplane.active:
+            try:
+                remote = self.dataplane.get('/control/status').get('play_router') or {}
+                return {
+                    **public,
+                    'engine': 'go',
+                    'nova_api_key_saved': bool(cfg.get('nova_api_key')),
+                    'running': bool(remote.get('running')),
+                    'bound_host': remote.get('bound_host', ''),
+                    'bound_port': int(remote.get('bound_port') or 0),
+                    'effective_direct_upstream': self.effective_direct_upstream(cfg),
+                    'effective_prefixes': list(self.effective_prefixes(cfg)),
+                    'cache_size': int(remote.get('cache_size') or 0),
+                    'direct_hits': int(remote.get('direct_hits') or 0),
+                    'default_hits': int(remote.get('default_hits') or 0),
+                    'error': remote.get('error') or self.error,
+                }
+            except Exception as exc:
+                self.error = f'Go 数据面通信失败：{exc}'
         running = bool(self._server is not None and self._server.started
                        and self._task is not None and not self._task.done())
-        public = {k: v for k, v in cfg.items() if k != 'nova_api_key'}
         return {
             **public,
+            'engine': 'python',
             'nova_api_key_saved': bool(cfg.get('nova_api_key')),
             'running': running,
             'bound_host': self._bound[0] if self._bound else '',

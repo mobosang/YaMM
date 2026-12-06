@@ -29,6 +29,7 @@ from .cleanup import history_preview, queue_history
 from .directory_clear import DirectoryClear
 from .cd2 import DriveError
 from .cd2_link_cache import CD2LinkCache
+from .dataplane_client import GoDataplaneClient
 from .nova_cd2_service import NovaCD2CompatService, NovaCD2CompatSettings
 from .nova_play_router import NovaPlayRouterService, NovaPlayRouterSettings
 from .organizer import Organizer, OrganizerRecognition, OrganizerSettings
@@ -74,9 +75,11 @@ async def lifespan(app):
     except (OSError, sqlite3.Error) as error:
         log.warning('CD2 link cache is unavailable (%s)', type(error).__name__)
         app.state.link_cache = None
-    app.state.nova_cd2 = NovaCD2CompatService(store, app.state.organizer, app.state.link_cache)
+    app.state.dataplane = GoDataplaneClient(DATA / 'nova-link-cache' / 'links.sqlite3')
+    app.state.dataplane.start()
+    app.state.nova_cd2 = NovaCD2CompatService(store, app.state.organizer, app.state.link_cache, dataplane=app.state.dataplane)
     app.state.nova_cd2.apply()
-    app.state.nova_router = NovaPlayRouterService(store, app.state.strm)
+    app.state.nova_router = NovaPlayRouterService(store, app.state.strm, dataplane=app.state.dataplane)
     await app.state.nova_router.apply()
     tasks = [asyncio.create_task(tg.run()), asyncio.create_task(app.state.worker.run()),
              asyncio.create_task(app.state.organizer.run()), asyncio.create_task(app.state.organizer_traffic.run()),
@@ -84,6 +87,7 @@ async def lifespan(app):
     yield
     await app.state.nova_router.stop()
     app.state.nova_cd2.stop()
+    app.state.dataplane.stop()
     if app.state.cloud_login_task:
         tasks.append(app.state.cloud_login_task)
     for task in tasks:

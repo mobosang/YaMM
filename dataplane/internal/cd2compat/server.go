@@ -1,0 +1,459 @@
+package cd2compat
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const rpcPrefix = "/clouddrive.CloudDriveFileSrv/"
+
+var (
+	allowedMethods = map[string]bool{
+		"FindFileByPath":     true,
+		"GetSubFiles":        true,
+		"GetDownloadUrlPath": true,
+	}
+	grpcWebTypes = map[string]bool{
+		"application/grpc-web+proto": true,
+		"application/grpc-web":       true,
+	}
+	forwardHeaders = []string{
+		"Authorization", "Content-Type", "Accept", "User-Agent",
+		"X-Grpc-Web", "X-User-Agent", "Grpc-Timeout", "Grpc-Accept-Encoding",
+	}
+	replyHeaders = []string{
+		"Content-Type", "Grpc-Status", "Grpc-Message", "Grpc-Status-Details-Bin",
+		"Grpc-Encoding", "Grpc-Accept-Encoding", "WWW-Authenticate",
+	}
+)
+
+// Config defines hot-reloadable CD2 compat proxy settings.
+type Config struct {
+	Enabled        bool     `json:"enabled"`
+	ListenHost     string   `json:"listen_host"`
+	ListenPort     int      `json:"listen_port"`
+	UpstreamCD2URL string   `json:"upstream_cd2_url"`
+	SourceRoots    []string `json:"source_roots"`
+}
+
+// Status reports live state back to the control plane.
+type Status struct {
+	Running        bool     `json:"running"`
+	BoundHost      string   `json:"bound_host"`
+	BoundPort      int      `json:"bound_port"`
+	UpstreamCD2URL string   `json:"upstream_cd2_url"`
+	SourceRoots    []string `json:"source_roots"`
+	Error          string   `json:"error"`
+}
+
+// NormalizeSourceRoots validates and normalizes CD2 archive prefixes to "/.../" form.
+func NormalizeSourceRoots(raw []string) ([]string, error) {
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		val := strings.TrimSpace(item)
+		if val == "" {
+			continue
+		}
+		for _, r := range val {
+			if r < 32 || r == '\\' {
+				return nil, fmt.Errorf("光鸭缓存前缀包含无效字符：%s", val)
+			}
+		}
+		parts := make([]string, 0)
+		for _, p := range strings.Split(val, "/") {
+			if p == "" {
+				continue
+			}
+			if p == "." || p == ".." {
+				return nil, fmt.Errorf("光鸭缓存前缀格式无效：%s", val)
+			}
+			parts = append(parts, p)
+		}
+		if len(parts) == 0 {
+			return nil, fmt.Errorf("光鸭缓存前缀格式无效：%s", val)
+		}
+		norm := "/" + strings.Join(parts, "/") + "/"
+		if _, ok := seen[norm]; !ok {
+			seen[norm] = struct{}{}
+			out = append(out, norm)
+		}
+	}
+	return out, nil
+}
+
+// Service runs the gRPC-Web compat server with shared SQLite direct-link caching.
+type Service struct {
+	mu          sync.RWMutex
+	upstream    string
+	sourceRoots []string
+	cache       *LinkCache
+	httpClient  *http.Client
+	server      *http.Server
+	boundHost   string
+	boundPort   int
+	lastErr     string
+	linkLocks   [64]sync.Mutex
+}
+
+// NewService creates a managed CD2 compat service.
+func NewService(cache *LinkCache, transport http.RoundTripper) *Service {
+	if transport == nil {
+		transport = &http.Transport{
+			Proxy:                 nil,
+			DialContext:           (&net.Dialer{Timeout: 4 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			MaxIdleConns:          64,
+			IdleConnTimeout:       60 * time.Second,
+			TLSHandshakeTimeout:   4 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+	}
+	return &Service{
+		cache: cache,
+		httpClient: &http.Client{
+			Transport: transport,
+			Timeout:   14 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+	}
+}
+
+// Handler returns the HTTP handler for gRPC-Web requests, sample probes, and /healthz.
+func (s *Service) Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			s.handleGET(w, r)
+		case http.MethodPost:
+			s.handlePOST(w, r)
+		default:
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		}
+	})
+}
+
+func (s *Service) handleGET(w http.ResponseWriter, r *http.Request) {
+	rawPath := r.URL.RequestURI()
+	if IsSampleProbe(rawPath, r.Header.Get("Range")) {
+		s.mu.RLock()
+		upstream := s.upstream
+		s.mu.RUnlock()
+		if upstream == "" {
+			http.Error(w, "Upstream not configured", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Location", upstream+rawPath)
+		w.Header().Set("Content-Length", "0")
+		w.WriteHeader(http.StatusTemporaryRedirect)
+		return
+	}
+	if r.URL.Path != "/healthz" {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Length", "3")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("ok\n"))
+}
+
+func sendCached(w http.ResponseWriter, body []byte) {
+	w.Header().Set("Content-Type", "application/grpc-web+proto")
+	w.Header().Set("Grpc-Status", "0")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.Header().Set("Connection", "close")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+}
+
+func (s *Service) handlePOST(w http.ResponseWriter, r *http.Request) {
+	if !strings.HasPrefix(r.URL.Path, rpcPrefix) {
+		http.NotFound(w, r)
+		return
+	}
+	method := strings.TrimPrefix(r.URL.Path, rpcPrefix)
+	if !allowedMethods[method] {
+		http.NotFound(w, r)
+		return
+	}
+	mediaType := strings.ToLower(strings.TrimSpace(strings.SplitN(r.Header.Get("Content-Type"), ";", 2)[0]))
+	if !grpcWebTypes[mediaType] {
+		http.Error(w, "Unsupported Media Type", http.StatusUnsupportedMediaType)
+		return
+	}
+	authParts := strings.Fields(r.Header.Get("Authorization"))
+	if len(authParts) != 2 || !strings.EqualFold(authParts[0], "bearer") {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if r.ContentLength <= 0 {
+		if r.ContentLength < 0 {
+			http.Error(w, "Length Required", http.StatusLengthRequired)
+			return
+		}
+		http.Error(w, "Payload Too Large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	if r.ContentLength > MaxMessageBytes {
+		http.Error(w, "Payload Too Large", http.StatusRequestEntityTooLarge)
+		return
+	}
+
+	s.mu.RLock()
+	upstream := s.upstream
+	roots := append([]string(nil), s.sourceRoots...)
+	cache := s.cache
+	s.mu.RUnlock()
+
+	if upstream == "" {
+		http.Error(w, "Upstream not configured", http.StatusServiceUnavailable)
+		return
+	}
+
+	body, err := io.ReadAll(io.LimitReader(r.Body, MaxMessageBytes+1))
+	if err != nil || int64(len(body)) != r.ContentLength {
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+		return
+	}
+
+	var path string
+	if method == "GetDownloadUrlPath" {
+		path = ArchivePath(body, roots)
+	}
+	var key string
+	var lock *sync.Mutex
+	if path != "" && cache != nil {
+		h := sha256.New()
+		h.Write([]byte(upstream))
+		h.Write([]byte{0})
+		h.Write([]byte(authParts[1]))
+		h.Write([]byte{0})
+		h.Write(body)
+		key = hex.EncodeToString(h.Sum(nil))
+		b, _ := strconv.ParseUint(key[:2], 16, 8)
+		lock = &s.linkLocks[b%64]
+		lock.Lock()
+		defer lock.Unlock()
+	}
+
+	var generation int64
+	hasGen := false
+	ua := r.Header.Get("User-Agent")
+	if key != "" && cache != nil {
+		cached, gen, hit, lerr := cache.Lookup(key, nowSeconds())
+		if lerr != nil {
+			log.Printf("nova_cd2_compat: cache lookup failed err=%v", lerr)
+		} else if hit {
+			_ = cache.RecordEvent(path, nowSeconds(), true, ua)
+			sendCached(w, cached)
+			return
+		} else {
+			generation = gen
+			hasGen = true
+		}
+	}
+
+	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, upstream+r.URL.RequestURI(), bytes.NewReader(body))
+	if err != nil {
+		http.Error(w, "Bad Gateway", http.StatusBadGateway)
+		return
+	}
+	for _, h := range forwardHeaders {
+		if v := r.Header.Get(h); v != "" {
+			upReq.Header.Set(h, v)
+		}
+	}
+	upReq.Header.Set("Accept-Encoding", "identity")
+	if path != "" {
+		upReq.Header.Set("Grpc-Accept-Encoding", "identity")
+	}
+
+	upResp, err := s.httpClient.Do(upReq)
+	if err != nil {
+		log.Printf("nova_cd2_compat: CloudDrive2 %s failed err=%v", method, err)
+		http.Error(w, "Bad Gateway", http.StatusBadGateway)
+		return
+	}
+	defer func() { _ = upResp.Body.Close() }()
+
+	replyType := strings.ToLower(strings.TrimSpace(strings.SplitN(upResp.Header.Get("Content-Type"), ";", 2)[0]))
+	grpcStatus := upResp.Header.Get("Grpc-Status")
+	canAdapt := path != "" && upResp.StatusCode == http.StatusOK && grpcWebTypes[replyType] && (grpcStatus == "" || grpcStatus == "0")
+
+	if canAdapt {
+		buf, rerr := io.ReadAll(io.LimitReader(upResp.Body, MaxMessageBytes+1))
+		if rerr != nil {
+			http.Error(w, "Bad Gateway", http.StatusBadGateway)
+			return
+		}
+		if len(buf) <= MaxMessageBytes {
+			adapted, host := WithoutAdvisoryAgent(buf)
+			if host != "" && hasGen && cache != nil {
+				now := nowSeconds()
+				if serr := cache.Save(key, path, adapted, generation, now); serr != nil {
+					log.Printf("nova_cd2_compat: cache write failed err=%v", serr)
+				} else {
+					_ = cache.RecordEvent(path, now, false, ua)
+				}
+			}
+			w.Header().Set("Connection", "close")
+			w.Header().Set("Content-Length", strconv.Itoa(len(adapted)))
+			for _, h := range replyHeaders {
+				if v := upResp.Header.Get(h); v != "" {
+					w.Header().Set(h, v)
+				}
+			}
+			w.WriteHeader(upResp.StatusCode)
+			_, _ = w.Write(adapted)
+			return
+		}
+		// Exceeded MaxMessageBytes: stream untouched prefix + remainder
+		w.Header().Set("Connection", "close")
+		for _, h := range replyHeaders {
+			if v := upResp.Header.Get(h); v != "" {
+				w.Header().Set(h, v)
+			}
+		}
+		w.WriteHeader(upResp.StatusCode)
+		_, _ = w.Write(buf)
+		_, _ = io.Copy(w, upResp.Body)
+		return
+	}
+
+	w.Header().Set("Connection", "close")
+	for _, h := range replyHeaders {
+		if v := upResp.Header.Get(h); v != "" {
+			w.Header().Set(h, v)
+		}
+	}
+	w.WriteHeader(upResp.StatusCode)
+	_, _ = io.Copy(w, upResp.Body)
+}
+
+// UpdateConfig hot-reloads upstream/source roots and starts/stops the listener.
+func (s *Service) UpdateConfig(cfg Config) error {
+	roots, err := NormalizeSourceRoots(cfg.SourceRoots)
+	if err != nil {
+		return err
+	}
+	upstream := strings.TrimRight(strings.TrimSpace(cfg.UpstreamCD2URL), "/")
+	if upstream != "" {
+		u, perr := url.Parse(upstream)
+		if perr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("上游 CD2 地址格式无效")
+		}
+	}
+
+	s.mu.Lock()
+	s.upstream = upstream
+	s.sourceRoots = roots
+
+	if !cfg.Enabled {
+		srv := s.server
+		s.server = nil
+		s.boundHost = ""
+		s.boundPort = 0
+		s.lastErr = ""
+		s.mu.Unlock()
+		if srv != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(ctx)
+		}
+		return nil
+	}
+
+	host := strings.TrimSpace(cfg.ListenHost)
+	if host == "" {
+		host = "0.0.0.0"
+	}
+	port := cfg.ListenPort
+	if port == 0 {
+		port = 19799
+	}
+	if s.server != nil && s.boundHost == host && s.boundPort == port {
+		s.lastErr = ""
+		s.mu.Unlock()
+		return nil
+	}
+
+	oldSrv := s.server
+	s.server = nil
+	s.boundHost = ""
+	s.boundPort = 0
+	s.mu.Unlock()
+
+	if oldSrv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = oldSrv.Shutdown(ctx)
+		cancel()
+	}
+
+	ln, err := net.Listen("tcp", net.JoinHostPort(host, fmt.Sprintf("%d", port)))
+	if err != nil {
+		s.mu.Lock()
+		s.lastErr = fmt.Sprintf("端口 %s:%d 启动失败：%v", host, port, err)
+		s.mu.Unlock()
+		return err
+	}
+	addr := ln.Addr().(*net.TCPAddr)
+	srv := &http.Server{
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	s.mu.Lock()
+	s.server = srv
+	s.boundHost = addr.IP.String()
+	s.boundPort = addr.Port
+	s.lastErr = ""
+	s.mu.Unlock()
+
+	go func() {
+		if serveErr := srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			log.Printf("nova_cd2_compat: serve exited err=%v", serveErr)
+		}
+	}()
+	return nil
+}
+
+// Stop gracefully shuts down the active listener.
+func (s *Service) Stop(ctx context.Context) error {
+	s.mu.Lock()
+	srv := s.server
+	s.server = nil
+	s.boundHost = ""
+	s.boundPort = 0
+	s.mu.Unlock()
+	if srv != nil {
+		return srv.Shutdown(ctx)
+	}
+	return nil
+}
+
+// Status returns live state.
+func (s *Service) Status() Status {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return Status{
+		Running:        s.server != nil,
+		BoundHost:      s.boundHost,
+		BoundPort:      s.boundPort,
+		UpstreamCD2URL: s.upstream,
+		SourceRoots:    append([]string(nil), s.sourceRoots...),
+		Error:          s.lastErr,
+	}
+}

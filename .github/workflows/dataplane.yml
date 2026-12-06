@@ -1,0 +1,25 @@
+name: Go Dataplane CI
+
+on:
+  push:
+    branches: ["main", "feat/go-dataplane"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  go-dataplane:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dataplane
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+      - name: Tidy and verify modules
+        run: go mod tidy
+      - name: Run Go unit tests with race detector
+        run: go test -race -v ./...
+      - name: Cross-compile static linux/amd64 binary
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o sbtg-dataplane ./cmd/sbtg-dataplane

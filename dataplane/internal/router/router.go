@@ -1,0 +1,700 @@
+package router
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	DefaultCacheTTL  = 300 * time.Second
+	CacheMaxEntries  = 10000
+	ItemLookupTimout = 5 * time.Second
+)
+
+var (
+	videoStreamRe = regexp.MustCompile(`(?i)^/(?:emby/)?videos/([^/]+)/(?:original(?:\.[^/]+)?|stream(?:\.[^/]+)?|master\.m3u8|main\.m3u8)$`)
+	authTokenRe   = regexp.MustCompile(`(?i)Token="([^"]+)"`)
+)
+
+// Config defines runtime routing settings pushed from the Python control plane or CLI.
+type Config struct {
+	Enabled         bool     `json:"enabled"`
+	ListenHost      string   `json:"listen_host"`
+	ListenPort      int      `json:"listen_port"`
+	DefaultUpstream string   `json:"default_upstream"`
+	DirectUpstream  string   `json:"direct_upstream"`
+	NovaAPIKey      string   `json:"nova_api_key"`
+	DirectPrefixes  []string `json:"direct_prefixes"`
+}
+
+// Status reports live state and counters back to the control plane.
+type Status struct {
+	Running         bool     `json:"running"`
+	BoundHost       string   `json:"bound_host"`
+	BoundPort       int      `json:"bound_port"`
+	DefaultUpstream string   `json:"default_upstream"`
+	DirectUpstream  string   `json:"direct_upstream"`
+	DirectPrefixes  []string `json:"direct_prefixes"`
+	CacheSize       int      `json:"cache_size"`
+	DirectHits      int64    `json:"direct_hits"`
+	DefaultHits     int64    `json:"default_hits"`
+	Error           string   `json:"error"`
+}
+
+type cacheKey struct {
+	itemID        string
+	mediaSourceID string
+}
+
+type cacheEntry struct {
+	direct    bool
+	expiresAt time.Time
+}
+
+type snapshot struct {
+	generation      uint64
+	defaultBase     string
+	directBase      string
+	defaultURL      *url.URL
+	directURL       *url.URL
+	prefixes        []string
+	novaAPIKey      string
+}
+
+// NormalizePrefixes cleans and deduplicates path prefixes to "/.../" form.
+func NormalizePrefixes(raw []string) ([]string, error) {
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		val := strings.TrimSpace(item)
+		if val == "" {
+			continue
+		}
+		for _, r := range val {
+			if r < 32 || r == '\\' {
+				return nil, fmt.Errorf("分流路径前缀包含无效字符：%s", val)
+			}
+		}
+		if !strings.HasPrefix(val, "/") {
+			val = "/" + val
+		}
+		if !strings.HasSuffix(val, "/") {
+			val += "/"
+		}
+		if _, ok := seen[val]; !ok {
+			seen[val] = struct{}{}
+			out = append(out, val)
+		}
+	}
+	return out, nil
+}
+
+// MatchVideoItemID extracts the item ID from Emby/NovaEmby video stream paths.
+func MatchVideoItemID(rawPath string) string {
+	m := videoStreamRe.FindStringSubmatch(rawPath)
+	if len(m) < 2 {
+		return ""
+	}
+	return m[1]
+}
+
+// ExtractMediaSourceID reads MediaSourceId case-insensitively from query params.
+func ExtractMediaSourceID(r *http.Request) string {
+	for k, vals := range r.URL.Query() {
+		if strings.EqualFold(k, "mediasourceid") {
+			for _, v := range vals {
+				if trimmed := strings.TrimSpace(v); trimmed != "" {
+					return trimmed
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// ExtractClientToken extracts X-Emby-Token / api_key / Authorization Token from request.
+func ExtractClientToken(r *http.Request) string {
+	for _, h := range []string{"X-Emby-Token", "X-MediaBrowser-Token"} {
+		if v := strings.TrimSpace(r.Header.Get(h)); v != "" {
+			return v
+		}
+	}
+	q := r.URL.Query()
+	for _, p := range []string{"api_key", "X-Emby-Token", "Token"} {
+		if v := strings.TrimSpace(q.Get(p)); v != "" {
+			return v
+		}
+	}
+	for _, h := range []string{"X-Emby-Authorization", "Authorization"} {
+		if auth := r.Header.Get(h); auth != "" {
+			if m := authTokenRe.FindStringSubmatch(auth); len(m) >= 2 {
+				return strings.TrimSpace(m[1])
+			}
+		}
+	}
+	return ""
+}
+
+func isVirtualStreamPath(candidate string) bool {
+	trimmed := strings.TrimSpace(candidate)
+	if trimmed == "" {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	return strings.HasPrefix(lower, "/videos/") ||
+		strings.HasPrefix(lower, "/emby/videos/") ||
+		strings.HasPrefix(lower, "http://") ||
+		strings.HasPrefix(lower, "https://")
+}
+
+func pathMatchesPrefixes(candidate string, prefixes []string) bool {
+	if candidate == "" || len(prefixes) == 0 {
+		return false
+	}
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(candidate, prefix) || candidate == strings.TrimSuffix(prefix, "/") {
+			return true
+		}
+	}
+	return false
+}
+
+type mediaSourceDTO struct {
+	ID         string `json:"Id"`
+	ItemID     string `json:"ItemId"`
+	Path       string `json:"Path"`
+	FilePath   string `json:"FilePath"`
+	RealPath   string `json:"RealPath"`
+	SourcePath string `json:"SourcePath"`
+	StrmPath   string `json:"StrmPath"`
+}
+
+func (m *mediaSourceDTO) realPath() string {
+	for _, v := range []string{m.Path, m.FilePath, m.RealPath, m.SourcePath, m.StrmPath} {
+		if trimmed := strings.TrimSpace(v); trimmed != "" && !isVirtualStreamPath(trimmed) {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+type itemDTO struct {
+	ID           string           `json:"Id"`
+	Path         string           `json:"Path"`
+	FilePath     string           `json:"FilePath"`
+	RealPath     string           `json:"RealPath"`
+	SourcePath   string           `json:"SourcePath"`
+	StrmPath     string           `json:"StrmPath"`
+	MediaSources []mediaSourceDTO `json:"MediaSources"`
+}
+
+func (it *itemDTO) realPath() string {
+	for _, v := range []string{it.Path, it.FilePath, it.RealPath, it.SourcePath, it.StrmPath} {
+		if trimmed := strings.TrimSpace(v); trimmed != "" && !isVirtualStreamPath(trimmed) {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+type itemsResponseDTO struct {
+	Items []itemDTO `json:"Items"`
+}
+
+type classifyResult int
+
+const (
+	classifyDefault classifyResult = iota
+	classifyDirect
+	classifyNeedsVersionLookup
+)
+
+func findMediaSource(sources []mediaSourceDTO, mediaSourceID string) *mediaSourceDTO {
+	if mediaSourceID == "" {
+		return nil
+	}
+	for i := range sources {
+		if strings.TrimSpace(sources[i].ID) == mediaSourceID {
+			return &sources[i]
+		}
+	}
+	return nil
+}
+
+func classifyItemSync(item *itemDTO, prefixes []string, mediaSourceID string) classifyResult {
+	if item == nil || len(prefixes) == 0 {
+		return classifyDefault
+	}
+	sources := item.MediaSources
+	if mediaSourceID != "" && len(sources) > 0 {
+		selected := findMediaSource(sources, mediaSourceID)
+		if selected != nil {
+			if rp := selected.realPath(); rp != "" {
+				if pathMatchesPrefixes(rp, prefixes) {
+					return classifyDirect
+				}
+				return classifyDefault
+			}
+			// Only single-version items may safely fall back to Item.Path; in multi-version items,
+			// NovaEmby sets the same parent ItemId on every version, so always run source-level lookup.
+			if len(sources) == 1 {
+				if pathMatchesPrefixes(item.Path, prefixes) {
+					return classifyDirect
+				}
+				return classifyDefault
+			}
+			return classifyNeedsVersionLookup
+		}
+		hasAnyID := false
+		for i := range sources {
+			if strings.TrimSpace(sources[i].ID) != "" {
+				hasAnyID = true
+				break
+			}
+		}
+		if len(sources) > 1 || hasAnyID {
+			return classifyDefault
+		}
+	}
+	if len(sources) > 1 {
+		// Omitting MediaSourceId: preserve primary-version routing via Item.Path.
+		if pathMatchesPrefixes(item.Path, prefixes) {
+			return classifyDirect
+		}
+		allRealDirect := true
+		for i := range sources {
+			rp := sources[i].realPath()
+			if rp == "" || !pathMatchesPrefixes(rp, prefixes) {
+				allRealDirect = false
+				break
+			}
+		}
+		if allRealDirect {
+			return classifyDirect
+		}
+		return classifyDefault
+	}
+	if pathMatchesPrefixes(item.Path, prefixes) {
+		return classifyDirect
+	}
+	for i := range sources {
+		if rp := sources[i].realPath(); rp != "" && pathMatchesPrefixes(rp, prefixes) {
+			return classifyDirect
+		}
+	}
+	return classifyDefault
+}
+
+// Service manages the live HTTP reverse proxy and its hot-reloadable configuration.
+type Service struct {
+	mu          sync.RWMutex
+	snap        snapshot
+	cache       map[cacheKey]cacheEntry
+	cacheTTL    time.Duration
+	httpClient  *http.Client
+	transport   http.RoundTripper
+	server      *http.Server
+	boundHost   string
+	boundPort   int
+	lastErr     string
+	directHits  atomic.Int64
+	defaultHits atomic.Int64
+}
+
+// NewService constructs a managed play router service.
+func NewService(transport http.RoundTripper) *Service {
+	if transport == nil {
+		transport = &http.Transport{
+			Proxy:                 nil, // Direct LAN/container communication
+			DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			ForceAttemptHTTP2:     false,
+			MaxIdleConns:          128,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+	}
+	return &Service{
+		cache:    make(map[cacheKey]cacheEntry),
+		cacheTTL: DefaultCacheTTL,
+		transport: transport,
+		httpClient: &http.Client{
+			Transport: transport,
+			Timeout:   ItemLookupTimout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+	}
+}
+
+// Handler builds the HTTP handler for routing video streams and proxying all other requests.
+func (s *Service) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", s.handleHealthz)
+	mux.HandleFunc("/", s.handleProxy)
+	return mux
+}
+
+func (s *Service) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	s.mu.RLock()
+	prefixes := append([]string(nil), s.snap.prefixes...)
+	cacheSize := len(s.cache)
+	s.mu.RUnlock()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":              true,
+		"direct_prefixes": prefixes,
+		"cache_size":      cacheSize,
+	})
+}
+
+func (s *Service) currentSnapshot() snapshot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.snap
+}
+
+func (s *Service) lookupVersionRealPath(ctx context.Context, snap snapshot, itemID, mediaSourceID string, selected *mediaSourceDTO, headers http.Header) string {
+	candidates := make([]string, 0, 2)
+	addCand := func(raw string) {
+		cid := strings.TrimSpace(raw)
+		if cid == "" || cid == itemID {
+			return
+		}
+		for _, existing := range candidates {
+			if existing == cid {
+				return
+			}
+		}
+		candidates = append(candidates, cid)
+	}
+	addCand(mediaSourceID)
+	if selected != nil {
+		addCand(selected.ItemID)
+	}
+	for _, cid := range candidates {
+		reqURL := fmt.Sprintf("%s/emby/Items?Ids=%s&Fields=Path,MediaSources", snap.directBase, url.QueryEscape(cid))
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+		if err != nil {
+			continue
+		}
+		if tok := headers.Get("X-Emby-Token"); tok != "" {
+			req.Header.Set("X-Emby-Token", tok)
+		}
+		resp, err := s.httpClient.Do(req)
+		if err != nil {
+			continue
+		}
+		var payload itemsResponseDTO
+		decErr := json.NewDecoder(resp.Body).Decode(&payload)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || decErr != nil {
+			continue
+		}
+		for i := range payload.Items {
+			vItem := &payload.Items[i]
+			matchedMS := findMediaSource(vItem.MediaSources, mediaSourceID)
+			if matchedMS != nil {
+				if rp := matchedMS.realPath(); rp != "" {
+					return rp
+				}
+				if len(vItem.MediaSources) == 1 {
+					if vp := vItem.realPath(); vp != "" {
+						return vp
+					}
+				}
+				continue
+			}
+			// Reject unrelated items or multi-source items that do not contain mediaSourceID.
+			if len(vItem.MediaSources) == 0 && strings.TrimSpace(vItem.ID) == cid {
+				if vp := vItem.realPath(); vp != "" {
+					return vp
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func (s *Service) resolveStreamUpstream(ctx context.Context, itemID string, r *http.Request) (bool, *url.URL, *url.URL) {
+	snap := s.currentSnapshot()
+	if len(snap.prefixes) == 0 || snap.directBase == "" || snap.directURL == nil {
+		return false, snap.directURL, snap.defaultURL
+	}
+	mediaSourceID := ExtractMediaSourceID(r)
+	key := cacheKey{itemID: itemID, mediaSourceID: mediaSourceID}
+	now := time.Now()
+
+	s.mu.RLock()
+	if s.snap.generation == snap.generation {
+		if entry, ok := s.cache[key]; ok && entry.expiresAt.After(now) {
+			s.mu.RUnlock()
+			return entry.direct, snap.directURL, snap.defaultURL
+		}
+	}
+	s.mu.RUnlock()
+
+	token := snap.novaAPIKey
+	if token == "" {
+		token = ExtractClientToken(r)
+	}
+	reqHeaders := make(http.Header)
+	if token != "" {
+		reqHeaders.Set("X-Emby-Token", token)
+	}
+	reqURL := fmt.Sprintf("%s/emby/Items?Ids=%s&Fields=Path,MediaSources", snap.directBase, url.QueryEscape(itemID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return false, snap.directURL, snap.defaultURL
+	}
+	if token != "" {
+		req.Header.Set("X-Emby-Token", token)
+	}
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		log.Printf("nova_play_router: item lookup error item_id=%s err=%v", itemID, err)
+		return false, snap.directURL, snap.defaultURL
+	}
+	var payload itemsResponseDTO
+	decErr := json.NewDecoder(resp.Body).Decode(&payload)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || decErr != nil || len(payload.Items) == 0 {
+		return false, snap.directURL, snap.defaultURL
+	}
+
+	itemObj := &payload.Items[0]
+	classified := classifyItemSync(itemObj, snap.prefixes, mediaSourceID)
+	var matched bool
+	if classified == classifyNeedsVersionLookup {
+		selected := findMediaSource(itemObj.MediaSources, mediaSourceID)
+		versionPath := s.lookupVersionRealPath(ctx, snap, itemID, mediaSourceID, selected, reqHeaders)
+		if versionPath == "" {
+			log.Printf("nova_play_router: multi-version virtual source missing real path instance=%s item_id=%s media_source_id=%s; routing default without caching",
+				snap.directBase, itemID, mediaSourceID)
+			return false, snap.directURL, snap.defaultURL
+		}
+		matched = pathMatchesPrefixes(versionPath, snap.prefixes)
+	} else {
+		matched = classified == classifyDirect
+	}
+
+	s.mu.Lock()
+	if s.snap.generation == snap.generation {
+		if len(s.cache) >= CacheMaxEntries {
+			clear(s.cache)
+		}
+		s.cache[key] = cacheEntry{direct: matched, expiresAt: time.Now().Add(s.cacheTTL)}
+	}
+	s.mu.Unlock()
+	return matched, snap.directURL, snap.defaultURL
+}
+
+func (s *Service) handleProxy(w http.ResponseWriter, r *http.Request) {
+	snap := s.currentSnapshot()
+	targetURL := snap.defaultURL
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		if itemID := MatchVideoItemID(r.URL.Path); itemID != "" {
+			matched, snapDirect, snapDefault := s.resolveStreamUpstream(r.Context(), itemID, r)
+			if matched {
+				targetURL = snapDirect
+				s.directHits.Add(1)
+			} else {
+				targetURL = snapDefault
+				s.defaultHits.Add(1)
+			}
+		}
+	}
+	if targetURL == nil {
+		http.Error(w, "Upstream not configured", http.StatusServiceUnavailable)
+		return
+	}
+	proxy := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(targetURL)
+			pr.Out.Host = targetURL.Host
+			if pr.In.Header.Get("X-Real-Ip") == "" {
+				if host, _, err := net.SplitHostPort(pr.In.RemoteAddr); err == nil && host != "" {
+					pr.Out.Header.Set("X-Real-Ip", host)
+				}
+			}
+		},
+		Transport: s.transport,
+		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, err error) {
+			if !errors.Is(err, context.Canceled) {
+				log.Printf("nova_play_router: upstream error target=%s path=%s err=%v", targetURL.String(), req.URL.Path, err)
+			}
+			http.Error(rw, "Upstream unavailable", http.StatusBadGateway)
+		},
+	}
+	proxy.ServeHTTP(w, r)
+}
+
+// ClearCache flushes the classification cache and bumps the generation counter.
+func (s *Service) ClearCache() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cleared := len(s.cache)
+	clear(s.cache)
+	s.snap.generation++
+	return cleared
+}
+
+// UpdateConfig hot-reloads routing parameters and starts/stops the listener as needed.
+func (s *Service) UpdateConfig(cfg Config) error {
+	prefixes, err := NormalizePrefixes(cfg.DirectPrefixes)
+	if err != nil {
+		return err
+	}
+	var defaultURL, directURL *url.URL
+	defaultBase := strings.TrimRight(strings.TrimSpace(cfg.DefaultUpstream), "/")
+	directBase := strings.TrimRight(strings.TrimSpace(cfg.DirectUpstream), "/")
+	if defaultBase != "" {
+		defaultURL, err = url.Parse(defaultBase)
+		if err != nil || (defaultURL.Scheme != "http" && defaultURL.Scheme != "https") || defaultURL.Host == "" {
+			return fmt.Errorf("默认上游地址格式无效")
+		}
+	}
+	if directBase != "" {
+		directURL, err = url.Parse(directBase)
+		if err != nil || (directURL.Scheme != "http" && directURL.Scheme != "https") || directURL.Host == "" {
+			return fmt.Errorf("NovaEmby 直连地址格式无效")
+		}
+	}
+
+	s.mu.Lock()
+	changed := s.snap.directBase != directBase || s.snap.novaAPIKey != cfg.NovaAPIKey || !equalStrings(s.snap.prefixes, prefixes)
+	if changed {
+		clear(s.cache)
+		s.snap.generation++
+	}
+	s.snap.defaultBase = defaultBase
+	s.snap.directBase = directBase
+	s.snap.defaultURL = defaultURL
+	s.snap.directURL = directURL
+	s.snap.prefixes = prefixes
+	s.snap.novaAPIKey = cfg.NovaAPIKey
+
+	if !cfg.Enabled {
+		srv := s.server
+		s.server = nil
+		s.boundHost = ""
+		s.boundPort = 0
+		s.lastErr = ""
+		s.mu.Unlock()
+		if srv != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(ctx)
+		}
+		return nil
+	}
+
+	host := strings.TrimSpace(cfg.ListenHost)
+	if host == "" {
+		host = "0.0.0.0"
+	}
+	port := cfg.ListenPort
+	if port == 0 {
+		port = 29991
+	}
+	if s.server != nil && s.boundHost == host && s.boundPort == port {
+		s.lastErr = ""
+		s.mu.Unlock()
+		return nil
+	}
+
+	oldSrv := s.server
+	s.server = nil
+	s.boundHost = ""
+	s.boundPort = 0
+	s.mu.Unlock()
+
+	if oldSrv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = oldSrv.Shutdown(ctx)
+		cancel()
+	}
+
+	ln, err := net.Listen("tcp", net.JoinHostPort(host, fmt.Sprintf("%d", port)))
+	if err != nil {
+		s.mu.Lock()
+		s.lastErr = fmt.Sprintf("端口 %s:%d 启动失败：%v", host, port, err)
+		s.mu.Unlock()
+		return err
+	}
+	addr := ln.Addr().(*net.TCPAddr)
+	srv := &http.Server{
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	s.mu.Lock()
+	s.server = srv
+	s.boundHost = addr.IP.String()
+	s.boundPort = addr.Port
+	s.lastErr = ""
+	s.mu.Unlock()
+
+	go func() {
+		if serveErr := srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			log.Printf("nova_play_router: serve exited err=%v", serveErr)
+		}
+	}()
+	return nil
+}
+
+// Stop gracefully shuts down the active listener.
+func (s *Service) Stop(ctx context.Context) error {
+	s.mu.Lock()
+	srv := s.server
+	s.server = nil
+	s.boundHost = ""
+	s.boundPort = 0
+	s.mu.Unlock()
+	if srv != nil {
+		return srv.Shutdown(ctx)
+	}
+	return nil
+}
+
+// Status returns live state and counters.
+func (s *Service) Status() Status {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return Status{
+		Running:         s.server != nil,
+		BoundHost:       s.boundHost,
+		BoundPort:       s.boundPort,
+		DefaultUpstream: s.snap.defaultBase,
+		DirectUpstream:  s.snap.directBase,
+		DirectPrefixes:  append([]string(nil), s.snap.prefixes...),
+		CacheSize:       len(s.cache),
+		DirectHits:      s.directHits.Load(),
+		DefaultHits:     s.defaultHits.Load(),
+		Error:           s.lastErr,
+	}
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}

@@ -281,10 +281,11 @@ class NovaCD2CompatSettings(BaseModel):
 
 
 class NovaCD2CompatService:
-    def __init__(self, store, organizer, link_cache):
+    def __init__(self, store, organizer, link_cache, dataplane=None):
         self.store = store
         self.organizer = organizer
         self.link_cache = link_cache
+        self.dataplane = dataplane
         self._lock = Lock()
         self._server = None
         self._thread = None
@@ -344,8 +345,25 @@ class NovaCD2CompatService:
         self.apply(cfg)
         return self.status()
 
+    def _push_dataplane(self, cfg):
+        payload = {
+            'enabled': bool(cfg.get('enabled')),
+            'listen_host': cfg.get('listen_host') or '0.0.0.0',
+            'listen_port': int(cfg.get('listen_port') or 19799),
+            'upstream_cd2_url': self.effective_upstream(cfg),
+            'source_roots': list(self.effective_source_roots(cfg)),
+        }
+        try:
+            st = self.dataplane.post('/control/cd2-compat', payload)
+            self.error = st.get('error', '')
+        except Exception as exc:
+            self.error = str(exc)
+
     def refresh_runtime(self):
         with self._lock:
+            if self.dataplane is not None and self.dataplane.active:
+                self._push_dataplane(self.config())
+                return
             if self._server is not None:
                 cfg = self.config()
                 self._server.upstream = self.effective_upstream(cfg)
@@ -354,6 +372,10 @@ class NovaCD2CompatService:
     def apply(self, config=None):
         cfg = config if config is not None else self.config()
         with self._lock:
+            if self.dataplane is not None and self.dataplane.active:
+                self._stop_locked()
+                self._push_dataplane(cfg)
+                return
             if not cfg.get('enabled'):
                 self._stop_locked()
                 self.error = ''
@@ -414,9 +436,25 @@ class NovaCD2CompatService:
 
     def status(self):
         cfg = self.config()
+        if self.dataplane is not None and self.dataplane.active:
+            try:
+                remote = self.dataplane.get('/control/status').get('cd2_compat') or {}
+                return {
+                    **cfg,
+                    'engine': 'go',
+                    'running': bool(remote.get('running')),
+                    'bound_host': remote.get('bound_host', ''),
+                    'bound_port': int(remote.get('bound_port') or 0),
+                    'effective_upstream': self.effective_upstream(cfg),
+                    'effective_source_roots': list(self.effective_source_roots(cfg)),
+                    'error': remote.get('error') or self.error,
+                }
+            except Exception as exc:
+                self.error = f'Go 数据面通信失败：{exc}'
         running = bool(self._server is not None and self._thread is not None and self._thread.is_alive())
         return {
             **cfg,
+            'engine': 'python',
             'running': running,
             'bound_host': self._bound[0] if self._bound else '',
             'bound_port': self._bound[1] if self._bound else 0,

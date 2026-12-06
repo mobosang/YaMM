@@ -120,7 +120,8 @@ function linesToList(raw){return String(raw||'').split(/\r?\n/).map(s=>s.trim())
 function renderNovaStatus(data, fillForms){
   const cd2=data.cd2_compat, rt=data.play_router;
   if($('nova-cd2-state')&&cd2){
-    $('nova-cd2-state').textContent=cd2.running?`运行中 (:${cd2.bound_port})`:cd2.enabled?'启动失败':'未启用';
+    const eng=cd2.engine==='go'?' · Go':'';
+    $('nova-cd2-state').textContent=(cd2.running?`运行中 (:${cd2.bound_port})`:cd2.enabled?'启动失败':'未启用')+eng;
     const parts=[];
     if(cd2.effective_upstream)parts.push('上游 CD2：'+cd2.effective_upstream);
     if(cd2.effective_source_roots?.length)parts.push('拦截前缀：'+cd2.effective_source_roots.join('、'));
@@ -137,7 +138,8 @@ function renderNovaStatus(data, fillForms){
     }
   }
   if($('nova-router-state')&&rt){
-    $('nova-router-state').textContent=rt.running?`运行中 (:${rt.bound_port})`:rt.enabled?'启动失败':'未启用';
+    const eng=rt.engine==='go'?' · Go':'';
+    $('nova-router-state').textContent=(rt.running?`运行中 (:${rt.bound_port})`:rt.enabled?'启动失败':'未启用')+eng;
     const parts=[];
     if(rt.effective_direct_upstream)parts.push('NovaEmby 直连：'+rt.effective_direct_upstream);
     if(rt.effective_prefixes?.length)parts.push('直连前缀：'+rt.effective_prefixes.join('、'));
