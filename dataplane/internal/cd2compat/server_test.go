@@ -315,18 +315,40 @@ func TestStaleConfigVersionDoesNotOverwriteNewerPort(t *testing.T) {
 	// Newer config C (version 2) arrives first.
 	if err := svc.UpdateConfig(Config{
 		Enabled: true, ListenHost: "127.0.0.1", ListenPort: portC,
-		UpstreamCD2URL: "http://cd2.local:19798", ConfigVersion: 2,
+		UpstreamCD2URL: "http://cd2.local:19798", SourceRoots: []string{"/new/"}, ConfigVersion: 2,
 	}); err != nil {
 		t.Fatalf("bind C: %v", err)
 	}
 	// Stale config B (version 1) arrives late -> must be ignored without touching C.
 	if err := svc.UpdateConfig(Config{
 		Enabled: true, ListenHost: "127.0.0.1", ListenPort: portB,
-		UpstreamCD2URL: "http://cd2.local:19798", ConfigVersion: 1,
+		UpstreamCD2URL: "http://cd2.local:19798", SourceRoots: []string{"/old/"}, ConfigVersion: 1,
 	}); err != nil {
 		t.Fatalf("stale B returned error: %v", err)
 	}
-	if st := svc.Status(); !st.Running || st.BoundPort != portC {
-		t.Fatalf("expected C (%d) to remain bound after stale B, got %+v", portC, st)
+	// Same version (2) with different SourceRoots -> must also be ignored.
+	if err := svc.UpdateConfig(Config{
+		Enabled: true, ListenHost: "127.0.0.1", ListenPort: portC,
+		UpstreamCD2URL: "http://cd2.local:19798", SourceRoots: []string{"/old/"}, ConfigVersion: 2,
+	}); err != nil {
+		t.Fatalf("same-ver different roots returned error: %v", err)
+	}
+	st := svc.Status()
+	if !st.Running || st.BoundPort != portC || len(st.SourceRoots) != 1 || st.SourceRoots[0] != "/new/" {
+		t.Fatalf("expected C (%d, /new/) to remain active, got %+v", portC, st)
+	}
+
+	// Disable with version 3, then replay a legacy version 0 enable -> must NOT reopen listener.
+	if err := svc.UpdateConfig(Config{Enabled: false, ConfigVersion: 3}); err != nil {
+		t.Fatalf("disable v3: %v", err)
+	}
+	if err := svc.UpdateConfig(Config{
+		Enabled: true, ListenHost: "127.0.0.1", ListenPort: portB,
+		UpstreamCD2URL: "http://cd2.local:19798", ConfigVersion: 0,
+	}); err != nil {
+		t.Fatalf("stale v0 enable returned error: %v", err)
+	}
+	if st2 := svc.Status(); st2.Running {
+		t.Fatalf("stale version 0 enable reopened disabled listener: %+v", st2)
 	}
 }

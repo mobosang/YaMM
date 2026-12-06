@@ -692,6 +692,96 @@ class GoDataplaneBridgeTests(unittest.IsolatedAsyncioTestCase):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
+    async def test_section6_derived_versions_in_process_port_switch_healthz_and_lost_traffic_reply(self):
+        import app.main as main_mod
+
+        switch_entered = threading.Event()
+        release_switch = threading.Event()
+
+        class Section6Dataplane(FakeGoDataplane):
+            def __init__(self):
+                super().__init__()
+                self.configured = True
+                self.instance_id = 1
+                self.drop_traffic_reply = True
+
+            def post(self, path, payload, *, timeout=None):
+                if path == '/control/cd2-compat' and payload.get('listen_port') == 19888:
+                    switch_entered.set()
+                    release_switch.wait(timeout=3.0)
+                if path == '/control/traffic':
+                    # Apply on Go side, then drop the HTTP reply to simulate timeout/lost response.
+                    super().post(path, payload, timeout=timeout)
+                    if self.drop_traffic_reply:
+                        raise TimeoutError('simulated lost response after Go applied traffic config')
+                    return {'enabled': True, 'running': True, 'error': ''}
+                return super().post(path, payload, timeout=timeout)
+
+        dp = Section6Dataplane()
+        cd2_svc = NovaCD2CompatService(self.store, self.organizer, None, dataplane=dp)
+        router_svc = NovaPlayRouterService(self.store, self.strm, dataplane=dp)
+        traffic_svc = OrganizerTraffic(self.store, self.organizer, dataplane=dp)
+
+        # 6.2: Initial _config_ver must start >= 1 (never 0).
+        self.assertGreaterEqual(cd2_svc._config_ver, 1)
+        self.assertGreaterEqual(router_svc._config_ver, 1)
+
+        # 6.1: Derived STRM prefix refresh must strictly bump router config_version.
+        await router_svc.save(NovaPlayRouterSettings(
+            enabled=True, listen_host='0.0.0.0', listen_port=29991,
+            default_upstream='http://rt:29990', direct_upstream='http://nova:8098',
+        ))
+        ver_before = dp.router_cfg['config_version']
+        await router_svc.arefresh_runtime()
+        self.assertGreater(dp.router_cfg['config_version'], ver_before)
+
+        # 6.3A: POST /control/traffic applies in Go but reply is lost -> probe /control/status confirms takeover.
+        traffic_svc.save({'enabled': True, 'profile_id': 1, 'cloud_path': '/光鸭云盘'})
+        taken = await traffic_svc.async_dataplane()
+        self.assertTrue(taken)
+        self.assertTrue(traffic_svc._go_ready_for(OrganizerTraffic.key('http://127.0.0.1:19798', '/光鸭云盘')))
+
+        # 6.4: In-process port switch A -> B must immediately mark /healthz 503 until B binds.
+        orig_state = {
+            'dataplane': getattr(main_mod.app.state, 'dataplane', None),
+            'nova_cd2': getattr(main_mod.app.state, 'nova_cd2', None),
+            'nova_router': getattr(main_mod.app.state, 'nova_router', None),
+            'organizer_traffic': getattr(main_mod.app.state, 'organizer_traffic', None),
+        }
+        main_mod.app.state.dataplane = dp
+        main_mod.app.state.nova_cd2 = cd2_svc
+        main_mod.app.state.nova_router = router_svc
+        main_mod.app.state.organizer_traffic = traffic_svc
+        try:
+            await cd2_svc.asave(NovaCD2CompatSettings(enabled=True, listen_host='0.0.0.0', listen_port=19799))
+            transport = httpx.ASGITransport(app=main_mod.app)
+            async with httpx.AsyncClient(transport=transport, base_url='http://testserver') as http:
+                self.assertEqual((await http.get('/healthz')).status_code, 200)
+
+                switch_task = asyncio.create_task(
+                    cd2_svc.asave(NovaCD2CompatSettings(enabled=True, listen_host='0.0.0.0', listen_port=19888))
+                )
+                deadline = time.monotonic() + 3.0
+                while not switch_entered.is_set() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.02)
+                self.assertTrue(switch_entered.is_set())
+
+                # Mid-switch window: A stopped, B not yet bound -> /healthz must return 503.
+                self.assertEqual((await http.get('/healthz')).status_code, 503)
+
+                release_switch.set()
+                await switch_task
+                # B is now bound -> /healthz returns 200.
+                self.assertEqual((await http.get('/healthz')).status_code, 200)
+        finally:
+            release_switch.set()
+            for key, val in orig_state.items():
+                if val is None:
+                    if hasattr(main_mod.app.state, key):
+                        delattr(main_mod.app.state, key)
+                else:
+                    setattr(main_mod.app.state, key, val)
+
 
 if __name__ == '__main__':
     unittest.main()

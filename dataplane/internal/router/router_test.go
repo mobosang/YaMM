@@ -268,3 +268,70 @@ func TestPreservesForwardedHeadersAndAvoidsRebindOnSameRequestedHost(t *testing.
 		t.Fatalf("expected server instance to be preserved without rebind on same requested host/port")
 	}
 }
+
+func TestRouterConfigVersionRejectsStaleAndSameVersionDifferentPrefixes(t *testing.T) {
+	tr := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/emby/Items" {
+			return jsonResp(200, map[string]any{
+				"Items": []map[string]any{{
+					"Id":   "500",
+					"Path": "/strm-115/movie.strm",
+					"MediaSources": []map[string]any{
+						{"Id": "ms-gy", "Path": "/strm-gy-new/movie.strm"},
+						{"Id": "ms-115", "Path": "/strm-115/movie.strm"},
+					},
+				}},
+			}), nil
+		}
+		loc := "https://cdn-115.example/movie.mkv"
+		if req.URL.Host == "nova:8098" {
+			loc = "https://cdn.guangyacdn.com/movie.mkv"
+		}
+		return &http.Response{
+			StatusCode: 302,
+			Header:     http.Header{"Location": []string{loc}},
+			Body:       io.NopCloser(strings.NewReader("")),
+		}, nil
+	})
+	svc := NewService(tr)
+	_ = svc.UpdateConfig(Config{
+		DefaultUpstream: "http://rt:29990",
+		DirectUpstream:  "http://nova:8098",
+		DirectPrefixes:  []string{"/strm-gy-new/"},
+		ConfigVersion:   2,
+	})
+	// Late stale version 1 and same version 2 with old prefix must both be rejected.
+	_ = svc.UpdateConfig(Config{
+		DefaultUpstream: "http://rt:29990",
+		DirectUpstream:  "http://nova:8098",
+		DirectPrefixes:  []string{"/strm-gy-old/"},
+		ConfigVersion:   1,
+	})
+	_ = svc.UpdateConfig(Config{
+		DefaultUpstream: "http://rt:29990",
+		DirectUpstream:  "http://nova:8098",
+		DirectPrefixes:  []string{"/strm-gy-old/"},
+		ConfigVersion:   2,
+	})
+	// Legacy version 0 must also be rejected once appliedVer > 0.
+	_ = svc.UpdateConfig(Config{
+		DefaultUpstream: "http://rt:29990",
+		DirectUpstream:  "http://nova:8098",
+		DirectPrefixes:  []string{"/strm-gy-old/"},
+		ConfigVersion:   0,
+	})
+
+	if st := svc.Status(); len(st.DirectPrefixes) != 1 || st.DirectPrefixes[0] != "/strm-gy-new/" {
+		t.Fatalf("stale prefix overwrote router config: %+v", st.DirectPrefixes)
+	}
+	recGy := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(recGy, httptest.NewRequest("GET", "/emby/Videos/500/original?MediaSourceId=ms-gy", nil))
+	if recGy.Code != 302 || !strings.Contains(recGy.Header().Get("Location"), "guangyacdn.com") {
+		t.Fatalf("expected Guangya direct 302, got %d %s", recGy.Code, recGy.Header().Get("Location"))
+	}
+	rec115 := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(rec115, httptest.NewRequest("GET", "/emby/Videos/500/original?MediaSourceId=ms-115", nil))
+	if rec115.Code != 302 || !strings.Contains(rec115.Header().Get("Location"), "cdn-115.example") {
+		t.Fatalf("expected 115 proxy 302, got %d %s", rec115.Code, rec115.Header().Get("Location"))
+	}
+}

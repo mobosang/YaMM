@@ -112,20 +112,13 @@ func TestSamplerClearsRunningOnDBOpenFailureAndAllowsRestart(t *testing.T) {
 	if err := s.UpdateConfig(cfg); err != nil {
 		t.Fatalf("UpdateConfig: %v", err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		st := s.Status()
-		if !st.Running && st.Error != "" {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	// Must IMMEDIATELY report Running=false and non-empty Error (no premature running=true before openDB).
 	st := s.Status()
 	if st.Running {
-		t.Fatalf("expected Running=false after DB open failure, got %+v", st)
+		t.Fatalf("expected Running=false immediately after DB open failure, got %+v", st)
 	}
 	if st.Error == "" {
-		t.Fatalf("expected non-empty error after DB open failure")
+		t.Fatalf("expected non-empty error immediately after DB open failure")
 	}
 
 	// Replace with valid file path and re-apply the exact same cfg -> must start cleanly.

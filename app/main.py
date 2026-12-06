@@ -97,8 +97,6 @@ async def lifespan(app):
         rt_cfg = app.state.nova_router.config()
         cd2_on = bool(cd2_cfg.get('enabled'))
         router_on = bool(rt_cfg.get('enabled'))
-        if not cd2_on and not router_on:
-            return
         try:
             st = await asyncio.to_thread(dp.get, '/control/status')
         except Exception:
@@ -106,26 +104,53 @@ async def lifespan(app):
                 if cd2_on:
                     app.state.nova_cd2._dp_running = False
                     app.state.nova_cd2._dp_instance_id = inst
+                    app.state.nova_cd2._dp_bound_target = None
                 if router_on:
                     app.state.nova_router._dp_running = False
                     app.state.nova_router._dp_instance_id = inst
+                    app.state.nova_router._dp_bound_target = None
             return
         if inst != getattr(dp, 'instance_id', 0):
             return
         cd2_st = st.get('cd2_compat') or {}
         rt_st = st.get('play_router') or {}
-        cd2_expected_port = int(cd2_cfg.get('listen_port') or 19799)
-        rt_expected_port = int(rt_cfg.get('listen_port') or 29991)
-        cd2_ok = bool(cd2_st.get('running')) and int(cd2_st.get('bound_port') or 0) == cd2_expected_port
-        rt_ok = bool(rt_st.get('running')) and int(rt_st.get('bound_port') or 0) == rt_expected_port
-        app.state.nova_cd2._dp_running = cd2_ok
-        app.state.nova_cd2._dp_instance_id = inst
-        app.state.nova_router._dp_running = rt_ok
-        app.state.nova_router._dp_instance_id = inst
-        if cd2_on and not cd2_ok:
-            await app.state.nova_cd2.aapply()
-        if router_on and not rt_ok:
-            await app.state.nova_router.apply()
+
+        cd2_running = bool(cd2_st.get('running'))
+        if cd2_on:
+            cd2_expected_port = int(cd2_cfg.get('listen_port') or 19799)
+            cd2_expected_roots = list(app.state.nova_cd2.effective_source_roots(cd2_cfg))
+            cd2_expected_up = (app.state.nova_cd2.effective_upstream(cd2_cfg) or '').rstrip('/')
+            cd2_actual_up = (cd2_st.get('upstream_cd2_url') or '').rstrip('/')
+            cd2_actual_roots = list(cd2_st.get('source_roots') or [])
+            cd2_port_ok = cd2_running and int(cd2_st.get('bound_port') or 0) == cd2_expected_port
+            cd2_ok = cd2_port_ok and cd2_actual_roots == cd2_expected_roots and cd2_actual_up == cd2_expected_up
+            app.state.nova_cd2._dp_running = cd2_port_ok
+            app.state.nova_cd2._dp_instance_id = inst
+            app.state.nova_cd2._dp_bound_target = app.state.nova_cd2._target_bind(cd2_cfg) if cd2_port_ok else None
+            if not cd2_ok:
+                await app.state.nova_cd2.aapply(cd2_cfg)
+        elif cd2_running:
+            await app.state.nova_cd2.aapply(cd2_cfg)
+
+        rt_running = bool(rt_st.get('running'))
+        if router_on:
+            rt_expected_port = int(rt_cfg.get('listen_port') or 29991)
+            rt_expected_prefixes = list(app.state.nova_router.effective_prefixes(rt_cfg))
+            rt_expected_direct = (app.state.nova_router.effective_direct_upstream(rt_cfg) or '').rstrip('/')
+            rt_expected_default = (rt_cfg.get('default_upstream') or '').rstrip('/')
+            rt_actual_direct = (rt_st.get('direct_upstream') or '').rstrip('/')
+            rt_actual_default = (rt_st.get('default_upstream') or '').rstrip('/')
+            rt_actual_prefixes = list(rt_st.get('direct_prefixes') or [])
+            rt_port_ok = rt_running and int(rt_st.get('bound_port') or 0) == rt_expected_port
+            rt_ok = (rt_port_ok and rt_actual_prefixes == rt_expected_prefixes
+                     and rt_actual_direct == rt_expected_direct and rt_actual_default == rt_expected_default)
+            app.state.nova_router._dp_running = rt_port_ok
+            app.state.nova_router._dp_instance_id = inst
+            app.state.nova_router._dp_bound_target = app.state.nova_router._target_bind(rt_cfg) if rt_port_ok else None
+            if not rt_ok:
+                await app.state.nova_router.apply(rt_cfg)
+        elif rt_running:
+            await app.state.nova_router.apply(rt_cfg)
 
     tasks = [asyncio.create_task(tg.run()), asyncio.create_task(app.state.worker.run()),
              asyncio.create_task(app.state.organizer.run()), asyncio.create_task(app.state.organizer_traffic.run()),
@@ -200,16 +225,18 @@ async def index():
 async def health():
     dp = getattr(app.state, 'dataplane', None)
     if dp is not None and dp.configured:
-        cd2_on = bool(app.state.nova_cd2.config().get('enabled'))
-        router_on = bool(app.state.nova_router.config().get('enabled'))
+        cd2_cfg = app.state.nova_cd2.config()
+        rt_cfg = app.state.nova_router.config()
+        cd2_on = bool(cd2_cfg.get('enabled'))
+        router_on = bool(rt_cfg.get('enabled'))
         traffic_on = bool(app.state.organizer_traffic.config().get('enabled'))
         if not dp.active:
             if cd2_on or router_on or traffic_on:
                 return JSONResponse({'status': 'degraded', 'dataplane': 'down'}, status_code=503)
         else:
-            if cd2_on and not app.state.nova_cd2.is_dataplane_ready():
+            if cd2_on and not app.state.nova_cd2.is_dataplane_ready(cd2_cfg):
                 return JSONResponse({'status': 'degraded', 'cd2_compat': 'down'}, status_code=503)
-            if router_on and not app.state.nova_router.is_dataplane_ready():
+            if router_on and not app.state.nova_router.is_dataplane_ready(rt_cfg):
                 return JSONResponse({'status': 'degraded', 'play_router': 'down'}, status_code=503)
     return {'status': 'ok'}
 
@@ -286,7 +313,7 @@ async def save_guangya_mount(value: GuangyaMountSetting):
             names = '、'.join(referencing[:3]) + (' 等' if len(referencing) > 3 else '')
             raise ValueError(f'整理方案「{names}」仍在使用旧挂载根 {old_mount}，请先更新方案路径后再修改')
     cleaned = store.set_guangya_mount(value.path)
-    app.state.nova_cd2.refresh_runtime()
+    await app.state.nova_cd2.arefresh_runtime()
     return {'guangya_mount': cleaned}
 
 
@@ -353,7 +380,7 @@ async def strm_status(plan_id: int | None = Query(None, ge=1), page: int = Query
 @app.post('/api/strm/settings')
 async def strm_save(value: StrmSettings, plan_id: int | None = Query(None, ge=1)):
     saved_id = app.state.strm.save(value, plan_id)
-    app.state.nova_router.refresh_runtime()
+    await app.state.nova_router.arefresh_runtime()
     return {'id': saved_id}
 
 
@@ -385,7 +412,7 @@ async def strm_run(plan_id: int = Query(..., ge=1)):
 @app.delete('/api/strm/plans/{plan_id}')
 async def strm_delete(plan_id: int):
     app.state.strm.delete(plan_id)
-    app.state.nova_router.refresh_runtime()
+    await app.state.nova_router.arefresh_runtime()
     return {'ok': True}
 
 
@@ -397,22 +424,22 @@ async def organizer_status(page: int = Query(1, ge=1, le=1_000_000), profile_id:
 @app.post('/api/organizer/profiles')
 async def organizer_create(value: OrganizerProfileForm):
     profile_id = app.state.organizer.create(value.name or '', value.model_dump(exclude_unset=True), value.copy_from)
-    app.state.nova_cd2.refresh_runtime()
+    await app.state.nova_cd2.arefresh_runtime()
     return {'id': profile_id}
 
 
 @app.delete('/api/organizer/profiles/{profile_id}')
 async def organizer_delete(profile_id: int):
     app.state.organizer.delete(profile_id)
-    app.state.nova_cd2.refresh_runtime()
+    await app.state.nova_cd2.arefresh_runtime()
     return {'ok': True}
 
 
 @app.post('/api/organizer/settings')
 async def organizer_settings(value: OrganizerProfileForm, profile_id: int = Query(1, ge=1)):
     app.state.organizer.save(value.model_dump(exclude_unset=True), profile_id, value.name)
-    app.state.nova_cd2.refresh_runtime()
-    app.state.organizer_traffic.sync_dataplane()
+    await app.state.nova_cd2.arefresh_runtime()
+    await app.state.organizer_traffic.async_dataplane()
     return {'ok': True}
 
 

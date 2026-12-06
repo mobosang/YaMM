@@ -423,12 +423,24 @@ func (s *Sampler) UpdateConfig(cfg Config) error {
 		return nil
 	}
 
+	// Open SQLite synchronously before reporting running=true so callers never assume takeover on DB open failure.
+	db, err := s.openDB()
+	if err != nil {
+		s.mu.Lock()
+		if s.gen == myGen {
+			s.lastErr = fmt.Sprintf("打开流量数据库失败：%v", err)
+		}
+		s.mu.Unlock()
+		return nil
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	s.mu.Lock()
 	if s.gen != myGen {
 		s.mu.Unlock()
 		cancel()
+		_ = db.Close()
 		return nil
 	}
 	s.running = true
@@ -436,7 +448,7 @@ func (s *Sampler) UpdateConfig(cfg Config) error {
 	s.doneCh = done
 	s.mu.Unlock()
 
-	go s.loop(ctx, done, myGen, cfg, SourceKey(cfg.CD2URL, cfg.CloudPath))
+	go s.loop(ctx, done, myGen, cfg, SourceKey(cfg.CD2URL, cfg.CloudPath), db)
 	return nil
 }
 
@@ -446,8 +458,9 @@ func (s *Sampler) isCurrentGen(gen uint64) bool {
 	return s.gen == gen
 }
 
-func (s *Sampler) loop(ctx context.Context, done chan struct{}, gen uint64, cfg Config, source string) {
+func (s *Sampler) loop(ctx context.Context, done chan struct{}, gen uint64, cfg Config, source string, db *sql.DB) {
 	defer func() {
+		_ = db.Close()
 		s.mu.Lock()
 		if s.gen == gen {
 			s.running = false
@@ -457,16 +470,6 @@ func (s *Sampler) loop(ctx context.Context, done chan struct{}, gen uint64, cfg 
 		s.mu.Unlock()
 		close(done)
 	}()
-	db, err := s.openDB()
-	if err != nil {
-		s.mu.Lock()
-		if s.gen == gen {
-			s.lastErr = fmt.Sprintf("打开流量数据库失败：%v", err)
-		}
-		s.mu.Unlock()
-		return
-	}
-	defer func() { _ = db.Close() }()
 
 	ticker := time.NewTicker(SampleInterval)
 	defer ticker.Stop()

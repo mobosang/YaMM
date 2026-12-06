@@ -303,6 +303,7 @@ type Service struct {
 	mu          sync.RWMutex
 	cfgGen      uint64
 	appliedVer  uint64
+	appliedCfg  Config
 	snap        snapshot
 	cache       map[cacheKey]cacheEntry
 	cacheTTL    time.Duration
@@ -572,6 +573,16 @@ func (s *Service) ClearCache() int {
 	return cleared
 }
 
+func sameRouterConfig(a, b Config) bool {
+	return a.Enabled == b.Enabled &&
+		a.ListenHost == b.ListenHost &&
+		a.ListenPort == b.ListenPort &&
+		a.DefaultUpstream == b.DefaultUpstream &&
+		a.DirectUpstream == b.DirectUpstream &&
+		a.NovaAPIKey == b.NovaAPIKey &&
+		equalStrings(a.DirectPrefixes, b.DirectPrefixes)
+}
+
 // UpdateConfig hot-reloads routing parameters and starts/stops the listener as needed.
 func (s *Service) UpdateConfig(cfg Config) error {
 	prefixes, err := NormalizePrefixes(cfg.DirectPrefixes)
@@ -593,15 +604,32 @@ func (s *Service) UpdateConfig(cfg Config) error {
 			return fmt.Errorf("NovaEmby 直连地址格式无效")
 		}
 	}
+	normCfg := Config{
+		Enabled:         cfg.Enabled,
+		ListenHost:      strings.TrimSpace(cfg.ListenHost),
+		ListenPort:      cfg.ListenPort,
+		DefaultUpstream: defaultBase,
+		DirectUpstream:  directBase,
+		NovaAPIKey:      cfg.NovaAPIKey,
+		DirectPrefixes:  prefixes,
+		ConfigVersion:   cfg.ConfigVersion,
+	}
 
 	s.mu.Lock()
-	if cfg.ConfigVersion > 0 && cfg.ConfigVersion < s.appliedVer {
-		s.mu.Unlock()
-		return nil
+	if s.appliedVer > 0 {
+		if cfg.ConfigVersion < s.appliedVer {
+			s.mu.Unlock()
+			return nil
+		}
+		if cfg.ConfigVersion == s.appliedVer && !sameRouterConfig(s.appliedCfg, normCfg) {
+			s.mu.Unlock()
+			return nil
+		}
 	}
 	if cfg.ConfigVersion > s.appliedVer {
 		s.appliedVer = cfg.ConfigVersion
 	}
+	s.appliedCfg = normCfg
 	s.cfgGen++
 	myGen := s.cfgGen
 	changed := s.snap.directBase != directBase || s.snap.novaAPIKey != cfg.NovaAPIKey || !equalStrings(s.snap.prefixes, prefixes)

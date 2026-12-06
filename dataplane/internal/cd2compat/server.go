@@ -104,6 +104,7 @@ type Service struct {
 	mu          sync.RWMutex
 	cfgGen      uint64
 	appliedVer  uint64
+	appliedCfg  Config
 	upstream    string
 	sourceRoots []string
 	cache       *LinkCache
@@ -383,6 +384,21 @@ func (s *Service) handlePOST(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func sameCD2Config(a, b Config) bool {
+	if a.Enabled != b.Enabled || a.ListenHost != b.ListenHost || a.ListenPort != b.ListenPort || a.UpstreamCD2URL != b.UpstreamCD2URL {
+		return false
+	}
+	if len(a.SourceRoots) != len(b.SourceRoots) {
+		return false
+	}
+	for i := range a.SourceRoots {
+		if a.SourceRoots[i] != b.SourceRoots[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // UpdateConfig hot-reloads upstream/source roots and starts/stops the listener.
 func (s *Service) UpdateConfig(cfg Config) error {
 	roots, err := NormalizeSourceRoots(cfg.SourceRoots)
@@ -396,15 +412,30 @@ func (s *Service) UpdateConfig(cfg Config) error {
 			return fmt.Errorf("上游 CD2 地址格式无效")
 		}
 	}
+	normCfg := Config{
+		Enabled:        cfg.Enabled,
+		ListenHost:     strings.TrimSpace(cfg.ListenHost),
+		ListenPort:     cfg.ListenPort,
+		UpstreamCD2URL: upstream,
+		SourceRoots:    roots,
+		ConfigVersion:  cfg.ConfigVersion,
+	}
 
 	s.mu.Lock()
-	if cfg.ConfigVersion > 0 && cfg.ConfigVersion < s.appliedVer {
-		s.mu.Unlock()
-		return nil
+	if s.appliedVer > 0 {
+		if cfg.ConfigVersion < s.appliedVer {
+			s.mu.Unlock()
+			return nil
+		}
+		if cfg.ConfigVersion == s.appliedVer && !sameCD2Config(s.appliedCfg, normCfg) {
+			s.mu.Unlock()
+			return nil
+		}
 	}
 	if cfg.ConfigVersion > s.appliedVer {
 		s.appliedVer = cfg.ConfigVersion
 	}
+	s.appliedCfg = normCfg
 	s.cfgGen++
 	myGen := s.cfgGen
 	s.upstream = upstream

@@ -120,6 +120,20 @@ class OrganizerTraffic:
             self._go_instance_id = None
         return False
 
+    def _probe_go_traffic(self, payload, inst):
+        """Verify whether Go already accepted and started sampling for payload when POST outcome is uncertain."""
+        if not payload.get('enabled') or self.dataplane is None or not self.dataplane.active:
+            return False
+        expected_source = self.key(payload['cd2_url'], payload['cloud_path'])
+        try:
+            st = self.dataplane.get('/control/status')
+            remote = (st or {}).get('traffic') or {}
+            if remote.get('running') and remote.get('source') == expected_source:
+                return self._record_go_sync(payload, inst, remote)
+        except Exception:
+            pass
+        return False
+
     def sync_dataplane(self):
         if self.dataplane is None or not self.dataplane.active:
             self._go_source = None
@@ -131,6 +145,8 @@ class OrganizerTraffic:
             resp = self.dataplane.post('/control/traffic', payload)
             return self._record_go_sync(payload, inst, resp)
         except Exception as exc:
+            if self._probe_go_traffic(payload, inst):
+                return True
             self._go_source = None
             self._go_instance_id = None
             self.error = f'Go 流量采样配置同步失败：{exc}'
@@ -147,6 +163,8 @@ class OrganizerTraffic:
             resp = await asyncio.to_thread(self.dataplane.post, '/control/traffic', payload)
             return self._record_go_sync(payload, inst, resp)
         except Exception as exc:
+            if await asyncio.to_thread(self._probe_go_traffic, payload, inst):
+                return True
             self._go_source = None
             self._go_instance_id = None
             self.error = f'Go 流量采样配置同步失败：{exc}'

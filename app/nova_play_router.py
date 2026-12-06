@@ -420,9 +420,10 @@ class NovaPlayRouterService:
         self._task = None
         self._runtime = None
         self._bound = None
-        self._config_ver = 0
+        self._config_ver = 1
         self._dp_running = None
         self._dp_instance_id = None
+        self._dp_bound_target = None
         self.error = ''
 
     def config(self):
@@ -514,14 +515,19 @@ class NovaPlayRouterService:
         cfg = self.validate(settings)
         self.store.set('nova_play_router', cfg)
         self._config_ver += 1
-        await self.apply(cfg)
+        ver = self._config_ver
+        await self.apply(cfg, config_ver=ver)
         return await self.astatus()
 
+    def _target_bind(self, cfg):
+        return (cfg.get('listen_host') or '0.0.0.0', int(cfg.get('listen_port') or 29991))
+
     def _build_dataplane_payload(self, cfg, *, config_ver=None):
+        host, port = self._target_bind(cfg)
         return {
             'enabled': bool(cfg.get('enabled')),
-            'listen_host': cfg.get('listen_host') or '0.0.0.0',
-            'listen_port': int(cfg.get('listen_port') or 29991),
+            'listen_host': host,
+            'listen_port': port,
             'default_upstream': cfg.get('default_upstream') or '',
             'direct_upstream': self.effective_direct_upstream(cfg),
             'nova_api_key': self.effective_api_key(cfg),
@@ -529,31 +535,66 @@ class NovaPlayRouterService:
             'config_version': int(self._config_ver if config_ver is None else config_ver),
         }
 
-    def is_dataplane_ready(self):
+    def is_dataplane_ready(self, cfg=None):
         if self.dataplane is None or not self.dataplane.active:
             return False
         inst = getattr(self.dataplane, 'instance_id', 0)
-        return self._dp_running is True and self._dp_instance_id == inst
+        if not (self._dp_running is True and self._dp_instance_id == inst):
+            return False
+        cur = cfg if cfg is not None else self.config()
+        if not cur.get('enabled'):
+            return True
+        return self._dp_bound_target == self._target_bind(cur)
 
-    def _push_dataplane(self, cfg):
-        ver = self._config_ver
+    def _prepare_target_transition(self, cfg):
+        target = self._target_bind(cfg) if cfg.get('enabled') else None
+        if target != self._dp_bound_target:
+            self._dp_running = False
+            self._dp_bound_target = None
+        return target
+
+    def _push_dataplane(self, cfg, *, config_ver=None):
+        ver = self._config_ver if config_ver is None else config_ver
+        if ver < self._config_ver:
+            return
         inst = getattr(self.dataplane, 'instance_id', 0)
+        target = self._prepare_target_transition(cfg)
         payload = self._build_dataplane_payload(cfg, config_ver=ver)
         try:
             st = self.dataplane.post('/control/play-router', payload)
             if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
-                self._dp_running = bool(st.get('running'))
+                running = bool(st.get('running'))
+                self._dp_running = running
                 self._dp_instance_id = inst
+                self._dp_bound_target = target if running else None
                 self.error = st.get('error', '')
         except Exception as exc:
             if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
                 self._dp_running = False
                 self._dp_instance_id = inst
+                self._dp_bound_target = None
                 self.error = str(exc)
 
     def refresh_runtime(self):
+        self._config_ver += 1
+        ver = self._config_ver
         if self.dataplane is not None and self.dataplane.active:
-            self._push_dataplane(self.config())
+            self._push_dataplane(self.config(), config_ver=ver)
+            return
+        if self._runtime is not None:
+            cfg = self.config()
+            self._runtime.update(
+                cfg.get('default_upstream', ''),
+                self.effective_direct_upstream(cfg),
+                self.effective_prefixes(cfg),
+                self.effective_api_key(cfg),
+            )
+
+    async def arefresh_runtime(self):
+        self._config_ver += 1
+        ver = self._config_ver
+        if self.dataplane is not None and self.dataplane.active:
+            await self.apply(self.config(), config_ver=ver)
             return
         if self._runtime is not None:
             cfg = self.config()
@@ -587,26 +628,35 @@ class NovaPlayRouterService:
             return 0
         return self._runtime.clear_cache()
 
-    async def apply(self, config=None):
+    async def apply(self, config=None, *, config_ver=None):
         cfg = config if config is not None else self.config()
-        async with self._lock:
-            if self.dataplane is not None and self.dataplane.active:
-                await self._stop_locked()
-                ver = self._config_ver
-                inst = getattr(self.dataplane, 'instance_id', 0)
-                payload = self._build_dataplane_payload(cfg, config_ver=ver)
-                try:
-                    st = await asyncio.to_thread(self.dataplane.post, '/control/play-router', payload)
-                    if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
-                        self._dp_running = bool(st.get('running'))
-                        self._dp_instance_id = inst
-                        self.error = st.get('error', '')
-                except Exception as exc:
-                    if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
-                        self._dp_running = False
-                        self._dp_instance_id = inst
-                        self.error = str(exc)
+        ver = self._config_ver if config_ver is None else config_ver
+        if self.dataplane is not None and self.dataplane.active:
+            if ver < self._config_ver:
                 return
+            async with self._lock:
+                await self._stop_locked()
+            if ver < self._config_ver:
+                return
+            inst = getattr(self.dataplane, 'instance_id', 0)
+            target = self._prepare_target_transition(cfg)
+            payload = self._build_dataplane_payload(cfg, config_ver=ver)
+            try:
+                st = await asyncio.to_thread(self.dataplane.post, '/control/play-router', payload)
+                if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
+                    running = bool(st.get('running'))
+                    self._dp_running = running
+                    self._dp_instance_id = inst
+                    self._dp_bound_target = target if running else None
+                    self.error = st.get('error', '')
+            except Exception as exc:
+                if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
+                    self._dp_running = False
+                    self._dp_instance_id = inst
+                    self._dp_bound_target = None
+                    self.error = str(exc)
+            return
+        async with self._lock:
             if not cfg.get('enabled'):
                 await self._stop_locked()
                 self.error = ''

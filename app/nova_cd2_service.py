@@ -292,9 +292,10 @@ class NovaCD2CompatService:
         self._thread = None
         self._client = None
         self._bound = None
-        self._config_ver = 0
+        self._config_ver = 1
         self._dp_running = None
         self._dp_instance_id = None
+        self._dp_bound_target = None
         self.error = ''
 
     def config(self):
@@ -347,86 +348,130 @@ class NovaCD2CompatService:
         cfg = self.validate(settings)
         self.store.set('nova_cd2_compat', cfg)
         self._config_ver += 1
-        self.apply(cfg)
+        self.apply(cfg, config_ver=self._config_ver)
         return self.status()
 
+    def _target_bind(self, cfg):
+        return (cfg.get('listen_host') or '0.0.0.0', int(cfg.get('listen_port') or 19799))
+
     def _build_dataplane_payload(self, cfg, *, config_ver=None):
+        host, port = self._target_bind(cfg)
         return {
             'enabled': bool(cfg.get('enabled')),
-            'listen_host': cfg.get('listen_host') or '0.0.0.0',
-            'listen_port': int(cfg.get('listen_port') or 19799),
+            'listen_host': host,
+            'listen_port': port,
             'upstream_cd2_url': self.effective_upstream(cfg),
             'source_roots': list(self.effective_source_roots(cfg)),
             'config_version': int(self._config_ver if config_ver is None else config_ver),
         }
 
-    def is_dataplane_ready(self):
+    def is_dataplane_ready(self, cfg=None):
         if self.dataplane is None or not self.dataplane.active:
             return False
         inst = getattr(self.dataplane, 'instance_id', 0)
-        return self._dp_running is True and self._dp_instance_id == inst
+        if not (self._dp_running is True and self._dp_instance_id == inst):
+            return False
+        cur = cfg if cfg is not None else self.config()
+        if not cur.get('enabled'):
+            return True
+        return self._dp_bound_target == self._target_bind(cur)
 
-    def _push_dataplane(self, cfg):
-        ver = self._config_ver
+    def _prepare_target_transition(self, cfg):
+        target = self._target_bind(cfg) if cfg.get('enabled') else None
+        if target != self._dp_bound_target:
+            self._dp_running = False
+            self._dp_bound_target = None
+        return target
+
+    def _push_dataplane(self, cfg, *, config_ver=None):
+        ver = self._config_ver if config_ver is None else config_ver
+        if ver < self._config_ver:
+            return
         inst = getattr(self.dataplane, 'instance_id', 0)
+        target = self._prepare_target_transition(cfg)
         payload = self._build_dataplane_payload(cfg, config_ver=ver)
         try:
             st = self.dataplane.post('/control/cd2-compat', payload)
             if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
-                self._dp_running = bool(st.get('running'))
+                running = bool(st.get('running'))
+                self._dp_running = running
                 self._dp_instance_id = inst
+                self._dp_bound_target = target if running else None
                 self.error = st.get('error', '')
         except Exception as exc:
             if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
                 self._dp_running = False
                 self._dp_instance_id = inst
+                self._dp_bound_target = None
                 self.error = str(exc)
 
-    async def aapply(self, config=None):
+    async def aapply(self, config=None, *, config_ver=None):
         cfg = config if config is not None else self.config()
+        ver = self._config_ver if config_ver is None else config_ver
         if self.dataplane is not None and self.dataplane.active:
+            if ver < self._config_ver:
+                return
             with self._lock:
                 self._stop_locked()
-            ver = self._config_ver
             inst = getattr(self.dataplane, 'instance_id', 0)
+            target = self._prepare_target_transition(cfg)
             payload = self._build_dataplane_payload(cfg, config_ver=ver)
             try:
                 st = await asyncio.to_thread(self.dataplane.post, '/control/cd2-compat', payload)
                 if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
-                    self._dp_running = bool(st.get('running'))
+                    running = bool(st.get('running'))
+                    self._dp_running = running
                     self._dp_instance_id = inst
+                    self._dp_bound_target = target if running else None
                     self.error = st.get('error', '')
             except Exception as exc:
                 if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
                     self._dp_running = False
                     self._dp_instance_id = inst
+                    self._dp_bound_target = None
                     self.error = str(exc)
             return
-        self.apply(cfg)
+        self.apply(cfg, config_ver=ver)
 
     async def asave(self, settings: NovaCD2CompatSettings):
         cfg = self.validate(settings)
         self.store.set('nova_cd2_compat', cfg)
         self._config_ver += 1
-        await self.aapply(cfg)
+        ver = self._config_ver
+        await self.aapply(cfg, config_ver=ver)
         return await self.astatus()
 
     def refresh_runtime(self):
+        self._config_ver += 1
+        ver = self._config_ver
         with self._lock:
             if self.dataplane is not None and self.dataplane.active:
-                self._push_dataplane(self.config())
+                self._push_dataplane(self.config(), config_ver=ver)
                 return
             if self._server is not None:
                 cfg = self.config()
                 self._server.upstream = self.effective_upstream(cfg)
                 self._server.source_roots = self.effective_source_roots(cfg)
 
-    def apply(self, config=None):
+    async def arefresh_runtime(self):
+        self._config_ver += 1
+        ver = self._config_ver
+        if self.dataplane is not None and self.dataplane.active:
+            await self.aapply(self.config(), config_ver=ver)
+            return
+        with self._lock:
+            if self._server is not None:
+                cfg = self.config()
+                self._server.upstream = self.effective_upstream(cfg)
+                self._server.source_roots = self.effective_source_roots(cfg)
+
+    def apply(self, config=None, *, config_ver=None):
         cfg = config if config is not None else self.config()
+        ver = self._config_ver if config_ver is None else config_ver
         with self._lock:
             if self.dataplane is not None and self.dataplane.active:
                 self._stop_locked()
-                self._push_dataplane(cfg)
+                self._push_dataplane(cfg, config_ver=ver)
                 return
             if not cfg.get('enabled'):
                 self._stop_locked()
