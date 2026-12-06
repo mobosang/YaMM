@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -73,6 +74,8 @@ type DownloadResult struct {
 	Written bool   `json:"written"`
 }
 
+var urlQueryRe = regexp.MustCompile(`(https?://[^\s?#"'<>]+)\?[^\s"'<>]+`)
+
 func sanitizeURLString(raw string) string {
 	parsed, err := url.Parse(raw)
 	if err != nil {
@@ -89,13 +92,15 @@ func sanitizeURLString(raw string) string {
 }
 
 func sanitizeURLError(err error) string {
+	if err == nil {
+		return ""
+	}
 	var ue *url.Error
 	if errors.As(err, &ue) {
-		clean := *ue
-		clean.URL = sanitizeURLString(ue.URL)
-		return clean.Error()
+		inner := sanitizeURLError(ue.Err)
+		return fmt.Sprintf("%s %q: %s", ue.Op, sanitizeURLString(ue.URL), inner)
 	}
-	return err.Error()
+	return urlQueryRe.ReplaceAllString(err.Error(), "$1")
 }
 
 // Downloader streams remote subtitles/images directly to disk with constant memory overhead.

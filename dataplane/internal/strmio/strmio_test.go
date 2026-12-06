@@ -84,21 +84,37 @@ func TestDownloadToFileAtomicAndOwnershipGuards(t *testing.T) {
 		t.Fatalf("expected manual identical subtitle to preserve unowned state, got %+v", resManual)
 	}
 
-	// Download failure must strip signed URL query parameters from error message.
-	failDL := NewDownloader(roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		return nil, &url.Error{Op: "Get", URL: req.URL.String(), Err: errors.New("connection refused")}
-	}))
-	_, err = failDL.DownloadToFile(context.Background(), DownloadRequest{
-		URL:      "https://cdn.example/sub.srt?token=super-secret-token&sig=xyz",
-		RootPath: root,
-		DestPath: filepath.Join(root, "Movie (2025)", "Err.srt"),
-		MaxBytes: 1024 * 1024,
-	})
-	if err == nil {
-		t.Fatalf("expected download error")
-	}
-	if strings.Contains(err.Error(), "super-secret-token") || strings.Contains(err.Error(), "sig=xyz") {
-		t.Fatalf("error leaked signed URL query params: %v", err)
+	// Download failure must strip signed URL query parameters from both plain and nested *url.Error.
+	for _, tc := range []struct {
+		name string
+		err  func(*http.Request) error
+	}{
+		{
+			name: "plain error",
+			err:  func(req *http.Request) error { return errors.New("connection refused") },
+		},
+		{
+			name: "nested url.Error",
+			err: func(req *http.Request) error {
+				return &url.Error{Op: "Get", URL: req.URL.String(), Err: errors.New("connection refused")}
+			},
+		},
+	} {
+		failDL := NewDownloader(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return nil, tc.err(req)
+		}))
+		_, err = failDL.DownloadToFile(context.Background(), DownloadRequest{
+			URL:      "https://cdn.example/sub.srt?token=super-secret-token&sig=xyz",
+			RootPath: root,
+			DestPath: filepath.Join(root, "Movie (2025)", "Err.srt"),
+			MaxBytes: 1024 * 1024,
+		})
+		if err == nil {
+			t.Fatalf("%s: expected download error", tc.name)
+		}
+		if strings.Contains(err.Error(), "super-secret-token") || strings.Contains(err.Error(), "sig=xyz") {
+			t.Fatalf("%s: error leaked signed URL query params: %v", tc.name, err)
+		}
 	}
 
 	// Exceeding MaxBytes must fail and leave no temp file behind

@@ -396,6 +396,7 @@ func (s *Sampler) UpdateConfig(cfg Config) error {
 		return nil
 	}
 	s.gen++
+	myGen := s.gen
 	oldCancel := s.cancelFn
 	oldDone := s.doneCh
 	s.running = false
@@ -425,14 +426,17 @@ func (s *Sampler) UpdateConfig(cfg Config) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	s.mu.Lock()
-	s.gen++
-	gen := s.gen
+	if s.gen != myGen {
+		s.mu.Unlock()
+		cancel()
+		return nil
+	}
 	s.running = true
 	s.cancelFn = cancel
 	s.doneCh = done
 	s.mu.Unlock()
 
-	go s.loop(ctx, done, gen, cfg, SourceKey(cfg.CD2URL, cfg.CloudPath))
+	go s.loop(ctx, done, myGen, cfg, SourceKey(cfg.CD2URL, cfg.CloudPath))
 	return nil
 }
 

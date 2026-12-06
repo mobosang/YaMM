@@ -101,6 +101,7 @@ func NormalizeSourceRoots(raw []string) ([]string, error) {
 // Service runs the gRPC-Web compat server with shared SQLite direct-link caching.
 type Service struct {
 	mu          sync.RWMutex
+	cfgGen      uint64
 	upstream    string
 	sourceRoots []string
 	cache       *LinkCache
@@ -395,6 +396,8 @@ func (s *Service) UpdateConfig(cfg Config) error {
 	}
 
 	s.mu.Lock()
+	s.cfgGen++
+	myGen := s.cfgGen
 	s.upstream = upstream
 	s.sourceRoots = roots
 
@@ -443,10 +446,20 @@ func (s *Service) UpdateConfig(cfg Config) error {
 		cancel()
 	}
 
+	// Re-check config version after waiting for old listener shutdown; abort if superseded.
+	s.mu.Lock()
+	if s.cfgGen != myGen {
+		s.mu.Unlock()
+		return nil
+	}
+	s.mu.Unlock()
+
 	ln, err := net.Listen("tcp", net.JoinHostPort(host, fmt.Sprintf("%d", port)))
 	if err != nil {
 		s.mu.Lock()
-		s.lastErr = fmt.Sprintf("端口 %s:%d 启动失败：%v", host, port, err)
+		if s.cfgGen == myGen {
+			s.lastErr = fmt.Sprintf("端口 %s:%d 启动失败：%v", host, port, err)
+		}
 		s.mu.Unlock()
 		return err
 	}
@@ -456,6 +469,11 @@ func (s *Service) UpdateConfig(cfg Config) error {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	s.mu.Lock()
+	if s.cfgGen != myGen {
+		s.mu.Unlock()
+		_ = ln.Close()
+		return nil
+	}
 	s.server = srv
 	s.reqHost = host
 	s.reqPort = port
@@ -467,6 +485,14 @@ func (s *Service) UpdateConfig(cfg Config) error {
 	go func() {
 		if serveErr := srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			log.Printf("nova_cd2_compat: serve exited err=%v", serveErr)
+			s.mu.Lock()
+			if s.server == srv {
+				s.server = nil
+				s.boundHost = ""
+				s.boundPort = 0
+				s.lastErr = serveErr.Error()
+			}
+			s.mu.Unlock()
 		}
 	}()
 	return nil
@@ -475,6 +501,7 @@ func (s *Service) UpdateConfig(cfg Config) error {
 // Stop gracefully shuts down the active listener.
 func (s *Service) Stop(ctx context.Context) error {
 	s.mu.Lock()
+	s.cfgGen++
 	srv := s.server
 	s.server = nil
 	s.reqHost = ""

@@ -1,5 +1,6 @@
 import asyncio
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -349,6 +350,202 @@ class GoDataplaneBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('token=secret', sanitized)
         self.assertNotIn('sig=123', sanitized)
         self.assertIn('https://cdn.example/sub.srt', sanitized)
+
+    async def test_strm_run_survives_plan_deletion_during_go_events_wait_and_keeps_other_plan_running(self):
+        events_entered = threading.Event()
+        release_events = threading.Event()
+
+        class BlockingEventsDataplane(FakeGoDataplane):
+            def __init__(self):
+                super().__init__()
+                self.first_events = True
+
+            def get(self, path, *, timeout=None):
+                if path == '/control/strm/events' and self.first_events:
+                    self.first_events = False
+                    events_entered.set()
+                    release_events.wait(timeout=3.0)
+                return super().get(path, timeout=timeout)
+
+        dp = BlockingEventsDataplane()
+        strm = Strm(self.store, self.organizer, self.data / 'strm', dataplane=dp)
+        # Remove default plan from setUp so we control plans A and B cleanly.
+        for pid in list(strm.plans()):
+            strm.delete(pid)
+
+        plan_a = strm.save(StrmSettings(
+            name='Plan A',
+            profile_id=1,
+            source='/光鸭云盘/Media/A',
+            mount='/CloudNAS/光鸭云盘/Media/A',
+            output='out-a',
+            mode='push',
+            push_delay=1,
+        ))
+        plan_b = strm.save(StrmSettings(
+            name='Plan B',
+            profile_id=1,
+            source='/光鸭云盘/Media/B',
+            mount='/CloudNAS/光鸭云盘/Media/B',
+            output='out-b',
+            mode='push',
+            push_delay=1,
+            emby_notify=True,
+            notify_target='novaemby',
+            emby_url='http://nova:8098',
+            emby_token='nova-secret',
+            emby_root='/strm/out-b',
+        ))
+        # Defer full poll so we observe push scheduling cleanly.
+        strm.next_full[plan_a] = time.time() + 3600
+        strm.next_full[plan_b] = time.time() + 3600
+
+        dp.queued_events[str(plan_a)] = [{'path': '/光鸭云盘/Media/A/gone.mkv', 'new_path': '', 'is_directory': False}]
+        dp.queued_events[str(plan_b)] = [{'path': '/光鸭云盘/Media/B/new.mkv', 'new_path': '', 'is_directory': False}]
+
+        started = []
+        notified = []
+        b_started = asyncio.Event()
+
+        def fake_start(pid, trigger='manual', paths=()):
+            started.append((pid, trigger, tuple(paths)))
+            if pid == plan_b:
+                b_started.set()
+
+        async def fake_notify(pid, cfg):
+            notified.append(pid)
+
+        strm.start = fake_start
+        strm.notify = fake_notify
+
+        task = asyncio.create_task(strm.run())
+        try:
+            # Wait until background loop is inside GET /control/strm/events.
+            deadline = time.monotonic() + 3.0
+            while not events_entered.is_set() and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            self.assertTrue(events_entered.is_set())
+
+            # Delete plan A while run() is awaiting Go, then release Go response.
+            strm.delete(plan_a)
+            release_events.set()
+
+            await asyncio.wait_for(b_started.wait(), timeout=5.0)
+            self.assertFalse(task.done(), 'Strm.run() crashed after plan deletion')
+            self.assertFalse(strm.http.is_closed)
+            self.assertNotIn(plan_a, strm.pending)
+            self.assertTrue(all(pid != plan_a for pid, _, _ in started))
+            self.assertIn((plan_b, 'push', ('/光鸭云盘/Media/B/new.mkv',)), started)
+            self.assertIn(plan_b, notified)
+        finally:
+            release_events.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_cd2_bind_failure_degrades_healthz_and_supervisor_reconciles_when_port_freed(self):
+        import app.main as main_mod
+
+        class FlakyPortDataplane(FakeGoDataplane):
+            def __init__(self):
+                super().__init__()
+                self.configured = True
+                self.port_busy = True
+
+            def post(self, path, payload, *, timeout=None):
+                if path == '/control/cd2-compat' and payload.get('enabled') and self.port_busy:
+                    self.cd2_cfg = dict(payload)
+                    raise ValueError('端口 0.0.0.0:19799 启动失败：address already in use')
+                return super().post(path, payload, timeout=timeout)
+
+            def get(self, path, *, timeout=None):
+                res = super().get(path, timeout=timeout)
+                if path == '/control/status' and self.port_busy:
+                    res['cd2_compat']['running'] = False
+                return res
+
+        dp = FlakyPortDataplane()
+        cd2_svc = NovaCD2CompatService(self.store, self.organizer, None, dataplane=dp)
+        router_svc = NovaPlayRouterService(self.store, self.strm, dataplane=dp)
+        traffic_svc = OrganizerTraffic(self.store, self.organizer, dataplane=dp)
+
+        orig_state = {
+            'dataplane': getattr(main_mod.app.state, 'dataplane', None),
+            'nova_cd2': getattr(main_mod.app.state, 'nova_cd2', None),
+            'nova_router': getattr(main_mod.app.state, 'nova_router', None),
+            'organizer_traffic': getattr(main_mod.app.state, 'organizer_traffic', None),
+        }
+        main_mod.app.state.dataplane = dp
+        main_mod.app.state.nova_cd2 = cd2_svc
+        main_mod.app.state.nova_router = router_svc
+        main_mod.app.state.organizer_traffic = traffic_svc
+        try:
+            await cd2_svc.asave(NovaCD2CompatSettings(enabled=True, listen_host='0.0.0.0', listen_port=19799))
+            self.assertFalse(cd2_svc._dp_running)
+
+            transport = httpx.ASGITransport(app=main_mod.app)
+            async with httpx.AsyncClient(transport=transport, base_url='http://testserver') as http:
+                hz_busy = await http.get('/healthz')
+                self.assertEqual(hz_busy.status_code, 503)
+                self.assertEqual(hz_busy.json().get('cd2_compat'), 'down')
+
+                # Release the port and let reconciliation retry without re-saving.
+                dp.port_busy = False
+                st = await asyncio.to_thread(dp.get, '/control/status')
+                self.assertTrue(st['cd2_compat']['running'])
+                await cd2_svc.aapply()
+                self.assertTrue(cd2_svc._dp_running)
+
+                hz_ok = await http.get('/healthz')
+                self.assertEqual(hz_ok.status_code, 200)
+        finally:
+            for key, val in orig_state.items():
+                if val is None:
+                    if hasattr(main_mod.app.state, key):
+                        delattr(main_mod.app.state, key)
+                else:
+                    setattr(main_mod.app.state, key, val)
+
+    async def test_traffic_python_fallback_exits_without_double_counting_when_go_recovers(self):
+        dp = FakeGoDataplane()
+        dp.active = False
+        traffic = OrganizerTraffic(self.store, self.organizer, dataplane=dp)
+        traffic.save({'enabled': True, 'profile_id': 1, 'cloud_path': '/光鸭云盘'})
+
+        fetch_entered = asyncio.Event()
+        release_fetch = asyncio.Event()
+        recorded = []
+
+        class FakeDrive:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def downloads(self):
+                fetch_entered.set()
+                await release_fetch.wait()
+                return [SimpleNamespace(filePath='/光鸭云盘/Media/a.mkv', bytesPerSecond=2000.0, process=['emby'])]
+
+        traffic.drive = lambda addr, tok: FakeDrive()
+        orig_record = traffic.record
+        traffic.record = lambda src, now, rates: (recorded.append((src, now, rates)), orig_record(src, now, rates))
+
+        task = asyncio.create_task(traffic.run())
+        try:
+            await asyncio.wait_for(fetch_entered.wait(), timeout=2.0)
+            # Go recovers while Python fallback is mid-fetch.
+            dp.active = True
+            await traffic.async_dataplane()
+            release_fetch.set()
+            await asyncio.sleep(0.1)
+            # Stale Python fallback sample must be discarded, never double-counted into SQLite.
+            self.assertEqual(recorded, [])
+            self.assertTrue(dp.traffic_cfg.get('enabled'))
+        finally:
+            release_fetch.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 if __name__ == '__main__':

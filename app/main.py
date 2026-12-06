@@ -85,12 +85,38 @@ async def lifespan(app):
         await app.state.nova_cd2.aapply()
         await app.state.nova_router.apply()
         await app.state.organizer_traffic.async_dataplane()
+        app.state.organizer_traffic.wake.set()
         app.state.strm._go_watcher_specs = None
+
+    async def reconcile_dataplane():
+        dp = app.state.dataplane
+        if not dp.active:
+            return
+        cd2_on = bool(app.state.nova_cd2.config().get('enabled'))
+        router_on = bool(app.state.nova_router.config().get('enabled'))
+        if not cd2_on and not router_on:
+            return
+        try:
+            st = await asyncio.to_thread(dp.get, '/control/status')
+        except Exception:
+            if cd2_on:
+                app.state.nova_cd2._dp_running = False
+            if router_on:
+                app.state.nova_router._dp_running = False
+            return
+        cd2_running = bool((st.get('cd2_compat') or {}).get('running'))
+        router_running = bool((st.get('play_router') or {}).get('running'))
+        app.state.nova_cd2._dp_running = cd2_running
+        app.state.nova_router._dp_running = router_running
+        if cd2_on and not cd2_running:
+            await app.state.nova_cd2.aapply()
+        if router_on and not router_running:
+            await app.state.nova_router.apply()
 
     tasks = [asyncio.create_task(tg.run()), asyncio.create_task(app.state.worker.run()),
              asyncio.create_task(app.state.organizer.run()), asyncio.create_task(app.state.organizer_traffic.run()),
              asyncio.create_task(app.state.organizer_retirement.run()), asyncio.create_task(app.state.strm.run()),
-             asyncio.create_task(app.state.dataplane.supervise(recover_dataplane))]
+             asyncio.create_task(app.state.dataplane.supervise(recover_dataplane, on_check=reconcile_dataplane))]
     yield
     await app.state.nova_router.stop()
     app.state.nova_cd2.stop()
@@ -159,12 +185,18 @@ async def index():
 @app.get('/healthz')
 async def health():
     dp = getattr(app.state, 'dataplane', None)
-    if dp is not None and dp.configured and not dp.active:
+    if dp is not None and dp.configured:
         cd2_on = bool(app.state.nova_cd2.config().get('enabled'))
         router_on = bool(app.state.nova_router.config().get('enabled'))
         traffic_on = bool(app.state.organizer_traffic.config().get('enabled'))
-        if cd2_on or router_on or traffic_on:
-            return JSONResponse({'status': 'degraded', 'dataplane': 'down'}, status_code=503)
+        if not dp.active:
+            if cd2_on or router_on or traffic_on:
+                return JSONResponse({'status': 'degraded', 'dataplane': 'down'}, status_code=503)
+        else:
+            if cd2_on and app.state.nova_cd2._dp_running is False:
+                return JSONResponse({'status': 'degraded', 'cd2_compat': 'down'}, status_code=503)
+            if router_on and app.state.nova_router._dp_running is False:
+                return JSONResponse({'status': 'degraded', 'play_router': 'down'}, status_code=503)
     return {'status': 'ok'}
 
 

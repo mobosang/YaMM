@@ -112,8 +112,8 @@ class GoDataplaneClient:
             self._cleanup_proc_locked()
         return self.start()
 
-    async def supervise(self, on_recovered, interval=2.0):
-        """Watch the Go dataplane subprocess and automatically restart + re-push configs if it exits."""
+    async def supervise(self, on_recovered, interval=2.0, on_check=None):
+        """Watch the Go dataplane subprocess, auto-restart on exit, and reconcile listeners on each tick."""
         if not self.configured:
             return
         while not self._stopped:
@@ -129,6 +129,11 @@ class GoDataplaneClient:
                         log.info('Go dataplane recovered and all enabled services restored')
                     except Exception:
                         log.exception('Failed to restore configs after Go dataplane restart')
+            elif on_check is not None:
+                try:
+                    await on_check()
+                except Exception:
+                    log.exception('Go dataplane listener reconciliation failed')
 
     def stop(self):
         with self._lock:

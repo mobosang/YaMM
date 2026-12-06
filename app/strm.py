@@ -1160,16 +1160,21 @@ class Strm:
                 })
         return specs
 
-    def _apply_go_watcher_events(self, plans, data):
+    def _apply_go_watcher_events(self, plans, data, *, snapshot=None):
         conns = data.get('connections') or {}
         for plan_id in list(self.connections):
-            if str(plan_id) not in conns and plan_id not in conns:
+            if plan_id not in plans or (str(plan_id) not in conns and plan_id not in conns):
                 self.connections.pop(plan_id, None)
         for pid_raw, label in conns.items():
             try:
-                self.connections[int(pid_raw)] = str(label)
+                pid = int(pid_raw)
             except (TypeError, ValueError):
                 continue
+            cfg = plans.get(pid)
+            if not cfg or cfg.get('mode') != 'push':
+                self.connections.pop(pid, None)
+                continue
+            self.connections[pid] = str(label)
         for pid_raw, ev_list in (data.get('events') or {}).items():
             try:
                 plan_id = int(pid_raw)
@@ -1177,7 +1182,13 @@ class Strm:
                 continue
             config = plans.get(plan_id)
             if not config or config.get('mode') != 'push':
+                self.pending.pop(plan_id, None)
                 continue
+            if snapshot is not None:
+                old = snapshot.get(plan_id)
+                if not old or old.get('source') != config.get('source') or old.get('mode') != 'push':
+                    self.pending.pop(plan_id, None)
+                    continue
             for ev in ev_list or ():
                 change = SimpleNamespace(
                     path=ev.get('path') or '',
@@ -1202,7 +1213,8 @@ class Strm:
             data = self.dataplane.get('/control/strm/events')
         except Exception:
             return
-        self._apply_go_watcher_events(plans, data)
+        live_plans = self.plans()
+        self._apply_go_watcher_events(live_plans, data, snapshot=plans)
 
     async def _async_sync_go_watchers(self, plans):
         specs = self._build_go_watcher_specs(plans)
@@ -1220,7 +1232,8 @@ class Strm:
             data = await asyncio.to_thread(self.dataplane.get, '/control/strm/events')
         except Exception:
             return
-        self._apply_go_watcher_events(plans, data)
+        live_plans = self.plans()
+        self._apply_go_watcher_events(live_plans, data, snapshot=plans)
 
     async def run(self):
         try:
@@ -1233,7 +1246,15 @@ class Strm:
                         watcher.cancel()
                         await asyncio.gather(watcher, return_exceptions=True)
                     await self._async_sync_go_watchers(plans)
-                for plan_id, config in plans.items():
+                    # Re-read plans after awaiting Go control API so deleted/modified plans are not scheduled.
+                    plans = self.plans()
+                for stale_pid in list(self.pending):
+                    if stale_pid not in plans:
+                        self.pending.pop(stale_pid, None)
+                for stale_pid in list(self.next_full):
+                    if stale_pid not in plans:
+                        self.next_full.pop(stale_pid, None)
+                for plan_id, config in list(plans.items()):
                     if not go_push:
                         watcher, old = self.watchers.get(plan_id, (None, None))
                         if watcher and (config != old or config['mode'] != 'push'):
@@ -1246,15 +1267,27 @@ class Strm:
                             self.watchers[plan_id] = (asyncio.create_task(self.listen(plan_id, config)), config)
                     if self.plan_running is not None and config.get('notify_target') != 'novaemby':
                         continue
-                    await self.notify(plan_id, config)
-                    if self.plan_running is not None or config['mode'] == 'manual':
+                    try:
+                        await self.notify(plan_id, config)
+                    except ValueError:
+                        continue
+                    # Re-verify plan still exists and keeps the same source/mode after await points.
+                    live = self.plans().get(plan_id)
+                    if not live or live.get('source') != config.get('source') or live.get('mode') != config.get('mode'):
+                        self.pending.pop(plan_id, None)
+                        continue
+                    if self.plan_running is not None or live['mode'] == 'manual':
                         continue
                     paths = self.pending.get(plan_id, {})
                     now = time.time()
                     if now >= self.next_full.get(plan_id, 0):
                         for path in [p for p, due in paths.items() if due <= now]:
                             del paths[path]
-                        self.start(plan_id, 'poll')
+                        try:
+                            self.start(plan_id, 'poll')
+                        except ValueError:
+                            self.pending.pop(plan_id, None)
+                            continue
                     else:
                         ready = sorted((p for p, due in paths.items() if due <= now), key=len)
                         if ready:
@@ -1262,7 +1295,11 @@ class Strm:
                             for path in ready:
                                 if not any(under(path, parent) for parent in scopes):
                                     scopes.append(path)
-                            self.start(plan_id, 'push', scopes)
+                            try:
+                                self.start(plan_id, 'push', scopes)
+                            except ValueError:
+                                self.pending.pop(plan_id, None)
+                                continue
                             for path in ready:
                                 del paths[path]
                 await asyncio.sleep(1)

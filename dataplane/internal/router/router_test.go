@@ -204,12 +204,13 @@ func TestDefaultPrimaryAndStrictResponseIdentityAndInflightSwitch(t *testing.T) 
 }
 
 func TestPreservesForwardedHeadersAndAvoidsRebindOnSameRequestedHost(t *testing.T) {
-	var gotFwd, gotXFF, gotXFH, gotXFP string
+	var gotFwd, gotXFF, gotXFH, gotXFP, gotRange string
 	tr := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		gotFwd = req.Header.Get("Forwarded")
 		gotXFF = req.Header.Get("X-Forwarded-For")
 		gotXFH = req.Header.Get("X-Forwarded-Host")
 		gotXFP = req.Header.Get("X-Forwarded-Proto")
+		gotRange = req.Header.Get("Range")
 		return &http.Response{
 			StatusCode: 200,
 			Header:     http.Header{},
@@ -229,14 +230,17 @@ func TestPreservesForwardedHeadersAndAvoidsRebindOnSameRequestedHost(t *testing.
 	req.Header.Set("X-Forwarded-For", "203.0.113.10")
 	req.Header.Set("X-Forwarded-Host", "media.example.com")
 	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("Range", "bytes=0-1023")
 	rec := httptest.NewRecorder()
 	svc.Handler().ServeHTTP(rec, req)
 
 	if gotFwd != "for=203.0.113.10;proto=https;host=media.example.com" ||
 		!strings.Contains(gotXFF, "203.0.113.10") ||
+		!strings.Contains(gotXFF, "10.0.0.5") ||
 		gotXFH != "media.example.com" ||
-		gotXFP != "https" {
-		t.Fatalf("forwarded headers lost: Forwarded=%q XFF=%q XFH=%q XFP=%q", gotFwd, gotXFF, gotXFH, gotXFP)
+		gotXFP != "https" ||
+		gotRange != "bytes=0-1023" {
+		t.Fatalf("forwarded/range headers lost: Forwarded=%q XFF=%q XFH=%q XFP=%q Range=%q", gotFwd, gotXFF, gotXFH, gotXFP, gotRange)
 	}
 
 	// Re-applying identical requested host/port must keep the exact same *http.Server instance without rebinding

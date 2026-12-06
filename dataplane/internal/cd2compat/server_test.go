@@ -3,7 +3,9 @@ package cd2compat
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -185,5 +187,111 @@ func TestLongStreamingGetSubFilesSurvivesPastSingleIdleWindow(t *testing.T) {
 	svc.Handler().ServeHTTP(rec, req)
 	if rec.Code != 200 || rec.Body.String() != "chunkchunkchunkEND" {
 		t.Fatalf("expected full stream, got code=%d body=%q", rec.Code, rec.Body.String())
+	}
+}
+
+func pickFreePort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("pickFreePort: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}
+
+func TestOverlappingPortSwitchesKeepOnlyFinalPortAndCleanOnDisable(t *testing.T) {
+	inFlightStarted := make(chan struct{})
+	releaseInFlight := make(chan struct{})
+	tr := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		pr, pw := io.Pipe()
+		go func() {
+			defer func() { _ = pw.Close() }()
+			select {
+			case <-inFlightStarted:
+			default:
+				close(inFlightStarted)
+			}
+			<-releaseInFlight
+			_, _ = pw.Write([]byte("done"))
+		}()
+		return &http.Response{
+			StatusCode: 200,
+			Header: http.Header{
+				"Content-Type": []string{"application/grpc-web+proto"},
+				"Grpc-Status":  []string{"0"},
+			},
+			Body: pr,
+		}, nil
+	})
+
+	svc := NewService(nil, tr)
+	defer func() { _ = svc.UpdateConfig(Config{Enabled: false}) }()
+
+	portA := pickFreePort(t)
+	portB := pickFreePort(t)
+	portC := pickFreePort(t)
+
+	if err := svc.UpdateConfig(Config{Enabled: true, ListenHost: "127.0.0.1", ListenPort: portA, UpstreamCD2URL: "http://cd2.local:19798"}); err != nil {
+		t.Fatalf("bind A: %v", err)
+	}
+
+	// Start an active GetSubFiles stream on port A so shutting down A blocks until releaseInFlight is closed.
+	reqDone := make(chan struct{})
+	go func() {
+		defer close(reqDone)
+		req, _ := http.NewRequest("POST", fmt.Sprintf("http://127.0.0.1:%d%sGetSubFiles", portA, rpcPrefix), bytes.NewReader([]byte{0, 0, 0, 0, 0}))
+		req.Header.Set("Content-Type", "application/grpc-web+proto")
+		resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		if err == nil && resp != nil {
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+		}
+	}()
+	<-inFlightStarted
+
+	// Switch A -> B (blocks in A.Shutdown), then while waiting switch to C.
+	bDone := make(chan error, 1)
+	go func() {
+		bDone <- svc.UpdateConfig(Config{Enabled: true, ListenHost: "127.0.0.1", ListenPort: portB, UpstreamCD2URL: "http://cd2.local:19798"})
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	if err := svc.UpdateConfig(Config{Enabled: true, ListenHost: "127.0.0.1", ListenPort: portC, UpstreamCD2URL: "http://cd2.local:19798"}); err != nil {
+		t.Fatalf("bind C: %v", err)
+	}
+	if st := svc.Status(); !st.Running || st.BoundPort != portC {
+		t.Fatalf("expected C (%d) to be bound immediately, got %+v", portC, st)
+	}
+
+	// Release A's stream so B's Shutdown completes; B must NOT overwrite C or bind port B.
+	close(releaseInFlight)
+	<-reqDone
+	if err := <-bDone; err != nil {
+		t.Fatalf("B switch error: %v", err)
+	}
+
+	if st := svc.Status(); !st.Running || st.BoundPort != portC {
+		t.Fatalf("expected only C (%d) active after B finishes, got %+v", portC, st)
+	}
+	client := &http.Client{Timeout: 500 * time.Millisecond}
+	if resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/healthz", portB)); err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("port B (%d) must not be listening", portB)
+	}
+	respC, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/healthz", portC))
+	if err != nil || respC.StatusCode != 200 {
+		t.Fatalf("port C (%d) should be healthy, err=%v", portC, err)
+	}
+	_ = respC.Body.Close()
+
+	// Disable CD2 compat -> all ports must stop listening.
+	if err := svc.UpdateConfig(Config{Enabled: false}); err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+	if resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/healthz", portC)); err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("port C (%d) still listening after disable", portC)
 	}
 }

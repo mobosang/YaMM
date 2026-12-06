@@ -420,6 +420,7 @@ class NovaPlayRouterService:
         self._task = None
         self._runtime = None
         self._bound = None
+        self._dp_running = None
         self.error = ''
 
     def config(self):
@@ -528,8 +529,10 @@ class NovaPlayRouterService:
         payload = self._build_dataplane_payload(cfg)
         try:
             st = self.dataplane.post('/control/play-router', payload)
+            self._dp_running = bool(st.get('running'))
             self.error = st.get('error', '')
         except Exception as exc:
+            self._dp_running = False
             self.error = str(exc)
 
     def refresh_runtime(self):
@@ -576,8 +579,10 @@ class NovaPlayRouterService:
                 payload = self._build_dataplane_payload(cfg)
                 try:
                     st = await asyncio.to_thread(self.dataplane.post, '/control/play-router', payload)
+                    self._dp_running = bool(st.get('running'))
                     self.error = st.get('error', '')
                 except Exception as exc:
+                    self._dp_running = False
                     self.error = str(exc)
                 return
             if not cfg.get('enabled'):

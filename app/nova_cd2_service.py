@@ -292,6 +292,7 @@ class NovaCD2CompatService:
         self._thread = None
         self._client = None
         self._bound = None
+        self._dp_running = None
         self.error = ''
 
     def config(self):
@@ -359,8 +360,10 @@ class NovaCD2CompatService:
         payload = self._build_dataplane_payload(cfg)
         try:
             st = self.dataplane.post('/control/cd2-compat', payload)
+            self._dp_running = bool(st.get('running'))
             self.error = st.get('error', '')
         except Exception as exc:
+            self._dp_running = False
             self.error = str(exc)
 
     async def aapply(self, config=None):
@@ -371,8 +374,10 @@ class NovaCD2CompatService:
             payload = self._build_dataplane_payload(cfg)
             try:
                 st = await asyncio.to_thread(self.dataplane.post, '/control/cd2-compat', payload)
+                self._dp_running = bool(st.get('running'))
                 self.error = st.get('error', '')
             except Exception as exc:
+                self._dp_running = False
                 self.error = str(exc)
             return
         self.apply(cfg)

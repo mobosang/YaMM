@@ -187,12 +187,18 @@ class OrganizerTraffic:
             source = self.key(address, root)
             async with self.drive(address, token) as drive:
                 while True:
+                    if self.dataplane is not None and self.dataplane.active:
+                        self.previous, self.current = None, None
+                        break
                     live = self.config()
                     if not live['enabled'] or self.target(live) != (address, token, root):
                         break
                     self.source = source
                     try:
                         rates = download_rates(await drive.downloads(), root)
+                        if self.dataplane is not None and self.dataplane.active:
+                            self.previous, self.current = None, None
+                            break
                         seen = time.time()
                         self.record(source, seen, rates)
                         self.current = (seen, *rates)

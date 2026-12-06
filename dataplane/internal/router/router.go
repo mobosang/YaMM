@@ -300,6 +300,7 @@ func classifyItemSync(item *itemDTO, prefixes []string, mediaSourceID string) cl
 // Service manages the live HTTP reverse proxy and its hot-reloadable configuration.
 type Service struct {
 	mu          sync.RWMutex
+	cfgGen      uint64
 	snap        snapshot
 	cache       map[cacheKey]cacheEntry
 	cacheTTL    time.Duration
@@ -526,6 +527,10 @@ func (s *Service) handleProxy(w http.ResponseWriter, r *http.Request) {
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(targetURL)
+			// Preserve prior X-Forwarded-For chain from trusted reverse proxies before SetXForwarded appends RemoteAddr.
+			if prior := pr.In.Header["X-Forwarded-For"]; len(prior) > 0 {
+				pr.Out.Header["X-Forwarded-For"] = append([]string(nil), prior...)
+			}
 			pr.SetXForwarded()
 			// Preserve trusted reverse-proxy headers from upstream HTTPS proxies (e.g. Nginx/Caddy).
 			if fwd := pr.In.Header.Get("Forwarded"); fwd != "" {
@@ -588,6 +593,8 @@ func (s *Service) UpdateConfig(cfg Config) error {
 	}
 
 	s.mu.Lock()
+	s.cfgGen++
+	myGen := s.cfgGen
 	changed := s.snap.directBase != directBase || s.snap.novaAPIKey != cfg.NovaAPIKey || !equalStrings(s.snap.prefixes, prefixes)
 	if changed {
 		clear(s.cache)
@@ -645,10 +652,20 @@ func (s *Service) UpdateConfig(cfg Config) error {
 		cancel()
 	}
 
+	// Re-check config version after waiting for old listener shutdown; abort if superseded.
+	s.mu.Lock()
+	if s.cfgGen != myGen {
+		s.mu.Unlock()
+		return nil
+	}
+	s.mu.Unlock()
+
 	ln, err := net.Listen("tcp", net.JoinHostPort(host, fmt.Sprintf("%d", port)))
 	if err != nil {
 		s.mu.Lock()
-		s.lastErr = fmt.Sprintf("端口 %s:%d 启动失败：%v", host, port, err)
+		if s.cfgGen == myGen {
+			s.lastErr = fmt.Sprintf("端口 %s:%d 启动失败：%v", host, port, err)
+		}
 		s.mu.Unlock()
 		return err
 	}
@@ -658,6 +675,11 @@ func (s *Service) UpdateConfig(cfg Config) error {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	s.mu.Lock()
+	if s.cfgGen != myGen {
+		s.mu.Unlock()
+		_ = ln.Close()
+		return nil
+	}
 	s.server = srv
 	s.reqHost = host
 	s.reqPort = port
@@ -669,6 +691,14 @@ func (s *Service) UpdateConfig(cfg Config) error {
 	go func() {
 		if serveErr := srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			log.Printf("nova_play_router: serve exited err=%v", serveErr)
+			s.mu.Lock()
+			if s.server == srv {
+				s.server = nil
+				s.boundHost = ""
+				s.boundPort = 0
+				s.lastErr = serveErr.Error()
+			}
+			s.mu.Unlock()
 		}
 	}()
 	return nil
@@ -677,6 +707,7 @@ func (s *Service) UpdateConfig(cfg Config) error {
 // Stop gracefully shuts down the active listener.
 func (s *Service) Stop(ctx context.Context) error {
 	s.mu.Lock()
+	s.cfgGen++
 	srv := s.server
 	s.server = nil
 	s.reqHost = ""

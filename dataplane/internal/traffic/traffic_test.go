@@ -158,7 +158,7 @@ func TestSamplerSwitchSourceDoesNotBleedPreviousSample(t *testing.T) {
 				close(oldStarted)
 			}
 			<-releaseOld
-			return []DownloadInfo{{FilePath: "/光鸭云盘/a.mkv", TransferBytesPerSecond: 1000.0}}, nil
+			return []DownloadInfo{{FilePath: "/光鸭云盘/a.mkv", BytesPerSecond: 1000.0}}, nil
 		}
 		return []DownloadInfo{}, nil
 	}
@@ -191,4 +191,72 @@ func TestSamplerSwitchSourceDoesNotBleedPreviousSample(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("new source never produced a sample: %+v", s.Status())
+}
+
+func TestSamplerConcurrentUpdateConfigDoesNotStartSupersededSource(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "state.sqlite3")
+	aStarted := make(chan struct{})
+	releaseA := make(chan struct{})
+	fetch := func(ctx context.Context, address, token string) ([]DownloadInfo, error) {
+		switch address {
+		case "http://cd2-a:19798":
+			select {
+			case <-aStarted:
+			default:
+				close(aStarted)
+			}
+			<-releaseA
+			return []DownloadInfo{{FilePath: "/光鸭云盘/a.mkv", BytesPerSecond: 1000.0}}, nil
+		case "http://cd2-b:19798":
+			return []DownloadInfo{{FilePath: "/光鸭云盘/b.mkv", BytesPerSecond: 1000.0}}, nil
+		default:
+			return []DownloadInfo{}, nil
+		}
+	}
+	s := NewSampler(dbPath, fetch)
+	defer s.Stop()
+
+	if err := s.UpdateConfig(Config{Enabled: true, CD2URL: "http://cd2-a:19798", CD2Token: "tok", CloudPath: "/光鸭云盘"}); err != nil {
+		t.Fatalf("start A: %v", err)
+	}
+	<-aStarted
+
+	// Request 1 switches A -> B (blocks waiting for A's fetch to exit).
+	bDone := make(chan error, 1)
+	go func() {
+		bDone <- s.UpdateConfig(Config{Enabled: true, CD2URL: "http://cd2-b:19798", CD2Token: "tok", CloudPath: "/光鸭云盘"})
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	// Request 2 supersedes B with C (0 B/s).
+	if err := s.UpdateConfig(Config{Enabled: true, CD2URL: "http://cd2-c:19798", CD2Token: "tok", CloudPath: "/光鸭云盘"}); err != nil {
+		t.Fatalf("switch C: %v", err)
+	}
+	expectedSrc := SourceKey("http://cd2-c:19798", "/光鸭云盘")
+
+	// Release A so Request 1 (B) finishes waiting; B must NOT start or overwrite C.
+	close(releaseA)
+	if err := <-bDone; err != nil {
+		t.Fatalf("B switch err: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st := s.Status()
+		if st.Running && st.Source == expectedSrc && st.Current != nil {
+			if st.Current.TotalBPS != 0 {
+				t.Fatalf("C source contaminated with non-zero rate: %+v", st.Current)
+			}
+			// Disable and confirm no lingering running state.
+			if err := s.UpdateConfig(Config{Enabled: false}); err != nil {
+				t.Fatalf("disable: %v", err)
+			}
+			if st2 := s.Status(); st2.Running {
+				t.Fatalf("expected Running=false after disable, got %+v", st2)
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("expected C source active with 0 B/s, got %+v", s.Status())
 }
