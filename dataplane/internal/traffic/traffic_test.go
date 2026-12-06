@@ -128,7 +128,7 @@ func TestSamplerClearsRunningOnDBOpenFailureAndAllowsRestart(t *testing.T) {
 	if err := s.UpdateConfig(cfg); err != nil {
 		t.Fatalf("UpdateConfig retry: %v", err)
 	}
-	deadline = time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		st = s.Status()
 		if st.Running && st.Current != nil && st.Error == "" {
