@@ -52,6 +52,13 @@ class GoDataplaneClient:
         proc = self._proc
         return bool(not self._stopped and proc is not None and proc.poll() is None and self._base_url)
 
+    @property
+    def pid(self):
+        proc = self._proc
+        if self._stopped or proc is None or proc.poll() is not None:
+            return None
+        return getattr(proc, 'pid', None)
+
     def start(self):
         if not self.binary_path:
             return False

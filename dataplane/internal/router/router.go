@@ -48,6 +48,7 @@ type Status struct {
 	DefaultUpstream string   `json:"default_upstream"`
 	DirectUpstream  string   `json:"direct_upstream"`
 	DirectPrefixes  []string `json:"direct_prefixes"`
+	ConfigVersion   uint64   `json:"config_version"`
 	CacheSize       int      `json:"cache_size"`
 	DirectHits      int64    `json:"direct_hits"`
 	DefaultHits     int64    `json:"default_hits"`
@@ -769,6 +770,7 @@ func (s *Service) Status() Status {
 		DefaultUpstream: s.snap.defaultBase,
 		DirectUpstream:  s.snap.directBase,
 		DirectPrefixes:  append([]string(nil), s.snap.prefixes...),
+		ConfigVersion:   s.appliedVer,
 		CacheSize:       len(s.cache),
 		DirectHits:      s.directHits.Load(),
 		DefaultHits:     s.defaultHits.Load(),

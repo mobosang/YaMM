@@ -312,3 +312,26 @@ func TestSamplerWritesAndClearsSQLiteLeaseAndConfigHash(t *testing.T) {
 		t.Fatalf("expected lease cleared on Stop, got count=%d", cnt)
 	}
 }
+
+func TestSamplerRejectsStaleConfigVersion(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "state.sqlite3")
+	s := NewSampler(dbPath, func(ctx context.Context, address, token string) ([]DownloadInfo, error) {
+		return nil, nil
+	})
+	defer s.Stop()
+
+	cfgNew := Config{Enabled: true, CD2URL: "http://cd2:19798", CD2Token: "tok", CloudPath: "/new-dir", ConfigVersion: 2}
+	if err := s.UpdateConfig(cfgNew); err != nil {
+		t.Fatalf("start new: %v", err)
+	}
+	wantSrc := SourceKey("http://cd2:19798", "/new-dir")
+
+	// Late stale version 1 pointing to /old-dir must be ignored.
+	cfgOld := Config{Enabled: true, CD2URL: "http://cd2:19798", CD2Token: "tok", CloudPath: "/old-dir", ConfigVersion: 1}
+	if err := s.UpdateConfig(cfgOld); err != nil {
+		t.Fatalf("stale v1: %v", err)
+	}
+	if st := s.Status(); !st.Running || st.Source != wantSrc || st.ConfigVersion != 2 {
+		t.Fatalf("stale config overwrote traffic sampler: %+v", st)
+	}
+}

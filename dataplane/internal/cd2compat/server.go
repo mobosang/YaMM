@@ -60,6 +60,7 @@ type Status struct {
 	BoundPort      int      `json:"bound_port"`
 	UpstreamCD2URL string   `json:"upstream_cd2_url"`
 	SourceRoots    []string `json:"source_roots"`
+	ConfigVersion  uint64   `json:"config_version"`
 	Error          string   `json:"error"`
 }
 
@@ -565,6 +566,7 @@ func (s *Service) Status() Status {
 		BoundPort:      s.boundPort,
 		UpstreamCD2URL: s.upstream,
 		SourceRoots:    append([]string(nil), s.sourceRoots...),
+		ConfigVersion:  s.appliedVer,
 		Error:          s.lastErr,
 	}
 }

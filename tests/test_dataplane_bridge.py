@@ -812,31 +812,48 @@ class GoDataplaneBridgeTests(unittest.IsolatedAsyncioTestCase):
                 return super().get(path, timeout=timeout)
 
         dp = DeadControlDataplane()
+        dp.pid = 4242
         traffic = OrganizerTraffic(self.store, self.organizer, dataplane=dp)
         traffic.save({'enabled': True, 'profile_id': 1, 'cloud_path': '/光鸭云盘'})
 
         src = OrganizerTraffic.key('http://127.0.0.1:19798', '/光鸭云盘')
         old_hash = OrganizerTraffic.config_hash('http://127.0.0.1:19798', '/光鸭云盘', 'cd2-tok')
         self.store.db.execute('''CREATE TABLE IF NOT EXISTS organizer_cd2_traffic_lease (
-            source TEXT PRIMARY KEY, owner TEXT NOT NULL, config_hash TEXT NOT NULL, expires_at REAL NOT NULL
+            source TEXT PRIMARY KEY, owner TEXT NOT NULL, owner_id TEXT NOT NULL DEFAULT '', config_hash TEXT NOT NULL, expires_at REAL NOT NULL
         )''')
         self.store.db.execute(
-            'INSERT OR REPLACE INTO organizer_cd2_traffic_lease VALUES (?, ?, ?, ?)',
-            (src, 'go', old_hash, time.time() + 15.0),
+            'INSERT OR REPLACE INTO organizer_cd2_traffic_lease VALUES (?, ?, ?, ?, ?)',
+            (src, 'go', 'go-4242', old_hash, time.time() + 15.0),
         )
         self.store.db.commit()
 
-        # 1. Both POST /control/traffic AND GET /control/status fail, but Go holds live SQLite lease -> Go owns it!
+        # 1. Both POST /control/traffic AND GET /control/status fail, but live Go (pid 4242) holds SQLite lease -> Go owns it!
         self.assertTrue(await traffic.async_dataplane())
         self.assertTrue(traffic._go_ready_for(src, old_hash))
+        self.assertTrue(traffic._go_source_owned(src))
 
-        # 2. Switch token on the SAME (cd2_url, cloud_path): Go still holds old_hash in status & lease -> NOT taken over!
+        # 2. Late Python record() must be blocked atomically while live Go owns the source lease!
+        traffic.previous = (1000.0, (2000.0, 0.0))
+        traffic.record(src, 1005.0, (2000.0, 0.0))
+        rows = self.store.rows('SELECT COUNT(*) AS n FROM organizer_cd2_traffic WHERE source=?', (src,))
+        self.assertEqual(rows[0]['n'], 0)
+
+        # 3. Switch token on the SAME (cd2_url, cloud_path):
+        #    Go still holds old_hash -> async_dataplane() returns False (not taken over with new token),
+        #    AND _go_source_owned(src) is STILL True so Python does NOT double-count while Go is sampling!
         dp.fail_all = False
         dp.stale_token_status = True
         traffic.save({'enabled': True, 'profile_id': 1, 'cloud_path': '/光鸭云盘', 'monitor_token': 'new-token-xyz'})
         new_hash = OrganizerTraffic.config_hash('http://127.0.0.1:19798', '/光鸭云盘', 'new-token-xyz')
         self.assertFalse(await traffic.async_dataplane())
         self.assertFalse(traffic._go_ready_for(src, new_hash))
+        self.assertTrue(traffic._go_source_owned(src))
+
+        # 4. If Go crashes and restarts with a NEW pid (9999), the stale lease from old pid (4242) must be ignored!
+        dp.pid = 9999
+        dp.instance_id = 2
+        self.assertFalse(traffic._go_lease_active(src))
+        self.assertFalse(traffic._go_source_owned(src))
 
 
 if __name__ == '__main__':

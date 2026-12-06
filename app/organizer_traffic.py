@@ -70,9 +70,14 @@ class OrganizerTraffic:
         self.previous = None
         self.current = None
         self.error = ''
+        self._config_ver = 1
         self._go_source = None
         self._go_config_hash = None
         self._go_instance_id = None
+
+    def bump_version(self):
+        self._config_ver += 1
+        return self._config_ver
 
     def config(self):
         defaults = TrafficSettings().model_dump()
@@ -91,10 +96,11 @@ class OrganizerTraffic:
             raise ValueError('请先在所选整理方案保存 CD2 地址和令牌')
         if self.config() != config:
             self.store.set('organizer_traffic', config)
-            self.sync_dataplane()
+            ver = self.bump_version()
+            self.sync_dataplane(config_ver=ver)
             self.wake.set()
 
-    def _dataplane_payload(self):
+    def _dataplane_payload(self, *, config_ver=None):
         config = self.config()
         address, token, root = self.target(config)
         return {
@@ -102,18 +108,26 @@ class OrganizerTraffic:
             'cd2_url': address or '',
             'cd2_token': token or '',
             'cloud_path': root or self.store.guangya_mount(),
+            'config_version': int(self._config_ver if config_ver is None else config_ver),
         }
 
     @staticmethod
     def config_hash(address, root, token):
         return hashlib.sha256((address + '\n' + root + '\n' + token).encode()).hexdigest()
 
-    def _go_lease_active(self, source, cfg_hash):
-        if not source or not cfg_hash:
+    def _current_go_owner_id(self):
+        if self.dataplane is None:
+            return None
+        pid = getattr(self.dataplane, 'pid', None)
+        return f'go-{pid}' if pid else None
+
+    def _go_lease_active(self, source, cfg_hash=None):
+        """Return True if the CURRENT live Go dataplane process holds an unexpired lease for source."""
+        if not source or self.dataplane is None or not self.dataplane.active:
             return False
         try:
             rows = self.store.rows(
-                'SELECT owner, config_hash, expires_at FROM organizer_cd2_traffic_lease WHERE source=?',
+                'SELECT owner, owner_id, config_hash, expires_at FROM organizer_cd2_traffic_lease WHERE source=?',
                 (source,),
             )
         except sqlite3.OperationalError:
@@ -121,9 +135,25 @@ class OrganizerTraffic:
         if not rows:
             return False
         row = rows[0]
-        return (row.get('owner') == 'go'
-                and row.get('config_hash') == cfg_hash
-                and float(row.get('expires_at') or 0) > time.time())
+        if row.get('owner') != 'go' or float(row.get('expires_at') or 0) <= time.time():
+            return False
+        expected_owner = self._current_go_owner_id()
+        row_owner = row.get('owner_id') or ''
+        if expected_owner and row_owner and row_owner != expected_owner:
+            # Stale lease left behind by a previously crashed Go process; ignore immediately.
+            return False
+        if cfg_hash is not None and row.get('config_hash') != cfg_hash:
+            return False
+        return True
+
+    def _go_source_owned(self, source):
+        """Source-level mutual exclusion: True if the current live Go process is sampling this source (any token)."""
+        if not source or self.dataplane is None or not self.dataplane.active:
+            return False
+        inst = getattr(self.dataplane, 'instance_id', 0)
+        if self._go_source == source and self._go_instance_id == inst:
+            return True
+        return self._go_lease_active(source)
 
     def _go_ready_for(self, source, cfg_hash=None):
         if not source or self.dataplane is None or not self.dataplane.active:
@@ -179,14 +209,17 @@ class OrganizerTraffic:
             pass
         return False
 
-    def sync_dataplane(self):
+    def sync_dataplane(self, *, config_ver=None):
         if self.dataplane is None or not self.dataplane.active:
             self._go_source = None
             self._go_config_hash = None
             self._go_instance_id = None
             return False
+        ver = self._config_ver if config_ver is None else config_ver
+        if ver < self._config_ver:
+            return False
         inst = getattr(self.dataplane, 'instance_id', 0)
-        payload = self._dataplane_payload()
+        payload = self._dataplane_payload(config_ver=ver)
         try:
             resp = self.dataplane.post('/control/traffic', payload)
             return self._record_go_sync(payload, inst, resp)
@@ -207,14 +240,17 @@ class OrganizerTraffic:
             self.error = f'Go 流量采样配置同步失败：{exc}'
             return False
 
-    async def async_dataplane(self):
+    async def async_dataplane(self, *, config_ver=None):
         if self.dataplane is None or not self.dataplane.active:
             self._go_source = None
             self._go_config_hash = None
             self._go_instance_id = None
             return False
+        ver = self._config_ver if config_ver is None else config_ver
+        if ver < self._config_ver:
+            return False
         inst = getattr(self.dataplane, 'instance_id', 0)
-        payload = self._dataplane_payload()
+        payload = self._dataplane_payload(config_ver=ver)
         try:
             resp = await asyncio.to_thread(self.dataplane.post, '/control/traffic', payload)
             return self._record_go_sync(payload, inst, resp)
@@ -247,7 +283,8 @@ class OrganizerTraffic:
             raise ValueError('请先在所选整理方案保存 CD2 地址和令牌')
         if self.config() != config:
             self.store.set('organizer_traffic', config)
-            await self.async_dataplane()
+            ver = self.bump_version()
+            await self.async_dataplane(config_ver=ver)
             self.wake.set()
 
     def target(self, config):
@@ -270,6 +307,8 @@ class OrganizerTraffic:
             return
         average, probes = ((old[i] + rates[i]) / 2 for i in range(2))
         with self.store.db:
+            if self._go_source_owned(source):
+                return
             while start < now:
                 minute = int(start // 60) * 60
                 stop = min(now, minute + 60)
@@ -301,7 +340,13 @@ class OrganizerTraffic:
                     self.previous, self.current = None, None
                     await self.wait()
                     continue
-                # Go control call failed or Go sampler did not start: fall back to Python sampling.
+                # Source-level mutual exclusion: if live Go already holds a lease for this source
+                # (e.g. still running with previous valid token while new token POST failed), do not double-count.
+                if self._go_source_owned(self.key(address, root)):
+                    self.previous, self.current = None, None
+                    await self.wait()
+                    continue
+                # Go control call failed and Go holds no live lease for this source: fall back to Python sampling.
             self.source, self.current, self.previous, self.error = None, None, None, ''
             if not config['enabled'] or not address or not token:
                 await self.wait()
@@ -311,7 +356,7 @@ class OrganizerTraffic:
             async with self.drive(address, token) as drive:
                 while True:
                     if self.dataplane is not None and self.dataplane.active:
-                        if self._go_ready_for(source, cfg_hash) or await self.async_dataplane():
+                        if self._go_source_owned(source) or await self.async_dataplane():
                             self.previous, self.current = None, None
                             break
                     live = self.config()
@@ -320,7 +365,7 @@ class OrganizerTraffic:
                     self.source = source
                     try:
                         rates = download_rates(await drive.downloads(), root)
-                        if self._go_ready_for(source, cfg_hash):
+                        if self._go_source_owned(source):
                             self.previous, self.current = None, None
                             break
                         seen = time.time()

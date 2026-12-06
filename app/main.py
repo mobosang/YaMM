@@ -128,7 +128,8 @@ async def lifespan(app):
                 cd2_actual_up = (cd2_st.get('upstream_cd2_url') or '').rstrip('/')
                 cd2_actual_roots = list(cd2_st.get('source_roots') or [])
                 cd2_port_ok = cd2_running and int(cd2_st.get('bound_port') or 0) == cd2_expected_port
-                cd2_ok = cd2_port_ok and cd2_actual_roots == cd2_expected_roots and cd2_actual_up == cd2_expected_up
+                cd2_ver_ok = int(cd2_st.get('config_version') or 0) == cd2_ver_now
+                cd2_ok = cd2_port_ok and cd2_ver_ok and cd2_actual_roots == cd2_expected_roots and cd2_actual_up == cd2_expected_up
                 app.state.nova_cd2._dp_running = cd2_port_ok
                 app.state.nova_cd2._dp_instance_id = inst
                 app.state.nova_cd2._dp_bound_target = app.state.nova_cd2._target_bind(cd2_cfg) if cd2_port_ok else None
@@ -151,7 +152,8 @@ async def lifespan(app):
                 rt_actual_default = (rt_st.get('default_upstream') or '').rstrip('/')
                 rt_actual_prefixes = list(rt_st.get('direct_prefixes') or [])
                 rt_port_ok = rt_running and int(rt_st.get('bound_port') or 0) == rt_expected_port
-                rt_ok = (rt_port_ok and rt_actual_prefixes == rt_expected_prefixes
+                rt_ver_ok = int(rt_st.get('config_version') or 0) == rt_ver_now
+                rt_ok = (rt_port_ok and rt_ver_ok and rt_actual_prefixes == rt_expected_prefixes
                          and rt_actual_direct == rt_expected_direct and rt_actual_default == rt_expected_default)
                 app.state.nova_router._dp_running = rt_port_ok
                 app.state.nova_router._dp_instance_id = inst
@@ -323,6 +325,9 @@ async def save_guangya_mount(value: GuangyaMountSetting):
             raise ValueError(f'整理方案「{names}」仍在使用旧挂载根 {old_mount}，请先更新方案路径后再修改')
     cleaned = store.set_guangya_mount(value.path)
     await app.state.nova_cd2.arefresh_runtime()
+    await app.state.nova_router.arefresh_runtime()
+    app.state.organizer_traffic.bump_version()
+    await app.state.organizer_traffic.async_dataplane()
     return {'guangya_mount': cleaned}
 
 
@@ -448,6 +453,7 @@ async def organizer_delete(profile_id: int):
 async def organizer_settings(value: OrganizerProfileForm, profile_id: int = Query(1, ge=1)):
     app.state.organizer.save(value.model_dump(exclude_unset=True), profile_id, value.name)
     await app.state.nova_cd2.arefresh_runtime()
+    app.state.organizer_traffic.bump_version()
     await app.state.organizer_traffic.async_dataplane()
     return {'ok': True}
 
