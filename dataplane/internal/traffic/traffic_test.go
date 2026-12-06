@@ -422,4 +422,16 @@ func TestRecordSampleContinuesFromSharedSQLiteCursorAcrossHandoff(t *testing.T) 
 	if bytesSum != 1000.0 || secSum != 5.0 {
 		t.Fatalf("expected seamless 5s/1000B integration across handoff, got bytes=%v sec=%v", bytesSum, secSum)
 	}
+
+	// Manually disabling traffic clears the cursor so a quick re-enable does NOT backfill the paused interval.
+	if err := s.UpdateConfig(Config{Enabled: false, CD2URL: "http://cd2:19798", CloudPath: "/光鸭云盘"}); err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+	var cursorCnt int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM organizer_cd2_traffic_cursor WHERE source=?`, src).Scan(&cursorCnt); err != nil {
+		t.Fatalf("count cursor: %v", err)
+	}
+	if cursorCnt != 0 {
+		t.Fatalf("expected cursor cleared on disable, got count=%d", cursorCnt)
+	}
 }

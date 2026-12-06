@@ -512,6 +512,7 @@ func (s *Sampler) UpdateConfig(cfg Config) error {
 		s.mu.Unlock()
 		return nil
 	}
+	oldSource := s.source
 	s.gen++
 	myGen := s.gen
 	oldCancel := s.cancelFn
@@ -528,6 +529,7 @@ func (s *Sampler) UpdateConfig(cfg Config) error {
 	} else {
 		s.source = ""
 	}
+	nextSource := s.source
 	s.mu.Unlock()
 
 	if oldCancel != nil {
@@ -537,7 +539,22 @@ func (s *Sampler) UpdateConfig(cfg Config) error {
 		}
 	}
 
-	if !cfg.Enabled || cfg.CD2URL == "" || cfg.CD2Token == "" || s.stateDBPath == "" {
+	if !cfg.Enabled {
+		if s.stateDBPath != "" && (oldSource != "" || nextSource != "") {
+			if db, err := s.openDB(); err == nil {
+				if oldSource != "" {
+					_, _ = db.Exec(`DELETE FROM organizer_cd2_traffic_cursor WHERE source=?`, oldSource)
+				}
+				if nextSource != "" && nextSource != oldSource {
+					_, _ = db.Exec(`DELETE FROM organizer_cd2_traffic_cursor WHERE source=?`, nextSource)
+				}
+				_ = db.Close()
+			}
+		}
+		return nil
+	}
+
+	if cfg.CD2URL == "" || cfg.CD2Token == "" || s.stateDBPath == "" {
 		return nil
 	}
 

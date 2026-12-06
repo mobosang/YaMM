@@ -84,20 +84,36 @@ class OrganizerTraffic:
         defaults['cloud_path'] = self.store.guangya_mount()
         return {**defaults, **self.store.get('organizer_traffic', {})}
 
+    def _clear_cursor(self, *sources):
+        self.previous = None
+        for src in set(filter(None, sources)):
+            try:
+                with self.store.db:
+                    self.store.db.execute('DELETE FROM organizer_cd2_traffic_cursor WHERE source=?', (src,))
+            except sqlite3.OperationalError:
+                pass
+
     def save(self, values):
-        config = {**self.config(), **{k: v for k, v in values.items() if v is not None}}
+        prev_cfg = self.config()
+        config = {**prev_cfg, **{k: v for k, v in values.items() if v is not None}}
         config['cloud_path'] = drive_path(config['cloud_path'])
         profile = self.organizer.config(config['profile_id'])
         if 'monitor_token' in values and values['monitor_token'] is not None:
             config['monitor_token'] = self.organizer.token(config['monitor_token'])
             config['monitor_address'] = profile['cd2_url']
-        address, token, _ = self.target(config)
+        address, token, root = self.target(config)
         if config['enabled'] and not (address and token):
             raise ValueError('请先在所选整理方案保存 CD2 地址和令牌')
-        if self.config() != config:
+        if prev_cfg != config:
             self.store.set('organizer_traffic', config)
             ver = self.bump_version()
             self.sync_dataplane(config_ver=ver)
+            if not config['enabled']:
+                old_addr, _, old_root = self.target(prev_cfg)
+                self._clear_cursor(
+                    self.key(address, root) if address else None,
+                    self.key(old_addr, old_root) if old_addr else None,
+                )
             self.wake.set()
 
     def _dataplane_payload(self, *, config_ver=None):
@@ -281,19 +297,26 @@ class OrganizerTraffic:
             return False
 
     async def asave(self, values):
-        config = {**self.config(), **{k: v for k, v in values.items() if v is not None}}
+        prev_cfg = self.config()
+        config = {**prev_cfg, **{k: v for k, v in values.items() if v is not None}}
         config['cloud_path'] = drive_path(config['cloud_path'])
         profile = self.organizer.config(config['profile_id'])
         if 'monitor_token' in values and values['monitor_token'] is not None:
             config['monitor_token'] = self.organizer.token(config['monitor_token'])
             config['monitor_address'] = profile['cd2_url']
-        address, token, _ = self.target(config)
+        address, token, root = self.target(config)
         if config['enabled'] and not (address and token):
             raise ValueError('请先在所选整理方案保存 CD2 地址和令牌')
-        if self.config() != config:
+        if prev_cfg != config:
             self.store.set('organizer_traffic', config)
             ver = self.bump_version()
             await self.async_dataplane(config_ver=ver)
+            if not config['enabled']:
+                old_addr, _, old_root = self.target(prev_cfg)
+                self._clear_cursor(
+                    self.key(address, root) if address else None,
+                    self.key(old_addr, old_root) if old_addr else None,
+                )
             self.wake.set()
 
     def target(self, config):

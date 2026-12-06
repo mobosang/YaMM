@@ -886,6 +886,15 @@ class GoDataplaneBridgeTests(unittest.IsolatedAsyncioTestCase):
         cur_row = self.store.rows('SELECT sampled_at FROM organizer_cd2_traffic_cursor WHERE source=?', (src,))[0]
         self.assertEqual(cur_row['sampled_at'], 2005.0)
 
+        # 8. Manually disabling traffic clears cursor so quickly re-enabling does NOT backfill the paused interval.
+        traffic.save({'enabled': False})
+        self.assertEqual(self.store.rows('SELECT COUNT(*) AS n FROM organizer_cd2_traffic_cursor WHERE source=?', (src,))[0]['n'], 0)
+        traffic.save({'enabled': True})
+        traffic.record(src, 2008.0, (1000.0, 0.0))
+        row_after = self.store.rows('SELECT SUM(bytes) AS b, SUM(sampled_seconds) AS s FROM organizer_cd2_traffic WHERE source=?', (src,))[0]
+        self.assertEqual(row_after['s'], 5.0)
+        self.assertEqual(row_after['b'], 5000.0)
+
     async def test_same_port_api_key_update_degrades_healthz_until_go_applies_new_version(self):
         import app.main as main_mod
 
