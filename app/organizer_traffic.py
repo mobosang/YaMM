@@ -62,8 +62,9 @@ def download_rates(items, root):
 
 
 class OrganizerTraffic:
-    def __init__(self, store, organizer, drive=CD2):
+    def __init__(self, store, organizer, drive=CD2, dataplane=None):
         self.store, self.organizer, self.drive = store, organizer, drive
+        self.dataplane = dataplane
         self.wake = asyncio.Event()
         self.source = None
         self.previous = None
@@ -87,7 +88,23 @@ class OrganizerTraffic:
             raise ValueError('请先在所选整理方案保存 CD2 地址和令牌')
         if self.config() != config:
             self.store.set('organizer_traffic', config)
+            self.sync_dataplane()
             self.wake.set()
+
+    def sync_dataplane(self):
+        if self.dataplane is None or not self.dataplane.active:
+            return
+        config = self.config()
+        address, token, root = self.target(config)
+        try:
+            self.dataplane.post('/control/traffic', {
+                'enabled': bool(config['enabled'] and address and token),
+                'cd2_url': address or '',
+                'cd2_token': token or '',
+                'cloud_path': root or self.store.guangya_mount(),
+            })
+        except Exception as exc:
+            self.error = f'Go 流量采样配置同步失败：{exc}'
 
     def target(self, config):
         profile = self.organizer.config(config['profile_id'])
@@ -129,6 +146,10 @@ class OrganizerTraffic:
 
     async def run(self):
         while True:
+            if self.dataplane is not None and self.dataplane.active:
+                self.sync_dataplane()
+                await self.wait()
+                continue
             config = self.config()
             address, token, root = self.target(config)
             self.source, self.current, self.previous, self.error = None, None, None, ''
@@ -204,9 +225,23 @@ class OrganizerTraffic:
             periods[label] = {**totals, **onemedia, 'starts': start, 'resets': end, 'directory_bytes': directory}
         current = self.current if config['enabled'] and source == self.source else None
         error = self.error if config['enabled'] and source == self.source else ''
+        engine = 'python'
+        if self.dataplane is not None and self.dataplane.active:
+            engine = 'go'
+            try:
+                remote = self.dataplane.get('/control/status').get('traffic') or {}
+                if config['enabled'] and remote.get('source') == source:
+                    cur = remote.get('current')
+                    if isinstance(cur, dict):
+                        current = (cur.get('timestamp', 0), cur.get('total_bps', 0), cur.get('probe_bps', 0))
+                    else:
+                        current = None
+                    error = remote.get('error') or ''
+            except Exception as exc:
+                error = f'Go 流量采样状态读取失败：{exc}'
         public = {key: value for key, value in config.items() if key not in ('monitor_token', 'monitor_address')}
         public['monitor_token_set'] = address == config.get('monitor_address') and bool(config['monitor_token'])
-        return {'settings': public, 'periods': periods, 'current': current, 'error': error,
+        return {'settings': public, 'periods': periods, 'current': current, 'error': error, 'engine': engine,
                 'configured': bool(address and token), 'sample_seconds': SAMPLE_SECONDS}
 
     def resource_audit(self, link_cache=None, *, page=1, page_size=20, query=''):

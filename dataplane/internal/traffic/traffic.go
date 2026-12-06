@@ -1,0 +1,503 @@
+package traffic
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/binary"
+	"encoding/hex"
+	"fmt"
+	"log"
+	"math"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/encoding"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	_ "modernc.org/sqlite"
+)
+
+const (
+	SampleInterval = 5 * time.Second
+	rpcDownloads   = "/clouddrive.CloudDriveFileSrv/GetDownloadFileList"
+)
+
+var probeProcessRe = regexp.MustCompile(`(?i)(?:^|[/\\(])(?:ffprobe|mediainfo)(?:\.exe)?(?:\)|\s|$)`)
+
+// rawCodec passes raw protobuf bytes directly over gRPC without generated stubs.
+type rawCodec struct{}
+
+func (rawCodec) Marshal(v any) ([]byte, error) {
+	b, ok := v.([]byte)
+	if !ok {
+		return nil, fmt.Errorf("rawCodec: expected []byte, got %T", v)
+	}
+	return b, nil
+}
+
+func (rawCodec) Unmarshal(data []byte, v any) error {
+	dst, ok := v.(*[]byte)
+	if !ok {
+		return fmt.Errorf("rawCodec: expected *[]byte, got %T", v)
+	}
+	*dst = append((*dst)[:0], data...)
+	return nil
+}
+
+func (rawCodec) Name() string { return "proto" }
+
+func init() {
+	encoding.RegisterCodec(rawCodec{})
+}
+
+// Config configures the 5-second CD2 download traffic sampler.
+type Config struct {
+	Enabled   bool   `json:"enabled"`
+	CD2URL    string `json:"cd2_url"`
+	CD2Token  string `json:"cd2_token"`
+	CloudPath string `json:"cloud_path"`
+}
+
+// Sample represents one live traffic measurement.
+type Sample struct {
+	Timestamp float64 `json:"timestamp"`
+	TotalBPS  float64 `json:"total_bps"`
+	ProbeBPS  float64 `json:"probe_bps"`
+}
+
+// Status reports live sampler state back to the Python control plane.
+type Status struct {
+	Enabled bool    `json:"enabled"`
+	Running bool    `json:"running"`
+	Source  string  `json:"source"`
+	Current *Sample `json:"current"`
+	Error   string  `json:"error"`
+}
+
+// DownloadInfo represents a decoded entry from CD2 GetDownloadFileListResult.
+type DownloadInfo struct {
+	FilePath       string
+	Process        []string
+	BytesPerSecond float64
+}
+
+func decodeVarint(b []byte) (uint64, int) {
+	var x uint64
+	var s uint
+	for i, c := range b {
+		if i >= 10 {
+			return 0, 0
+		}
+		if c < 0x80 {
+			if i == 9 && c > 1 {
+				return 0, 0
+			}
+			return x | uint64(c)<<s, i + 1
+		}
+		x |= uint64(c&0x7f) << s
+		s += 7
+	}
+	return 0, 0
+}
+
+func consumeField(b []byte, wireType uint64) int {
+	switch wireType {
+	case 0:
+		_, n := decodeVarint(b)
+		return n
+	case 1:
+		if len(b) < 8 {
+			return 0
+		}
+		return 8
+	case 2:
+		l, n := decodeVarint(b)
+		if n == 0 || uint64(len(b)-n) < l {
+			return 0
+		}
+		return n + int(l)
+	case 5:
+		if len(b) < 4 {
+			return 0
+		}
+		return 4
+	default:
+		return 0
+	}
+}
+
+func decodeDownloadInfo(msg []byte) DownloadInfo {
+	var info DownloadInfo
+	pos := 0
+	for pos < len(msg) {
+		tag, n := decodeVarint(msg[pos:])
+		if n == 0 {
+			break
+		}
+		pos += n
+		fieldNum := tag >> 3
+		wireType := tag & 7
+		vlen := consumeField(msg[pos:], wireType)
+		if vlen == 0 {
+			break
+		}
+		val := msg[pos : pos+vlen]
+		pos += vlen
+		switch fieldNum {
+		case 1: // filePath (string)
+			if wireType == 2 {
+				l, ln := decodeVarint(val)
+				if ln > 0 && uint64(len(val)-ln) == l {
+					info.FilePath = string(val[ln:])
+				}
+			}
+		case 5: // repeated string process
+			if wireType == 2 {
+				l, ln := decodeVarint(val)
+				if ln > 0 && uint64(len(val)-ln) == l {
+					info.Process = append(info.Process, string(val[ln:]))
+				}
+			}
+		case 8: // double bytesPerSecond (64-bit little-endian IEEE 754)
+			if wireType == 1 && len(val) == 8 {
+				info.BytesPerSecond = math.Float64frombits(binary.LittleEndian.Uint64(val))
+			}
+		}
+	}
+	return info
+}
+
+// DecodeDownloadFileList parses GetDownloadFileListResult (field 4 repeated DownloadFileInfo).
+func DecodeDownloadFileList(msg []byte) []DownloadInfo {
+	var items []DownloadInfo
+	pos := 0
+	for pos < len(msg) {
+		tag, n := decodeVarint(msg[pos:])
+		if n == 0 {
+			break
+		}
+		pos += n
+		fieldNum := tag >> 3
+		wireType := tag & 7
+		vlen := consumeField(msg[pos:], wireType)
+		if vlen == 0 {
+			break
+		}
+		val := msg[pos : pos+vlen]
+		pos += vlen
+		if fieldNum == 4 && wireType == 2 {
+			l, ln := decodeVarint(val)
+			if ln > 0 && uint64(len(val)-ln) == l {
+				items = append(items, decodeDownloadInfo(val[ln:]))
+			}
+		}
+	}
+	return items
+}
+
+// DownloadRates computes total and probe-only byte rates under root (matching Python organizer_traffic.py).
+func DownloadRates(items []DownloadInfo, root string) (total float64, probe float64) {
+	prefix := root + "/"
+	for _, item := range items {
+		if item.FilePath != root && !strings.HasPrefix(item.FilePath, prefix) {
+			continue
+		}
+		speed := item.BytesPerSecond
+		if math.IsNaN(speed) || math.IsInf(speed, 0) || speed <= 0 {
+			continue
+		}
+		total += speed
+		if len(item.Process) > 0 {
+			allProbe := true
+			for _, proc := range item.Process {
+				if !probeProcessRe.MatchString(proc) {
+					allProbe = false
+					break
+				}
+			}
+			if allProbe {
+				probe += speed
+			}
+		}
+	}
+	return total, probe
+}
+
+// SourceKey matches OrganizerTraffic.key(address, root) in Python.
+func SourceKey(address, root string) string {
+	sum := sha256.Sum256([]byte(address + "\n" + root))
+	return hex.EncodeToString(sum[:])
+}
+
+// FetchFunc abstracts fetching CD2 download entries (for unit testing).
+type FetchFunc func(ctx context.Context, address, token string) ([]DownloadInfo, error)
+
+func grpcFetchDownloads(ctx context.Context, address, token string) ([]DownloadInfo, error) {
+	u, err := url.Parse(address)
+	if err != nil || u.Host == "" {
+		return nil, fmt.Errorf("CD2 地址格式无效")
+	}
+	host := u.Host
+	if u.Port() == "" {
+		if u.Scheme == "https" {
+			host += ":443"
+		} else {
+			host += ":80"
+		}
+	}
+	var dialOpt grpc.DialOption
+	if u.Scheme == "https" {
+		dialOpt = grpc.WithTransportCredentials(credentials.NewTLS(nil))
+	} else {
+		dialOpt = grpc.WithTransportCredentials(insecure.NewCredentials())
+	}
+	conn, err := grpc.NewClient(host, dialOpt)
+	if err != nil {
+		return nil, fmt.Errorf("连接 CD2 失败：%v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	callCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	callCtx = metadata.AppendToOutgoingContext(callCtx, "authorization", "Bearer "+token)
+	var reply []byte
+	err = conn.Invoke(callCtx, rpcDownloads, []byte{}, &reply, grpc.ForceCodec(rawCodec{}))
+	if err != nil {
+		if st, ok := status.FromError(err); ok {
+			if st.Code() == codes.PermissionDenied || st.Code() == codes.Unauthenticated {
+				return nil, fmt.Errorf("CD2 令牌无法查看传输任务，请在流量设置中填写有任务查看权限的令牌")
+			}
+			return nil, fmt.Errorf("CD2 GetDownloadFileList 未成功（%s）", st.Code().String())
+		}
+		return nil, fmt.Errorf("CD2 流量采样失败：%v", err)
+	}
+	return DecodeDownloadFileList(reply), nil
+}
+
+// Sampler periodically polls CD2 download speeds and writes trapezoidal buckets into state.sqlite3.
+type Sampler struct {
+	stateDBPath string
+	fetch       FetchFunc
+
+	mu       sync.RWMutex
+	cfg      Config
+	source   string
+	current  *Sample
+	lastErr  string
+	cancelFn context.CancelFunc
+	doneCh   chan struct{}
+	prevTime float64
+	prevRate [2]float64
+	hasPrev  bool
+}
+
+// NewSampler creates a managed traffic sampler writing to state.sqlite3.
+func NewSampler(stateDBPath string, fetch FetchFunc) *Sampler {
+	if fetch == nil {
+		fetch = grpcFetchDownloads
+	}
+	return &Sampler{
+		stateDBPath: stateDBPath,
+		fetch:       fetch,
+	}
+}
+
+func (s *Sampler) openDB() (*sql.DB, error) {
+	db, err := sql.Open("sqlite", s.stateDBPath+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS organizer_cd2_traffic (
+		source TEXT NOT NULL, minute INTEGER NOT NULL, bytes REAL NOT NULL,
+		probe_bytes REAL NOT NULL, sampled_seconds REAL NOT NULL, PRIMARY KEY(source,minute)
+	)`)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+// RecordSample integrates (prev -> now) via trapezoidal rule and writes per-minute buckets to SQLite.
+func (s *Sampler) RecordSample(db *sql.DB, source string, now float64, total, probe float64) error {
+	if !s.hasPrev {
+		s.prevTime = now
+		s.prevRate = [2]float64{total, probe}
+		s.hasPrev = true
+		return nil
+	}
+	start := s.prevTime
+	old := s.prevRate
+	s.prevTime = now
+	s.prevRate = [2]float64{total, probe}
+
+	maxGap := 3.0 * SampleInterval.Seconds()
+	if now <= start || now-start > maxGap {
+		return nil
+	}
+	avgTotal := (old[0] + total) / 2.0
+	avgProbe := (old[1] + probe) / 2.0
+
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	for start < now {
+		minute := int64(start/60.0) * 60
+		stop := math.Min(now, float64(minute+60))
+		duration := stop - start
+		_, err := tx.Exec(`
+			INSERT INTO organizer_cd2_traffic VALUES (?,?,?,?,?)
+			ON CONFLICT(source,minute) DO UPDATE SET
+				bytes=bytes+excluded.bytes,
+				probe_bytes=probe_bytes+excluded.probe_bytes,
+				sampled_seconds=sampled_seconds+excluded.sampled_seconds
+		`, source, minute, avgTotal*duration, avgProbe*duration, duration)
+		if err != nil {
+			return err
+		}
+		start = stop
+	}
+	return tx.Commit()
+}
+
+// UpdateConfig hot-reloads the traffic sampler configuration.
+func (s *Sampler) UpdateConfig(cfg Config) error {
+	s.mu.Lock()
+	cfg.CD2URL = strings.TrimRight(strings.TrimSpace(cfg.CD2URL), "/")
+	cfg.CD2Token = strings.TrimSpace(cfg.CD2Token)
+	cfg.CloudPath = strings.TrimRight(strings.TrimSpace(cfg.CloudPath), "/")
+	if cfg.CloudPath == "" {
+		cfg.CloudPath = "/光鸭云盘"
+	}
+	if s.cancelFn != nil && s.cfg == cfg {
+		s.mu.Unlock()
+		return nil
+	}
+	oldCancel := s.cancelFn
+	oldDone := s.doneCh
+	s.cancelFn = nil
+	s.doneCh = nil
+	s.cfg = cfg
+	s.current = nil
+	s.lastErr = ""
+	s.hasPrev = false
+	if cfg.CD2URL != "" && cfg.CloudPath != "" {
+		s.source = SourceKey(cfg.CD2URL, cfg.CloudPath)
+	} else {
+		s.source = ""
+	}
+	s.mu.Unlock()
+
+	if oldCancel != nil {
+		oldCancel()
+		if oldDone != nil {
+			<-oldDone
+		}
+	}
+
+	if !cfg.Enabled || cfg.CD2URL == "" || cfg.CD2Token == "" || s.stateDBPath == "" {
+		return nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	s.mu.Lock()
+	s.cancelFn = cancel
+	s.doneCh = done
+	s.mu.Unlock()
+
+	go s.loop(ctx, done, cfg, SourceKey(cfg.CD2URL, cfg.CloudPath))
+	return nil
+}
+
+func (s *Sampler) loop(ctx context.Context, done chan struct{}, cfg Config, source string) {
+	defer close(done)
+	db, err := s.openDB()
+	if err != nil {
+		s.mu.Lock()
+		s.lastErr = fmt.Sprintf("打开流量数据库失败：%v", err)
+		s.mu.Unlock()
+		return
+	}
+	defer func() { _ = db.Close() }()
+
+	ticker := time.NewTicker(SampleInterval)
+	defer ticker.Stop()
+
+	sampleOnce := func() {
+		items, ferr := s.fetch(ctx, cfg.CD2URL, cfg.CD2Token)
+		if ferr != nil {
+			s.mu.Lock()
+			s.hasPrev = false
+			s.current = nil
+			s.lastErr = ferr.Error()
+			s.mu.Unlock()
+			return
+		}
+		total, probe := DownloadRates(items, cfg.CloudPath)
+		now := float64(time.Now().UnixNano()) / 1e9
+		if rerr := s.RecordSample(db, source, now, total, probe); rerr != nil {
+			log.Printf("traffic: sqlite write failed: %v", rerr)
+		}
+		s.mu.Lock()
+		s.current = &Sample{Timestamp: now, TotalBPS: total, ProbeBPS: probe}
+		s.lastErr = ""
+		s.mu.Unlock()
+	}
+
+	sampleOnce()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			sampleOnce()
+		}
+	}
+}
+
+// Stop halts the background sampling loop.
+func (s *Sampler) Stop() {
+	s.mu.Lock()
+	cancel := s.cancelFn
+	done := s.doneCh
+	s.cancelFn = nil
+	s.doneCh = nil
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+		if done != nil {
+			<-done
+		}
+	}
+}
+
+// Status returns the live sampler status.
+func (s *Sampler) Status() Status {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var cur *Sample
+	if s.current != nil {
+		cp := *s.current
+		cur = &cp
+	}
+	return Status{
+		Enabled: s.cfg.Enabled,
+		Running: s.cancelFn != nil,
+		Source:  s.source,
+		Current: cur,
+		Error:   s.lastErr,
+	}
+}

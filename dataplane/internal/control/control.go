@@ -6,12 +6,17 @@ import (
 
 	"sbtg2cloud/dataplane/internal/cd2compat"
 	"sbtg2cloud/dataplane/internal/router"
+	"sbtg2cloud/dataplane/internal/strmio"
+	"sbtg2cloud/dataplane/internal/traffic"
 )
 
 // Server exposes loopback-only control endpoints for the Python control plane.
 type Server struct {
-	CD2    *cd2compat.Service
-	Router *router.Service
+	CD2        *cd2compat.Service
+	Router     *router.Service
+	Traffic    *traffic.Sampler
+	Downloader *strmio.Downloader
+	Watchers   *strmio.WatcherManager
 }
 
 // Handler returns the control plane HTTP mux.
@@ -21,11 +26,15 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 	mux.HandleFunc("GET /control/status", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{
+		resp := map[string]any{
 			"engine":      "go",
 			"cd2_compat":  s.CD2.Status(),
 			"play_router": s.Router.Status(),
-		})
+		}
+		if s.Traffic != nil {
+			resp["traffic"] = s.Traffic.Status()
+		}
+		writeJSON(w, http.StatusOK, resp)
 	})
 	mux.HandleFunc("POST /control/cd2-compat", func(w http.ResponseWriter, r *http.Request) {
 		var cfg cd2compat.Config
@@ -54,6 +63,62 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /control/play-router/clear-cache", func(w http.ResponseWriter, r *http.Request) {
 		cleared := s.Router.ClearCache()
 		writeJSON(w, http.StatusOK, map[string]int{"cleared": cleared})
+	})
+	mux.HandleFunc("POST /control/traffic", func(w http.ResponseWriter, r *http.Request) {
+		if s.Traffic == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"detail": "流量采样模块未启用"})
+			return
+		}
+		var cfg traffic.Config
+		if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"detail": "流量配置格式无效"})
+			return
+		}
+		if err := s.Traffic.UpdateConfig(cfg); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"detail": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, s.Traffic.Status())
+	})
+	mux.HandleFunc("POST /control/strm/download-to-file", func(w http.ResponseWriter, r *http.Request) {
+		if s.Downloader == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"detail": "流式下载模块未启用"})
+			return
+		}
+		var req strmio.DownloadRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"detail": "下载参数格式无效"})
+			return
+		}
+		res, err := s.Downloader.DownloadToFile(r.Context(), req)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"detail": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+	mux.HandleFunc("POST /control/strm/watchers", func(w http.ResponseWriter, r *http.Request) {
+		if s.Watchers == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"detail": "推送监听模块未启用"})
+			return
+		}
+		var payload struct {
+			Watchers []strmio.WatcherSpec `json:"watchers"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"detail": "监听配置格式无效"})
+			return
+		}
+		s.Watchers.SyncWatchers(payload.Watchers)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("GET /control/strm/events", func(w http.ResponseWriter, r *http.Request) {
+		if s.Watchers == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"events": map[string]any{}, "connections": map[string]any{}})
+			return
+		}
+		events, conns := s.Watchers.DrainEvents()
+		writeJSON(w, http.StatusOK, map[string]any{"events": events, "connections": conns})
 	})
 	return mux
 }

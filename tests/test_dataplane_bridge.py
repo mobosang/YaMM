@@ -3,11 +3,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from types import SimpleNamespace
+
+from app.cd2 import Entry
 from app.nova_cd2_service import NovaCD2CompatService, NovaCD2CompatSettings
 from app.nova_play_router import NovaPlayRouterService, NovaPlayRouterSettings
 from app.organizer import Organizer
+from app.organizer_traffic import OrganizerTraffic
 from app.store import Store
-from app.strm import Strm, StrmSettings
+from app.strm import Exports, Strm, StrmSettings
 
 
 class FakeGoDataplane:
@@ -17,6 +21,10 @@ class FakeGoDataplane:
         self.active = True
         self.cd2_cfg = {}
         self.router_cfg = {}
+        self.traffic_cfg = {}
+        self.watchers = []
+        self.downloads = []
+        self.queued_events = {}
         self.clear_calls = 0
 
     def post(self, path, payload):
@@ -42,6 +50,15 @@ class FakeGoDataplane:
         if path == '/control/play-router/clear-cache':
             self.clear_calls += 1
             return {'cleared': 3}
+        if path == '/control/traffic':
+            self.traffic_cfg = dict(payload)
+            return {'enabled': bool(payload.get('enabled')), 'running': bool(payload.get('enabled')), 'error': ''}
+        if path == '/control/strm/download-to-file':
+            self.downloads.append(dict(payload))
+            return {'sha256': 'a' * 64, 'bytes': 512}
+        if path == '/control/strm/watchers':
+            self.watchers = list(payload.get('watchers') or [])
+            return {'ok': True}
         raise AssertionError(f'Unexpected POST {path}')
 
     def get(self, path):
@@ -63,7 +80,21 @@ class FakeGoDataplane:
                     'default_hits': 5,
                     'error': '',
                 },
+                'traffic': {
+                    'enabled': bool(self.traffic_cfg.get('enabled')),
+                    'running': bool(self.traffic_cfg.get('enabled')),
+                    'source': OrganizerTraffic.key(
+                        self.traffic_cfg.get('cd2_url', ''),
+                        self.traffic_cfg.get('cloud_path', '/光鸭云盘'),
+                    ),
+                    'current': {'timestamp': 1000.0, 'total_bps': 4096.0, 'probe_bps': 512.0},
+                    'error': '',
+                },
             }
+        if path == '/control/strm/events':
+            evs = dict(self.queued_events)
+            self.queued_events.clear()
+            return {'events': evs, 'connections': {str(w['plan_id']): '已监听 CD2 推送（Go）' for w in self.watchers}}
         raise AssertionError(f'Unexpected GET {path}')
 
 
@@ -135,6 +166,48 @@ class GoDataplaneBridgeTests(unittest.IsolatedAsyncioTestCase):
         cleared = router_svc.clear_cache()
         self.assertEqual(cleared, 3)
         self.assertEqual(dp.clear_calls, 1)
+
+    async def test_traffic_and_strm_io_delegate_to_go_dataplane(self):
+        dp = FakeGoDataplane()
+        traffic = OrganizerTraffic(self.store, self.organizer, dataplane=dp)
+        traffic.save({'enabled': True, 'profile_id': 1, 'cloud_path': '/光鸭云盘'})
+        self.assertTrue(dp.traffic_cfg['enabled'])
+        self.assertEqual(dp.traffic_cfg['cd2_url'], 'http://127.0.0.1:19798')
+        st = traffic.status()
+        self.assertEqual(st['engine'], 'go')
+        self.assertEqual(st['current'], (1000.0, 4096.0, 512.0))
+
+        # STRM subtitle streaming download & push watcher sync via Go
+        strm = Strm(self.store, self.organizer, self.data / 'strm', dataplane=dp)
+        plan_id = strm.save(StrmSettings(
+            name='Push Plan',
+            profile_id=1,
+            source='/光鸭云盘/Media',
+            mount='/CloudNAS/光鸭云盘/Media',
+            output='push-out',
+            mode='push',
+            push_delay=15,
+        ))
+        dp.queued_events[str(plan_id)] = [{'path': '/光鸭云盘/Media/Movie/A.mkv', 'new_path': ''}]
+        strm._sync_go_watchers(strm.plans())
+        self.assertEqual(len(dp.watchers), 1)
+        self.assertEqual(dp.watchers[0]['plan_id'], plan_id)
+        self.assertEqual(strm.connections[plan_id], '已监听 CD2 推送（Go）')
+        self.assertIn('/光鸭云盘/Media/Movie', strm.pending[plan_id])
+
+        # Streaming subtitle offload
+        class FakeDrive:
+            async def download_link(self, path):
+                return SimpleNamespace(directUrl='https://cdn.guangyacdn.com/sub.srt', userAgent='UA/1', additionalHeaders={})
+
+        out_dir = (self.data / 'strm' / 'push-out').resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        exports = Exports(out_dir)
+        sub_entry = Entry('/光鸭云盘/Media/Movie/A.zh.srt', 's1', False, 512, '2026-01-01T00:00:00Z', False, 'acc1', None)
+        sha = await strm.write_subtitle_entry(FakeDrive(), exports, 'Movie/A.zh.srt', sub_entry, None)
+        self.assertEqual(sha, 'a' * 64)
+        self.assertEqual(len(dp.downloads), 1)
+        self.assertEqual(dp.downloads[0]['url'], 'https://cdn.guangyacdn.com/sub.srt')
 
 
 if __name__ == '__main__':

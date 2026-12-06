@@ -65,18 +65,18 @@ async def lifespan(app):
     app.state.cloud_login_task = None
     app.state.organizer = Organizer(store, cloud.operation_lock)
     app.state.worker = Worker(store, cloud, app.state.directory_clear, organizer=app.state.organizer)
+    app.state.dataplane = GoDataplaneClient(DATA / 'nova-link-cache' / 'links.sqlite3', state_db_path=DATA / 'state.sqlite3')
+    app.state.dataplane.start()
     strm_mounts = tuple(filter(None, os.environ.get('STRM_OUTPUT_MOUNTS', '').split(os.pathsep)))
     app.state.strm = Strm(store, app.state.organizer, os.environ.get('STRM_OUTPUT_ROOT') or DATA / 'strm',
-                         strm_mounts, DATA / 'om-cache')
-    app.state.organizer_traffic = OrganizerTraffic(store, app.state.organizer)
+                         strm_mounts, DATA / 'om-cache', dataplane=app.state.dataplane)
+    app.state.organizer_traffic = OrganizerTraffic(store, app.state.organizer, dataplane=app.state.dataplane)
     app.state.organizer_retirement = OrganizerRetirement(store, cloud, app.state.organizer, app.state.directory_clear)
     try:
         app.state.link_cache = CD2LinkCache(DATA / 'nova-link-cache' / 'links.sqlite3')
     except (OSError, sqlite3.Error) as error:
         log.warning('CD2 link cache is unavailable (%s)', type(error).__name__)
         app.state.link_cache = None
-    app.state.dataplane = GoDataplaneClient(DATA / 'nova-link-cache' / 'links.sqlite3')
-    app.state.dataplane.start()
     app.state.nova_cd2 = NovaCD2CompatService(store, app.state.organizer, app.state.link_cache, dataplane=app.state.dataplane)
     app.state.nova_cd2.apply()
     app.state.nova_router = NovaPlayRouterService(store, app.state.strm, dataplane=app.state.dataplane)
@@ -348,6 +348,7 @@ async def organizer_delete(profile_id: int):
 async def organizer_settings(value: OrganizerProfileForm, profile_id: int = Query(1, ge=1)):
     app.state.organizer.save(value.model_dump(exclude_unset=True), profile_id, value.name)
     app.state.nova_cd2.refresh_runtime()
+    app.state.organizer_traffic.sync_dataplane()
     return {'ok': True}
 
 

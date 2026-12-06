@@ -33,12 +33,13 @@ def _pick_loopback_port():
 class GoDataplaneClient:
     """Manages an optional local sbtg-dataplane Go process for CD2 compat and play routing."""
 
-    def __init__(self, cache_path, binary_path=None):
+    def __init__(self, cache_path, state_db_path='', binary_path=None):
         self.cache_path = str(cache_path)
+        self.state_db_path = str(state_db_path) if state_db_path else ''
         self.binary_path = binary_path if binary_path is not None else find_dataplane_binary()
         self._proc = None
         self._base_url = ''
-        self._http = httpx.Client(trust_env=False, timeout=httpx.Timeout(5.0, connect=2.0))
+        self._http = httpx.Client(trust_env=False, timeout=httpx.Timeout(120.0, connect=2.0))
 
     @property
     def active(self):
@@ -50,9 +51,12 @@ class GoDataplaneClient:
         port = _pick_loopback_port()
         addr = f'127.0.0.1:{port}'
         self._base_url = f'http://{addr}'
+        cmd = [self.binary_path, '-control-addr', addr, '-cache-path', self.cache_path]
+        if self.state_db_path:
+            cmd.extend(['-state-db', self.state_db_path])
         try:
             self._proc = subprocess.Popen(
-                [self.binary_path, '-control-addr', addr, '-cache-path', self.cache_path],
+                cmd,
                 stdout=None,
                 stderr=None,
             )

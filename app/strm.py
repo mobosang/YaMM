@@ -139,8 +139,10 @@ class Exports:
 
 
 class Strm:
-    def __init__(self, store, organizer, root, output_mounts=(), om_directory=None):
+    def __init__(self, store, organizer, root, output_mounts=(), om_directory=None, dataplane=None):
         self.store, self.organizer = store, organizer
+        self.dataplane = dataplane
+        self._go_watcher_specs = None
         self.root = Path(root).resolve()
         self.env_output_mounts = tuple(Path(p).resolve() for p in output_mounts)
         index = os.environ.get('STRM_NOVA_SERIES_INDEX')
@@ -456,11 +458,9 @@ class Strm:
                 matched[sub.path[len(prefix):]] = sub
         return matched
 
-    async def download_subtitle(self, drive, entry):
+    async def _subtitle_download_target(self, drive, entry):
         if entry.size < 0 or entry.size > MAX_SUBTITLE_BYTES:
             raise ValueError(f'字幕文件超过大小上限（{MAX_SUBTITLE_BYTES // (1024 * 1024)} MB）')
-        if entry.size == 0:
-            return b''
         link = await drive.download_link(entry.path)
         headers = {}
         url = ''
@@ -484,6 +484,14 @@ class Strm:
                     headers['authorization'] = val
         else:
             raise DriveError('CD2 未返回字幕下载链接')
+        return url, headers
+
+    async def download_subtitle(self, drive, entry):
+        if entry.size < 0 or entry.size > MAX_SUBTITLE_BYTES:
+            raise ValueError(f'字幕文件超过大小上限（{MAX_SUBTITLE_BYTES // (1024 * 1024)} MB）')
+        if entry.size == 0:
+            return b''
+        url, headers = await self._subtitle_download_target(drive, entry)
         buf = bytearray()
         async with self.http.stream('GET', url, headers=headers, follow_redirects=True) as response:
             if response.status_code != 200:
@@ -493,6 +501,22 @@ class Strm:
                 if len(buf) > MAX_SUBTITLE_BYTES:
                     raise ValueError(f'字幕文件超过大小上限（{MAX_SUBTITLE_BYTES // (1024 * 1024)} MB）')
         return bytes(buf)
+
+    async def write_subtitle_entry(self, drive, exports, sub_rel, sub_entry, expected_sha):
+        if self.dataplane is not None and self.dataplane.active and sub_entry.size > 0:
+            url, headers = await self._subtitle_download_target(drive, sub_entry)
+            dest = exports.file(sub_rel)
+            result = await asyncio.to_thread(self.dataplane.post, '/control/strm/download-to-file', {
+                'url': url,
+                'headers': headers,
+                'root_path': exports.root.as_posix(),
+                'dest_path': dest.as_posix(),
+                'expected_sha256': expected_sha or '',
+                'max_bytes': MAX_SUBTITLE_BYTES,
+            })
+            return result.get('sha256') or expected_sha
+        content = await self.download_subtitle(drive, sub_entry)
+        return exports.write(sub_rel, content, expected=expected_sha, max_bytes=MAX_SUBTITLE_BYTES)
 
     async def sync_subtitles(self, plan_id, config, drive, exports, entry, source, owned, prev_subs, dir_cache):
         parent = str(PurePosixPath(source).parent)
@@ -518,8 +542,7 @@ class Strm:
             if next_subs.get(sub_rel) == fp and exports.file(sub_rel).is_file():
                 continue
             try:
-                content = await self.download_subtitle(drive, sub_entry)
-                sha = exports.write(sub_rel, content, expected=owned.get(sub_rel), max_bytes=MAX_SUBTITLE_BYTES)
+                sha = await self.write_subtitle_entry(drive, exports, sub_rel, sub_entry, owned.get(sub_rel))
                 if sha:
                     owned[sub_rel] = sha
                 next_subs[sub_rel] = fp
@@ -1103,20 +1126,84 @@ class Strm:
         self.store.execute('UPDATE strm_items SET notice_due=?,notice_status=? WHERE plan_id=? AND source=? AND notice_due=?',
                            (next_due, message, plan_id, row['source'], row['notice_due']))
 
+    def _sync_go_watchers(self, plans):
+        specs = []
+        for plan_id, config in sorted(plans.items()):
+            if config.get('mode') != 'push':
+                continue
+            try:
+                base = self.organizer.config(config['profile_id'])
+            except ValueError:
+                continue
+            token = (config.get('push_token') or '').strip() or (base.get('cd2_token') or '').strip()
+            cd2_url = (base.get('cd2_url') or '').strip()
+            if cd2_url and token and config.get('source'):
+                specs.append({
+                    'plan_id': plan_id,
+                    'cd2_url': cd2_url,
+                    'cd2_token': token,
+                    'source': config['source'],
+                })
+        if specs != self._go_watcher_specs:
+            try:
+                self.dataplane.post('/control/strm/watchers', {'watchers': specs})
+                self._go_watcher_specs = specs
+            except Exception as exc:
+                log.warning('Failed to sync Go STRM push watchers: %s', exc)
+        try:
+            data = self.dataplane.get('/control/strm/events')
+        except Exception:
+            return
+        conns = data.get('connections') or {}
+        for plan_id in list(self.connections):
+            if str(plan_id) not in conns and plan_id not in conns:
+                self.connections.pop(plan_id, None)
+        for pid_raw, label in conns.items():
+            try:
+                self.connections[int(pid_raw)] = str(label)
+            except (TypeError, ValueError):
+                continue
+        for pid_raw, ev_list in (data.get('events') or {}).items():
+            try:
+                plan_id = int(pid_raw)
+            except (TypeError, ValueError):
+                continue
+            config = plans.get(plan_id)
+            if not config or config.get('mode') != 'push':
+                continue
+            due = time.time() + config['push_delay']
+            pending = self.pending.setdefault(plan_id, {})
+            for ev in ev_list or ():
+                for raw_path in (ev.get('path'), ev.get('new_path')):
+                    if not raw_path or not under(raw_path, config['source']):
+                        continue
+                    scope = raw_path if raw_path == config['source'] else str(PurePosixPath(raw_path).parent)
+                    if not under(scope, config['source']):
+                        scope = config['source']
+                    pending[scope] = due
+
     async def run(self):
         try:
             while True:
                 plans = self.plans()
-                for plan_id, config in plans.items():
-                    watcher, old = self.watchers.get(plan_id, (None, None))
-                    if watcher and (config != old or config['mode'] != 'push'):
+                go_push = self.dataplane is not None and self.dataplane.active
+                if go_push:
+                    for pid in list(self.watchers):
+                        watcher, _ = self.watchers.pop(pid)
                         watcher.cancel()
                         await asyncio.gather(watcher, return_exceptions=True)
-                        del self.watchers[plan_id]
-                        self.connections.pop(plan_id, None)
-                        watcher = None
-                    if config['mode'] == 'push' and not watcher:
-                        self.watchers[plan_id] = (asyncio.create_task(self.listen(plan_id, config)), config)
+                    self._sync_go_watchers(plans)
+                for plan_id, config in plans.items():
+                    if not go_push:
+                        watcher, old = self.watchers.get(plan_id, (None, None))
+                        if watcher and (config != old or config['mode'] != 'push'):
+                            watcher.cancel()
+                            await asyncio.gather(watcher, return_exceptions=True)
+                            del self.watchers[plan_id]
+                            self.connections.pop(plan_id, None)
+                            watcher = None
+                        if config['mode'] == 'push' and not watcher:
+                            self.watchers[plan_id] = (asyncio.create_task(self.listen(plan_id, config)), config)
                     if self.plan_running is not None and config.get('notify_target') != 'novaemby':
                         continue
                     await self.notify(plan_id, config)
