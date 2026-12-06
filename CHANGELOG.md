@@ -1,5 +1,18 @@
 # 更新记录
 
+## v2026.12.06.3
+
+### 复测 5 项问题修复与多版本播放精准分流
+
+- **停止时彻底收束预识别子任务（`app/organizer.py`）**：并发预识别改用显式 Task 管理并监听 `run.stop.wait()`，停止或异常时在 `finally` 中取消并 `await` 全部在途子任务后再进入 `stopped` 终态，确保任务终止后不再写入调用记录或识别记忆库。
+- **命名规则绑定剧集同批 TMDB 复用（`app/organizer.py`）**：预识别分组改用 `rules.name_rules()` 与串行规划一致的季集线索；若预识别因并发顺序产生暂时 `Review`，且串行落位前同目录已出现 `series_cache` 或 `sibling_series_evidence`，自动用新证据重新核对并归档。
+- **定向复查单目录超时隔离（`app/organizer.py`）**：`walk_targeted()` 逐目录捕获 `DriveError`，将失败目录与对应路径记入日志并保留待复查状态，继续完成其余健康目录的文件归档，末尾再汇总上报部分目录刷新失败。
+- **共享索引根不越界 + 多版本条目按 `MediaSourceId` 分流与缓存（`app/nova_play_router.py`）**：
+  - `effective_prefixes()` 仅在存在未显式指定 `nova_series_index` 的光鸭 NovaEmby 方案时才追加环境变量全局索引根，避免共享 `/series-index` 根误命中 `/series-index/115`。
+  - 新增 `extract_media_source_id()`，对多版本条目严格按请求的 `MediaSourceId` 匹配对应媒体源路径，并将路由缓存键升级为 `(item_id, media_source_id)`，交替切换光鸭与 115 版本互不串味。
+- **README 接入模板端口与无损回滚流程（`README.md`）**：同步将接入模板中的 `19799`/`29991` 改为可选注释，明确先以备用端口验证等价性、再切换正式入口且验证期保留旧独立容器以便随时回滚。
+- **回归验证**：`tests/test_review_fixes.py` 扩展至 12 项覆盖全部复测场景，关联模块 Python 93/93 与前端 `tests/test_clear_ui.cjs` 24/24 全部通过。
+
 ## v2026.12.06.2
 
 ### 审查问题修复（4 项 P1 + 5 项 P2）与回归测试加固

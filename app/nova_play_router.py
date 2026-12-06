@@ -57,20 +57,45 @@ def match_video_item_id(path):
     return m.group(1) if m else None
 
 
-def item_matches_prefixes(item_data, prefixes):
+def extract_media_source_id(request: Request):
+    for key, val in request.query_params.multi_items():
+        if key.lower() == 'mediasourceid' and val.strip():
+            return val.strip()
+    return ''
+
+
+def _path_matches_prefixes(candidate, prefixes):
+    if not isinstance(candidate, str) or not candidate:
+        return False
+    for prefix in prefixes:
+        if candidate.startswith(prefix) or candidate == prefix.rstrip('/'):
+            return True
+    return False
+
+
+def item_matches_prefixes(item_data, prefixes, media_source_id=''):
     if not isinstance(item_data, dict) or not prefixes:
         return False
+    sources = [ms for ms in (item_data.get('MediaSources') or ()) if isinstance(ms, dict)]
+    if media_source_id and sources:
+        for ms in sources:
+            if str(ms.get('Id', '')).strip() == media_source_id:
+                return _path_matches_prefixes(ms.get('Path'), prefixes)
+        if len(sources) > 1 or any(str(ms.get('Id', '')).strip() for ms in sources):
+            return False
+    if len(sources) > 1:
+        # Multi-version item without an explicit MediaSourceId: route direct only if the primary Path matches
+        # (or all sources belong to the direct prefixes).
+        if _path_matches_prefixes(item_data.get('Path'), prefixes):
+            return True
+        return all(_path_matches_prefixes(ms.get('Path'), prefixes) for ms in sources)
     candidates = []
     if isinstance(item_data.get('Path'), str):
         candidates.append(item_data['Path'])
-    for ms in item_data.get('MediaSources') or ():
-        if isinstance(ms, dict) and isinstance(ms.get('Path'), str):
+    for ms in sources:
+        if isinstance(ms.get('Path'), str):
             candidates.append(ms['Path'])
-    for candidate in candidates:
-        for prefix in prefixes:
-            if candidate.startswith(prefix) or candidate == prefix.rstrip('/'):
-                return True
-    return False
+    return any(_path_matches_prefixes(c, prefixes) for c in candidates)
 
 
 def extract_client_token(request: Request):
@@ -96,7 +121,7 @@ class RouterRuntime:
         self.direct_base = direct_upstream.rstrip('/')
         self.prefixes = normalize_prefixes(direct_prefixes)
         self.nova_api_key = nova_api_key or ''
-        self.cache: dict[str, tuple[bool, float]] = {}
+        self.cache: dict[tuple[str, str], tuple[bool, float]] = {}
         self.generation = 0
         self.direct_hits = 0
         self.default_hits = 0
@@ -154,8 +179,10 @@ def create_app(
         direct_base = rt.direct_base
         if not prefixes or not direct_base:
             return False
+        media_source_id = extract_media_source_id(request)
+        cache_key = (item_id, media_source_id)
         now = time.monotonic()
-        cached = rt.cache.get(item_id)
+        cached = rt.cache.get(cache_key)
         if cached is not None and cached[1] > now:
             return cached[0]
         token = rt.nova_api_key or extract_client_token(request)
@@ -174,14 +201,15 @@ def create_app(
             items = data.get('Items') if isinstance(data, dict) else None
             if not items or not isinstance(items[0], dict):
                 return False
-            matched = item_matches_prefixes(items[0], prefixes)
+            matched = item_matches_prefixes(items[0], prefixes, media_source_id=media_source_id)
             if rt.generation == gen:
                 if len(rt.cache) >= CACHE_MAX_ENTRIES:
                     rt.cache.clear()
-                rt.cache[item_id] = (matched, now + cache_ttl)
+                rt.cache[cache_key] = (matched, now + cache_ttl)
             log.info(
-                'Classified item_id=%s route=%s path=%s',
+                'Classified item_id=%s media_source_id=%s route=%s path=%s',
                 item_id,
+                media_source_id or '-',
                 'direct(novaemby)' if matched else 'default(resource-tool)',
                 items[0].get('Path', ''),
             )
@@ -314,6 +342,7 @@ class NovaPlayRouterService:
         raw = []
         if cfg.get('auto_sync_strm_prefixes', True):
             direct_up = self.effective_direct_upstream(cfg).rstrip('/')
+            needs_env_index = False
             for plan in self.strm.plans().values():
                 if not self._is_guangya_plan(plan):
                     continue
@@ -324,7 +353,9 @@ class NovaPlayRouterService:
                     val = (plan.get(key) or '').strip()
                     if val:
                         raw.append(val)
-            if raw and self.strm.nova_index:
+                if plan.get('notify_target') == 'novaemby' and not (plan.get('nova_series_index') or '').strip():
+                    needs_env_index = True
+            if needs_env_index and self.strm.nova_index:
                 raw.append(self.strm.nova_index.as_posix())
         raw.extend(cfg.get('extra_direct_prefixes') or [])
         return normalize_prefixes(raw)

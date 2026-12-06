@@ -1094,7 +1094,11 @@ class Organizer:
                             touched_folders.add(top)
                 if run:
                     run.set_stage('scanning', f'正在定向复查 {len(only_paths)} 个文件' if only_paths else f'正在扫描 {config["source"]}')
-                walker = self.walk_targeted(drive, source, only_paths, run) if only_paths else self.walk(drive, source, run)
+                targeted_failures = []
+                walker = (
+                    self.walk_targeted(drive, source, only_paths, run, failures=targeted_failures)
+                    if only_paths else self.walk(drive, source, run)
+                )
                 ready_items = []
                 async for entry in walker:
                     if run:
@@ -1161,9 +1165,11 @@ class Organizer:
                     for entry, _ in ready_items:
                         pdir = dirname(entry.path)
                         pname = basename(pdir)
+                        ancestor_name = basename(dirname(pdir))
                         sfolder = dirname(pdir) if SEASON.fullmatch(TMDB_TAG.sub('', pname).strip()) else pdir
                         try:
-                            has_episodes = bool(sfolder.count('/') >= 3 and parse_name(splitext(entry.name)[0], pname).episodes)
+                            clues_probe = rules.name_rules(splitext(entry.name)[0], pname, ancestor_name)
+                            has_episodes = bool(sfolder.count('/') >= 3 and clues_probe.episodes)
                         except (Review, ValueError):
                             # Defer malformed episode/name entries to per-file handling so one bad file never aborts the run.
                             continue
@@ -1185,10 +1191,36 @@ class Organizer:
                                     prefetched[ent.path] = ('ok', await lookup.recognize(ent))
                                 except (Review, ValueError, LookupError) as exc:
                                     prefetched[ent.path] = ('err', exc)
+                                except ScanStopped:
+                                    raise
+                                except asyncio.CancelledError:
+                                    raise
                                 except Exception:
                                     pass
 
-                        await asyncio.gather(*(_prefetch_one(ent) for ent in prefetch_targets))
+                        tasks = [asyncio.create_task(_prefetch_one(ent)) for ent in prefetch_targets]
+                        stop_task = asyncio.create_task(run.stop.wait()) if run else None
+                        try:
+                            if stop_task is not None:
+                                pending = set(tasks) | {stop_task}
+                                while tasks and any(not t.done() for t in tasks):
+                                    done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                                    if stop_task in done:
+                                        raise ScanStopped
+                                    for t in done:
+                                        if t is not stop_task and not t.cancelled() and t.exception() is not None:
+                                            raise t.exception()
+                            else:
+                                await asyncio.gather(*tasks)
+                        finally:
+                            if stop_task is not None and not stop_task.done():
+                                stop_task.cancel()
+                            for t in tasks:
+                                if not t.done():
+                                    t.cancel()
+                            await asyncio.gather(*tasks, *([stop_task] if stop_task is not None else []), return_exceptions=True)
+                        if run:
+                            run.check()
 
                 for entry, record in ready_items:
                     if run:
@@ -1257,6 +1289,19 @@ class Organizer:
                     if run:
                         run.set_stage('cleanup', f'正在检查 {len(touched_folders)} 个残留源目录')
                     await self.move_residual_folders(drive, scope, config, sorted(touched_folders), run)
+                if targeted_failures:
+                    for failed_dir, failed_paths, reason in targeted_failures:
+                        if run:
+                            run.unstable += len(failed_paths)
+                            run.unstable_paths.update(failed_paths)
+                            self.note(run, f'定向复查目录刷新失败：{failed_dir} · {reason}', 'warning')
+                        for fp in failed_paths:
+                            self.store.execute(
+                                "UPDATE organizer_files SET message=?,updated=? WHERE scope=? AND source=? AND state='waiting'",
+                                (reason, time.time(), scope, fp),
+                            )
+                    summary = '；'.join(f'{d}（{r}）' for d, _, r in targeted_failures[:3])
+                    raise DriveError(f'定向复查部分目录刷新失败：{summary}')
             return result
 
     async def backfill_ai_timeouts(self, drive, lookup, rules, config, scope, entries, touched_folders, run=None):
@@ -1389,14 +1434,24 @@ class Organizer:
                 elif video(entry):
                     yield entry
 
-    async def walk_targeted(self, drive, root, only_paths, run=None):
-        parents = sorted({dirname(p) for p in only_paths if p.startswith(root.path + '/')})
-        for directory in parents:
+    async def walk_targeted(self, drive, root, only_paths, run=None, failures=None):
+        by_parent = {}
+        for p in only_paths:
+            if p.startswith(root.path + '/'):
+                by_parent.setdefault(dirname(p), []).append(p)
+        for directory in sorted(by_parent):
             if run:
                 run.check()
-            entries = await drive.children(directory, refresh=True)
+            try:
+                entries = await drive.children(directory, refresh=True)
+            except DriveError as error:
+                if failures is None:
+                    raise
+                failures.append((directory, sorted(by_parent[directory]), str(error)))
+                continue
+            target_set = set(by_parent[directory])
             for entry in entries:
-                if entry.path in only_paths and video(entry):
+                if entry.path in target_set and video(entry):
                     yield entry
 
     def discover(self, scope, entry, profile_id=1):
@@ -1483,8 +1538,22 @@ class Organizer:
             if prefetched is not None:
                 kind_tag, payload = prefetched
                 if kind_tag == 'err':
-                    raise payload
-                clues, media = payload
+                    # If sibling evidence arrived after prefetch failed with a transient Review, retry recognition once.
+                    pdir = dirname(entry.path)
+                    pname = basename(pdir)
+                    sfolder = dirname(pdir) if SEASON.fullmatch(TMDB_TAG.sub('', pname).strip()) else pdir
+                    can_retry = (
+                        isinstance(payload, Review)
+                        and str(payload) != AI_TIMEOUT_REVIEW
+                        and sfolder.count('/') >= 3
+                        and (sfolder in lookup.series_cache or lookup.sibling_series_evidence(sfolder, entry.path) is not None)
+                    )
+                    if can_retry:
+                        clues, media = await lookup.recognize(entry)
+                    else:
+                        raise payload
+                else:
+                    clues, media = payload
             else:
                 clues, media = await lookup.recognize(entry)
             relative, final_name, category = rules.destination(config['naming'], clues.kind, media, clues, entry.name, facts, config['rename'])

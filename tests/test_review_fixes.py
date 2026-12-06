@@ -17,8 +17,10 @@ from app.nova_play_router import (
     NovaPlayRouterSettings,
     RouterRuntime,
     create_app,
+    item_matches_prefixes,
 )
-from app.organizer import Organizer
+from app.organizer import Organizer, ScanRun, ScanStopped
+from app.organizer_rules import Clues, Review
 from app.store import Store
 from app.strm import Strm, StrmSettings
 from tests.test_organizer_perf import CountingFakeDrive
@@ -317,6 +319,220 @@ class ReviewFixesRegressionTests(unittest.IsolatedAsyncioTestCase):
         # English.srt must have been archived (no longer left stranded in /光鸭云盘/in/Pack)
         remaining_subs = [e.name for e in raw.tree['/光鸭云盘/in/Pack'] if e.name.endswith('.srt')]
         self.assertEqual(remaining_subs, [])
+
+    async def test_retest1_stop_cancels_and_awaits_all_inflight_prefetch_tasks(self):
+        raw = CountingFakeDrive({
+            '/光鸭云盘/in': [
+                Entry(f'/光鸭云盘/in/Movie{i}.2025.mkv', f'f{i}', False, 5000, '2026-01-01T00:00:00Z', False, 'acc1', None)
+                for i in range(1, 6)
+            ],
+            '/光鸭云盘/Media': [],
+        })
+        self.organizer.import_rules("naming:\n  - id: standard\n    name: 标准\n    movie: '{{title}}/{{title}}'\n    tv: '{{title}}/Season {{season}}/{{title}} S{{season}}E{{episode}}'\n")
+        self.organizer.drive = lambda *a, **kw: raw
+        self.organizer.save_recognition({'tmdb_token': 'tok'})
+        self.organizer.save({
+            'enabled': True, 'cd2_url': 'http://127.0.0.1:19798', 'cd2_token': 'cd2tok',
+            'source': '/光鸭云盘/in', 'archive': '/光鸭云盘/Media', 'stable_seconds': 0,
+        }, 1)
+
+        in_flight = 0
+        all_four_entered = asyncio.Event()
+        post_stop_writes = []
+        run = ScanRun(id=1, profile_id=1)
+
+        async def slow_recognize(ent):
+            nonlocal in_flight
+            in_flight += 1
+            if in_flight == 4:
+                all_four_entered.set()
+            try:
+                await asyncio.sleep(10)
+                post_stop_writes.append(ent.name)
+                return Clues(title='X', year=2025, kind='movie', tmdb=1), {'title': 'X', 'year': 2025}
+            finally:
+                in_flight -= 1
+
+        with mock.patch('app.organizer_lookup.TMDB.recognize', side_effect=slow_recognize):
+            scan_task = asyncio.create_task(self.organizer.scan(preview=False, profile_id=1, run=run))
+            await asyncio.wait_for(all_four_entered.wait(), timeout=3.0)
+            run.stop.set()
+            with self.assertRaises(ScanStopped):
+                await asyncio.wait_for(scan_task, timeout=3.0)
+        # All 4 inflight prefetch tasks must already be cancelled & drained before ScanStopped propagates
+        self.assertEqual(in_flight, 0)
+        self.assertEqual(post_stop_writes, [])
+
+    async def test_retest2_naming_rule_bound_episode_reuses_sibling_tmdb_in_same_batch(self):
+        raw = CountingFakeDrive({
+            '/光鸭云盘/in': [
+                Entry('/光鸭云盘/in/DramaX', 'd-show', True, 0, '2026-01-01T00:00:00Z', False, 'acc1', None),
+            ],
+            '/光鸭云盘/in/DramaX': [
+                Entry('/光鸭云盘/in/DramaX/DramaX [tmdbid-555] S01E01.mkv', 'f1', False, 5000, '2026-01-01T00:00:00Z', False, 'acc1', None),
+                Entry('/光鸭云盘/in/DramaX/CHAP-02.mkv', 'f2', False, 5000, '2026-01-01T00:00:00Z', False, 'acc1', None),
+            ],
+            '/光鸭云盘/Media': [],
+        })
+        self.organizer.import_rules(
+            "mr:\n"
+            "  - pattern: 'CHAP-(\\d+)'\n"
+            "    replace: 'S01E\\1'\n"
+            "naming:\n"
+            "  - id: standard\n"
+            "    name: 标准\n"
+            "    movie:\n"
+            "      folder: '{{title}} [tmdbid-{{tmdbid}}]'\n"
+            "      file: '{{title}}'\n"
+            "    tv:\n"
+            "      folder: '{{title}} [tmdbid-{{tmdbid}}]/Season {{season}}'\n"
+            "      file: '{{title}} S{{season}}E{{episode}}'\n"
+        )
+        self.organizer.drive = lambda *a, **kw: raw
+        self.organizer.save_recognition({'tmdb_token': 'tok'})
+        self.organizer.save({
+            'enabled': True, 'cd2_url': 'http://127.0.0.1:19798', 'cd2_token': 'cd2tok',
+            'source': '/光鸭云盘/in', 'archive': '/光鸭云盘/Media', 'rename': True, 'stable_seconds': 0,
+        }, 1)
+
+        calls = []
+
+        async def fake_recognize(self_lookup, ent):
+            calls.append(ent.name)
+            media = {'id': 555, 'title': 'DramaX', 'original_title': 'DramaX', 'year': 2025}
+            if 'S01E01' in ent.name:
+                self_lookup.series_cache['/光鸭云盘/in/DramaX'] = {'tmdb': 555, 'names': {'dramax'}}
+                return Clues(title='DramaX', year=2025, kind='tv', tmdb=555, season=1, episodes=(1,)), media
+            # Second episode only succeeds once series_cache / sibling evidence is populated by Ep1
+            if '/光鸭云盘/in/DramaX' in self_lookup.series_cache:
+                return Clues(title='DramaX', year=2025, kind='tv', tmdb=555, season=1, episodes=(2,)), media
+            raise Review('TMDB 暂无唯一的同名同年匹配')
+
+        with mock.patch('app.organizer_lookup.TMDB.recognize', new=fake_recognize):
+            await self.organizer.scan(preview=False, profile_id=1)
+
+        rows = {r['source']: r['state'] for r in self.store.rows('SELECT source, state FROM organizer_files')}
+        self.assertEqual(rows['/光鸭云盘/in/DramaX/DramaX [tmdbid-555] S01E01.mkv'], 'done')
+        self.assertEqual(rows['/光鸭云盘/in/DramaX/CHAP-02.mkv'], 'done')
+
+    async def test_retest3_targeted_recheck_isolates_timeout_dir_and_processes_healthy_dir(self):
+        class PartialTimeoutDrive(CountingFakeDrive):
+            async def children(self, path, refresh=False):
+                if path == '/光鸭云盘/in/TimeoutDir' and refresh:
+                    raise DriveError('CD2 超时')
+                return await super().children(path, refresh=refresh)
+
+        raw = PartialTimeoutDrive({
+            '/光鸭云盘/in': [
+                Entry('/光鸭云盘/in/HealthyDir', 'd1', True, 0, '2026-01-01T00:00:00Z', False, 'acc1', None),
+                Entry('/光鸭云盘/in/TimeoutDir', 'd2', True, 0, '2026-01-01T00:00:00Z', False, 'acc1', None),
+            ],
+            '/光鸭云盘/in/HealthyDir': [
+                Entry('/光鸭云盘/in/HealthyDir/Good.2025.mkv', 'f1', False, 5000, '2026-01-01T00:00:00Z', False, 'acc1', None),
+            ],
+            '/光鸭云盘/in/TimeoutDir': [
+                Entry('/光鸭云盘/in/TimeoutDir/Slow.2025.mkv', 'f2', False, 5000, '2026-01-01T00:00:00Z', False, 'acc1', None),
+            ],
+            '/光鸭云盘/Media': [],
+        })
+        self.organizer.import_rules(
+            "naming:\n"
+            "  - id: standard\n"
+            "    name: 标准\n"
+            "    movie:\n"
+            "      folder: '{{title}} [tmdbid-{{tmdbid}}]'\n"
+            "      file: '{{title}}'\n"
+            "    tv:\n"
+            "      folder: '{{title}} [tmdbid-{{tmdbid}}]/Season {{season}}'\n"
+            "      file: '{{title}} S{{season}}E{{episode}}'\n"
+        )
+        self.organizer.drive = lambda *a, **kw: raw
+        self.organizer.save_recognition({'tmdb_token': 'tok'})
+        self.organizer.save({
+            'enabled': True, 'cd2_url': 'http://127.0.0.1:19798', 'cd2_token': 'cd2tok',
+            'source': '/光鸭云盘/in', 'archive': '/光鸭云盘/Media', 'stable_seconds': 0,
+        }, 1)
+
+        async def fake_recognize(ent):
+            return Clues(title='Good', year=2025, kind='movie', tmdb=101), {'id': 101, 'title': 'Good', 'original_title': 'Good', 'year': 2025}
+
+        run = ScanRun(id=1, profile_id=1)
+        only = {'/光鸭云盘/in/HealthyDir/Good.2025.mkv', '/光鸭云盘/in/TimeoutDir/Slow.2025.mkv'}
+        with mock.patch('app.organizer_lookup.TMDB.recognize', side_effect=fake_recognize):
+            with self.assertRaises(DriveError):
+                await self.organizer.scan(preview=False, profile_id=1, run=run, only_paths=only)
+
+        # HealthyDir file must still be archived despite TimeoutDir failing
+        rows = {r['source']: r['state'] for r in self.store.rows('SELECT source, state FROM organizer_files')}
+        self.assertEqual(rows['/光鸭云盘/in/HealthyDir/Good.2025.mkv'], 'done')
+        self.assertIn('/光鸭云盘/in/TimeoutDir/Slow.2025.mkv', run.unstable_paths)
+
+    async def test_retest4_shared_index_root_and_multi_version_media_source_id_routing(self):
+        # 1. Shared env STRM_NOVA_SERIES_INDEX=/series-index must NOT be added when Guangya plan sets explicit subdir
+        self.organizer.save_recognition({'tmdb_token': 'tmdb-tok'})
+        self.organizer.save({
+            'cd2_url': 'http://127.0.0.1:19798', 'cd2_token': 'cd2-tok',
+            'source': '/光鸭云盘/in', 'archive': '/光鸭云盘/Media',
+        }, 1)
+        idx_root = (self.data / 'series-index').resolve()
+        gy_idx = idx_root / 'guangya-test'
+        gy_idx.mkdir(parents=True)
+        with mock.patch.dict('os.environ', {'STRM_NOVA_SERIES_INDEX': str(idx_root)}):
+            strm = Strm(self.store, self.organizer, self.data / 'strm')
+            strm.save(StrmSettings(
+                name='Guangya Explicit Subdir',
+                profile_id=1,
+                source='/光鸭云盘/Media',
+                mount='/CloudNAS/光鸭云盘/Media',
+                output='gy',
+                emby_notify=True,
+                notify_target='novaemby',
+                emby_url='http://nova:8098',
+                emby_token='tok',
+                emby_root='/strm/gy',
+                nova_series_index=str(gy_idx),
+            ))
+            svc = NovaPlayRouterService(self.store, strm)
+            prefixes = svc.effective_prefixes({'auto_sync_strm_prefixes': True, 'extra_direct_prefixes': []})
+            norm_gy = ('/' + gy_idx.as_posix().lstrip('/')).rstrip('/') + '/'
+            norm_root = ('/' + idx_root.as_posix().lstrip('/')).rstrip('/') + '/'
+            self.assertIn(norm_gy, prefixes)
+            self.assertNotIn(norm_root, prefixes)
+
+        # 2. Multi-version item with both Guangya and 115 MediaSources routes & caches per MediaSourceId
+        mixed_item = {
+            'Path': '/series-index/guangya-test/Show/S01E01.strm',
+            'MediaSources': [
+                {'Id': 'ms-gy', 'Path': '/series-index/guangya-test/Show/S01E01.strm'},
+                {'Id': 'ms-115', 'Path': '/series-index/115/Show/S01E01.strm'},
+            ],
+        }
+        gy_prefixes = ('/series-index/guangya-test/',)
+        self.assertTrue(item_matches_prefixes(mixed_item, gy_prefixes, media_source_id='ms-gy'))
+        self.assertFalse(item_matches_prefixes(mixed_item, gy_prefixes, media_source_id='ms-115'))
+
+        hit_upstreams = []
+
+        async def mock_upstream(request: httpx.Request):
+            if request.url.path == '/emby/Items':
+                return httpx.Response(200, json={'Items': [mixed_item]})
+            hit_upstreams.append(request.url.host)
+            return httpx.Response(200, content=b'ok')
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(mock_upstream))
+        rt = RouterRuntime('http://rt-115:29990', 'http://nova-gy:8098', gy_prefixes, 'tok')
+        app = create_app('http://rt-115:29990', 'http://nova-gy:8098', gy_prefixes, 'tok',
+                         http_client=client, runtime=rt)
+        app.state.client = client
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as api_client:
+            await api_client.get('/emby/videos/77/stream.mkv?MediaSourceId=ms-gy')
+            await api_client.get('/emby/videos/77/stream.mkv?MediaSourceId=ms-115')
+            await api_client.get('/emby/videos/77/stream.mkv?MediaSourceId=ms-gy')
+            await api_client.get('/emby/videos/77/stream.mkv?MediaSourceId=ms-115')
+        await client.aclose()
+        self.assertEqual(hit_upstreams, ['nova-gy', 'rt-115', 'nova-gy', 'rt-115'])
+        self.assertIn(('77', 'ms-gy'), rt.cache)
+        self.assertIn(('77', 'ms-115'), rt.cache)
 
 
 if __name__ == '__main__':
