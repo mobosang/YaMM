@@ -393,16 +393,27 @@ func (s *Sampler) RecordSample(db *sql.DB, source string, now float64, total, pr
 }
 
 func recordSampleWithState(db *sql.DB, st *sampleState, source string, now float64, total, probe float64) error {
-	tx, err := db.Begin()
+	conn, err := db.Conn(context.Background())
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer func() { _ = conn.Close() }()
+
+	// Use BEGIN IMMEDIATE so cursor read, traffic integration, and cursor update execute atomically under SQLite's write lock.
+	if _, err := conn.ExecContext(context.Background(), `BEGIN IMMEDIATE`); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		}
+	}()
 
 	var hasPrev bool
 	var start float64
 	var old [2]float64
-	if err := tx.QueryRow(`SELECT sampled_at, total_bps, probe_bps FROM organizer_cd2_traffic_cursor WHERE source=?`, source).
+	if err := conn.QueryRowContext(context.Background(), `SELECT sampled_at, total_bps, probe_bps FROM organizer_cd2_traffic_cursor WHERE source=?`, source).
 		Scan(&start, &old[0], &old[1]); err == nil {
 		hasPrev = true
 	} else if st.hasPrev {
@@ -411,12 +422,24 @@ func recordSampleWithState(db *sql.DB, st *sampleState, source string, now float
 		old = st.prevRate
 	}
 
+	if hasPrev && now <= start {
+		// Newer or equal sample already recorded by another writer; never double-count or rewind cursor.
+		st.prevTime = start
+		st.prevRate = old
+		st.hasPrev = true
+		if _, err := conn.ExecContext(context.Background(), `COMMIT`); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	}
+
 	st.prevTime = now
 	st.prevRate = [2]float64{total, probe}
 	st.hasPrev = true
 
 	maxGap := 3.0 * SampleInterval.Seconds()
-	if hasPrev && now > start && now-start <= maxGap {
+	if hasPrev && now-start <= maxGap {
 		avgTotal := (old[0] + total) / 2.0
 		avgProbe := (old[1] + probe) / 2.0
 		cur := start
@@ -424,7 +447,7 @@ func recordSampleWithState(db *sql.DB, st *sampleState, source string, now float
 			minute := int64(cur/60.0) * 60
 			stop := math.Min(now, float64(minute+60))
 			duration := stop - cur
-			_, err := tx.Exec(`
+			_, err := conn.ExecContext(context.Background(), `
 				INSERT INTO organizer_cd2_traffic VALUES (?,?,?,?,?)
 				ON CONFLICT(source,minute) DO UPDATE SET
 					bytes=bytes+excluded.bytes,
@@ -437,19 +460,22 @@ func recordSampleWithState(db *sql.DB, st *sampleState, source string, now float
 			cur = stop
 		}
 	}
-	if !hasPrev || now > start {
-		if _, err := tx.Exec(`
-			INSERT INTO organizer_cd2_traffic_cursor(source, sampled_at, total_bps, probe_bps)
-			VALUES (?,?,?,?)
-			ON CONFLICT(source) DO UPDATE SET
-				sampled_at=excluded.sampled_at,
-				total_bps=excluded.total_bps,
-				probe_bps=excluded.probe_bps
-		`, source, now, total, probe); err != nil {
-			return err
-		}
+	if _, err := conn.ExecContext(context.Background(), `
+		INSERT INTO organizer_cd2_traffic_cursor(source, sampled_at, total_bps, probe_bps)
+		VALUES (?,?,?,?)
+		ON CONFLICT(source) DO UPDATE SET
+			sampled_at=excluded.sampled_at,
+			total_bps=excluded.total_bps,
+			probe_bps=excluded.probe_bps
+		WHERE excluded.sampled_at > organizer_cd2_traffic_cursor.sampled_at
+	`, source, now, total, probe); err != nil {
+		return err
 	}
-	return tx.Commit()
+	if _, err := conn.ExecContext(context.Background(), `COMMIT`); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
 
 func sameTrafficConfig(a, b Config) bool {

@@ -574,11 +574,17 @@ class NovaPlayRouterService:
                 self.error = st.get('error', '')
         except Exception as exc:
             if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
-                self._dp_running = False
-                self._dp_instance_id = inst
-                self._dp_bound_target = None
-                self._dp_applied_ver = 0
-                self.error = str(exc)
+                already_confirmed = (
+                    self._dp_running is True
+                    and self._dp_instance_id == inst
+                    and self._dp_applied_ver >= ver
+                )
+                if not already_confirmed:
+                    self._dp_running = False
+                    self._dp_instance_id = inst
+                    self._dp_bound_target = None
+                    self._dp_applied_ver = 0
+                    self.error = str(exc)
 
     def refresh_runtime(self):
         self._config_ver += 1
@@ -659,11 +665,17 @@ class NovaPlayRouterService:
                     self.error = st.get('error', '')
             except Exception as exc:
                 if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
-                    self._dp_running = False
-                    self._dp_instance_id = inst
-                    self._dp_bound_target = None
-                    self._dp_applied_ver = 0
-                    self.error = str(exc)
+                    already_confirmed = (
+                        self._dp_running is True
+                        and self._dp_instance_id == inst
+                        and self._dp_applied_ver >= ver
+                    )
+                    if not already_confirmed:
+                        self._dp_running = False
+                        self._dp_instance_id = inst
+                        self._dp_bound_target = None
+                        self._dp_applied_ver = 0
+                        self.error = str(exc)
             return
         async with self._lock:
             if not cfg.get('enabled'):

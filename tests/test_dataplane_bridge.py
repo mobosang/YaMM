@@ -878,9 +878,13 @@ class GoDataplaneBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.store.db.commit()
         traffic.previous = None
         traffic.record(src, 2005.0, (1000.0, 0.0))
+        # Stale earlier sample (2004.5 <= 2005.0) must NOT double-count or rewind cursor!
+        traffic.record(src, 2004.5, (1000.0, 0.0))
         row = self.store.rows('SELECT SUM(bytes) AS b, SUM(sampled_seconds) AS s FROM organizer_cd2_traffic WHERE source=?', (src,))[0]
         self.assertEqual(row['s'], 5.0)
         self.assertEqual(row['b'], 5000.0)
+        cur_row = self.store.rows('SELECT sampled_at FROM organizer_cd2_traffic_cursor WHERE source=?', (src,))[0]
+        self.assertEqual(cur_row['sampled_at'], 2005.0)
 
     async def test_same_port_api_key_update_degrades_healthz_until_go_applies_new_version(self):
         import app.main as main_mod
@@ -934,6 +938,11 @@ class GoDataplaneBridgeTests(unittest.IsolatedAsyncioTestCase):
                 # Once retry succeeds and Go applies the new config_version -> /healthz returns 200!
                 dp.fail_router = False
                 await router_svc.apply()
+                self.assertEqual((await http.get('/healthz')).status_code, 200)
+
+                # A late failure of an earlier POST for the SAME config_version must NOT downgrade /healthz back to 503!
+                dp.fail_router = True
+                await router_svc.apply(router_svc.config(), config_ver=router_svc._config_ver)
                 self.assertEqual((await http.get('/healthz')).status_code, 200)
         finally:
             for key, val in orig_state.items():

@@ -307,12 +307,17 @@ class OrganizerTraffic:
         return hashlib.sha256((address + '\n' + root).encode()).hexdigest()
 
     def record(self, source, now, rates):
-        with self.store.db:
+        self.store.db.execute('''CREATE TABLE IF NOT EXISTS organizer_cd2_traffic_cursor (
+            source TEXT PRIMARY KEY, sampled_at REAL NOT NULL, total_bps REAL NOT NULL, probe_bps REAL NOT NULL
+        )''')
+        if self.store.db.in_transaction:
+            self.store.db.commit()
+        # Use BEGIN IMMEDIATE so lease check, cursor read, integration, and cursor update are atomic across Go & Python.
+        self.store.db.execute('BEGIN IMMEDIATE')
+        try:
             if self._go_source_owned(source):
+                self.store.db.rollback()
                 return
-            self.store.db.execute('''CREATE TABLE IF NOT EXISTS organizer_cd2_traffic_cursor (
-                source TEXT PRIMARY KEY, sampled_at REAL NOT NULL, total_bps REAL NOT NULL, probe_bps REAL NOT NULL
-            )''')
             row = self.store.db.execute(
                 'SELECT sampled_at, total_bps, probe_bps FROM organizer_cd2_traffic_cursor WHERE source=?',
                 (source,),
@@ -321,6 +326,11 @@ class OrganizerTraffic:
                 previous = (float(row[0]), (float(row[1]), float(row[2])))
             else:
                 previous = self.previous
+            if previous is not None and now <= previous[0]:
+                # Newer or equal sample already committed; never double-count or rewind cursor.
+                self.previous = previous
+                self.store.db.commit()
+                return
             self.previous = (now, rates)
             if previous is not None:
                 start, old = previous
@@ -336,14 +346,19 @@ class OrganizerTraffic:
                             probe_bytes=probe_bytes+excluded.probe_bytes,sampled_seconds=sampled_seconds+excluded.sampled_seconds''',
                             (source, minute, average * duration, probes * duration, duration))
                         cur = stop
-            if previous is None or now > previous[0]:
-                self.store.db.execute('''INSERT INTO organizer_cd2_traffic_cursor(source, sampled_at, total_bps, probe_bps)
-                    VALUES (?,?,?,?)
-                    ON CONFLICT(source) DO UPDATE SET
-                        sampled_at=excluded.sampled_at,
-                        total_bps=excluded.total_bps,
-                        probe_bps=excluded.probe_bps''',
-                    (source, now, rates[0], rates[1]))
+            self.store.db.execute('''INSERT INTO organizer_cd2_traffic_cursor(source, sampled_at, total_bps, probe_bps)
+                VALUES (?,?,?,?)
+                ON CONFLICT(source) DO UPDATE SET
+                    sampled_at=excluded.sampled_at,
+                    total_bps=excluded.total_bps,
+                    probe_bps=excluded.probe_bps
+                WHERE excluded.sampled_at > organizer_cd2_traffic_cursor.sampled_at''',
+                (source, now, rates[0], rates[1]))
+            self.store.db.commit()
+        except Exception:
+            if self.store.db.in_transaction:
+                self.store.db.rollback()
+            raise
 
     async def wait(self):
         try:

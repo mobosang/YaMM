@@ -404,11 +404,17 @@ class NovaCD2CompatService:
                 self.error = st.get('error', '')
         except Exception as exc:
             if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
-                self._dp_running = False
-                self._dp_instance_id = inst
-                self._dp_bound_target = None
-                self._dp_applied_ver = 0
-                self.error = str(exc)
+                already_confirmed = (
+                    self._dp_running is True
+                    and self._dp_instance_id == inst
+                    and self._dp_applied_ver >= ver
+                )
+                if not already_confirmed:
+                    self._dp_running = False
+                    self._dp_instance_id = inst
+                    self._dp_bound_target = None
+                    self._dp_applied_ver = 0
+                    self.error = str(exc)
 
     async def aapply(self, config=None, *, config_ver=None):
         cfg = config if config is not None else self.config()
@@ -434,11 +440,17 @@ class NovaCD2CompatService:
                     self.error = st.get('error', '')
             except Exception as exc:
                 if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
-                    self._dp_running = False
-                    self._dp_instance_id = inst
-                    self._dp_bound_target = None
-                    self._dp_applied_ver = 0
-                    self.error = str(exc)
+                    already_confirmed = (
+                        self._dp_running is True
+                        and self._dp_instance_id == inst
+                        and self._dp_applied_ver >= ver
+                    )
+                    if not already_confirmed:
+                        self._dp_running = False
+                        self._dp_instance_id = inst
+                        self._dp_bound_target = None
+                        self._dp_applied_ver = 0
+                        self.error = str(exc)
             return
         self.apply(cfg, config_ver=ver)
 
