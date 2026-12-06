@@ -434,4 +434,31 @@ func TestRecordSampleContinuesFromSharedSQLiteCursorAcrossHandoff(t *testing.T) 
 	if cursorCnt != 0 {
 		t.Fatalf("expected cursor cleared on disable, got count=%d", cursorCnt)
 	}
+
+	// Simulate lost HTTP disable: settings table in SQLite says enabled=false while Go still calls RecordSample.
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
+		t.Fatalf("create settings: %v", err)
+	}
+	if _, err := db.Exec(`INSERT OR REPLACE INTO organizer_cd2_traffic_cursor VALUES (?,?,?,?)`, src, 200.0, 500.0, 0.0); err != nil {
+		t.Fatalf("seed cursor: %v", err)
+	}
+	if _, err := db.Exec(`INSERT OR REPLACE INTO settings VALUES ('organizer_traffic', '{"enabled":false}')`); err != nil {
+		t.Fatalf("disable in settings: %v", err)
+	}
+	if err := s.RecordSample(db, src, 205.0, 500.0, 0.0); err != nil {
+		t.Fatalf("RecordSample while disabled: %v", err)
+	}
+	// Traffic must remain unchanged (still 5s/1000B) and cursor must be deleted.
+	if err := db.QueryRow(`SELECT COALESCE(SUM(bytes),0), COALESCE(SUM(sampled_seconds),0) FROM organizer_cd2_traffic WHERE source=?`, src).Scan(&bytesSum, &secSum); err != nil {
+		t.Fatalf("query traffic after disabled sample: %v", err)
+	}
+	if bytesSum != 1000.0 || secSum != 5.0 {
+		t.Fatalf("disabled period was counted despite settings.enabled=false: bytes=%v sec=%v", bytesSum, secSum)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM organizer_cd2_traffic_cursor WHERE source=?`, src).Scan(&cursorCnt); err != nil {
+		t.Fatalf("count cursor after disabled sample: %v", err)
+	}
+	if cursorCnt != 0 {
+		t.Fatalf("expected cursor cleared when settings.enabled=false, got %d", cursorCnt)
+	}
 }

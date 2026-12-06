@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log"
 	"math"
@@ -413,13 +414,27 @@ func recordSampleWithState(db *sql.DB, st *sampleState, source string, now float
 	var hasPrev bool
 	var start float64
 	var old [2]float64
+	// Check shared settings table (if present): if the user disabled traffic monitoring in SQLite
+	// and the HTTP disable notification to Go was lost, never record traffic during the paused window.
+	var settingsRaw string
+	if err := conn.QueryRowContext(context.Background(), `SELECT value FROM settings WHERE key='organizer_traffic'`).Scan(&settingsRaw); err == nil && settingsRaw != "" {
+		var saved struct {
+			Enabled *bool `json:"enabled"`
+		}
+		if json.Unmarshal([]byte(settingsRaw), &saved) == nil && saved.Enabled != nil && !*saved.Enabled {
+			_, _ = conn.ExecContext(context.Background(), `DELETE FROM organizer_cd2_traffic_cursor WHERE source=?`, source)
+			st.hasPrev = false
+			if _, err := conn.ExecContext(context.Background(), `COMMIT`); err != nil {
+				return err
+			}
+			committed = true
+			return nil
+		}
+	}
+
 	if err := conn.QueryRowContext(context.Background(), `SELECT sampled_at, total_bps, probe_bps FROM organizer_cd2_traffic_cursor WHERE source=?`, source).
 		Scan(&start, &old[0], &old[1]); err == nil {
 		hasPrev = true
-	} else if st.hasPrev {
-		hasPrev = true
-		start = st.prevTime
-		old = st.prevRate
 	}
 
 	if hasPrev && now <= start {
@@ -504,11 +519,12 @@ func (s *Sampler) UpdateConfig(cfg Config) error {
 			return nil
 		}
 	}
+	skippedVersion := s.appliedVer > 0 && cfg.ConfigVersion > s.appliedVer+1
 	if cfg.ConfigVersion > s.appliedVer {
 		s.appliedVer = cfg.ConfigVersion
 	}
 	s.appliedCfg = cfg
-	if s.running && s.cancelFn != nil && sameTrafficConfig(s.cfg, cfg) {
+	if !skippedVersion && s.running && s.cancelFn != nil && sameTrafficConfig(s.cfg, cfg) {
 		s.mu.Unlock()
 		return nil
 	}
