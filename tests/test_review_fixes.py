@@ -682,6 +682,120 @@ class ReviewFixesRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(('42', 'source-a'), rt.cache)
         await client.aclose()
 
+    async def test_retest7_default_no_mediasourceid_uses_primary_and_does_not_collide_with_explicit_115(self):
+        gy_prefixes = ('/sbtg2cloud-strm/',)
+        mixed_item = {
+            'Id': '332027',
+            'Path': '/sbtg2cloud-strm/电影/Spider.strm',
+            'MediaSources': [
+                {'Id': 'ms-gy', 'ItemId': '332027', 'Path': '/sbtg2cloud-strm/电影/Spider.strm'},
+                {'Id': 'ms-115', 'ItemId': '332027', 'Path': '/strm-115/电影/Spider.strm'},
+            ],
+        }
+        hits = []
+
+        async def handler(request: httpx.Request):
+            if request.url.path == '/emby/Items':
+                return httpx.Response(200, json={'Items': [mixed_item]})
+            hits.append((request.url.host, request.url.params.get('MediaSourceId', '')))
+            return httpx.Response(200, content=b'ok')
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        rt = RouterRuntime('http://rt-115:29990', 'http://nova-gy:8098', gy_prefixes, 'tok')
+        app = create_app('http://rt-115:29990', 'http://nova-gy:8098', gy_prefixes, 'tok',
+                         http_client=client, runtime=rt)
+        app.state.client = client
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as api_client:
+            # Omitting MediaSourceId routes by primary Item.Path (Guangya)
+            await api_client.get('/emby/Videos/332027/original')
+            # Explicitly picking 115 routes to rt-115 and does not collide with ('332027', '')
+            await api_client.get('/emby/Videos/332027/original?MediaSourceId=ms-115')
+            await api_client.get('/emby/Videos/332027/original')
+        await client.aclose()
+        self.assertEqual(hits, [('nova-gy', ''), ('rt-115', 'ms-115'), ('nova-gy', '')])
+        self.assertEqual(rt.cache[('332027', '')][0], True)
+        self.assertEqual(rt.cache[('332027', 'ms-115')][0], False)
+
+    async def test_retest7_live_novaemby_contract_same_parent_itemid_and_strict_response_identity(self):
+        gy_prefixes = ('/sbtg2cloud-strm/',)
+        version_paths = {
+            'src-1080p': '/sbtg2cloud-strm/电影/Spider-1080p.strm',
+            'src-2160p-115': '/strm-115/电影/Spider-2160p.strm',
+        }
+
+        # 1. Both versions report identical parent ItemId='332027'; source-level lookup returns parent numeric Id='332027'
+        #    with single-element MediaSources matching requested MediaSourceId and real STRM Path.
+        for primary_path in (version_paths['src-1080p'], version_paths['src-2160p-115']):
+            hits = []
+
+            async def handler(request: httpx.Request):
+                if request.url.path == '/emby/Items':
+                    ids = request.url.params.get('Ids', '')
+                    if ids == '332027':
+                        return httpx.Response(200, json={'Items': [{
+                            'Id': '332027',
+                            'Path': primary_path,
+                            'MediaSources': [
+                                {'Id': 'src-1080p', 'ItemId': '332027', 'Path': '/Videos/332027/original?MediaSourceId=src-1080p'},
+                                {'Id': 'src-2160p-115', 'ItemId': '332027', 'Path': '/Videos/332027/original?MediaSourceId=src-2160p-115'},
+                            ],
+                        }]})
+                    if ids in version_paths:
+                        return httpx.Response(200, json={'Items': [{
+                            'Id': '332027',
+                            'Path': version_paths[ids],
+                            'MediaSources': [{'Id': ids, 'ItemId': '332027', 'Path': f'/Videos/332027/original?MediaSourceId={ids}'}],
+                        }]})
+                    return httpx.Response(200, json={'Items': []})
+                hits.append((request.url.host, request.url.params.get('MediaSourceId')))
+                return httpx.Response(200, content=b'ok')
+
+            client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+            rt = RouterRuntime('http://rt-115:29990', 'http://nova-gy:8098', gy_prefixes, 'tok')
+            app = create_app('http://rt-115:29990', 'http://nova-gy:8098', gy_prefixes, 'tok',
+                             http_client=client, runtime=rt)
+            app.state.client = client
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as api_client:
+                await api_client.get('/emby/Videos/332027/original?MediaSourceId=src-1080p')
+                await api_client.get('/emby/Videos/332027/original?MediaSourceId=src-2160p-115')
+            await client.aclose()
+            self.assertEqual(hits, [('nova-gy', 'src-1080p'), ('rt-115', 'src-2160p-115')])
+
+        # 2. Unrelated HTTP 200 item / mismatched MediaSources[].Id must NOT be trusted or cached
+        bad_hits = []
+
+        async def bad_handler(request: httpx.Request):
+            if request.url.path == '/emby/Items':
+                ids = request.url.params.get('Ids', '')
+                if ids == '332027':
+                    return httpx.Response(200, json={'Items': [{
+                        'Id': '332027',
+                        'Path': '/sbtg2cloud-strm/电影/Spider.strm',
+                        'MediaSources': [
+                            {'Id': 'src-1080p', 'ItemId': '332027', 'Path': '/Videos/332027/original?MediaSourceId=src-1080p'},
+                            {'Id': 'src-2160p-115', 'ItemId': '332027', 'Path': '/Videos/332027/original?MediaSourceId=src-2160p-115'},
+                        ],
+                    }]})
+                # Simulate HTTP 200 returning an unrelated Guangya folder/item that does NOT contain src-2160p-115
+                return httpx.Response(200, json={'Items': [{
+                    'Id': '999999',
+                    'Path': '/sbtg2cloud-strm/电影',
+                    'MediaSources': [{'Id': 'other-source', 'Path': '/sbtg2cloud-strm/电影/Other.strm'}],
+                }]})
+            bad_hits.append(request.url.host)
+            return httpx.Response(200, content=b'ok')
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(bad_handler))
+        rt = RouterRuntime('http://rt-115:29990', 'http://nova-gy:8098', gy_prefixes, 'tok')
+        app = create_app('http://rt-115:29990', 'http://nova-gy:8098', gy_prefixes, 'tok',
+                         http_client=client, runtime=rt)
+        app.state.client = client
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as api_client:
+            await api_client.get('/emby/Videos/332027/original?MediaSourceId=src-2160p-115')
+        await client.aclose()
+        self.assertEqual(bad_hits, ['rt-115'])
+        self.assertNotIn(('332027', 'src-2160p-115'), rt.cache)
+
 
 if __name__ == '__main__':
     unittest.main()

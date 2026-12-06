@@ -110,22 +110,19 @@ def _classify_item_sync(item_data, prefixes, media_source_id=''):
             real_path = _extract_real_path(selected)
             if real_path:
                 return _path_matches_prefixes(real_path, prefixes)
-            # Virtual path on the selected source:
-            # Safe to fall back to Item.Path ONLY when single-version OR authoritative ItemId == current Item.Id.
-            item_id_str = str(item_data.get('Id', '')).strip()
-            ms_item_id = str(selected.get('ItemId', '')).strip()
-            if len(sources) == 1 or (item_id_str and ms_item_id == item_id_str):
+            # Only single-version items may safely fall back to Item.Path; in multi-version items,
+            # NovaEmby sets the same parent ItemId on every version, so always run source-level lookup.
+            if len(sources) == 1:
                 return _path_matches_prefixes(item_data.get('Path'), prefixes)
             return None
         if len(sources) > 1 or any(str(ms.get('Id', '')).strip() for ms in sources):
             return False
     if len(sources) > 1:
-        # Multi-version item without an explicit MediaSourceId: route direct only if primary Path matches
-        # and all sources are non-virtual direct matches (or single unambiguous primary).
+        # Multi-version item without an explicit MediaSourceId: preserve primary-version routing via Item.Path.
+        if _path_matches_prefixes(item_data.get('Path'), prefixes):
+            return True
         real_paths = [_extract_real_path(ms) for ms in sources]
-        if all(real_paths):
-            return all(_path_matches_prefixes(p, prefixes) for p in real_paths)
-        return _path_matches_prefixes(item_data.get('Path'), prefixes)
+        return bool(real_paths) and all(real_paths) and all(_path_matches_prefixes(p, prefixes) for p in real_paths)
     candidates = []
     if isinstance(item_data.get('Path'), str):
         candidates.append(item_data['Path'])
@@ -227,9 +224,11 @@ def create_app(
             if isinstance(resolved, str) and resolved.strip() and not _is_virtual_stream_path(resolved):
                 return resolved.strip()
 
-        # 2. Query NovaEmby read-only item metadata for the version's own ItemId / MediaSourceId
+        # 2. Query NovaEmby read-only item metadata by MediaSourceId first (real NovaEmby contract:
+        #    GET /emby/Items?Ids=<MediaSourceId>&Fields=Path,MediaSources returns parent numeric Id,
+        #    a single-element MediaSources matching MediaSourceId, and the version's real STRM Path).
         candidate_ids = []
-        for raw_id in (selected_source.get('ItemId'), media_source_id):
+        for raw_id in (media_source_id, selected_source.get('ItemId')):
             cid = str(raw_id or '').strip()
             if cid and cid != item_id and cid not in candidate_ids:
                 candidate_ids.append(cid)
@@ -245,16 +244,30 @@ def create_app(
                     continue
                 v_data = v_resp.json()
                 v_items = v_data.get('Items') if isinstance(v_data, dict) else None
-                if not v_items or not isinstance(v_items[0], dict):
+                if not isinstance(v_items, list):
                     continue
-                v_item = v_items[0]
-                v_path = _extract_real_path(v_item)
-                if v_path:
-                    return v_path
-                for v_ms in (v_item.get('MediaSources') or ()):
-                    real_ms = _extract_real_path(v_ms)
-                    if real_ms:
-                        return real_ms
+                for v_item in v_items:
+                    if not isinstance(v_item, dict):
+                        continue
+                    v_sources = [ms for ms in (v_item.get('MediaSources') or ()) if isinstance(ms, dict)]
+                    matched_ms = next(
+                        (ms for ms in v_sources if str(ms.get('Id', '')).strip() == media_source_id),
+                        None,
+                    )
+                    if matched_ms is not None:
+                        real_ms = _extract_real_path(matched_ms)
+                        if real_ms:
+                            return real_ms
+                        if len(v_sources) == 1:
+                            v_path = _extract_real_path(v_item)
+                            if v_path:
+                                return v_path
+                        continue
+                    # Reject unrelated items or multi-source items that do not contain media_source_id.
+                    if not v_sources and str(v_item.get('Id', '')).strip() == cid:
+                        v_path = _extract_real_path(v_item)
+                        if v_path:
+                            return v_path
             except (httpx.HTTPError, ValueError):
                 continue
         return ''

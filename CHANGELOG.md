@@ -1,5 +1,14 @@
 # 更新记录
 
+## v2026.12.06.6
+
+### 对齐现网 NovaEmby 多版本元数据契约与默认主版本兼容
+
+- **恢复省略 `MediaSourceId` 时的主版本路由（`app/nova_play_router.py`）**：多版本条目未携带 `MediaSourceId` 时恢复按主版本 `Item.Path` 路由，与显式选择副版本（如 `ms-115`）按 `(item_id, media_source_id)` 独立缓存互不串味。
+- **多版本虚拟来源统一按 `MediaSourceId` 源级查询（`app/nova_play_router.py`）**：适配现网 8098 契约（同条目下所有版本共享同一父条目 `ItemId`），多版本虚拟地址不再因 `ItemId == Item.Id` 回退到主版本 `Item.Path`，一律优先调用 `GET /emby/Items?Ids=<MediaSourceId>&Fields=Path,MediaSources` 查询选中版本。
+- **严格核对源级查询回包身份（`app/nova_play_router.py`）**：仅在回包 `MediaSources[].Id` 精确匹配请求的 `MediaSourceId`（单源回包使用其版本级 `Path`，多源回包仅使用选中源自身真实路径）时才采用；无关 HTTP 200 条目或未包含所选源的回包一律视为未知，保守走默认上游且不写入路由缓存。
+- **回归验证**：`tests/test_review_fixes.py` 新增省略 `MediaSourceId` 不串缓存、现网同父 `ItemId` 契约及无关 HTTP 200 回包拦截用例（17/17），关联模块 Python 98/98 与前端 24/24 全部通过。
+
 ## v2026.12.06.5
 
 ### NovaEmby 多版本虚拟播放地址精准分流修复
