@@ -505,9 +505,7 @@ func (s *Sampler) UpdateConfig(cfg Config) error {
 
 	source := SourceKey(cfg.CD2URL, cfg.CloudPath)
 	cfgHash := ConfigHash(cfg.CD2URL, cfg.CloudPath, cfg.CD2Token)
-	ownerID := s.ownerID
-	now := float64(time.Now().UnixNano()) / 1e9
-	upsertTrafficLease(db, source, ownerID, cfgHash, now)
+	leaseOwner := fmt.Sprintf("%s-%d", s.ownerID, myGen)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -515,7 +513,6 @@ func (s *Sampler) UpdateConfig(cfg Config) error {
 	if s.gen != myGen {
 		s.mu.Unlock()
 		cancel()
-		clearTrafficLease(db, source, ownerID, cfgHash)
 		_ = db.Close()
 		return nil
 	}
@@ -525,7 +522,7 @@ func (s *Sampler) UpdateConfig(cfg Config) error {
 	s.doneCh = done
 	s.mu.Unlock()
 
-	go s.loop(ctx, done, myGen, cfg, source, ownerID, cfgHash, db)
+	go s.loop(ctx, done, myGen, cfg, source, leaseOwner, cfgHash, db)
 	return nil
 }
 
@@ -535,9 +532,9 @@ func (s *Sampler) isCurrentGen(gen uint64) bool {
 	return s.gen == gen
 }
 
-func (s *Sampler) loop(ctx context.Context, done chan struct{}, gen uint64, cfg Config, source, ownerID, cfgHash string, db *sql.DB) {
+func (s *Sampler) loop(ctx context.Context, done chan struct{}, gen uint64, cfg Config, source, leaseOwner, cfgHash string, db *sql.DB) {
 	defer func() {
-		clearTrafficLease(db, source, ownerID, cfgHash)
+		clearTrafficLease(db, source, leaseOwner, cfgHash)
 		_ = db.Close()
 		s.mu.Lock()
 		if s.gen == gen {
@@ -558,15 +555,13 @@ func (s *Sampler) loop(ctx context.Context, done chan struct{}, gen uint64, cfg 
 		if ctx.Err() != nil || !s.isCurrentGen(gen) {
 			return
 		}
-		nowLease := float64(time.Now().UnixNano()) / 1e9
-		upsertTrafficLease(db, source, ownerID, cfgHash, nowLease)
 		items, ferr := s.fetch(ctx, cfg.CD2URL, cfg.CD2Token)
 		if ctx.Err() != nil || !s.isCurrentGen(gen) {
 			return
 		}
 		if ferr != nil {
 			state.hasPrev = false
-			clearTrafficLease(db, source, ownerID, cfgHash)
+			clearTrafficLease(db, source, leaseOwner, cfgHash)
 			s.mu.Lock()
 			if s.gen == gen && ctx.Err() == nil {
 				s.current = nil
@@ -577,7 +572,7 @@ func (s *Sampler) loop(ctx context.Context, done chan struct{}, gen uint64, cfg 
 		}
 		total, probe := DownloadRates(items, cfg.CloudPath)
 		now := float64(time.Now().UnixNano()) / 1e9
-		upsertTrafficLease(db, source, ownerID, cfgHash, now)
+		upsertTrafficLease(db, source, leaseOwner, cfgHash, now)
 		if rerr := recordSampleWithState(db, state, source, now, total, probe); rerr != nil {
 			log.Printf("traffic: sqlite write failed: %v", rerr)
 		}

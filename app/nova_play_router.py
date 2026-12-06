@@ -424,6 +424,7 @@ class NovaPlayRouterService:
         self._dp_running = None
         self._dp_instance_id = None
         self._dp_bound_target = None
+        self._dp_applied_ver = 0
         self.error = ''
 
     def config(self):
@@ -539,7 +540,7 @@ class NovaPlayRouterService:
         if self.dataplane is None or not self.dataplane.active:
             return False
         inst = getattr(self.dataplane, 'instance_id', 0)
-        if not (self._dp_running is True and self._dp_instance_id == inst):
+        if not (self._dp_running is True and self._dp_instance_id == inst and self._dp_applied_ver == self._config_ver):
             return False
         cur = cfg if cfg is not None else self.config()
         if not cur.get('enabled'):
@@ -569,12 +570,14 @@ class NovaPlayRouterService:
                 self._dp_running = running
                 self._dp_instance_id = inst
                 self._dp_bound_target = target if running else None
+                self._dp_applied_ver = int(st.get('config_version') or ver) if running else 0
                 self.error = st.get('error', '')
         except Exception as exc:
             if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
                 self._dp_running = False
                 self._dp_instance_id = inst
                 self._dp_bound_target = None
+                self._dp_applied_ver = 0
                 self.error = str(exc)
 
     def refresh_runtime(self):
@@ -652,12 +655,14 @@ class NovaPlayRouterService:
                     self._dp_running = running
                     self._dp_instance_id = inst
                     self._dp_bound_target = target if running else None
+                    self._dp_applied_ver = int(st.get('config_version') or ver) if running else 0
                     self.error = st.get('error', '')
             except Exception as exc:
                 if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
                     self._dp_running = False
                     self._dp_instance_id = inst
                     self._dp_bound_target = None
+                    self._dp_applied_ver = 0
                     self.error = str(exc)
             return
         async with self._lock:

@@ -3,6 +3,7 @@ package traffic
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -266,9 +267,19 @@ func TestSamplerWritesAndClearsSQLiteLeaseAndConfigHash(t *testing.T) {
 		t.Fatalf("start old: %v", err)
 	}
 	wantHashOld := ConfigHash("http://cd2:19798", "/光鸭云盘", "tok-old")
-	if st := s.Status(); !st.Running || st.ConfigHash != wantHashOld {
-		t.Fatalf("unexpected status for old token: %+v", st)
+	waitSample := func(wantHash string) {
+		t.Helper()
+		dl := time.Now().Add(2 * time.Second)
+		for time.Now().Before(dl) {
+			st := s.Status()
+			if st.Running && st.ConfigHash == wantHash && st.Current != nil {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for sample with hash %q, status=%+v", wantHash, s.Status())
 	}
+	waitSample(wantHashOld)
 
 	db, err := s.openDB()
 	if err != nil {
@@ -292,14 +303,28 @@ func TestSamplerWritesAndClearsSQLiteLeaseAndConfigHash(t *testing.T) {
 		t.Fatalf("switch token: %v", err)
 	}
 	wantHashNew := ConfigHash("http://cd2:19798", "/光鸭云盘", "tok-new")
-	if st := s.Status(); !st.Running || st.ConfigHash != wantHashNew {
-		t.Fatalf("unexpected status for new token: %+v", st)
-	}
+	waitSample(wantHashNew)
 	if err := db.QueryRow(`SELECT config_hash FROM organizer_cd2_traffic_lease WHERE source=?`, src).Scan(&gotHash); err != nil {
 		t.Fatalf("expected updated lease row: %v", err)
 	}
 	if gotHash != wantHashNew {
 		t.Fatalf("expected lease hash %q, got %q", wantHashNew, gotHash)
+	}
+
+	// Rapid disable + re-enable with same config must NOT let exiting old goroutine delete new goroutine's lease.
+	if err := s.UpdateConfig(Config{Enabled: false}); err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+	if err := s.UpdateConfig(cfgNew); err != nil {
+		t.Fatalf("re-enable: %v", err)
+	}
+	waitSample(wantHashNew)
+	var activeCnt int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM organizer_cd2_traffic_lease WHERE source=?`, src).Scan(&activeCnt); err != nil {
+		t.Fatalf("count lease after re-enable: %v", err)
+	}
+	if activeCnt != 1 {
+		t.Fatalf("expected 1 active lease after rapid disable+re-enable, got %d", activeCnt)
 	}
 
 	// Stop -> lease must be cleared.
@@ -310,6 +335,42 @@ func TestSamplerWritesAndClearsSQLiteLeaseAndConfigHash(t *testing.T) {
 	}
 	if cnt != 0 {
 		t.Fatalf("expected lease cleared on Stop, got count=%d", cnt)
+	}
+}
+
+func TestSamplerFetchErrorDoesNotWriteLease(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "state.sqlite3")
+	s := NewSampler(dbPath, func(ctx context.Context, address, token string) ([]DownloadInfo, error) {
+		return nil, errors.New("CD2 令牌无法查看传输任务")
+	})
+	defer s.Stop()
+
+	cfg := Config{Enabled: true, CD2URL: "http://cd2:19798", CD2Token: "bad-tok", CloudPath: "/光鸭云盘"}
+	if err := s.UpdateConfig(cfg); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	dl := time.Now().Add(2 * time.Second)
+	for time.Now().Before(dl) {
+		if s.Status().Error != "" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if s.Status().Error == "" {
+		t.Fatalf("expected fetch error in status")
+	}
+	db, err := s.openDB()
+	if err != nil {
+		t.Fatalf("openDB: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	var cnt int
+	src := SourceKey("http://cd2:19798", "/光鸭云盘")
+	if err := db.QueryRow(`SELECT COUNT(*) FROM organizer_cd2_traffic_lease WHERE source=?`, src).Scan(&cnt); err != nil {
+		t.Fatalf("count lease: %v", err)
+	}
+	if cnt != 0 {
+		t.Fatalf("failing fetch must not hold lease, got count=%d", cnt)
 	}
 }
 

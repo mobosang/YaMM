@@ -139,7 +139,7 @@ class OrganizerTraffic:
             return False
         expected_owner = self._current_go_owner_id()
         row_owner = row.get('owner_id') or ''
-        if expected_owner and row_owner and row_owner != expected_owner:
+        if expected_owner and row_owner and not (row_owner == expected_owner or row_owner.startswith(expected_owner + '-')):
             # Stale lease left behind by a previously crashed Go process; ignore immediately.
             return False
         if cfg_hash is not None and row.get('config_hash') != cfg_hash:
@@ -171,7 +171,7 @@ class OrganizerTraffic:
         return False
 
     def _record_go_sync(self, payload, inst, resp):
-        if isinstance(resp, dict) and payload.get('enabled') and resp.get('running'):
+        if isinstance(resp, dict) and payload.get('enabled') and resp.get('running') and not resp.get('error'):
             expected_source = self.key(payload['cd2_url'], payload['cloud_path'])
             expected_hash = self.config_hash(payload['cd2_url'], payload['cloud_path'], payload['cd2_token'])
             remote_hash = resp.get('config_hash') or ''
@@ -202,6 +202,7 @@ class OrganizerTraffic:
             remote = (st or {}).get('traffic') or {}
             remote_hash = remote.get('config_hash') or ''
             if (remote.get('running')
+                    and not remote.get('error')
                     and remote.get('source') == expected_source
                     and (not remote_hash or remote_hash == expected_hash)):
                 return self._record_go_sync(payload, inst, remote)

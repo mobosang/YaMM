@@ -823,7 +823,7 @@ class GoDataplaneBridgeTests(unittest.IsolatedAsyncioTestCase):
         )''')
         self.store.db.execute(
             'INSERT OR REPLACE INTO organizer_cd2_traffic_lease VALUES (?, ?, ?, ?, ?)',
-            (src, 'go', 'go-4242', old_hash, time.time() + 15.0),
+            (src, 'go', 'go-4242-3', old_hash, time.time() + 15.0),
         )
         self.store.db.commit()
 
@@ -854,6 +854,73 @@ class GoDataplaneBridgeTests(unittest.IsolatedAsyncioTestCase):
         dp.instance_id = 2
         self.assertFalse(traffic._go_lease_active(src))
         self.assertFalse(traffic._go_source_owned(src))
+
+        # 5. If Go returns running=True WITH a fetch error, Python must NOT treat it as taken over!
+        self.assertFalse(traffic._record_go_sync(
+            traffic._dataplane_payload(), 2,
+            {'enabled': True, 'running': True, 'source': src, 'config_hash': new_hash, 'error': 'CD2 令牌拒绝'},
+        ))
+
+    async def test_same_port_api_key_update_degrades_healthz_until_go_applies_new_version(self):
+        import app.main as main_mod
+
+        class FailingKeyUpdateDataplane(FakeGoDataplane):
+            def __init__(self):
+                super().__init__()
+                self.configured = True
+                self.instance_id = 1
+                self.fail_router = False
+
+            def post(self, path, payload, *, timeout=None):
+                if path == '/control/play-router' and self.fail_router:
+                    raise TimeoutError('lost token update')
+                return super().post(path, payload, timeout=timeout)
+
+        dp = FailingKeyUpdateDataplane()
+        cd2_svc = NovaCD2CompatService(self.store, self.organizer, None, dataplane=dp)
+        router_svc = NovaPlayRouterService(self.store, self.strm, dataplane=dp)
+        traffic_svc = OrganizerTraffic(self.store, self.organizer, dataplane=dp)
+
+        orig_state = {
+            'dataplane': getattr(main_mod.app.state, 'dataplane', None),
+            'nova_cd2': getattr(main_mod.app.state, 'nova_cd2', None),
+            'nova_router': getattr(main_mod.app.state, 'nova_router', None),
+            'organizer_traffic': getattr(main_mod.app.state, 'organizer_traffic', None),
+        }
+        main_mod.app.state.dataplane = dp
+        main_mod.app.state.nova_cd2 = cd2_svc
+        main_mod.app.state.nova_router = router_svc
+        main_mod.app.state.organizer_traffic = traffic_svc
+        try:
+            await router_svc.save(NovaPlayRouterSettings(
+                enabled=True, listen_host='0.0.0.0', listen_port=29991,
+                default_upstream='http://rt:29990', direct_upstream='http://nova:8098',
+                nova_api_key='old-key',
+            ))
+            transport = httpx.ASGITransport(app=main_mod.app)
+            async with httpx.AsyncClient(transport=transport, base_url='http://testserver') as http:
+                self.assertEqual((await http.get('/healthz')).status_code, 200)
+
+                # Same port, only nova_api_key changes, push fails -> /healthz MUST return 503!
+                dp.fail_router = True
+                await router_svc.save(NovaPlayRouterSettings(
+                    enabled=True, listen_host='0.0.0.0', listen_port=29991,
+                    default_upstream='http://rt:29990', direct_upstream='http://nova:8098',
+                    nova_api_key='new-key',
+                ))
+                self.assertEqual((await http.get('/healthz')).status_code, 503)
+
+                # Once retry succeeds and Go applies the new config_version -> /healthz returns 200!
+                dp.fail_router = False
+                await router_svc.apply()
+                self.assertEqual((await http.get('/healthz')).status_code, 200)
+        finally:
+            for key, val in orig_state.items():
+                if val is None:
+                    if hasattr(main_mod.app.state, key):
+                        delattr(main_mod.app.state, key)
+                else:
+                    setattr(main_mod.app.state, key, val)
 
 
 if __name__ == '__main__':

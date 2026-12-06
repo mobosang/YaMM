@@ -128,10 +128,12 @@ async def lifespan(app):
                 cd2_actual_up = (cd2_st.get('upstream_cd2_url') or '').rstrip('/')
                 cd2_actual_roots = list(cd2_st.get('source_roots') or [])
                 cd2_port_ok = cd2_running and int(cd2_st.get('bound_port') or 0) == cd2_expected_port
-                cd2_ver_ok = int(cd2_st.get('config_version') or 0) == cd2_ver_now
+                cd2_applied_ver = int(cd2_st.get('config_version') or 0)
+                cd2_ver_ok = cd2_applied_ver == cd2_ver_now
                 cd2_ok = cd2_port_ok and cd2_ver_ok and cd2_actual_roots == cd2_expected_roots and cd2_actual_up == cd2_expected_up
-                app.state.nova_cd2._dp_running = cd2_port_ok
+                app.state.nova_cd2._dp_running = cd2_ok
                 app.state.nova_cd2._dp_instance_id = inst
+                app.state.nova_cd2._dp_applied_ver = cd2_applied_ver if cd2_port_ok else 0
                 app.state.nova_cd2._dp_bound_target = app.state.nova_cd2._target_bind(cd2_cfg) if cd2_port_ok else None
                 if not cd2_ok:
                     await app.state.nova_cd2.aapply(cd2_cfg, config_ver=cd2_ver_now)
@@ -152,11 +154,13 @@ async def lifespan(app):
                 rt_actual_default = (rt_st.get('default_upstream') or '').rstrip('/')
                 rt_actual_prefixes = list(rt_st.get('direct_prefixes') or [])
                 rt_port_ok = rt_running and int(rt_st.get('bound_port') or 0) == rt_expected_port
-                rt_ver_ok = int(rt_st.get('config_version') or 0) == rt_ver_now
+                rt_applied_ver = int(rt_st.get('config_version') or 0)
+                rt_ver_ok = rt_applied_ver == rt_ver_now
                 rt_ok = (rt_port_ok and rt_ver_ok and rt_actual_prefixes == rt_expected_prefixes
                          and rt_actual_direct == rt_expected_direct and rt_actual_default == rt_expected_default)
-                app.state.nova_router._dp_running = rt_port_ok
+                app.state.nova_router._dp_running = rt_ok
                 app.state.nova_router._dp_instance_id = inst
+                app.state.nova_router._dp_applied_ver = rt_applied_ver if rt_port_ok else 0
                 app.state.nova_router._dp_bound_target = app.state.nova_router._target_bind(rt_cfg) if rt_port_ok else None
                 if not rt_ok:
                     await app.state.nova_router.apply(rt_cfg, config_ver=rt_ver_now)
