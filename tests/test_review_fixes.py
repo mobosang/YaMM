@@ -574,6 +574,114 @@ class ReviewFixesRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stream_hosts, ['nova-a'])
         self.assertNotIn(('99', ''), rt.cache)
 
+    async def test_retest6_multi_version_both_virtual_paths_for_guangya_and_115_primary(self):
+        gy_prefixes = ('/sbtg2cloud-strm/', '/series-index/guangya-test/')
+        version_real_paths = {
+            'source-a': '/sbtg2cloud-strm/电影/Demo (2025)/Demo.strm',
+            'source-b': '/strm-115/电影/Demo (2025)/Demo.strm',
+        }
+
+        for primary_path in (version_real_paths['source-a'], version_real_paths['source-b']):
+            for reverse_order in (False, True):
+                sources = [
+                    {'Id': 'source-a', 'Path': '/Videos/42/original?MediaSourceId=source-a'},
+                    {'Id': 'source-b', 'Path': '/Videos/42/original?MediaSourceId=source-b'},
+                ]
+                if reverse_order:
+                    sources = list(reversed(sources))
+
+                item_lookups = []
+                stream_hits = []
+
+                async def handler(request: httpx.Request):
+                    if request.url.path == '/emby/Items':
+                        ids = request.url.params.get('Ids', '')
+                        item_lookups.append(ids)
+                        if ids == '42':
+                            return httpx.Response(200, json={'Items': [{
+                                'Id': '42',
+                                'Path': primary_path,
+                                'MediaSources': sources,
+                            }]})
+                        if ids in version_real_paths:
+                            return httpx.Response(200, json={'Items': [{
+                                'Id': ids,
+                                'Path': version_real_paths[ids],
+                            }]})
+                        return httpx.Response(200, json={'Items': []})
+                    stream_hits.append((request.url.host, request.url.params.get('MediaSourceId')))
+                    if request.url.host == 'nova-gy':
+                        return httpx.Response(302, headers={'Location': 'https://cdn.guangyacdn.com/demo.mkv'})
+                    return httpx.Response(302, headers={'Location': 'https://cdn.115cdn.net/demo.mkv'})
+
+                client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+                rt = RouterRuntime('http://rt-115:29990', 'http://nova-gy:8098', gy_prefixes, 'tok')
+                app = create_app('http://rt-115:29990', 'http://nova-gy:8098', gy_prefixes, 'tok',
+                                 http_client=client, runtime=rt)
+                app.state.client = client
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as api_client:
+                    # Cold requests (alternating)
+                    r_a1 = await api_client.get('/emby/Videos/42/original?MediaSourceId=source-a', follow_redirects=False)
+                    r_b1 = await api_client.get('/emby/Videos/42/original?MediaSourceId=source-b', follow_redirects=False)
+                    self.assertEqual(r_a1.status_code, 302)
+                    self.assertIn('guangyacdn.com', r_a1.headers['location'])
+                    self.assertEqual(r_b1.status_code, 302)
+                    self.assertIn('115cdn.net', r_b1.headers['location'])
+                    lookups_after_cold = len(item_lookups)
+
+                    # Warm cache requests: zero extra /emby/Items lookups
+                    r_a2 = await api_client.get('/emby/Videos/42/original?MediaSourceId=source-a', follow_redirects=False)
+                    r_b2 = await api_client.get('/emby/Videos/42/original?MediaSourceId=source-b', follow_redirects=False)
+                    self.assertIn('guangyacdn.com', r_a2.headers['location'])
+                    self.assertIn('115cdn.net', r_b2.headers['location'])
+                    self.assertEqual(len(item_lookups), lookups_after_cold)
+                await client.aclose()
+                self.assertEqual(
+                    stream_hits,
+                    [('nova-gy', 'source-a'), ('rt-115', 'source-b'), ('nova-gy', 'source-a'), ('rt-115', 'source-b')],
+                )
+
+    async def test_retest6_missing_version_metadata_does_not_borrow_primary_or_poison_cache(self):
+        gy_prefixes = ('/sbtg2cloud-strm/',)
+        metadata_ready = {'enabled': False}
+        stream_hosts = []
+
+        async def handler(request: httpx.Request):
+            if request.url.path == '/emby/Items':
+                ids = request.url.params.get('Ids', '')
+                if ids == '42':
+                    return httpx.Response(200, json={'Items': [{
+                        'Id': '42',
+                        'Path': '/sbtg2cloud-strm/电影/Demo.strm',  # Primary is Guangya
+                        'MediaSources': [
+                            {'Id': 'source-a', 'Path': '/Videos/42/original?MediaSourceId=source-a'},
+                            {'Id': 'source-b', 'Path': '/Videos/42/original?MediaSourceId=source-b'},
+                        ],
+                    }]})
+                if ids == 'source-a' and metadata_ready['enabled']:
+                    return httpx.Response(200, json={'Items': [{'Id': 'source-a', 'Path': '/sbtg2cloud-strm/电影/Demo.strm'}]})
+                return httpx.Response(200, json={'Items': []})
+            stream_hosts.append(request.url.host)
+            return httpx.Response(200, content=b'ok')
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        rt = RouterRuntime('http://rt-115:29990', 'http://nova-gy:8098', gy_prefixes, 'tok')
+        app = create_app('http://rt-115:29990', 'http://nova-gy:8098', gy_prefixes, 'tok',
+                         http_client=client, runtime=rt)
+        app.state.client = client
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as api_client:
+            # Before version metadata exists: must NOT borrow primary Guangya path, and must NOT cache unknown
+            await api_client.get('/emby/Videos/42/original?MediaSourceId=source-a')
+            self.assertEqual(stream_hosts, ['rt-115'])
+            self.assertNotIn(('42', 'source-a'), rt.cache)
+
+            # Once version metadata becomes available: immediately re-evaluates and routes to nova-gy
+            metadata_ready['enabled'] = True
+            await api_client.get('/emby/Videos/42/original?MediaSourceId=source-a')
+            self.assertEqual(stream_hosts, ['rt-115', 'nova-gy'])
+            self.assertIn(('42', 'source-a'), rt.cache)
+        await client.aclose()
+
 
 if __name__ == '__main__':
     unittest.main()

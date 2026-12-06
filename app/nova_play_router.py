@@ -80,34 +80,65 @@ def _is_virtual_stream_path(candidate):
     return lower.startswith(('/videos/', '/emby/videos/', 'http://', 'https://'))
 
 
-def item_matches_prefixes(item_data, prefixes, media_source_id=''):
+def _extract_real_path(source_dict):
+    if not isinstance(source_dict, dict):
+        return ''
+    for key in ('Path', 'FilePath', 'RealPath', 'SourcePath', 'StrmPath'):
+        val = source_dict.get(key)
+        if isinstance(val, str) and val.strip() and not _is_virtual_stream_path(val):
+            return val.strip()
+    return ''
+
+
+def _find_media_source(item_data, media_source_id):
+    sources = [ms for ms in (item_data.get('MediaSources') or ()) if isinstance(ms, dict)]
+    if not media_source_id:
+        return None, sources
+    for ms in sources:
+        if str(ms.get('Id', '')).strip() == media_source_id:
+            return ms, sources
+    return None, sources
+
+
+def _classify_item_sync(item_data, prefixes, media_source_id=''):
+    """Return True (direct), False (default), or None (multi-version virtual path needs version lookup)."""
     if not isinstance(item_data, dict) or not prefixes:
         return False
-    sources = [ms for ms in (item_data.get('MediaSources') or ()) if isinstance(ms, dict)]
+    selected, sources = _find_media_source(item_data, media_source_id)
     if media_source_id and sources:
-        for ms in sources:
-            if str(ms.get('Id', '')).strip() == media_source_id:
-                ms_path = ms.get('Path')
-                if _path_matches_prefixes(ms_path, prefixes):
-                    return True
-                if _is_virtual_stream_path(ms_path):
-                    return _path_matches_prefixes(item_data.get('Path'), prefixes)
-                return False
+        if selected is not None:
+            real_path = _extract_real_path(selected)
+            if real_path:
+                return _path_matches_prefixes(real_path, prefixes)
+            # Virtual path on the selected source:
+            # Safe to fall back to Item.Path ONLY when single-version OR authoritative ItemId == current Item.Id.
+            item_id_str = str(item_data.get('Id', '')).strip()
+            ms_item_id = str(selected.get('ItemId', '')).strip()
+            if len(sources) == 1 or (item_id_str and ms_item_id == item_id_str):
+                return _path_matches_prefixes(item_data.get('Path'), prefixes)
+            return None
         if len(sources) > 1 or any(str(ms.get('Id', '')).strip() for ms in sources):
             return False
     if len(sources) > 1:
-        # Multi-version item without an explicit MediaSourceId: route direct only if the primary Path matches
-        # (or all sources belong to the direct prefixes).
-        if _path_matches_prefixes(item_data.get('Path'), prefixes):
-            return True
-        return all(_path_matches_prefixes(ms.get('Path'), prefixes) for ms in sources)
+        # Multi-version item without an explicit MediaSourceId: route direct only if primary Path matches
+        # and all sources are non-virtual direct matches (or single unambiguous primary).
+        real_paths = [_extract_real_path(ms) for ms in sources]
+        if all(real_paths):
+            return all(_path_matches_prefixes(p, prefixes) for p in real_paths)
+        return _path_matches_prefixes(item_data.get('Path'), prefixes)
     candidates = []
     if isinstance(item_data.get('Path'), str):
         candidates.append(item_data['Path'])
     for ms in sources:
-        if isinstance(ms.get('Path'), str):
-            candidates.append(ms['Path'])
+        real_path = _extract_real_path(ms)
+        if real_path:
+            candidates.append(real_path)
     return any(_path_matches_prefixes(c, prefixes) for c in candidates)
+
+
+def item_matches_prefixes(item_data, prefixes, media_source_id=''):
+    result = _classify_item_sync(item_data, prefixes, media_source_id=media_source_id)
+    return bool(result)
 
 
 def extract_client_token(request: Request):
@@ -165,6 +196,7 @@ def create_app(
     cache_ttl: int = CACHE_TTL_SECONDS,
     http_client: httpx.AsyncClient | None = None,
     runtime: RouterRuntime | None = None,
+    media_source_resolver=None,
 ):
     rt = runtime or RouterRuntime(default_upstream, direct_upstream, direct_prefixes, nova_api_key)
 
@@ -184,6 +216,48 @@ def create_app(
 
     app = FastAPI(title='NovaEmby Path-Prefix Play Router', lifespan=lifespan)
     app.state.runtime = rt
+
+    async def _lookup_version_real_path(direct_base: str, item_id: str, media_source_id: str,
+                                        selected_source: dict, headers: dict) -> str:
+        # 1. Optional injected resolver for authoritative (direct_base, item_id, media_source_id) -> real path
+        if media_source_resolver is not None:
+            resolved = media_source_resolver(direct_base, item_id, media_source_id, selected_source)
+            if asyncio.iscoroutine(resolved):
+                resolved = await resolved
+            if isinstance(resolved, str) and resolved.strip() and not _is_virtual_stream_path(resolved):
+                return resolved.strip()
+
+        # 2. Query NovaEmby read-only item metadata for the version's own ItemId / MediaSourceId
+        candidate_ids = []
+        for raw_id in (selected_source.get('ItemId'), media_source_id):
+            cid = str(raw_id or '').strip()
+            if cid and cid != item_id and cid not in candidate_ids:
+                candidate_ids.append(cid)
+        for cid in candidate_ids:
+            try:
+                v_resp = await app.state.client.get(
+                    f'{direct_base}/emby/Items',
+                    params={'Ids': cid, 'Fields': 'Path,MediaSources'},
+                    headers=headers,
+                    timeout=5.0,
+                )
+                if v_resp.status_code != 200:
+                    continue
+                v_data = v_resp.json()
+                v_items = v_data.get('Items') if isinstance(v_data, dict) else None
+                if not v_items or not isinstance(v_items[0], dict):
+                    continue
+                v_item = v_items[0]
+                v_path = _extract_real_path(v_item)
+                if v_path:
+                    return v_path
+                for v_ms in (v_item.get('MediaSources') or ()):
+                    real_ms = _extract_real_path(v_ms)
+                    if real_ms:
+                        return real_ms
+            except (httpx.HTTPError, ValueError):
+                continue
+        return ''
 
     async def resolve_stream_upstream(item_id: str, request: Request) -> tuple[bool, str, str]:
         gen = rt.generation
@@ -214,7 +288,25 @@ def create_app(
             items = data.get('Items') if isinstance(data, dict) else None
             if not items or not isinstance(items[0], dict):
                 return False, direct_base, default_base
-            matched = item_matches_prefixes(items[0], prefixes, media_source_id=media_source_id)
+            item_obj = items[0]
+            classified = _classify_item_sync(item_obj, prefixes, media_source_id=media_source_id)
+            resolved_path = item_obj.get('Path', '')
+            if classified is None:
+                selected_source, _ = _find_media_source(item_obj, media_source_id)
+                version_path = await _lookup_version_real_path(
+                    direct_base, item_id, media_source_id, selected_source or {}, headers,
+                )
+                if not version_path:
+                    log.warning(
+                        'Multi-version virtual source missing real path instance=%s item_id=%s media_source_id=%s; '
+                        'routing to default without caching',
+                        direct_base, item_id, media_source_id,
+                    )
+                    return False, direct_base, default_base
+                resolved_path = version_path
+                matched = _path_matches_prefixes(version_path, prefixes)
+            else:
+                matched = classified
             if rt.generation == gen:
                 if len(rt.cache) >= CACHE_MAX_ENTRIES:
                     rt.cache.clear()
@@ -224,7 +316,7 @@ def create_app(
                 item_id,
                 media_source_id or '-',
                 'direct(novaemby)' if matched else 'default(resource-tool)',
-                items[0].get('Path', ''),
+                resolved_path,
             )
             return matched, direct_base, default_base
         except (httpx.HTTPError, ValueError) as error:

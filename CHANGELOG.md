@@ -1,5 +1,16 @@
 # 更新记录
 
+## v2026.12.06.5
+
+### NovaEmby 多版本虚拟播放地址精准分流修复
+
+- **多版本虚拟地址按 `MediaSourceId` 解析真实路径（`app/nova_play_router.py`）**：
+  - 仅在单版本条目或权威元数据 `MediaSource.ItemId == Item.Id` 确认所选版本即为主版本时，才允许回退使用 `Item.Path`；
+  - 当多版本条目中选中的 `MediaSource` 仅提供 `/Videos/<id>/original` 等虚拟播放地址时，通过只读元数据查询 `GET /emby/Items?Ids=<ItemId|MediaSourceId>&Fields=Path,MediaSources`（或可选注入的 `media_source_resolver`）获取该版本的真实 STRM/归档路径，彻底解决主版本为光鸭或 115 时另一版本误分流的问题；
+  - 多版本仍缺少版本真实路径关联时，不盲目借用主版本 `Item.Path`，记录实例、条目与媒体源 ID 后保守走默认上游，且**不写入路由缓存**，待元数据补齐后可立即重新核对；
+  - 保持按 `(item_id, media_source_id)` 独立缓存、运行时代际 `generation` 防竞态及单次在途请求上游快照一致性。
+- **回归验证**：`tests/test_review_fixes.py` 补全主版本为光鸭/115、两源全虚拟地址、冷/热缓存交替请求、交换媒体源顺序及缺失来源不污染缓存等全量验收用例（15/15），关联模块 Python 96/96 与前端 24/24 全部通过。
+
 ## v2026.12.06.4
 
 ### 验收边界问题修复
