@@ -462,10 +462,13 @@ class ReviewFixesRegressionTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(DriveError):
                 await self.organizer.scan(preview=False, profile_id=1, run=run, only_paths=only)
 
-        # HealthyDir file must still be archived despite TimeoutDir failing
+        # HealthyDir file must still be archived despite TimeoutDir failing, and HealthyDir was only refreshed once (not twice)
         rows = {r['source']: r['state'] for r in self.store.rows('SELECT source, state FROM organizer_files')}
         self.assertEqual(rows['/光鸭云盘/in/HealthyDir/Good.2025.mkv'], 'done')
         self.assertIn('/光鸭云盘/in/TimeoutDir/Slow.2025.mkv', run.unstable_paths)
+        healthy_pre_move_refreshes = [c for c in raw.children_calls if c == ('/光鸭云盘/in/HealthyDir', True)]
+        # 1 in walk_targeted (reused by scan loop), 1 before move, 1 after move = 3 (no duplicate scan refresh!)
+        self.assertEqual(len(healthy_pre_move_refreshes), 3)
 
     async def test_retest4_shared_index_root_and_multi_version_media_source_id_routing(self):
         # 1. Shared env STRM_NOVA_SERIES_INDEX=/series-index must NOT be added when Guangya plan sets explicit subdir
@@ -533,6 +536,43 @@ class ReviewFixesRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hit_upstreams, ['nova-gy', 'rt-115', 'nova-gy', 'rt-115'])
         self.assertIn(('77', 'ms-gy'), rt.cache)
         self.assertIn(('77', 'ms-115'), rt.cache)
+
+    async def test_retest5_virtual_media_source_path_and_inflight_instance_switch_isolation(self):
+        # 1. Explicit MediaSourceId with virtual /Videos/.../original path falls back to Item.Path
+        gy_virtual_item = {
+            'Path': '/sbtg2cloud-strm/电影/Movie.strm',
+            'MediaSources': [{'Id': 'ms-virt', 'Path': '/Videos/573264/original'}],
+        }
+        self.assertTrue(item_matches_prefixes(gy_virtual_item, ('/sbtg2cloud-strm/',), media_source_id='ms-virt'))
+
+        # 2. In-flight lookup against nova-a must NOT route its stream to nova-b after rt.update() switches instance
+        rt = RouterRuntime('http://rt:29990', 'http://nova-a:8098', ('/strm/a/',), 'secret-a')
+        started = asyncio.Event()
+        release = asyncio.Event()
+        stream_hosts = []
+
+        async def handler(request: httpx.Request):
+            if request.url.path == '/emby/Items':
+                started.set()
+                await release.wait()
+                return httpx.Response(200, json={'Items': [{'Path': '/strm/a/movie.strm'}]})
+            stream_hosts.append(request.url.host)
+            return httpx.Response(200, content=b'ok')
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        app = create_app('http://rt:29990', 'http://nova-a:8098', ('/strm/a/',), 'secret-a',
+                         http_client=client, runtime=rt)
+        app.state.client = client
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as api_client:
+            req_task = asyncio.create_task(api_client.get('/emby/videos/99/stream.mkv'))
+            await asyncio.wait_for(started.wait(), timeout=3.0)
+            rt.update('http://rt:29990', 'http://nova-b:8098', ('/strm/b/',), 'secret-b')
+            release.set()
+            await asyncio.wait_for(req_task, timeout=3.0)
+        await client.aclose()
+        # Stream was routed to the same instance (nova-a) that classified it, never nova-b
+        self.assertEqual(stream_hosts, ['nova-a'])
+        self.assertNotIn(('99', ''), rt.cache)
 
 
 if __name__ == '__main__':

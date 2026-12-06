@@ -1,5 +1,15 @@
 # 更新记录
 
+## v2026.12.06.4
+
+### 验收边界问题修复
+
+- **显式 `MediaSourceId` 虚拟流路径回退匹配（`app/nova_play_router.py`）**：当播放器显式指定 `MediaSourceId` 且 NovaEmby 返回的 `MediaSources[].Path` 为虚拟流地址（如 `/Videos/.../original`、`/emby/videos/...` 或 `http(s)://`）时，回退使用 `Item.Path` 判断是否命中光鸭直连前缀，修复光鸭请求误走 115 默认代理的问题；多版本且含真实磁盘路径的 115 媒体源仍严格走默认代理。
+- **定向复查复用已刷新的子目录清单（`app/organizer.py`）**：`walk_targeted()` 将已 `refresh=True` 拉取的目录清单直接回填至 `refreshed_parents`，消除 `scan()` 主循环对同一子目录的第二次强制刷新，避免二次刷新超时导致其他健康目录被阻断。
+- **切换 NovaEmby 实例时在途请求上游快照一致（`app/nova_play_router.py`）**：`resolve_stream_upstream()` 随分类结果一并返回发起查询时的 `(direct_base, default_base)` 快照，`proxy()` 按该快照转发本次在途播放流，确保旧实例分类结果既不回填新缓存，也不会把本次流送往切换后的新实例。
+- **回滚端口释放说明（`README.md`）**：明确说明仅在 WebUI 停用内置服务不会释放 Compose 宿主机端口，恢复旧独立容器前需先注释/移除对应 `19799`/`29991` 映射并重建主容器。
+- **回归验证**：`tests/test_review_fixes.py` 新增虚拟流路径、定向复查单次刷新计数与切实例在途隔离测试（13/13），关联模块 Python 94/94 与前端 24/24 全部通过。
+
 ## v2026.12.06.3
 
 ### 复测 5 项问题修复与多版本播放精准分流

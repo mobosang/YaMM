@@ -1096,7 +1096,7 @@ class Organizer:
                     run.set_stage('scanning', f'正在定向复查 {len(only_paths)} 个文件' if only_paths else f'正在扫描 {config["source"]}')
                 targeted_failures = []
                 walker = (
-                    self.walk_targeted(drive, source, only_paths, run, failures=targeted_failures)
+                    self.walk_targeted(drive, source, only_paths, run, failures=targeted_failures, refreshed_parents=refreshed_parents)
                     if only_paths else self.walk(drive, source, run)
                 )
                 ready_items = []
@@ -1434,7 +1434,7 @@ class Organizer:
                 elif video(entry):
                     yield entry
 
-    async def walk_targeted(self, drive, root, only_paths, run=None, failures=None):
+    async def walk_targeted(self, drive, root, only_paths, run=None, failures=None, refreshed_parents=None):
         by_parent = {}
         for p in only_paths:
             if p.startswith(root.path + '/'):
@@ -1449,6 +1449,8 @@ class Organizer:
                     raise
                 failures.append((directory, sorted(by_parent[directory]), str(error)))
                 continue
+            if refreshed_parents is not None:
+                refreshed_parents[directory] = entries
             target_set = set(by_parent[directory])
             for entry in entries:
                 if entry.path in target_set and video(entry):

@@ -73,6 +73,13 @@ def _path_matches_prefixes(candidate, prefixes):
     return False
 
 
+def _is_virtual_stream_path(candidate):
+    if not isinstance(candidate, str) or not candidate.strip():
+        return True
+    lower = candidate.strip().lower()
+    return lower.startswith(('/videos/', '/emby/videos/', 'http://', 'https://'))
+
+
 def item_matches_prefixes(item_data, prefixes, media_source_id=''):
     if not isinstance(item_data, dict) or not prefixes:
         return False
@@ -80,7 +87,12 @@ def item_matches_prefixes(item_data, prefixes, media_source_id=''):
     if media_source_id and sources:
         for ms in sources:
             if str(ms.get('Id', '')).strip() == media_source_id:
-                return _path_matches_prefixes(ms.get('Path'), prefixes)
+                ms_path = ms.get('Path')
+                if _path_matches_prefixes(ms_path, prefixes):
+                    return True
+                if _is_virtual_stream_path(ms_path):
+                    return _path_matches_prefixes(item_data.get('Path'), prefixes)
+                return False
         if len(sources) > 1 or any(str(ms.get('Id', '')).strip() for ms in sources):
             return False
     if len(sources) > 1:
@@ -173,18 +185,19 @@ def create_app(
     app = FastAPI(title='NovaEmby Path-Prefix Play Router', lifespan=lifespan)
     app.state.runtime = rt
 
-    async def should_route_direct(item_id: str, request: Request) -> bool:
+    async def resolve_stream_upstream(item_id: str, request: Request) -> tuple[bool, str, str]:
         gen = rt.generation
         prefixes = rt.prefixes
         direct_base = rt.direct_base
+        default_base = rt.default_base
         if not prefixes or not direct_base:
-            return False
+            return False, direct_base, default_base
         media_source_id = extract_media_source_id(request)
         cache_key = (item_id, media_source_id)
         now = time.monotonic()
         cached = rt.cache.get(cache_key)
         if cached is not None and cached[1] > now:
-            return cached[0]
+            return cached[0], direct_base, default_base
         token = rt.nova_api_key or extract_client_token(request)
         headers = {'X-Emby-Token': token} if token else {}
         try:
@@ -196,11 +209,11 @@ def create_app(
             )
             if resp.status_code != 200:
                 log.warning('Item lookup failed item_id=%s status=%s', item_id, resp.status_code)
-                return False
+                return False, direct_base, default_base
             data = resp.json()
             items = data.get('Items') if isinstance(data, dict) else None
             if not items or not isinstance(items[0], dict):
-                return False
+                return False, direct_base, default_base
             matched = item_matches_prefixes(items[0], prefixes, media_source_id=media_source_id)
             if rt.generation == gen:
                 if len(rt.cache) >= CACHE_MAX_ENTRIES:
@@ -213,10 +226,10 @@ def create_app(
                 'direct(novaemby)' if matched else 'default(resource-tool)',
                 items[0].get('Path', ''),
             )
-            return matched
+            return matched, direct_base, default_base
         except (httpx.HTTPError, ValueError) as error:
             log.warning('Item lookup error item_id=%s err=%s', item_id, error)
-            return False
+            return False, direct_base, default_base
 
     @app.get('/healthz')
     async def healthz():
@@ -228,11 +241,13 @@ def create_app(
         target_base = rt.default_base
         item_id = match_video_item_id(raw_path) if request.method in ('GET', 'HEAD') else None
         if item_id is not None:
-            if await should_route_direct(item_id, request):
-                target_base = rt.direct_base
+            matched, snap_direct, snap_default = await resolve_stream_upstream(item_id, request)
+            if matched:
+                target_base = snap_direct
                 rt.direct_hits += 1
                 log.info('Routing direct stream item_id=%s path=%s', item_id, raw_path)
             else:
+                target_base = snap_default
                 rt.default_hits += 1
 
         if not target_base:
