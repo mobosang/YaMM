@@ -6,7 +6,7 @@ import re
 import sqlite3
 import time
 from collections import Counter
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import asdict, dataclass, field, replace
 from posixpath import basename, dirname, splitext
 from typing import Literal
@@ -76,6 +76,7 @@ class OrganizerSettings(OrganizerRecognition):
     retired_cleanup_time: str = Field(default='03:00', pattern=r'^(?:[01][0-9]|2[0-3]):[0-5][0-9]$')
     minutes: int = Field(default=5, ge=1, le=1440, strict=True)
     stable_seconds: int = Field(default=30, ge=0, le=300, strict=True)
+    scan_concurrency: int = Field(default=4, ge=1, le=16, strict=True)
     naming: str = Field(default='standard', max_length=200)
     quality: str = Field(default='balanced', max_length=200)
     rename: bool = Field(default=False, strict=True)
@@ -1095,192 +1096,218 @@ class Organizer:
                 if run:
                     run.set_stage('scanning', f'正在定向复查 {len(only_paths)} 个文件' if only_paths else f'正在扫描 {config["source"]}')
                 targeted_failures = []
+                scan_concurrency = int(config.get('scan_concurrency') or 4)
                 walker = (
                     self.walk_targeted(drive, source, only_paths, run, failures=targeted_failures, refreshed_parents=refreshed_parents)
-                    if only_paths else self.walk(drive, source, run)
+                    if only_paths else self.walk(drive, source, run, concurrency=scan_concurrency)
                 )
-                ready_items = []
-                async for entry in walker:
-                    if run:
-                        run.check()
-                        if not only_paths:
-                            run.scanned += 1
-                        run.set_stage('scanning', f'已发现 {run.scanned} 个视频，正在核对', entry.name)
-                    if not preview and not self.config(profile_id)['enabled']:
-                        raise ScanStopped
-                    record = None if preview else self.discover(scope, entry, profile_id)
-                    if record:
-                        if record['state'] in ('done', 'retired') and await self.returned_to_source(drive, entry, record):
-                            action = '已淘汰' if record['state'] == 'retired' else '已整理'
-                            self.store.execute('UPDATE organizer_files SET scope=? WHERE id=?',
-                                               (scope + ':completed:' + str(record['id']), record['id']))
-                            record = self.discover(scope, entry, profile_id)
+
+                async def _process_batch(batch_items):
+                    if not batch_items:
+                        return False
+                    prefetched = {}
+                    if not preview and lookup is not None and len(batch_items) > 1:
+                        seen_folders = set()
+                        prefetch_targets = []
+                        for b_entry, _ in batch_items:
+                            pdir = dirname(b_entry.path)
+                            pname = basename(pdir)
+                            ancestor_name = basename(dirname(pdir))
+                            sfolder = dirname(pdir) if SEASON.fullmatch(TMDB_TAG.sub('', pname).strip()) else pdir
+                            try:
+                                clues_probe = rules.name_rules(splitext(b_entry.name)[0], pname, ancestor_name)
+                                has_episodes = bool(sfolder.count('/') >= 3 and clues_probe.episodes)
+                            except (Review, ValueError):
+                                # Defer malformed episode/name entries to per-file handling so one bad file never aborts the run.
+                                continue
+                            if has_episodes:
+                                if sfolder in seen_folders:
+                                    continue
+                                seen_folders.add(sfolder)
+                            prefetch_targets.append(b_entry)
+                        if len(prefetch_targets) > 1:
                             if run:
-                                self.note(run, f'{action}文件重新进入待整理目录 · {entry.path}')
-                        if config['wash'] and record['state'] == 'review' and not record['plan']:
-                            reason = record['message']
-                            if reason in (WASH_EXCLUDED, WASH_NO_SLOT, WASH_SLOT_LIMIT) or reason.startswith(WASH_SCORE + ' · '):
-                                self.update(record['id'], state='waiting')
-                                record['state'] = 'waiting'
-                        if record['state'] != 'waiting':
-                            continue
-                        if settle_wait > 0 and (record['created'] >= started or time.time() - record['created'] < settle_wait):
-                            if run:
-                                run.unstable += 1
-                                run.unstable_paths.add(entry.path)
-                            continue
-                    parent_dir = dirname(entry.path)
-                    if parent_dir != source.path:
-                        if parent_dir not in refreshed_parents:
-                            refreshed_parents[parent_dir] = await drive.children(parent_dir, refresh=True)
-                        fresh = find_exact(refreshed_parents[parent_dir], entry.name)
-                        if not fresh or not video(fresh):
-                            continue
-                        if fresh.fingerprint != entry.fingerprint:
-                            if (fresh.id == entry.id and fresh.size == entry.size
-                                    and same_trusted_sha1(fresh, entry) is True):
-                                entry = fresh
-                                if record:
-                                    try:
-                                        self.update(record['id'], modified=fresh.modified)
-                                        record = {**record, 'modified': fresh.modified}
-                                    except sqlite3.IntegrityError:
-                                        self.update(record['id'], state='skipped', message='已有更新快照记录')
-                                        continue
-                            else:
-                                if not preview:
-                                    self.discover(scope, fresh, profile_id)
+                                run.set_stage('planning', f'正在并发预识别 {len(prefetch_targets)} 个作品')
+                            sem = asyncio.Semaphore(4)
+
+                            async def _prefetch_one(ent):
+                                async with sem:
                                     if run:
-                                        run.unstable += 1
-                                        run.unstable_paths.add(fresh.path)
-                                continue
-                    ready_items.append((entry, record))
-                    if preview and len(ready_items) >= 10:
-                        break
+                                        run.check()
+                                    try:
+                                        prefetched[ent.path] = ('ok', await lookup.recognize(ent))
+                                    except (Review, ValueError, LookupError) as exc:
+                                        prefetched[ent.path] = ('err', exc)
+                                    except ScanStopped:
+                                        raise
+                                    except asyncio.CancelledError:
+                                        raise
+                                    except Exception:
+                                        pass
 
-                prefetched = {}
-                if not preview and lookup is not None and len(ready_items) > 1:
-                    seen_folders = set()
-                    prefetch_targets = []
-                    for entry, _ in ready_items:
-                        pdir = dirname(entry.path)
-                        pname = basename(pdir)
-                        ancestor_name = basename(dirname(pdir))
-                        sfolder = dirname(pdir) if SEASON.fullmatch(TMDB_TAG.sub('', pname).strip()) else pdir
-                        try:
-                            clues_probe = rules.name_rules(splitext(entry.name)[0], pname, ancestor_name)
-                            has_episodes = bool(sfolder.count('/') >= 3 and clues_probe.episodes)
-                        except (Review, ValueError):
-                            # Defer malformed episode/name entries to per-file handling so one bad file never aborts the run.
-                            continue
-                        if has_episodes:
-                            if sfolder in seen_folders:
-                                continue
-                            seen_folders.add(sfolder)
-                        prefetch_targets.append(entry)
-                    if len(prefetch_targets) > 1:
-                        if run:
-                            run.set_stage('planning', f'正在并发预识别 {len(prefetch_targets)} 个作品')
-                        sem = asyncio.Semaphore(4)
-
-                        async def _prefetch_one(ent):
-                            async with sem:
-                                if run:
-                                    run.check()
-                                try:
-                                    prefetched[ent.path] = ('ok', await lookup.recognize(ent))
-                                except (Review, ValueError, LookupError) as exc:
-                                    prefetched[ent.path] = ('err', exc)
-                                except ScanStopped:
-                                    raise
-                                except asyncio.CancelledError:
-                                    raise
-                                except Exception:
-                                    pass
-
-                        tasks = [asyncio.create_task(_prefetch_one(ent)) for ent in prefetch_targets]
-                        stop_task = asyncio.create_task(run.stop.wait()) if run else None
-                        try:
-                            if stop_task is not None:
-                                pending = set(tasks) | {stop_task}
-                                while tasks and any(not t.done() for t in tasks):
-                                    done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-                                    if stop_task in done:
-                                        raise ScanStopped
-                                    for t in done:
-                                        if t is not stop_task and not t.cancelled() and t.exception() is not None:
-                                            raise t.exception()
-                            else:
-                                await asyncio.gather(*tasks)
-                        finally:
-                            if stop_task is not None and not stop_task.done():
-                                stop_task.cancel()
-                            for t in tasks:
-                                if not t.done():
-                                    t.cancel()
-                            await asyncio.gather(*tasks, *([stop_task] if stop_task is not None else []), return_exceptions=True)
-                        if run:
-                            run.check()
-
-                for entry, record in ready_items:
-                    if run:
-                        run.check()
-                    item = {'source': entry.path, 'title': '', 'tmdb': None, 'destination': '', 'retired': []}
-                    try:
-                        if run:
-                            run.set_stage('planning', f'正在识别与规划：{entry.name}', entry.name)
-                            self.note(run, f'核对 {entry.path}')
-                        plan = await self.plan(drive, lookup, rules, config, entry, scope,
-                                               prefetched=prefetched.get(entry.path))
-                        item.update({k: plan[k] for k in ('title', 'tmdb', 'destination', 'retired')})
-                        item.update(state='planned', message=plan['message'])
-                        if plan.get('wash_rejection'):
-                            item['retire_candidate'] = True
-                        if record:
+                            tasks = [asyncio.create_task(_prefetch_one(ent)) for ent in prefetch_targets]
+                            stop_task = asyncio.create_task(run.stop.wait()) if run else None
+                            try:
+                                if stop_task is not None:
+                                    pending = set(tasks) | {stop_task}
+                                    while tasks and any(not t.done() for t in tasks):
+                                        done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                                        if stop_task in done:
+                                            raise ScanStopped
+                                        for t in done:
+                                            if t is not stop_task and not t.cancelled() and t.exception() is not None:
+                                                raise t.exception()
+                                else:
+                                    await asyncio.gather(*tasks)
+                            finally:
+                                if stop_task is not None and not stop_task.done():
+                                    stop_task.cancel()
+                                for t in tasks:
+                                    if not t.done():
+                                        t.cancel()
+                                await asyncio.gather(*tasks, *([stop_task] if stop_task is not None else []), return_exceptions=True)
                             if run:
                                 run.check()
-                            if run and plan.get('reused_evidence'):
-                                ev = plan['reused_evidence']
-                                refs = ', '.join(f'#{rid}' for rid in ev['records'][:6])
-                                eps = '-'.join(f'E{ep:02d}' for ep in (ev['episodes'][0], ev['episodes'][-1])) if len(ev['episodes']) > 1 else f'E{ev["episodes"][0]:02d}'
-                                self.note(run, f'复用同批已确认记录 {refs} 的 TMDB {ev["tmdb"]} 核对 S{ev["season"]:02d}{eps} · {entry.path}')
-                            if run and plan.get('memory_hit'):
-                                mh = plan['memory_hit']
-                                mode_text = '模糊召回' if mh.get('mode') == 'fuzzy' else '精确命中'
-                                self.note(run, f'命中识别记忆库（{mode_text}）：「{mh["raw_alias"]}」→《{mh["title"]}》(TMDB {mh["tmdb"]}) · {entry.path}')
-                            self.update(record['id'], state='planned', message=plan['message'],
-                                        destination=plan['destination'], plan=json.dumps(plan, ensure_ascii=False))
-                            if run:
-                                run.set_stage('applying', f'正在移动至 {basename(plan["destination"])}', entry.name)
-                            await self.apply(drive, {**record, 'state': 'planned', 'plan': json.dumps(plan)},
-                                             config, run, lookup=lookup, refreshed_parents=refreshed_parents)
-                            top = self._source_top_folder(config['source'], entry.path)
-                            if top:
-                                touched_folders.add(top)
-                    except (Review, ValueError) as error:
-                        item.update(state='review', message=str(error))
-                        if record:
-                            self.update(record['id'], state='review', message=str(error))
-                            if str(error) == AI_TIMEOUT_REVIEW and lookup is not None:
-                                ai_timeout_entries.append((record['id'], entry))
-                    except (DriveError, LookupError) as error:
-                        item.update(state='waiting', message=str(error))
-                        if record:
-                            self.update(record['id'], message=str(error))
-                            self.log_result(run, record['id'])
-                            if run:
-                                raise
-                        else:
-                            result.append(item)
-                        return result
-                    if record:
+
+                    for b_entry, b_record in batch_items:
                         if run:
-                            run.processed += 1
-                        self.log_result(run, record['id'])
-                    if preview:
-                        result.append(item)
-                        if len(result) >= 10:
+                            run.check()
+                        item = {'source': b_entry.path, 'title': '', 'tmdb': None, 'destination': '', 'retired': []}
+                        try:
+                            if run:
+                                run.set_stage('planning', f'正在识别与规划：{b_entry.name}', b_entry.name)
+                                self.note(run, f'核对 {b_entry.path}')
+                            plan = await self.plan(drive, lookup, rules, config, b_entry, scope,
+                                                   prefetched=prefetched.get(b_entry.path))
+                            item.update({k: plan[k] for k in ('title', 'tmdb', 'destination', 'retired')})
+                            item.update(state='planned', message=plan['message'])
+                            if plan.get('wash_rejection'):
+                                item['retire_candidate'] = True
+                            if b_record:
+                                if run:
+                                    run.check()
+                                if run and plan.get('reused_evidence'):
+                                    ev = plan['reused_evidence']
+                                    refs = ', '.join(f'#{rid}' for rid in ev['records'][:6])
+                                    eps = '-'.join(f'E{ep:02d}' for ep in (ev['episodes'][0], ev['episodes'][-1])) if len(ev['episodes']) > 1 else f'E{ev["episodes"][0]:02d}'
+                                    self.note(run, f'复用同批已确认记录 {refs} 的 TMDB {ev["tmdb"]} 核对 S{ev["season"]:02d}{eps} · {b_entry.path}')
+                                if run and plan.get('memory_hit'):
+                                    mh = plan['memory_hit']
+                                    mode_text = '模糊召回' if mh.get('mode') == 'fuzzy' else '精确命中'
+                                    self.note(run, f'命中识别记忆库（{mode_text}）：「{mh["raw_alias"]}」→《{mh["title"]}》(TMDB {mh["tmdb"]}) · {b_entry.path}')
+                                self.update(b_record['id'], state='planned', message=plan['message'],
+                                            destination=plan['destination'], plan=json.dumps(plan, ensure_ascii=False))
+                                if run:
+                                    run.set_stage('applying', f'正在移动至 {basename(plan["destination"])}', b_entry.name)
+                                await self.apply(drive, {**b_record, 'state': 'planned', 'plan': json.dumps(plan)},
+                                                 config, run, lookup=lookup, refreshed_parents=refreshed_parents)
+                                top = self._source_top_folder(config['source'], b_entry.path)
+                                if top:
+                                    touched_folders.add(top)
+                        except (Review, ValueError) as error:
+                            item.update(state='review', message=str(error))
+                            if b_record:
+                                self.update(b_record['id'], state='review', message=str(error))
+                                if str(error) == AI_TIMEOUT_REVIEW and lookup is not None:
+                                    ai_timeout_entries.append((b_record['id'], b_entry))
+                        except (DriveError, LookupError) as error:
+                            item.update(state='waiting', message=str(error))
+                            if b_record:
+                                self.update(b_record['id'], message=str(error))
+                                self.log_result(run, b_record['id'])
+                                if run:
+                                    raise
+                            else:
+                                result.append(item)
+                            return True
+                        if b_record:
+                            if run:
+                                run.processed += 1
+                            self.log_result(run, b_record['id'])
+                        if preview:
+                            result.append(item)
+                            if len(result) >= 10:
+                                return True
+                    return False
+
+                STREAM_BATCH_SIZE = 20
+                ready_items = []
+                early_return = False
+                async with aclosing(walker):
+                    async for entry in walker:
+                        if run:
+                            run.check()
+                            if not only_paths:
+                                run.scanned += 1
+                            if run.processed > 0:
+                                run.set_stage('scanning', f'已发现 {run.scanned} 个视频（已整理 {run.processed} 个），继续扫描', entry.name)
+                            else:
+                                run.set_stage('scanning', f'已发现 {run.scanned} 个视频，正在核对', entry.name)
+                        if not preview and not self.config(profile_id)['enabled']:
+                            raise ScanStopped
+                        record = None if preview else self.discover(scope, entry, profile_id)
+                        if record:
+                            if record['state'] in ('done', 'retired') and await self.returned_to_source(drive, entry, record):
+                                action = '已淘汰' if record['state'] == 'retired' else '已整理'
+                                self.store.execute('UPDATE organizer_files SET scope=? WHERE id=?',
+                                                   (scope + ':completed:' + str(record['id']), record['id']))
+                                record = self.discover(scope, entry, profile_id)
+                                if run:
+                                    self.note(run, f'{action}文件重新进入待整理目录 · {entry.path}')
+                            if config['wash'] and record['state'] == 'review' and not record['plan']:
+                                reason = record['message']
+                                if reason in (WASH_EXCLUDED, WASH_NO_SLOT, WASH_SLOT_LIMIT) or reason.startswith(WASH_SCORE + ' · '):
+                                    self.update(record['id'], state='waiting')
+                                    record['state'] = 'waiting'
+                            if record['state'] != 'waiting':
+                                continue
+                            if settle_wait > 0 and (record['created'] >= started or time.time() - record['created'] < settle_wait):
+                                if run:
+                                    run.unstable += 1
+                                    run.unstable_paths.add(entry.path)
+                                continue
+                        parent_dir = dirname(entry.path)
+                        if parent_dir != source.path:
+                            if parent_dir not in refreshed_parents:
+                                refreshed_parents[parent_dir] = await drive.children(parent_dir, refresh=True)
+                            fresh = find_exact(refreshed_parents[parent_dir], entry.name)
+                            if not fresh or not video(fresh):
+                                continue
+                            if fresh.fingerprint != entry.fingerprint:
+                                if (fresh.id == entry.id and fresh.size == entry.size
+                                        and same_trusted_sha1(fresh, entry) is True):
+                                    entry = fresh
+                                    if record:
+                                        try:
+                                            self.update(record['id'], modified=fresh.modified)
+                                            record = {**record, 'modified': fresh.modified}
+                                        except sqlite3.IntegrityError:
+                                            self.update(record['id'], state='skipped', message='已有更新快照记录')
+                                            continue
+                                else:
+                                    if not preview:
+                                        self.discover(scope, fresh, profile_id)
+                                        if run:
+                                            run.unstable += 1
+                                            run.unstable_paths.add(fresh.path)
+                                    continue
+                        # Stream-flush completed folder batches so organizing begins immediately without waiting for full tree walk.
+                        if not preview and ready_items:
+                            folder_changed = dirname(entry.path) != dirname(ready_items[-1][0].path)
+                            if (folder_changed and len(ready_items) >= STREAM_BATCH_SIZE) or len(ready_items) >= STREAM_BATCH_SIZE * 2:
+                                batch = ready_items
+                                ready_items = []
+                                if await _process_batch(batch):
+                                    early_return = True
+                                    break
+                        ready_items.append((entry, record))
+                        if preview and len(ready_items) >= 10:
                             break
+
+                if early_return:
+                    return result
+                if ready_items and await _process_batch(ready_items):
+                    return result
                 if not preview and ai_timeout_entries and lookup is not None:
                     if run:
                         run.set_stage('backfill', f'正在对 {len(ai_timeout_entries)} 条 AI 超时记录同批补核')
@@ -1420,19 +1447,62 @@ class Organizer:
             raise DriveError(f'CD2 将目录标记为只读 {path}')
         return folder
 
-    async def walk(self, drive, root, run=None):
+    async def walk(self, drive, root, run=None, concurrency=1):
+        limit = max(1, int(concurrency or 1))
         visited = {root.id}
         pending = [root.path]
-        while pending:
-            if run:
-                run.check()
-            directory = pending.pop()
-            for entry in await drive.children(directory, refresh=directory == root.path):
-                if entry.directory and entry.id not in visited and not entry.name.startswith('.'):
-                    visited.add(entry.id)
-                    pending.append(entry.path)
-                elif video(entry):
-                    yield entry
+        if limit == 1:
+            while pending:
+                if run:
+                    run.check()
+                directory = pending.pop()
+                for entry in await drive.children(directory, refresh=directory == root.path):
+                    if entry.directory and entry.id not in visited and not entry.name.startswith('.'):
+                        visited.add(entry.id)
+                        pending.append(entry.path)
+                    elif video(entry):
+                        yield entry
+            return
+
+        inflight = set()
+        stop_task = asyncio.create_task(run.stop.wait()) if run else None
+
+        async def _fetch_dir(directory):
+            entries = await drive.children(directory, refresh=(directory == root.path))
+            return directory, entries
+
+        try:
+            while pending or inflight:
+                if run:
+                    run.check()
+                while pending and len(inflight) < limit:
+                    inflight.add(asyncio.create_task(_fetch_dir(pending.pop())))
+                wait_set = set(inflight)
+                if stop_task is not None:
+                    wait_set.add(stop_task)
+                done, _ = await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
+                if stop_task is not None and stop_task in done:
+                    raise ScanStopped
+                for task in done:
+                    if task is stop_task:
+                        continue
+                    inflight.discard(task)
+                    _, entries = task.result()
+                    for entry in entries:
+                        if entry.directory and entry.id not in visited and not entry.name.startswith('.'):
+                            visited.add(entry.id)
+                            pending.append(entry.path)
+                        elif video(entry):
+                            yield entry
+        finally:
+            if stop_task is not None and not stop_task.done():
+                stop_task.cancel()
+            for task in inflight:
+                if not task.done():
+                    task.cancel()
+            cleanup = list(inflight) + ([stop_task] if stop_task is not None else [])
+            if cleanup:
+                await asyncio.gather(*cleanup, return_exceptions=True)
 
     async def walk_targeted(self, drive, root, only_paths, run=None, failures=None, refreshed_parents=None):
         by_parent = {}

@@ -214,6 +214,115 @@ class OrganizerPerformanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(('/光鸭云盘/in/UnrelatedDir', True), raw.children_calls)
         self.assertNotIn(('/光鸭云盘/in/UnrelatedDir', False), raw.children_calls)
 
+    async def test_concurrent_walk_respects_scan_concurrency_and_cancels_on_stop(self):
+        from app.organizer import OrganizerSettings, ScanRun, ScanStopped
+
+        # Default scan_concurrency is 4, configurable 1..16
+        self.assertEqual(OrganizerSettings().scan_concurrency, 4)
+        self.organizer.save({'scan_concurrency': 6}, 1)
+        self.assertEqual(self.organizer.config(1)['scan_concurrency'], 6)
+
+        inflight = 0
+        peak = 0
+        sub_dirs = [Entry(f'/光鸭云盘/in/Dir{i}', f'd{i}', True, 0, '2026-01-01T00:00:00Z', False, 'acc1', None) for i in range(8)]
+        tree = {'/光鸭云盘/in': sub_dirs}
+        for i in range(8):
+            tree[f'/光鸭云盘/in/Dir{i}'] = [
+                Entry(f'/光鸭云盘/in/Dir{i}/Movie{i}.2025.mkv', f'f{i}', False, 5000, '2026-01-01T00:00:00Z', False, 'acc1', None)
+            ]
+
+        class SlowFakeDrive(CountingFakeDrive):
+            async def children(self, path, refresh=False):
+                nonlocal inflight, peak
+                inflight += 1
+                peak = max(peak, inflight)
+                try:
+                    await asyncio.sleep(0.04)
+                    return await super().children(path, refresh=refresh)
+                finally:
+                    inflight -= 1
+
+        drive = SlowFakeDrive(tree)
+        root = await drive.stat('/光鸭云盘/in')
+        found = sorted([e.path async for e in self.organizer.walk(drive, root, concurrency=4)])
+        self.assertEqual(len(found), 8)
+        self.assertGreater(peak, 1)
+        self.assertLessEqual(peak, 4)
+
+        # Verify ScanStopped cancels in-flight walk tasks cleanly
+        run = ScanRun(id=99, profile_id=1)
+        seen = []
+        with self.assertRaises(ScanStopped):
+            async for entry in self.organizer.walk(drive, root, run=run, concurrency=4):
+                seen.append(entry.path)
+                run.stop.set()
+        self.assertEqual(inflight, 0)
+
+    async def test_streaming_scan_starts_organizing_first_batch_before_full_walk_finishes(self):
+        # Create 25 videos across 2 folders (DirA: 21 videos, DirB: 4 videos);
+        # DirA must start planning/organizing BEFORE DirB is even finished!
+        tree = {
+            '/光鸭云盘/in': [
+                Entry('/光鸭云盘/in/DirB', 'db', True, 0, '2026-01-01T00:00:00Z', False, 'acc1', None),
+                Entry('/光鸭云盘/in/DirA', 'da', True, 0, '2026-01-01T00:00:00Z', False, 'acc1', None),
+            ],
+            '/光鸭云盘/in/DirA': [
+                Entry(f'/光鸭云盘/in/DirA/ShowA.S01E{i:02d}.mkv', f'fa{i}', False, 5000, '2026-01-01T00:00:00Z', False, 'acc1', None)
+                for i in range(1, 22)
+            ],
+            '/光鸭云盘/in/DirB': [
+                Entry(f'/光鸭云盘/in/DirB/ShowB.S01E{i:02d}.mkv', f'fb{i}', False, 5000, '2026-01-01T00:00:00Z', False, 'acc1', None)
+                for i in range(1, 5)
+            ],
+            '/光鸭云盘/Media': [],
+        }
+        events = []
+
+        class OrderTrackingDrive(CountingFakeDrive):
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def children(self, path, refresh=False):
+                events.append(('children', path))
+                return await super().children(path, refresh=refresh)
+
+        from types import SimpleNamespace
+        drive = OrderTrackingDrive(tree)
+        self.organizer.save_recognition({'tmdb_token': 'tmdb-tok'})
+        self.organizer.save({
+            'enabled': True, 'stable_seconds': 0, 'scan_concurrency': 1,
+            'cd2_url': 'http://127.0.0.1:19798', 'cd2_token': 'tok',
+            'source': '/光鸭云盘/in', 'archive': '/光鸭云盘/Media',
+        }, 1)
+        self.organizer.drive = lambda addr, tok: drive
+        self.organizer.rules = lambda cfg: SimpleNamespace(
+            naming={'standard': {}},
+            name_rules=lambda *a: SimpleNamespace(episodes=[1]),
+        )
+
+        async def fake_plan(drv, lookup, rules, cfg, entry, scope, prefetched=None):
+            events.append(('plan', entry.path))
+            return {
+                'title': 'Show', 'tmdb': 1, 'kind': 'tv', 'destination': f'/光鸭云盘/Media/{entry.name}',
+                'retired': [], 'message': 'ok', 'steps': [],
+            }
+
+        async def fake_apply(drv, rec, cfg, run=None, lookup=None, refreshed_parents=None):
+            events.append(('apply', rec['source']))
+
+        self.organizer.plan = fake_plan
+        self.organizer.apply = fake_apply
+        await self.organizer.scan(preview=False, profile_id=1)
+
+        first_apply_idx = next(i for i, ev in enumerate(events) if ev[0] == 'apply')
+        # DirA batch (21 videos) must start applying before the last DirB video is even discovered/planned!
+        dir_b_plans = [i for i, ev in enumerate(events) if ev[0] == 'plan' and 'DirB' in ev[1]]
+        self.assertTrue(dir_b_plans)
+        self.assertLess(first_apply_idx, dir_b_plans[0])
+
 
 if __name__ == '__main__':
     unittest.main()
