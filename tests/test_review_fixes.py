@@ -320,7 +320,7 @@ class ReviewFixesRegressionTests(unittest.IsolatedAsyncioTestCase):
         remaining_subs = [e.name for e in raw.tree['/光鸭云盘/in/Pack'] if e.name.endswith('.srt')]
         self.assertEqual(remaining_subs, [])
 
-    async def test_retest1_stop_cancels_and_awaits_all_inflight_prefetch_tasks(self):
+    async def test_stop_cancels_and_awaits_current_recognition(self):
         raw = CountingFakeDrive({
             '/光鸭云盘/in': [
                 Entry(f'/光鸭云盘/in/Movie{i}.2025.mkv', f'f{i}', False, 5000, '2026-01-01T00:00:00Z', False, 'acc1', None)
@@ -337,31 +337,34 @@ class ReviewFixesRegressionTests(unittest.IsolatedAsyncioTestCase):
         }, 1)
 
         in_flight = 0
-        all_four_entered = asyncio.Event()
-        post_stop_writes = []
+        recognition_started = asyncio.Event()
+        started = []
         run = ScanRun(id=1, profile_id=1)
 
-        async def slow_recognize(ent):
+        async def slow_recognize(entry):
             nonlocal in_flight
+            started.append(entry.name)
             in_flight += 1
-            if in_flight == 4:
-                all_four_entered.set()
+            recognition_started.set()
             try:
-                await asyncio.sleep(10)
-                post_stop_writes.append(ent.name)
-                return Clues(title='X', year=2025, kind='movie', tmdb=1), {'title': 'X', 'year': 2025}
+                await asyncio.Future()
             finally:
                 in_flight -= 1
 
         with mock.patch('app.organizer_lookup.TMDB.recognize', side_effect=slow_recognize):
             scan_task = asyncio.create_task(self.organizer.scan(preview=False, profile_id=1, run=run))
-            await asyncio.wait_for(all_four_entered.wait(), timeout=3.0)
-            run.stop.set()
-            with self.assertRaises(ScanStopped):
-                await asyncio.wait_for(scan_task, timeout=3.0)
-        # All 4 inflight prefetch tasks must already be cancelled & drained before ScanStopped propagates
+            try:
+                await asyncio.wait_for(recognition_started.wait(), timeout=3)
+                run.stop.set()
+                with self.assertRaises(ScanStopped):
+                    await asyncio.wait_for(scan_task, timeout=3)
+            finally:
+                if not scan_task.done():
+                    scan_task.cancel()
+                await asyncio.gather(scan_task, return_exceptions=True)
         self.assertEqual(in_flight, 0)
-        self.assertEqual(post_stop_writes, [])
+        self.assertEqual(started, ['Movie1.2025.mkv'])
+        self.assertEqual(raw.move_calls, [])
 
     async def test_retest2_naming_rule_bound_episode_reuses_sibling_tmdb_in_same_batch(self):
         raw = CountingFakeDrive({

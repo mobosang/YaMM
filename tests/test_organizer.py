@@ -1858,6 +1858,42 @@ tv:
 
 
 class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_guangya_directory_rate_is_shared_across_clients_and_mounts(self):
+        now = 0
+        sent = []
+
+        async def advance_clock(delay):
+            nonlocal now
+            now += round(delay * 1_000_000_000)
+            await asyncio.sleep(0)
+
+        async def list_files(request, **kwargs):
+            sent.append((request.path, now))
+            yield wire.SubFilesReply()
+
+        async with (
+            CD2('http://127.0.0.1:19798', 'organizer') as organizer,
+            CD2('http://127.0.0.1:19798', 'strm', guangya_mount='/挂载/光鸭') as strm,
+        ):
+            with (patch.object(organizer, 'method', return_value=list_files),
+                  patch.object(strm, 'method', return_value=list_files),
+                  patch('app.cd2.monotonic_ns', side_effect=lambda: now),
+                  patch('app.cd2.sleep', new=advance_clock),
+                  patch('app.cd2._next_guangya_list_ns', 0)):
+                paths = ['/光鸭云盘'] + [f'/光鸭云盘/整理/{i}' for i in range(3)]
+                alias_paths = [f'/挂载/光鸭/STRM/{i}' for i in range(3)]
+                await asyncio.gather(*(organizer.children(path) for path in paths),
+                                     *(strm.children(path, refresh=True) for path in alias_paths))
+                self.assertCountEqual([path for path, _ in sent], paths + alias_paths)
+                times = [started for _, started in sent]
+                self.assertTrue(all(later - earlier >= 1_000_000_000
+                                    for earlier, later in zip(times, times[5:])))
+
+                before = now
+                await organizer.children('/光鸭云盘2/其他网盘')
+                await strm.children('/115/Media')
+                self.assertEqual(now, before)
+
     async def test_uses_native_rpc_and_skip_on_conflict(self):
         received = []
         async def move(request, context):

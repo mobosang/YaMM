@@ -1,6 +1,9 @@
 import re
+from asyncio import sleep
 from dataclasses import dataclass
 from posixpath import basename
+from threading import Lock
+from time import monotonic_ns
 from urllib.parse import urlsplit
 
 import grpc
@@ -8,9 +11,26 @@ from google.protobuf.message import DecodeError
 from google.protobuf.empty_pb2 import Empty
 
 from . import cd2_pb2 as wire
+from .store import DEFAULT_GUANGYA_MOUNT
 
 
 GUANGYA_ERROR_166 = re.compile(r'(?<!\d)166(?!\d)')
+# Pace GetSubFiles across scans because each scan opens its own CD2 client.
+GUANGYA_LIST_INTERVAL_NS = 1_000_000_000 // 5
+_guangya_list_lock = Lock()
+_next_guangya_list_ns = 0
+
+
+async def _wait_for_guangya_list_slot():
+    global _next_guangya_list_ns
+    while True:
+        with _guangya_list_lock:
+            now = monotonic_ns()
+            delay = _next_guangya_list_ns - now
+            if delay <= 0:
+                _next_guangya_list_ns = now + GUANGYA_LIST_INTERVAL_NS
+                return
+        await sleep(delay / 1_000_000_000)
 
 
 def _clean_detail(value):
@@ -84,8 +104,9 @@ class Entry:
 
 
 class CD2:
-    def __init__(self, address, token):
+    def __init__(self, address, token, *, guangya_mount=DEFAULT_GUANGYA_MOUNT):
         self.address = cd2_address(address)
+        self.guangya_mount = guangya_mount
         parsed = urlsplit(self.address)
         options = [('grpc.enable_retries', 0), ('grpc.enable_http_proxy', 0)]
         self.channel = (grpc.aio.secure_channel(parsed.netloc, grpc.ssl_channel_credentials(), options=options)
@@ -162,6 +183,8 @@ class CD2:
     async def children(self, path, refresh=False):
         request = wire.ListSubFileRequest(path=path, forceRefresh=refresh, checkExpires=True)
         reader = self.method('GetSubFiles', wire.SubFilesReply, stream=True)
+        if path == self.guangya_mount or path.startswith(self.guangya_mount + '/'):
+            await _wait_for_guangya_list_slot()
         try:
             result = []
             async for response in reader(request, metadata=self.metadata, timeout=30):

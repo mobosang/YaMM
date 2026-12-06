@@ -120,6 +120,20 @@ class ScanRun:
         if self.stop.is_set():
             raise ScanStopped
 
+    async def wait_for_plan(self, plan):
+        task = asyncio.create_task(plan)
+        stop_task = asyncio.create_task(self.stop.wait())
+        try:
+            done, _ = await asyncio.wait((task, stop_task), return_when=asyncio.FIRST_COMPLETED)
+            if stop_task in done:
+                raise ScanStopped
+            return task.result()
+        finally:
+            for pending in (task, stop_task):
+                if not pending.done():
+                    pending.cancel()
+            await asyncio.gather(task, stop_task, return_exceptions=True)
+
     def set_stage(self, phase, action='', file=''):
         self.phase = phase
         self.current_action = action
@@ -430,8 +444,9 @@ def archive_video_key(entries):
 
 
 class Organizer:
-    def __init__(self, store, operation_lock, drive=CD2, http=None):
-        self.store, self.operation_lock, self.drive = store, operation_lock, drive
+    def __init__(self, store, operation_lock, drive=None, http=None):
+        self.store, self.operation_lock = store, operation_lock
+        self.drive = drive if drive is not None else self._connect_cd2
         self.http = http or httpx.AsyncClient(timeout=15, trust_env=False, follow_redirects=False)
         self.lock, self.sync_lock, self.wake = asyncio.Lock(), asyncio.Lock(), asyncio.Event()
         self.next_sync = 0
@@ -451,6 +466,9 @@ class Organizer:
             self.store.db.execute("""UPDATE organizer_runs SET state='interrupted',finished=?,
                 message='服务重启，已提交的 CD2 操作将在下次运行时核对'
                 WHERE state IN ('running','stopping')""", (time.time(),))
+
+    def _connect_cd2(self, address, token):
+        return CD2(address, token, guangya_mount=self.guangya_mount())
 
     async def close(self):
         await self.http.aclose()
@@ -1099,152 +1117,11 @@ class Organizer:
                 scan_concurrency = int(config.get('scan_concurrency') or 4)
                 walker = (
                     self.walk_targeted(drive, source, only_paths, run, failures=targeted_failures, refreshed_parents=refreshed_parents)
-                    if only_paths else self.walk(drive, source, run, concurrency=scan_concurrency, yield_dir_end=not preview)
+                    if only_paths else self.walk(drive, source, run, concurrency=scan_concurrency)
                 )
 
-                async def _process_batch(batch_items):
-                    if not batch_items:
-                        return False
-                    prefetched = {}
-                    if not preview and lookup is not None and len(batch_items) > 1:
-                        seen_folders = set()
-                        prefetch_targets = []
-                        for b_entry, _ in batch_items:
-                            pdir = dirname(b_entry.path)
-                            pname = basename(pdir)
-                            ancestor_name = basename(dirname(pdir))
-                            sfolder = dirname(pdir) if SEASON.fullmatch(TMDB_TAG.sub('', pname).strip()) else pdir
-                            try:
-                                clues_probe = rules.name_rules(splitext(b_entry.name)[0], pname, ancestor_name)
-                                has_episodes = bool(sfolder.count('/') >= 3 and clues_probe.episodes)
-                            except (Review, ValueError):
-                                # Defer malformed episode/name entries to per-file handling so one bad file never aborts the run.
-                                continue
-                            if has_episodes:
-                                if sfolder in seen_folders:
-                                    continue
-                                seen_folders.add(sfolder)
-                            prefetch_targets.append(b_entry)
-                        if len(prefetch_targets) > 1:
-                            if run:
-                                run.set_stage('planning', f'正在并发预识别 {len(prefetch_targets)} 个作品')
-                            sem = asyncio.Semaphore(4)
-
-                            async def _prefetch_one(ent):
-                                async with sem:
-                                    if run:
-                                        run.check()
-                                    try:
-                                        prefetched[ent.path] = ('ok', await lookup.recognize(ent))
-                                    except (Review, ValueError, LookupError) as exc:
-                                        prefetched[ent.path] = ('err', exc)
-                                    except ScanStopped:
-                                        raise
-                                    except asyncio.CancelledError:
-                                        raise
-                                    except Exception:
-                                        pass
-
-                            tasks = [asyncio.create_task(_prefetch_one(ent)) for ent in prefetch_targets]
-                            stop_task = asyncio.create_task(run.stop.wait()) if run else None
-                            try:
-                                if stop_task is not None:
-                                    pending = set(tasks) | {stop_task}
-                                    while tasks and any(not t.done() for t in tasks):
-                                        done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-                                        if stop_task in done:
-                                            raise ScanStopped
-                                        for t in done:
-                                            if t is not stop_task and not t.cancelled() and t.exception() is not None:
-                                                raise t.exception()
-                                else:
-                                    await asyncio.gather(*tasks)
-                            finally:
-                                if stop_task is not None and not stop_task.done():
-                                    stop_task.cancel()
-                                for t in tasks:
-                                    if not t.done():
-                                        t.cancel()
-                                await asyncio.gather(*tasks, *([stop_task] if stop_task is not None else []), return_exceptions=True)
-                            if run:
-                                run.check()
-
-                    for b_entry, b_record in batch_items:
-                        if run:
-                            run.check()
-                        item = {'source': b_entry.path, 'title': '', 'tmdb': None, 'destination': '', 'retired': []}
-                        try:
-                            if run:
-                                run.set_stage('planning', f'正在识别与规划：{b_entry.name}', b_entry.name)
-                                self.note(run, f'核对 {b_entry.path}')
-                            plan = await self.plan(drive, lookup, rules, config, b_entry, scope,
-                                                   prefetched=prefetched.get(b_entry.path))
-                            item.update({k: plan[k] for k in ('title', 'tmdb', 'destination', 'retired')})
-                            item.update(state='planned', message=plan['message'])
-                            if plan.get('wash_rejection'):
-                                item['retire_candidate'] = True
-                            if b_record:
-                                if run:
-                                    run.check()
-                                if run and plan.get('reused_evidence'):
-                                    ev = plan['reused_evidence']
-                                    refs = ', '.join(f'#{rid}' for rid in ev['records'][:6])
-                                    eps = '-'.join(f'E{ep:02d}' for ep in (ev['episodes'][0], ev['episodes'][-1])) if len(ev['episodes']) > 1 else f'E{ev["episodes"][0]:02d}'
-                                    self.note(run, f'复用同批已确认记录 {refs} 的 TMDB {ev["tmdb"]} 核对 S{ev["season"]:02d}{eps} · {b_entry.path}')
-                                if run and plan.get('memory_hit'):
-                                    mh = plan['memory_hit']
-                                    mode_text = '模糊召回' if mh.get('mode') == 'fuzzy' else '精确命中'
-                                    self.note(run, f'命中识别记忆库（{mode_text}）：「{mh["raw_alias"]}」→《{mh["title"]}》(TMDB {mh["tmdb"]}) · {b_entry.path}')
-                                self.update(b_record['id'], state='planned', message=plan['message'],
-                                            destination=plan['destination'], plan=json.dumps(plan, ensure_ascii=False))
-                                if run:
-                                    run.set_stage('applying', f'正在移动至 {basename(plan["destination"])}', b_entry.name)
-                                await self.apply(drive, {**b_record, 'state': 'planned', 'plan': json.dumps(plan)},
-                                                 config, run, lookup=lookup, refreshed_parents=refreshed_parents)
-                                top = self._source_top_folder(config['source'], b_entry.path)
-                                if top:
-                                    touched_folders.add(top)
-                        except (Review, ValueError) as error:
-                            item.update(state='review', message=str(error))
-                            if b_record:
-                                self.update(b_record['id'], state='review', message=str(error))
-                                if str(error) == AI_TIMEOUT_REVIEW and lookup is not None:
-                                    ai_timeout_entries.append((b_record['id'], b_entry))
-                        except (DriveError, LookupError) as error:
-                            item.update(state='waiting', message=str(error))
-                            if b_record:
-                                self.update(b_record['id'], message=str(error))
-                                self.log_result(run, b_record['id'])
-                                if run:
-                                    raise
-                            else:
-                                result.append(item)
-                            return True
-                        if b_record:
-                            if run:
-                                run.processed += 1
-                            self.log_result(run, b_record['id'])
-                        if preview:
-                            result.append(item)
-                            if len(result) >= 10:
-                                return True
-                    return False
-
-                STREAM_BATCH_SIZE = 20
-                ready_items = []
-                early_return = False
                 async with aclosing(walker):
                     async for entry in walker:
-                        if entry is None:
-                            # Directory finished: flush immediately if we already have enough ready items
-                            # without waiting for the next directory's CD2 response.
-                            if not preview and len(ready_items) >= STREAM_BATCH_SIZE:
-                                batch = ready_items
-                                ready_items = []
-                                if await _process_batch(batch):
-                                    early_return = True
-                                    break
-                            continue
                         if run:
                             run.check()
                             if not only_paths:
@@ -1301,23 +1178,65 @@ class Organizer:
                                             run.unstable += 1
                                             run.unstable_paths.add(fresh.path)
                                     continue
-                        # Stream-flush completed folder batches so organizing begins immediately without waiting for full tree walk.
-                        if not preview and ready_items:
-                            folder_changed = dirname(entry.path) != dirname(ready_items[-1][0].path)
-                            if (folder_changed and len(ready_items) >= STREAM_BATCH_SIZE) or len(ready_items) >= STREAM_BATCH_SIZE * 2:
-                                batch = ready_items
-                                ready_items = []
-                                if await _process_batch(batch):
-                                    early_return = True
-                                    break
-                        ready_items.append((entry, record))
-                        if preview and len(ready_items) >= 10:
-                            break
+                        if run:
+                            run.check()
+                        item = {'source': entry.path, 'title': '', 'tmdb': None, 'destination': '', 'retired': []}
+                        try:
+                            if run:
+                                run.set_stage('planning', f'正在识别与规划：{entry.name}', entry.name)
+                                self.note(run, f'核对 {entry.path}')
+                            planning = self.plan(drive, lookup, rules, config, entry, scope)
+                            plan = await (run.wait_for_plan(planning) if run else planning)
+                            item.update({k: plan[k] for k in ('title', 'tmdb', 'destination', 'retired')})
+                            item.update(state='planned', message=plan['message'])
+                            if plan.get('wash_rejection'):
+                                item['retire_candidate'] = True
+                            if record:
+                                if run:
+                                    run.check()
+                                if run and plan.get('reused_evidence'):
+                                    ev = plan['reused_evidence']
+                                    refs = ', '.join(f'#{rid}' for rid in ev['records'][:6])
+                                    eps = '-'.join(f'E{ep:02d}' for ep in (ev['episodes'][0], ev['episodes'][-1])) if len(ev['episodes']) > 1 else f'E{ev["episodes"][0]:02d}'
+                                    self.note(run, f'复用同批已确认记录 {refs} 的 TMDB {ev["tmdb"]} 核对 S{ev["season"]:02d}{eps} · {entry.path}')
+                                if run and plan.get('memory_hit'):
+                                    mh = plan['memory_hit']
+                                    mode_text = '模糊召回' if mh.get('mode') == 'fuzzy' else '精确命中'
+                                    self.note(run, f'命中识别记忆库（{mode_text}）：「{mh["raw_alias"]}」→《{mh["title"]}》(TMDB {mh["tmdb"]}) · {entry.path}')
+                                self.update(record['id'], state='planned', message=plan['message'],
+                                            destination=plan['destination'], plan=json.dumps(plan, ensure_ascii=False))
+                                if run:
+                                    run.set_stage('applying', f'正在移动至 {basename(plan["destination"])}', entry.name)
+                                await self.apply(drive, {**record, 'state': 'planned', 'plan': json.dumps(plan)},
+                                                 config, run, lookup=lookup, refreshed_parents=refreshed_parents)
+                                top = self._source_top_folder(config['source'], entry.path)
+                                if top:
+                                    touched_folders.add(top)
+                        except (Review, ValueError) as error:
+                            item.update(state='review', message=str(error))
+                            if record:
+                                self.update(record['id'], state='review', message=str(error))
+                                if str(error) == AI_TIMEOUT_REVIEW and lookup is not None:
+                                    ai_timeout_entries.append((record['id'], entry))
+                        except (DriveError, LookupError) as error:
+                            item.update(state='waiting', message=str(error))
+                            if record:
+                                self.update(record['id'], message=str(error))
+                                self.log_result(run, record['id'])
+                                if run:
+                                    raise
+                            else:
+                                result.append(item)
+                            return result
+                        if record:
+                            if run:
+                                run.processed += 1
+                            self.log_result(run, record['id'])
+                        if preview:
+                            result.append(item)
+                            if len(result) >= 10:
+                                return result
 
-                if early_return:
-                    return result
-                if ready_items and await _process_batch(ready_items):
-                    return result
                 if not preview and ai_timeout_entries and lookup is not None:
                     if run:
                         run.set_stage('backfill', f'正在对 {len(ai_timeout_entries)} 条 AI 超时记录同批补核')
@@ -1457,7 +1376,7 @@ class Organizer:
             raise DriveError(f'CD2 将目录标记为只读 {path}')
         return folder
 
-    async def walk(self, drive, root, run=None, concurrency=1, *, yield_dir_end=False):
+    async def walk(self, drive, root, run=None, concurrency=1):
         limit = max(1, int(concurrency or 1))
         visited = {root.id}
         pending = [root.path]
@@ -1472,8 +1391,6 @@ class Organizer:
                         pending.append(entry.path)
                     elif video(entry):
                         yield entry
-                if yield_dir_end:
-                    yield None
             return
 
         # Concurrent prefetch with strictly deterministic DFS yield order (identical to serial walk)
@@ -1515,11 +1432,6 @@ class Organizer:
                         pending.append(entry.path)
                     elif video(entry):
                         yield entry
-                # Start prefetching newly discovered subdirectories before yielding dir_end,
-                # so next dirs fetch in background while any flushed batch is being organized.
-                _schedule_prefetch()
-                if yield_dir_end:
-                    yield None
         finally:
             if stop_task is not None and not stop_task.done():
                 stop_task.cancel()
@@ -1631,33 +1543,13 @@ class Organizer:
             raise Review('已有多个同季目录，请先确认归档位置')
         return seasons[0] if seasons else candidates[0].path + '/' + basename(path)
 
-    async def plan(self, drive, lookup, rules, config, entry, scope, prefetched=None):
+    async def plan(self, drive, lookup, rules, config, entry, scope):
         facts = filename_quality(entry.name, rules)
         facts['file_size'] = entry.size
         if config.get('mode') == 'mp_wash':
             clues, media, relative, final_name, category = mp_handoff_plan(config, entry)
         else:
-            if prefetched is not None:
-                kind_tag, payload = prefetched
-                if kind_tag == 'err':
-                    # If sibling evidence arrived after prefetch failed with a transient Review, retry recognition once.
-                    pdir = dirname(entry.path)
-                    pname = basename(pdir)
-                    sfolder = dirname(pdir) if SEASON.fullmatch(TMDB_TAG.sub('', pname).strip()) else pdir
-                    can_retry = (
-                        isinstance(payload, Review)
-                        and str(payload) != AI_TIMEOUT_REVIEW
-                        and sfolder.count('/') >= 3
-                        and (sfolder in lookup.series_cache or lookup.sibling_series_evidence(sfolder, entry.path) is not None)
-                    )
-                    if can_retry:
-                        clues, media = await lookup.recognize(entry)
-                    else:
-                        raise payload
-                else:
-                    clues, media = payload
-            else:
-                clues, media = await lookup.recognize(entry)
+            clues, media = await lookup.recognize(entry)
             relative, final_name, category = rules.destination(config['naming'], clues.kind, media, clues, entry.name, facts, config['rename'])
         archive = config['archive']
         folder_path = await self.archive_path(drive, archive, relative, clues)

@@ -433,7 +433,8 @@ class Strm:
 
     def drive(self, config, push=False):
         base = self.organizer.config(config['profile_id'])
-        return CD2(base['cd2_url'], (config['push_token'] if push else '') or base['cd2_token'])
+        token = (config['push_token'] if push else '') or base['cd2_token']
+        return CD2(base['cd2_url'], token, guangya_mount=self.store.guangya_mount())
 
     async def walk(self, drive, entry, dir_cache=None):
         stack = [entry]

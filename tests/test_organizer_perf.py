@@ -5,6 +5,7 @@ import time
 import unittest
 from pathlib import Path
 from posixpath import basename, dirname
+from types import SimpleNamespace
 
 from app.cd2 import Entry
 from app.organizer import CachedDrive, Organizer
@@ -303,80 +304,58 @@ class OrganizerPerformanceTests(unittest.IsolatedAsyncioTestCase):
             await walk_task
         self.assertEqual(active_children, 0)
 
-    async def test_streaming_scan_starts_organizing_first_batch_before_full_walk_finishes(self):
-        # Create 25 videos across 2 folders (DirA: 21 videos, DirB: 4 videos);
-        # DirA must start planning/organizing BEFORE DirB is even finished!
-        tree = {
-            '/光鸭云盘/in': [
-                Entry('/光鸭云盘/in/DirB', 'db', True, 0, '2026-01-01T00:00:00Z', False, 'acc1', None),
-                Entry('/光鸭云盘/in/DirA', 'da', True, 0, '2026-01-01T00:00:00Z', False, 'acc1', None),
-            ],
-            '/光鸭云盘/in/DirA': [
-                Entry(f'/光鸭云盘/in/DirA/ShowA.S01E{i:02d}.mkv', f'fa{i}', False, 5000, '2026-01-01T00:00:00Z', False, 'acc1', None)
-                for i in range(1, 22)
-            ],
-            '/光鸭云盘/in/DirB': [
-                Entry(f'/光鸭云盘/in/DirB/ShowB.S01E{i:02d}.mkv', f'fb{i}', False, 5000, '2026-01-01T00:00:00Z', False, 'acc1', None)
-                for i in range(1, 5)
-            ],
-            '/光鸭云盘/Media': [],
-        }
+    async def test_scan_archives_first_video_before_next_directory_finishes(self):
+        source = '/光鸭云盘/in'
+        archive = '/光鸭云盘/Media'
+        first_dir = source + '/DirA'
+        next_dir = source + '/DirB'
+        first = first_dir + '/ShowA.S01E01.mkv'
+        second = next_dir + '/ShowB.S01E01.mkv'
+        stamp = '2026-01-01T00:00:00Z'
+        first_archived = asyncio.Event()
         events = []
-        dir_a_applied = 0
-        release_dir_b = asyncio.Event()
 
-        class OrderTrackingDrive(CountingFakeDrive):
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                return False
-
+        class BlockingNextDirectoryDrive(CountingFakeDrive):
             async def children(self, path, refresh=False):
-                events.append(('children', path))
-                if path == '/光鸭云盘/in/DirB':
-                    # Stall DirB until DirA's 21-video batch has ALREADY finished applying!
-                    await asyncio.wait_for(release_dir_b.wait(), timeout=3.0)
+                if path == next_dir and not refresh:
+                    await asyncio.wait_for(first_archived.wait(), timeout=2)
                 return await super().children(path, refresh=refresh)
 
-        from types import SimpleNamespace
-        drive = OrderTrackingDrive(tree)
+        drive = BlockingNextDirectoryDrive({
+            source: [
+                Entry(next_dir, 'db', True, 0, stamp, False, 'acc1', None),
+                Entry(first_dir, 'da', True, 0, stamp, False, 'acc1', None),
+            ],
+            first_dir: [Entry(first, 'fa', False, 5000, stamp, False, 'acc1', None)],
+            next_dir: [Entry(second, 'fb', False, 5000, stamp, False, 'acc1', None)],
+            archive: [],
+        })
         self.organizer.save_recognition({'tmdb_token': 'tmdb-tok'})
         self.organizer.save({
             'enabled': True, 'stable_seconds': 0, 'scan_concurrency': 2,
             'cd2_url': 'http://127.0.0.1:19798', 'cd2_token': 'tok',
-            'source': '/光鸭云盘/in', 'archive': '/光鸭云盘/Media',
+            'source': source, 'archive': archive,
         }, 1)
         self.organizer.drive = lambda addr, tok: drive
-        self.organizer.rules = lambda cfg: SimpleNamespace(
-            naming={'standard': {}},
-            name_rules=lambda *a: SimpleNamespace(episodes=[1]),
-        )
+        self.organizer.rules = lambda cfg: SimpleNamespace(naming={'standard': {}})
 
-        async def fake_plan(drv, lookup, rules, cfg, entry, scope, prefetched=None):
+        async def fake_plan(drv, lookup, rules, cfg, entry, scope):
             events.append(('plan', entry.path))
             return {
-                'title': 'Show', 'tmdb': 1, 'kind': 'tv', 'destination': f'/光鸭云盘/Media/{entry.name}',
+                'title': 'Show', 'tmdb': 1, 'kind': 'tv', 'destination': f'{archive}/{entry.name}',
                 'retired': [], 'message': 'ok', 'steps': [],
             }
 
         async def fake_apply(drv, rec, cfg, run=None, lookup=None, refreshed_parents=None):
-            nonlocal dir_a_applied
             events.append(('apply', rec['source']))
-            if 'DirA' in rec['source']:
-                dir_a_applied += 1
-                if dir_a_applied >= 21:
-                    release_dir_b.set()
+            if rec['source'] == first:
+                first_archived.set()
 
         self.organizer.plan = fake_plan
         self.organizer.apply = fake_apply
         await self.organizer.scan(preview=False, profile_id=1)
 
-        self.assertTrue(release_dir_b.is_set())
-        first_apply_idx = next(i for i, ev in enumerate(events) if ev[0] == 'apply')
-        dir_b_plans = [i for i, ev in enumerate(events) if ev[0] == 'plan' and 'DirB' in ev[1]]
-        self.assertTrue(dir_b_plans)
-        self.assertLess(first_apply_idx, dir_b_plans[0])
+        self.assertEqual(events, [('plan', first), ('apply', first), ('plan', second), ('apply', second)])
 
 
 if __name__ == '__main__':
