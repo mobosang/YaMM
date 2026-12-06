@@ -1,5 +1,46 @@
 # 更新记录
 
+## v2026.12.06.1
+
+### 架构调整：单容器即插即用（纯 WebUI 全量配置）与自动整理性能优化
+
+本次更新旨在支持在任意已有 `NovaEmby + MediaTidy` 项目中通过**追加单个 `sbtg2cloud` 容器 + 纯 WebUI 配置**即可获得完整功能（无需额外伴生容器或必填业务环境变量），同时针对自动整理链路实施了 P0/P1 级提速改造。
+
+#### 1. 单容器即插即用架构调整（WebUI 全量配置）
+- **内置 NovaEmby CD2 直链兼容与缓存服务（`app/nova_cd2_service.py` / `app/main.py` / `scripts/nova_cd2_compat.py`）**：
+  - 将原独立容器脚本抽离为受主进程 `lifespan` 托管的 `NovaCD2CompatService`（默认关闭，WebUI 一键启停与热重载，默认监听 `0.0.0.0:19799`），与主服务共享 `CD2LinkCache` SQLite 缓存。
+  - 移除 `/光鸭云盘/Media/`、`/光鸭云盘/test-end/` 与 `127.0.0.1:19799` 硬编码，支持自动同步所有整理方案的归档目录并叠加自定义前缀；原 `scripts/nova_cd2_compat.py` CLI 入口保留向后兼容。
+- **内置 NovaEmby 播放路径分流代理（`app/nova_play_router.py` / `app/main.py`）**：
+  - 新增 `NovaPlayRouterService`（受主进程 `lifespan` 托管，默认关闭，默认监听 `0.0.0.0:29991`，传入 `log_config=None` 避免干扰主进程日志级别），移除硬编码局域网 IP。
+  - 支持自动同步所有 STRM 方案的 `emby_root`、`mount`、`nova_series_index` 作为光鸭直连前缀，命中走 NovaEmby 302 直链，其余（如 115 / `resource-tool`）原样透传；支持热重载与一键清空分流缓存。
+- **Telegram 代理 WebUI 热配置（`app/telegram.py` / `app/proxy.py` / `app/main.py`）**：
+  - 新增 `POST /api/telegram/proxy` 与脱敏展示 `describe_proxy()`，支持在 WebUI 保存或清空 HTTP CONNECT 代理并立即断开重连（无需重启容器）；未在 WebUI 覆盖时仍回退 `TELEGRAM_PROXY_URL` 环境变量。
+- **CD2 光鸭挂载根路径去硬编码（`app/store.py` / `app/organizer.py` / `app/organizer_retirement.py` / `app/directory_clear.py` / `app/organizer_traffic.py`）**：
+  - 新增 `guangya_mount` 全局设置（默认 `/光鸭云盘`，`POST /api/settings/guangya-mount`），统一驱动淘汰计划清理、同目录防并发保护、一键清空联动与流量默认路径。
+- **STRM 本地挂载根目录与 NovaEmby 剧名索引 WebUI 化（`app/strm.py` / `app/main.py`）**：
+  - 新增 `POST /api/strm/mounts` 管理已挂载的本地 STRM 根目录（Linux 容器自动识别 `/strm` 约定挂载点），无需强依赖 `STRM_OUTPUT_MOUNTS`。
+  - `StrmSettings` 新增方案级 `nova_series_index`（留空回退 `STRM_NOVA_SERIES_INDEX`），WebUI 选 `NovaEmby` 时直接填写并做防重叠/可写校验。
+- **WebUI 与单容器编排（`app/static/index.html` / `app.js` / `strm.js` / `Dockerfile` / `compose.yaml` / `.env.example` / `README.md`）**：
+  - 侧边栏「直链缓存」升级为「NovaEmby 集成」，集中管理 CD2 直链兼容服务、播放路径分流代理与直链缓存列表。
+  - `Dockerfile` 与 `compose.yaml` 暴露 `8080 / 19799 / 29991`，提供单容器即插即用 Compose 模板与接入文档。
+
+#### 2. 自动整理链路 P0/P1 提速优化
+- **单轮内 CD2 目录元数据缓存与精准失效（`app/organizer.py` `CachedDrive`）**：
+  - 在 `scan_drive()` 生命周期内缓存 `children(refresh=False)` 与 `stat()`，剧集整理不再对分类大目录与父目录重复拉取；`mkdir` / `move` / `rename` 时精准失效对应目录，不跨轮缓存。
+- **Step 间刷新结果复用 + 无字幕目录 0 RPC 快速跳过（`app/organizer.py`）**：
+  - `apply()` 将 `move` 完成后 `refresh=True` 核验得到的目标目录快照复用于紧邻的 `rename` 步骤前核对，单文件减少 1 次强制回源刷新；
+  - `archive_companion_subtitles()` 复用 `scan()` 已拉取的 `refreshed_parents` 源目录快照，无字幕文件及字幕子目录时 0 RPC 直接跳过。
+- **同批剧集证据查询索引化与签名缓存（`app/store.py` / `app/organizer_lookup.py`）**：
+  - 新增复合索引 `organizer_profile_state_source(profile_id, state, source)`，将 `sibling_series_evidence()` 改为索引范围查询并按 `(max_id, count)` 签名缓存解析结果，消除大历史库反复全表扫描与 `json.loads`。
+- **只读 TMDB / AI 识别有界并发预取（`app/organizer.py`）**：
+  - `scan()` 对独立电影及每个剧集子目录的首集以 `asyncio.Semaphore(4)` 并发预识别（异常透传至主循环精确记账与补核），同剧其余集在主循环命中 `series_cache`，CD2 移动仍保持串行安全落位。
+- **不稳定文件定向复查 + 可配置稳定等待秒数（`app/organizer.py` / `index.html`）**：
+  - `execute_run()` 稳定期结束后改用 `walk_targeted()` 仅复查不稳定文件所在目录，不再整轮二次 `walk`；新增 `stable_seconds`（0～300 秒，默认 30 秒）可在 WebUI 整理方案弹窗中按需调整。
+
+#### 3. 新增测试与回归验证
+- 新增 `tests/test_plug_and_play.py`（6 项）与 `tests/test_organizer_perf.py`（5 项），覆盖全部新增配置 API、内置服务启停与热重载、CD2 缓存失效、Step 快照复用、字幕跳过、证据索引缓存与定向复查。
+- 相关模块 Python 回归与前端 `tests/test_clear_ui.cjs`（24 项）全部通过；所有旧环境变量与独立脚本保持向后兼容。
+
 ## v2026.12.05.18
 
 ### AI 识别 RAG 上下文提示增强（`memory_hints`）

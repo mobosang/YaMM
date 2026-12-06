@@ -29,6 +29,8 @@ from .cleanup import history_preview, queue_history
 from .directory_clear import DirectoryClear
 from .cd2 import DriveError
 from .cd2_link_cache import CD2LinkCache
+from .nova_cd2_service import NovaCD2CompatService, NovaCD2CompatSettings
+from .nova_play_router import NovaPlayRouterService, NovaPlayRouterSettings
 from .organizer import Organizer, OrganizerRecognition, OrganizerSettings
 from .organizer_retirement import OrganizerRetirement
 from .organizer_rules import RULE_SIZE
@@ -72,10 +74,16 @@ async def lifespan(app):
     except (OSError, sqlite3.Error) as error:
         log.warning('CD2 link cache is unavailable (%s)', type(error).__name__)
         app.state.link_cache = None
+    app.state.nova_cd2 = NovaCD2CompatService(store, app.state.organizer, app.state.link_cache)
+    app.state.nova_cd2.apply()
+    app.state.nova_router = NovaPlayRouterService(store, app.state.strm)
+    await app.state.nova_router.apply()
     tasks = [asyncio.create_task(tg.run()), asyncio.create_task(app.state.worker.run()),
              asyncio.create_task(app.state.organizer.run()), asyncio.create_task(app.state.organizer_traffic.run()),
              asyncio.create_task(app.state.organizer_retirement.run()), asyncio.create_task(app.state.strm.run())]
     yield
+    await app.state.nova_router.stop()
+    app.state.nova_cd2.stop()
     if app.state.cloud_login_task:
         tasks.append(app.state.cloud_login_task)
     for task in tasks:
@@ -120,7 +128,7 @@ async def value_exception(request, error):
 
 @app.exception_handler(RequestValidationError)
 async def organizer_validation_exception(request, error):
-    if request.url.path.startswith(('/api/organizer', '/api/strm')):
+    if request.url.path.startswith(('/api/organizer', '/api/strm', '/api/nova')):
         return JSONResponse({'detail': '配置格式有误，请检查输入'}, status_code=422)
     return await request_validation_exception_handler(request, error)
 
@@ -147,8 +155,9 @@ async def state():
     store, tg, cloud = app.state.store, app.state.tg, app.state.cloud
     return {
         'version': os.environ.get('APP_VERSION') or VERSION,
+        'guangya_mount': store.guangya_mount(),
         'telegram': {'state': tg.state, 'error': tg.error, 'configured': bool(store.get('telegram')),
-                     'qr': qr_image(tg.qr_url)},
+                     'qr': qr_image(tg.qr_url), 'proxy': tg.proxy_info()},
         'cloud': {'configured': bool(store.get('cloud_token')), 'error': cloud.login_error, **app.state.cloud_qr},
         'target': store.get('target', {'id': '', 'name': '/'}),
         'share_size_limit_gb': store.get('share_size_limit_gb', 200),
@@ -183,6 +192,59 @@ def media_cache(page: int = Query(1, ge=1)):
         raise HTTPException(503, '直链缓存暂不可用') from None
 
 
+class GuangyaMountSetting(BaseModel):
+    path: str = Field(min_length=1, max_length=1024)
+
+
+@app.post('/api/settings/guangya-mount')
+async def save_guangya_mount(value: GuangyaMountSetting):
+    cleaned = app.state.store.set_guangya_mount(value.path)
+    app.state.nova_cd2.refresh_runtime()
+    return {'guangya_mount': cleaned}
+
+
+class TelegramProxySetting(BaseModel):
+    url: str = Field(default='', max_length=2048)
+
+
+@app.post('/api/telegram/proxy')
+async def telegram_proxy(value: TelegramProxySetting):
+    return {'proxy': await app.state.tg.set_proxy(value.url)}
+
+
+class StrmMountsSetting(BaseModel):
+    mounts: list[str] = Field(default_factory=list, max_length=32)
+
+
+@app.post('/api/strm/mounts')
+async def strm_mounts(value: StrmMountsSetting):
+    saved = app.state.strm.save_mounts(value.mounts)
+    return {'mounts': saved, 'effective_mounts': [p.as_posix() for p in app.state.strm.output_roots if p == app.state.strm.root or p.is_dir()]}
+
+
+@app.get('/api/nova/status')
+async def nova_status():
+    return {
+        'cd2_compat': app.state.nova_cd2.status(),
+        'play_router': app.state.nova_router.status(),
+    }
+
+
+@app.post('/api/nova/cd2-compat')
+async def nova_cd2_save(value: NovaCD2CompatSettings):
+    return app.state.nova_cd2.save(value)
+
+
+@app.post('/api/nova/play-router')
+async def nova_router_save(value: NovaPlayRouterSettings):
+    return await app.state.nova_router.save(value)
+
+
+@app.post('/api/nova/play-router/clear-cache')
+async def nova_router_clear_cache():
+    return {'cleared': app.state.nova_router.clear_cache()}
+
+
 class OrganizerRuleFile(BaseModel):
     text: str = Field(max_length=RULE_SIZE)
 
@@ -199,7 +261,9 @@ async def strm_status(plan_id: int | None = Query(None, ge=1), page: int = Query
 
 @app.post('/api/strm/settings')
 async def strm_save(value: StrmSettings, plan_id: int | None = Query(None, ge=1)):
-    return {'id': app.state.strm.save(value, plan_id)}
+    saved_id = app.state.strm.save(value, plan_id)
+    app.state.nova_router.refresh_runtime()
+    return {'id': saved_id}
 
 
 @app.get('/api/strm/output-folders')
@@ -230,6 +294,7 @@ async def strm_run(plan_id: int = Query(..., ge=1)):
 @app.delete('/api/strm/plans/{plan_id}')
 async def strm_delete(plan_id: int):
     app.state.strm.delete(plan_id)
+    app.state.nova_router.refresh_runtime()
     return {'ok': True}
 
 
@@ -240,18 +305,22 @@ async def organizer_status(page: int = Query(1, ge=1, le=1_000_000), profile_id:
 
 @app.post('/api/organizer/profiles')
 async def organizer_create(value: OrganizerProfileForm):
-    return {'id': app.state.organizer.create(value.name or '', value.model_dump(exclude_unset=True), value.copy_from)}
+    profile_id = app.state.organizer.create(value.name or '', value.model_dump(exclude_unset=True), value.copy_from)
+    app.state.nova_cd2.refresh_runtime()
+    return {'id': profile_id}
 
 
 @app.delete('/api/organizer/profiles/{profile_id}')
 async def organizer_delete(profile_id: int):
     app.state.organizer.delete(profile_id)
+    app.state.nova_cd2.refresh_runtime()
     return {'ok': True}
 
 
 @app.post('/api/organizer/settings')
 async def organizer_settings(value: OrganizerProfileForm, profile_id: int = Query(1, ge=1)):
     app.state.organizer.save(value.model_dump(exclude_unset=True), profile_id, value.name)
+    app.state.nova_cd2.refresh_runtime()
     return {'ok': True}
 
 

@@ -50,6 +50,12 @@ async function loadStrm() {
   strmUI.data = data;
   showOrganizerError('strm-error', '');
   $('strm-root').textContent = '默认本地输出目录 ' + data.root + (data.probe_available ? '' : ' · OneMedia 运行组件未安装');
+  if ($('strm-mounts-effective')) {
+    $('strm-mounts-effective').textContent = '当前可用本地 STRM 根目录：' + (data.effective_mounts || [data.root]).join('、');
+  }
+  if ($('strm-mounts-input') && document.activeElement !== $('strm-mounts-input')) {
+    $('strm-mounts-input').value = (data.mounts || []).join('\n');
+  }
   if ($('strm-stat-today')) $('strm-stat-today').textContent = (data.stats?.today ?? 0).toLocaleString();
   if ($('strm-stat-month')) $('strm-stat-month').textContent = (data.stats?.month ?? 0).toLocaleString();
   if ($('strm-stat-total')) $('strm-stat-total').textContent = (data.stats?.total ?? 0).toLocaleString();
@@ -132,6 +138,18 @@ async function editStrm(id = null) {
   select.onchange = () => {
     if (!id) strmForm.elements.source.value = data.profiles.find(p => String(p.id) === select.value)?.archive || '';
   };
+  const syncNovaIndexVisibility = () => {
+    const wrap = $('strm-nova-index-wrap');
+    if (!wrap) return;
+    wrap.hidden = strmForm.elements.notify_target.value !== 'novaemby';
+    if (strmForm.elements.nova_series_index) {
+      strmForm.elements.nova_series_index.placeholder = data.default_nova_series_index
+        ? `留空沿用环境变量（${data.default_nova_series_index}）`
+        : '/series-index/guangya';
+    }
+  };
+  strmForm.elements.notify_target.onchange = syncNovaIndexVisibility;
+  syncNovaIndexVisibility();
   $('strm-editor-title').textContent = id ? '编辑 STRM 方案' : '新增 STRM 方案';
   showOrganizerError('strm-editor-error', '');
   strmEditor.showModal();
@@ -234,6 +252,23 @@ strmForm.addEventListener('submit', async event => {
 });
 
 action('strm-add', () => editStrm());
+if ($('strm-mounts-form')) {
+  $('strm-mounts-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const button = event.target.querySelector('button[type="submit"]');
+    button.disabled = true;
+    try {
+      const mounts = String($('strm-mounts-input').value || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      await api('/strm/mounts', {mounts});
+      await loadStrm();
+      toast('本地 STRM 挂载目录已保存');
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
 $('strm-close').onclick = () => strmEditor.close();
 action('strm-browse-output', () => {
   strmOutputPicker.showModal();

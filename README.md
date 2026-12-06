@@ -97,9 +97,42 @@ docker build --platform linux/amd64 -t sbtg2cloud:local .
 - Emby 增量通知默认关闭。开启后只传递实际变更的本地 STRM 路径，并检查对应媒体库的实时监控、章节截图、片头检测与视频截图提供器。通知新增或修改的 STRM 还要求同目录有当前文件的有效 OneMedia JSON。Emby 接收通知后仍会依自身配置处理媒体。
 - 选择 NovaEmby 后，电影 STRM 生成完成时只提交对应的本地电影目录，剧集更新本地剧名索引并提交对应剧集目录。目标媒体库须使用只读模式，并关闭扫描修复和片头检测。通知延迟设为 0 秒可在生成后立即入队。
 
+## 接入已有 NovaEmby + MediaTidy 项目（单容器即插即用）
+
+如果你已有现成的 `NovaEmby + MediaTidy + CloudDrive2`（可选 115 / `resource-tool`）项目，只需在 `docker-compose.yml` 中追加一个 `sbtg2cloud` 容器，**无需额外配置任何业务环境变量或第二个兼容容器**，全部设置均可在 WebUI 中完成：
+
+```yaml
+services:
+  sbtg2cloud:
+    image: sbtg2cloud:local
+    container_name: sbtg2cloud
+    restart: unless-stopped
+    user: "99:100"
+    ports:
+      - "8080:8080"     # WebUI
+      - "19799:19799"   # 可选：内置 NovaEmby CD2 直链兼容与缓存服务
+      - "29991:29991"   # 可选：内置 NovaEmby 播放路径分流代理（光鸭直连 vs 115 透传）
+    environment:
+      TZ: Asia/Shanghai
+      DATA_DIR: /data
+    volumes:
+      - ./data/sbtg2cloud:/data
+      - /path/to/shared/strm:/strm                 # 与 NovaEmby 共享的 STRM 目录（挂载到 /strm 自动识别）
+      - /path/to/novaemby/series-index:/series-index  # 与 NovaEmby 同路径挂载的剧名索引目录
+```
+
+启动后打开 WebUI 按顺序配置即可：
+1. **Telegram**：如有需要，在「Telegram 代理」中填写 HTTP CONNECT 代理（保存即刻生效，无需重启容器），然后配置 API ID/Hash 并扫码。
+2. **光鸭云盘 & 监听来源**：扫码授权光鸭并选择转存目录与监听频道。
+3. **自动整理**：按需调整「CD2 光鸭挂载根路径」（默认 `/光鸭云盘`），在「规则订阅」中同步 MediaTidy 规则或直接导入外部 MediaTidy 导出的 `effective-rules.yaml`。
+4. **STRM 生成**：在「本地 STRM 挂载目录管理」登记额外挂载目录（`/strm` 自动识别）；新增方案时选通知目标为 `NovaEmby`，直接填写容器内「剧名索引目录」。
+5. **NovaEmby 集成**：
+   - 开启**内置 CD2 直链兼容与缓存服务**（自动沿用整理方案的 CD2 地址与归档目录前缀），在 NovaEmby 中将 CD2 地址指向 `http://sbtg2cloud:19799`（或宿主机 IP:19799）；
+   - 如原有 115 / `resource-tool` 代理，开启**内置播放路径分流代理**（填写默认上游地址，自动同步所有 STRM 方案的路径前缀），播放器连接 `29991` 即可实现光鸭直连与 115 透传无缝共存。
+
 ## NovaEmby 直链缓存
 
-NovaEmby 的 CD2 兼容入口对 `/Media` 和 `/test-end` 的光鸭 HTTPS 直链保留 5 分钟缓存。同一 CD2 凭据和同一取链请求复用一条记录，首次并发请求也只向 CD2 取一次。SenPlayer 连接 NovaEmby 的播放地址。
+NovaEmby 的 CD2 兼容入口现已内置在 `sbtg2cloud` 主服务中，可在 WebUI「NovaEmby 集成」页一键启停并自动同步整理方案的归档目录前缀（不再限定 `/Media` 和 `/test-end`）。原有独立容器脚本 `scripts/nova_cd2_compat.py` 仍保留向后兼容。
 
 兼容服务随 sbtg2cloud 镜像提供。NovaEmby 使用主机网络时，可在同一台主机上另起一个兼容容器。将示例的宿主机数据目录和 CD2 服务地址替换为自己的配置，并让两个 sbtg2cloud 容器以同一 UID/GID 访问缓存目录。
 

@@ -8,13 +8,17 @@ services:
     user: "${PUID:-99}:${PGID:-100}"
     ports:
       - "${BIND_IP:-0.0.0.0}:8080:8080"
+      # Optional: built-in NovaEmby CD2 direct-link compat/cache & play path-prefix router (enabled in WebUI)
+      - "${BIND_IP:-0.0.0.0}:19799:19799"
+      - "${BIND_IP:-0.0.0.0}:29991:29991"
     environment:
       TZ: Asia/Shanghai
       DATA_DIR: /data
+      # All business settings below can now be configured directly in WebUI; env vars remain supported as fallback defaults.
       STRM_OUTPUT_ROOT: ${STRM_OUTPUT_ROOT:-/data/strm}
       STRM_OUTPUT_MOUNTS: ${STRM_OUTPUT_MOUNTS:-}
       STRM_NOVA_SERIES_INDEX: ${STRM_NOVA_SERIES_INDEX:-}
-      # Only Telegram uses the proxy address from .env.
+      # Only Telegram uses the proxy address (WebUI setting overrides this env var).
       TELEGRAM_PROXY_URL: ${TELEGRAM_PROXY_URL:-}
       # Keep Guangya direct even if Docker/client defaults contain proxy settings.
       HTTP_PROXY: ""
@@ -27,6 +31,9 @@ services:
       no_proxy: "*"
     volumes:
       - ${APPDATA_PATH:-./data}:/data
+      # Optional plug-and-play mounts shared with existing NovaEmby / Emby stack:
+      # - /path/to/shared/strm:/strm
+      # - /path/to/novaemby/series-index:/series-index
     security_opt:
       - no-new-privileges:true
     cap_drop:

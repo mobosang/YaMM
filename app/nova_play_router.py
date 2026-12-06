@@ -1,14 +1,17 @@
 import argparse
+import asyncio
 import logging
 import os
 import re
 import time
 from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
 
 import httpx
 import uvicorn
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field
 
 log = logging.getLogger('nova_play_router')
 
@@ -27,6 +30,8 @@ def normalize_prefixes(prefixes):
         val = (raw or '').strip()
         if not val:
             continue
+        if any(ord(c) < 32 or c == '\\' for c in val):
+            raise ValueError(f'分流路径前缀包含无效字符：{val}')
         if not val.startswith('/'):
             val = '/' + val
         if not val.endswith('/'):
@@ -34,6 +39,17 @@ def normalize_prefixes(prefixes):
         if val not in cleaned:
             cleaned.append(val)
     return tuple(cleaned)
+
+
+def validate_http_url(raw, label):
+    val = (raw or '').strip().rstrip('/')
+    if not val:
+        return ''
+    parsed = urlsplit(val)
+    if (parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password
+            or parsed.port == 0 or parsed.query or parsed.fragment or any(ord(c) <= 32 for c in val)):
+        raise ValueError(f'{label}格式错误，需为 http:// 或 https:// 地址')
+    return val
 
 
 def match_video_item_id(path):
@@ -74,6 +90,32 @@ def extract_client_token(request: Request):
     return ''
 
 
+class RouterRuntime:
+    def __init__(self, default_upstream: str, direct_upstream: str, direct_prefixes: tuple[str, ...], nova_api_key: str = ''):
+        self.default_base = default_upstream.rstrip('/')
+        self.direct_base = direct_upstream.rstrip('/')
+        self.prefixes = normalize_prefixes(direct_prefixes)
+        self.nova_api_key = nova_api_key or ''
+        self.cache: dict[str, tuple[bool, float]] = {}
+        self.direct_hits = 0
+        self.default_hits = 0
+
+    def update(self, default_upstream: str, direct_upstream: str, direct_prefixes: tuple[str, ...], nova_api_key: str = ''):
+        new_prefixes = normalize_prefixes(direct_prefixes)
+        new_direct = direct_upstream.rstrip('/')
+        if new_prefixes != self.prefixes or new_direct != self.direct_base:
+            self.cache.clear()
+        self.default_base = default_upstream.rstrip('/')
+        self.direct_base = new_direct
+        self.prefixes = new_prefixes
+        self.nova_api_key = nova_api_key or ''
+
+    def clear_cache(self):
+        cleared = len(self.cache)
+        self.cache.clear()
+        return cleared
+
+
 def create_app(
     default_upstream: str,
     direct_upstream: str,
@@ -82,11 +124,9 @@ def create_app(
     *,
     cache_ttl: int = CACHE_TTL_SECONDS,
     http_client: httpx.AsyncClient | None = None,
+    runtime: RouterRuntime | None = None,
 ):
-    default_base = default_upstream.rstrip('/')
-    direct_base = direct_upstream.rstrip('/')
-    prefixes = normalize_prefixes(direct_prefixes)
-    cache: dict[str, tuple[bool, float]] = {}
+    rt = runtime or RouterRuntime(default_upstream, direct_upstream, direct_prefixes, nova_api_key)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -103,19 +143,21 @@ def create_app(
                 yield
 
     app = FastAPI(title='NovaEmby Path-Prefix Play Router', lifespan=lifespan)
+    app.state.runtime = rt
 
     async def should_route_direct(item_id: str, request: Request) -> bool:
-        if not prefixes:
+        prefixes = rt.prefixes
+        if not prefixes or not rt.direct_base:
             return False
         now = time.monotonic()
-        cached = cache.get(item_id)
+        cached = rt.cache.get(item_id)
         if cached is not None and cached[1] > now:
             return cached[0]
-        token = nova_api_key or extract_client_token(request)
+        token = rt.nova_api_key or extract_client_token(request)
         headers = {'X-Emby-Token': token} if token else {}
         try:
             resp = await app.state.client.get(
-                f'{direct_base}/emby/Items',
+                f'{rt.direct_base}/emby/Items',
                 params={'Ids': item_id, 'Fields': 'Path,MediaSources'},
                 headers=headers,
                 timeout=5.0,
@@ -128,9 +170,9 @@ def create_app(
             if not items or not isinstance(items[0], dict):
                 return False
             matched = item_matches_prefixes(items[0], prefixes)
-            if len(cache) >= CACHE_MAX_ENTRIES:
-                cache.clear()
-            cache[item_id] = (matched, now + cache_ttl)
+            if len(rt.cache) >= CACHE_MAX_ENTRIES:
+                rt.cache.clear()
+            rt.cache[item_id] = (matched, now + cache_ttl)
             log.info(
                 'Classified item_id=%s route=%s path=%s',
                 item_id,
@@ -144,16 +186,23 @@ def create_app(
 
     @app.get('/healthz')
     async def healthz():
-        return JSONResponse({'ok': True, 'direct_prefixes': list(prefixes), 'cache_size': len(cache)})
+        return JSONResponse({'ok': True, 'direct_prefixes': list(rt.prefixes), 'cache_size': len(rt.cache)})
 
     @app.api_route('/{full_path:path}', methods=['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'])
     async def proxy(full_path: str, request: Request):
         raw_path = request.url.path
-        target_base = default_base
+        target_base = rt.default_base
         item_id = match_video_item_id(raw_path) if request.method in ('GET', 'HEAD') else None
-        if item_id is not None and await should_route_direct(item_id, request):
-            target_base = direct_base
-            log.info('Routing direct stream item_id=%s path=%s', item_id, raw_path)
+        if item_id is not None:
+            if await should_route_direct(item_id, request):
+                target_base = rt.direct_base
+                rt.direct_hits += 1
+                log.info('Routing direct stream item_id=%s path=%s', item_id, raw_path)
+            else:
+                rt.default_hits += 1
+
+        if not target_base:
+            return Response(content='Upstream not configured', status_code=503)
 
         query = request.url.query
         target_url = f'{target_base}{raw_path}' + (f'?{query}' if query else '')
@@ -196,12 +245,214 @@ def create_app(
     return app
 
 
+class NovaPlayRouterSettings(BaseModel):
+    enabled: bool = Field(default=False, strict=True)
+    listen_host: str = Field(default='0.0.0.0', max_length=255)
+    listen_port: int = Field(default=29991, ge=1024, le=65535, strict=True)
+    default_upstream: str = Field(default='', max_length=2048)
+    direct_upstream: str = Field(default='', max_length=2048)
+    nova_api_key: str = Field(default='', max_length=8192)
+    auto_sync_strm_prefixes: bool = Field(default=True, strict=True)
+    extra_direct_prefixes: list[str] = Field(default_factory=list, max_length=100)
+
+
+class NovaPlayRouterService:
+    def __init__(self, store, strm):
+        self.store = store
+        self.strm = strm
+        self._lock = asyncio.Lock()
+        self._server = None
+        self._task = None
+        self._runtime = None
+        self._bound = None
+        self.error = ''
+
+    def config(self):
+        defaults = NovaPlayRouterSettings().model_dump()
+        saved = self.store.get('nova_play_router', {})
+        if not isinstance(saved, dict):
+            saved = {}
+        return {**defaults, **saved}
+
+    def effective_direct_upstream(self, config=None):
+        cfg = config if config is not None else self.config()
+        explicit = (cfg.get('direct_upstream') or '').strip()
+        if explicit:
+            return explicit
+        for plan in self.strm.plans().values():
+            if plan.get('notify_target') == 'novaemby' and plan.get('emby_url'):
+                return plan['emby_url'].rstrip('/')
+        return ''
+
+    def effective_api_key(self, config=None):
+        cfg = config if config is not None else self.config()
+        explicit = (cfg.get('nova_api_key') or '').strip()
+        if explicit:
+            return explicit
+        for plan in self.strm.plans().values():
+            if plan.get('notify_target') == 'novaemby' and plan.get('emby_token'):
+                return plan['emby_token'].strip()
+        return ''
+
+    def effective_prefixes(self, config=None):
+        cfg = config if config is not None else self.config()
+        raw = []
+        if cfg.get('auto_sync_strm_prefixes', True):
+            for plan in self.strm.plans().values():
+                for key in ('emby_root', 'mount', 'nova_series_index'):
+                    val = (plan.get(key) or '').strip()
+                    if val:
+                        raw.append(val)
+            if self.strm.nova_index:
+                raw.append(self.strm.nova_index.as_posix())
+        raw.extend(cfg.get('extra_direct_prefixes') or [])
+        return normalize_prefixes(raw)
+
+    def validate(self, settings: NovaPlayRouterSettings):
+        current = self.config()
+        cfg = settings.model_dump()
+        host = cfg['listen_host'].strip() or '0.0.0.0'
+        if any(c.isspace() or ord(c) < 32 for c in host):
+            raise ValueError('分流监听地址格式无效')
+        cfg['listen_host'] = host
+        cfg['default_upstream'] = validate_http_url(cfg['default_upstream'], '默认上游代理地址')
+        cfg['direct_upstream'] = validate_http_url(cfg['direct_upstream'], 'NovaEmby 直连地址')
+        api_key = cfg['nova_api_key'].strip()
+        if api_key:
+            if any(ord(c) < 32 for c in api_key):
+                raise ValueError('NovaEmby API 令牌包含无效字符')
+            cfg['nova_api_key'] = api_key
+        else:
+            cfg['nova_api_key'] = current.get('nova_api_key', '')
+        cfg['extra_direct_prefixes'] = list(normalize_prefixes(cfg['extra_direct_prefixes']))
+        if cfg['enabled']:
+            if not cfg['default_upstream']:
+                raise ValueError('启用播放分流前请填写默认上游地址（如 115 / resource-tool）')
+            if not self.effective_direct_upstream(cfg):
+                raise ValueError('启用播放分流前请填写 NovaEmby 直连地址（或在 STRM 方案中先配置 NovaEmby）')
+        return cfg
+
+    async def save(self, settings: NovaPlayRouterSettings):
+        cfg = self.validate(settings)
+        self.store.set('nova_play_router', cfg)
+        await self.apply(cfg)
+        return self.status()
+
+    def refresh_runtime(self):
+        if self._runtime is not None:
+            cfg = self.config()
+            self._runtime.update(
+                cfg.get('default_upstream', ''),
+                self.effective_direct_upstream(cfg),
+                self.effective_prefixes(cfg),
+                self.effective_api_key(cfg),
+            )
+
+    def clear_cache(self):
+        if self._runtime is None:
+            return 0
+        return self._runtime.clear_cache()
+
+    async def apply(self, config=None):
+        cfg = config if config is not None else self.config()
+        async with self._lock:
+            if not cfg.get('enabled'):
+                await self._stop_locked()
+                self.error = ''
+                return
+            default_up = cfg.get('default_upstream', '')
+            direct_up = self.effective_direct_upstream(cfg)
+            prefixes = self.effective_prefixes(cfg)
+            api_key = self.effective_api_key(cfg)
+            target_bind = (cfg['listen_host'], int(cfg['listen_port']))
+            if (self._server is not None and self._task is not None and not self._task.done()
+                    and self._bound == target_bind and self._runtime is not None):
+                self._runtime.update(default_up, direct_up, prefixes, api_key)
+                self.error = ''
+                return
+            await self._stop_locked()
+            runtime = RouterRuntime(default_up, direct_up, prefixes, api_key)
+            router_app = create_app(default_up, direct_up, prefixes, api_key, runtime=runtime)
+            uv_config = uvicorn.Config(
+                router_app,
+                host=target_bind[0],
+                port=target_bind[1],
+                log_config=None,
+                log_level='warning',
+                access_log=False,
+            )
+            server = uvicorn.Server(uv_config)
+            server.install_signal_handlers = lambda: None
+            self._server = server
+            self._runtime = runtime
+            self._bound = target_bind
+            self.error = ''
+
+            async def _serve():
+                try:
+                    await server.serve()
+                except SystemExit as exc:
+                    self.error = f'端口 {target_bind[0]}:{target_bind[1]} 启动失败（退出码 {exc.code}）'
+                    log.warning('Built-in NovaEmby play router failed to bind %s:%s', *target_bind)
+                except OSError as exc:
+                    self.error = f'端口 {target_bind[0]}:{target_bind[1]} 启动失败：{exc.strerror or exc}'
+                    log.warning('Built-in NovaEmby play router OS error: %s', exc)
+
+            self._task = asyncio.create_task(_serve(), name='nova-play-router')
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if server.started or self._task.done():
+                    break
+                await asyncio.sleep(0.05)
+            if self._task.done() and not server.started:
+                if not self.error:
+                    self.error = f'端口 {target_bind[0]}:{target_bind[1]} 未能成功监听'
+                await self._stop_locked()
+            else:
+                log.info('Started built-in NovaEmby play router on %s:%s', *target_bind)
+
+    async def _stop_locked(self):
+        server, task = self._server, self._task
+        self._server = self._task = self._runtime = self._bound = None
+        if server is not None:
+            server.should_exit = True
+        if task is not None and not task.done():
+            try:
+                await asyncio.wait_for(task, timeout=3.0)
+            except asyncio.TimeoutError:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def stop(self):
+        async with self._lock:
+            await self._stop_locked()
+
+    def status(self):
+        cfg = self.config()
+        running = bool(self._server is not None and self._server.started
+                       and self._task is not None and not self._task.done())
+        public = {k: v for k, v in cfg.items() if k != 'nova_api_key'}
+        return {
+            **public,
+            'nova_api_key_saved': bool(cfg.get('nova_api_key')),
+            'running': running,
+            'bound_host': self._bound[0] if self._bound else '',
+            'bound_port': self._bound[1] if self._bound else 0,
+            'effective_direct_upstream': self.effective_direct_upstream(cfg),
+            'effective_prefixes': list(self.effective_prefixes(cfg)),
+            'cache_size': len(self._runtime.cache) if self._runtime else 0,
+            'direct_hits': self._runtime.direct_hits if self._runtime else 0,
+            'default_hits': self._runtime.default_hits if self._runtime else 0,
+            'error': self.error,
+        }
+
+
 def main():
     parser = argparse.ArgumentParser(description='NovaEmby path-prefix play router (Guangya direct vs 115 resource-tool)')
     parser.add_argument('--listen-host', default=os.environ.get('ROUTER_HOST', '0.0.0.0'))
     parser.add_argument('--listen-port', type=int, default=int(os.environ.get('ROUTER_PORT', '29991')))
-    parser.add_argument('--default-upstream', default=os.environ.get('DEFAULT_UPSTREAM', 'http://192.168.100.250:29990'))
-    parser.add_argument('--direct-upstream', default=os.environ.get('DIRECT_UPSTREAM', 'http://192.168.100.250:8098'))
+    parser.add_argument('--default-upstream', default=os.environ.get('DEFAULT_UPSTREAM', ''))
+    parser.add_argument('--direct-upstream', default=os.environ.get('DIRECT_UPSTREAM', ''))
     parser.add_argument(
         '--direct-prefix', action='append', default=[],
         help='Item path prefix routed directly to NovaEmby (repeatable)',
@@ -211,10 +462,7 @@ def main():
 
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     prefixes = args.direct_prefix or [
-        p.strip() for p in os.environ.get(
-            'DIRECT_PREFIXES',
-            '/sbtg2cloud-strm/,/series-index/guangya/,/series-index/guangya-test/,/CloudNAS/CloudDrive/光鸭云盘/',
-        ).split(',') if p.strip()
+        p.strip() for p in os.environ.get('DIRECT_PREFIXES', '').split(',') if p.strip()
     ]
     app = create_app(args.default_upstream, args.direct_upstream, tuple(prefixes), args.nova_api_key)
     uvicorn.run(app, host=args.listen_host, port=args.listen_port, log_level='warning')

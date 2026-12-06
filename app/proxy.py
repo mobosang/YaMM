@@ -62,6 +62,22 @@ def http_proxy(value, variable='TELEGRAM_PROXY_URL'):
     return (socks.HTTP, host, port or 8080, True, username, password)
 
 
+def describe_proxy(value, variable='TELEGRAM_PROXY_URL'):
+    if value is None or value == '':
+        return {'configured': False, 'display': '', 'auth': False, 'valid': True}
+    try:
+        _, host, port, _, username, _ = http_proxy(value, variable)
+    except ProxyConfigError:
+        return {'configured': True, 'display': '配置无效', 'auth': False, 'valid': False}
+    host_display = f'[{host}]' if ':' in host else host
+    return {
+        'configured': True,
+        'display': f'http://{host_display}:{port}',
+        'auth': bool(username),
+        'valid': True,
+    }
+
+
 def validate_http_environment():
     # HTTPX also accepts lowercase names and ALL_PROXY. Validate all configured
     # values rather than letting its parser echo an invalid credential-bearing URL.

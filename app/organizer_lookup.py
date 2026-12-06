@@ -64,6 +64,7 @@ class TMDB:
         self.cache = {}
         self.series_cache = {}
         self.ai_folder_cache = {}
+        self.evidence_cache = {}
         self.store = store
         self.profile_id, self.run_id, self.preview = profile_id, run_id, preview
 
@@ -294,37 +295,68 @@ class TMDB:
         title = data.get('title' if kind == 'movie' else 'name') or ''
         return title.strip() if isinstance(title, str) else ''
 
+    def invalidate_evidence(self, series_folder):
+        self.evidence_cache.pop(series_folder, None)
+
+    def record_confirmed_evidence(self, series_folder, record_id, source, kind, tmdb_id):
+        if not series_folder or series_folder.count('/') < 3 or type(tmdb_id) is not int or tmdb_id <= 0:
+            return
+        cached = self.evidence_cache.get(series_folder)
+        if cached is not None:
+            sig, parsed = cached
+            if not any(item[0] == record_id for item in parsed):
+                parsed.append((record_id, source, kind, tmdb_id))
+                max_id, count = sig
+                self.evidence_cache[series_folder] = ((max(max_id, record_id), count + 1), parsed)
+
     def sibling_series_evidence(self, series_folder, current_source):
         """Find unanimous confirmed TV TMDB ID from sibling records in the same profile & show subfolder."""
         if self.store is None or series_folder.count('/') < 3:
             return None
         prefix = series_folder.rstrip('/') + '/'
-        rows = self.store.rows(
-            """SELECT id, source, destination, plan FROM organizer_files
-               WHERE profile_id=? AND state IN ('done','retired') AND plan!=''
-                 AND source!=? AND substr(source, 1, ?)=?
-               ORDER BY id""",
-            (self.profile_id, current_source, len(prefix), prefix),
-        )
+        upper = prefix[:-1] + '0'  # '/' is ASCII 47, '0' is ASCII 48; enables index range scan
+        sig_row = self.store.rows(
+            """SELECT COALESCE(MAX(id), 0) AS max_id, COUNT(*) AS cnt FROM organizer_files
+               WHERE profile_id=? AND state IN ('done','retired') AND source>=? AND source<?""",
+            (self.profile_id, prefix, upper),
+        )[0]
+        sig = (sig_row['max_id'], sig_row['cnt'])
+        cached = self.evidence_cache.get(series_folder)
+        if cached is None or cached[0] != sig:
+            rows = self.store.rows(
+                """SELECT id, source, destination, plan FROM organizer_files
+                   WHERE profile_id=? AND state IN ('done','retired') AND plan!=''
+                     AND source>=? AND source<?
+                   ORDER BY id""",
+                (self.profile_id, prefix, upper),
+            )
+            parsed = []
+            for row in rows:
+                try:
+                    plan = json.loads(row['plan'])
+                except (ValueError, TypeError):
+                    continue
+                tmdb_id = plan.get('tmdb')
+                if type(tmdb_id) is not int or tmdb_id <= 0:
+                    continue
+                kind = plan.get('kind')
+                if not kind:
+                    dest_parent = basename(dirname(row['destination'] or ''))
+                    kind = 'tv' if SEASON.fullmatch(dest_parent) else 'movie'
+                parsed.append((row['id'], row['source'], kind, tmdb_id))
+            self.evidence_cache[series_folder] = (sig, parsed)
+        else:
+            parsed = cached[1]
         tmdb_ids = set()
         evidence_ids = []
-        for row in rows:
-            try:
-                plan = json.loads(row['plan'])
-            except (ValueError, TypeError):
+        for row_id, row_source, kind, tmdb_id in parsed:
+            if row_source == current_source:
                 continue
-            tmdb_id = plan.get('tmdb')
-            if type(tmdb_id) is not int or tmdb_id <= 0:
-                continue
-            kind = plan.get('kind')
-            if not kind:
-                dest_parent = basename(dirname(row['destination'] or ''))
-                kind = 'tv' if SEASON.fullmatch(dest_parent) else 'movie'
             if kind != 'tv':
                 # Mixed movie/TV batch in the same folder: do not reuse.
                 return None
             tmdb_ids.add(tmdb_id)
-            evidence_ids.append(row['id'])
+            evidence_ids.append(row_id)
         if len(tmdb_ids) != 1:
             return None
         return {'tmdb': tmdb_ids.pop(), 'records': evidence_ids}

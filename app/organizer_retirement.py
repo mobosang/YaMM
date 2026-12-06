@@ -66,7 +66,7 @@ class OrganizerRetirement:
             for step in plan['steps'][:row['cursor']]:
                 dest, entry = step['destination'], step['entry']
                 if step['retire'] and step['mode'] == 'move' and dest.startswith(root + '/') and entry['id'] not in claimed:
-                    path = dest.removeprefix(GUANGYA)
+                    path = dest.removeprefix(self.store.guangya_mount())
                     paths[dirname(path)][entry['id']] = (basename(path), entry['size'])
         return paths
 
@@ -95,7 +95,7 @@ class OrganizerRetirement:
         profile_id = due[0]['profile_id']
         config = self.organizer.config(profile_id)
         root = config['retired']
-        if not config['retired_cleanup'] or not root.startswith(GUANGYA + '/'):
+        if not config['retired_cleanup'] or not root.startswith(self.store.guangya_mount() + '/'):
             self.store.execute('DELETE FROM organizer_retirement_schedule WHERE profile_id=?', (profile_id,))
             return
         async with self.cloud.operation_lock:

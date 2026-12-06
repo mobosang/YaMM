@@ -3,10 +3,10 @@ let editingSources = false, visibleJobs = [], sourceList = [], folderStack = [],
 const states = {proxy_config_error:'代理配置错误',not_configured:'未配置',connecting:'连接中',connected:'已连接',disconnected:'连接中断',login_required:'待登录',scan_qr:'等待扫码',password_required:'需要两步验证',qr_expired:'二维码已过期',authorized:'已授权',expired:'二维码已过期',failed:'失败',idle:'未登录'};
 const jobStates = {queued:'排队中',preparing:'读取分享',submitting:'正在提交',submitted:'云端处理中',success:'已完成',failed:'失败',uncertain:'结果待核对',discarded:'已丢弃'};
 const cleanupStates = {pending:'等待清理',deleting:'正在提交删除',submitted:'云端删除中',done:'已移入回收站',blocked:'清理已停止，需核对',uncertain:'删除结果待核对',reviewed:'已核对'};
-let cleanupEnabled=false, historyPage=1, cleanupMinutes=60, clearToken=null, delayDirty=false, intervalDirty=false, shareLimitDirty=false, dailyLimitDirty=false;
-let mediaCachePage=1, mediaCachePages=1, mediaCacheRequest=0;
+let cleanupEnabled=false, historyPage=1, cleanupMinutes=60, clearToken=null, delayDirty=false, intervalDirty=false, shareLimitDirty=false, dailyLimitDirty=false, guangyaMountDirty=false;
+let mediaCachePage=1, mediaCachePages=1, mediaCacheRequest=0, novaFormsLoaded=false;
 let currentPage='overview', pollTimer=null, polling=false, initialPollDone=false;
-const pages={overview:'概览',telegram:'Telegram',cloud:'光鸭云盘',sources:'监听来源',jobs:'转存记录',organizer:'自动整理',strm:'STRM 生成',cleanup:'自动清理',media:'直链缓存'};
+const pages={overview:'概览',telegram:'Telegram',cloud:'光鸭云盘',sources:'监听来源',jobs:'转存记录',organizer:'自动整理',strm:'STRM 生成',cleanup:'自动清理',media:'NovaEmby 集成'};
 function showPage(page){
   if(!Object.hasOwn(pages,page))page='overview';
   currentPage=page;
@@ -18,7 +18,7 @@ function showPage(page){
   document.title=pages[page]+' · 鸭妈妈';
   if(initialPollDone){
     if(page==='jobs')refreshJobs().catch(e=>toast(e.message));
-    if(page==='media')refreshMediaCache().catch(e=>toast(e.message));
+    if(page==='media'){refreshMediaCache().catch(e=>toast(e.message));refreshNovaStatus(true).catch(e=>toast(e.message));}
   }
 }
 window.addEventListener('hashchange',()=>showPage(location.hash.slice(1)));
@@ -56,6 +56,15 @@ async function refreshState(){
   $('tg-logout').hidden=s.telegram.state!=='connected';
   $('tg-qr').hidden=s.telegram.state==='connected';
   $('credentials').open=!s.telegram.configured;
+  if($('tg-proxy-status')&&s.telegram.proxy){
+    const p=s.telegram.proxy;
+    const src=p.source==='env'?'（来自环境变量）':p.source==='webui'?'（来自 WebUI）':'';
+    $('tg-proxy-status').textContent=p.configured?(p.valid?`当前代理：${p.display}${p.auth?'（含认证）':''} ${src}`.trim():`代理配置无效 ${src}`.trim()):'当前未配置代理（直连）。';
+  }
+  if(s.guangya_mount&&$('guangya-mount')){
+    if(!guangyaMountDirty)$('guangya-mount').value=s.guangya_mount;
+    if($('guangya-mount-current'))$('guangya-mount-current').textContent='当前光鸭 CD2 挂载根路径：'+s.guangya_mount;
+  }
   $('cloud-state').textContent=s.cloud.error?'需要处理':s.cloud.state==='scan_qr'?'等待扫码':s.cloud.configured?'已登录':states[s.cloud.state]||'待登录';
   $('cloud-error').textContent=s.cloud.error||'';
   image('cloud-image',s.cloud.qr);
@@ -106,6 +115,128 @@ async function refreshMediaCache(){
     list.append(row);
   }
   if(!data.items.length){const row=text('tr',''),cell=text('td','暂无缓存；下一次光鸭播放成功取链后会自动保存。','hint');cell.colSpan=5;row.append(cell);list.append(row);}
+}
+function linesToList(raw){return String(raw||'').split(/\r?\n/).map(s=>s.trim()).filter(Boolean);}
+function renderNovaStatus(data, fillForms){
+  const cd2=data.cd2_compat, rt=data.play_router;
+  if($('nova-cd2-state')&&cd2){
+    $('nova-cd2-state').textContent=cd2.running?`运行中 (:${cd2.bound_port})`:cd2.enabled?'启动失败':'未启用';
+    const parts=[];
+    if(cd2.effective_upstream)parts.push('上游 CD2：'+cd2.effective_upstream);
+    if(cd2.effective_source_roots?.length)parts.push('拦截前缀：'+cd2.effective_source_roots.join('、'));
+    $('nova-cd2-effective').textContent=parts.join(' · ')||'启用后将按整理方案自动推导上游 CD2 与归档前缀。';
+    $('nova-cd2-error').textContent=cd2.error||'';$('nova-cd2-error').hidden=!cd2.error;
+    if(fillForms&&$('nova-cd2-form')){
+      const f=$('nova-cd2-form');
+      f.elements.enabled.checked=!!cd2.enabled;
+      f.elements.listen_host.value=cd2.listen_host||'0.0.0.0';
+      f.elements.listen_port.value=cd2.listen_port||19799;
+      f.elements.upstream_cd2_url.value=cd2.upstream_cd2_url||'';
+      f.elements.auto_sync_organizer_archives.checked=cd2.auto_sync_organizer_archives!==false;
+      f.elements.source_roots.value=(cd2.source_roots||[]).join('\n');
+    }
+  }
+  if($('nova-router-state')&&rt){
+    $('nova-router-state').textContent=rt.running?`运行中 (:${rt.bound_port})`:rt.enabled?'启动失败':'未启用';
+    const parts=[];
+    if(rt.effective_direct_upstream)parts.push('NovaEmby 直连：'+rt.effective_direct_upstream);
+    if(rt.effective_prefixes?.length)parts.push('直连前缀：'+rt.effective_prefixes.join('、'));
+    if(rt.running)parts.push(`直连 ${rt.direct_hits} 次 · 透传 ${rt.default_hits} 次 · 缓存 ${rt.cache_size} 条`);
+    $('nova-router-effective').textContent=parts.join(' · ')||'启用后可自动同步 STRM 方案路径前缀。';
+    $('nova-router-error').textContent=rt.error||'';$('nova-router-error').hidden=!rt.error;
+    if(fillForms&&$('nova-router-form')){
+      const f=$('nova-router-form');
+      f.elements.enabled.checked=!!rt.enabled;
+      f.elements.listen_host.value=rt.listen_host||'0.0.0.0';
+      f.elements.listen_port.value=rt.listen_port||29991;
+      f.elements.default_upstream.value=rt.default_upstream||'';
+      f.elements.direct_upstream.value=rt.direct_upstream||'';
+      f.elements.nova_api_key.value='';
+      f.elements.nova_api_key.placeholder=rt.nova_api_key_saved?'已保存，留空沿用':'留空自动沿用 STRM 方案或透传客户端令牌';
+      f.elements.auto_sync_strm_prefixes.checked=rt.auto_sync_strm_prefixes!==false;
+      f.elements.extra_direct_prefixes.value=(rt.extra_direct_prefixes||[]).join('\n');
+    }
+  }
+}
+async function refreshNovaStatus(fillForms=false){
+  if(!$('nova-cd2-form')&&!$('nova-router-form'))return;
+  const data=await api('/nova/status');
+  renderNovaStatus(data, fillForms||!novaFormsLoaded);
+  novaFormsLoaded=true;
+}
+if($('nova-cd2-form')){
+  $('nova-cd2-form').addEventListener('submit',async e=>{
+    e.preventDefault();const f=e.target,btn=f.querySelector('button[type="submit"]');btn.disabled=true;
+    try{
+      const saved=await api('/nova/cd2-compat',{
+        enabled:f.elements.enabled.checked,
+        listen_host:f.elements.listen_host.value.trim()||'0.0.0.0',
+        listen_port:Number(f.elements.listen_port.value),
+        upstream_cd2_url:f.elements.upstream_cd2_url.value.trim(),
+        auto_sync_organizer_archives:f.elements.auto_sync_organizer_archives.checked,
+        source_roots:linesToList(f.elements.source_roots.value),
+      });
+      renderNovaStatus({cd2_compat:saved}, true);
+      toast(saved.error?saved.error:'NovaEmby CD2 兼容服务配置已保存');
+    }catch(error){toast(error.message);}finally{btn.disabled=false;}
+  });
+}
+if($('nova-router-form')){
+  $('nova-router-form').addEventListener('submit',async e=>{
+    e.preventDefault();const f=e.target,btn=f.querySelector('button[type="submit"]');btn.disabled=true;
+    try{
+      const saved=await api('/nova/play-router',{
+        enabled:f.elements.enabled.checked,
+        listen_host:f.elements.listen_host.value.trim()||'0.0.0.0',
+        listen_port:Number(f.elements.listen_port.value),
+        default_upstream:f.elements.default_upstream.value.trim(),
+        direct_upstream:f.elements.direct_upstream.value.trim(),
+        nova_api_key:f.elements.nova_api_key.value.trim(),
+        auto_sync_strm_prefixes:f.elements.auto_sync_strm_prefixes.checked,
+        extra_direct_prefixes:linesToList(f.elements.extra_direct_prefixes.value),
+      });
+      renderNovaStatus({play_router:saved}, true);
+      toast(saved.error?saved.error:'NovaEmby 播放分流代理配置已保存');
+    }catch(error){toast(error.message);}finally{btn.disabled=false;}
+  });
+}
+if($('nova-router-clear-cache')){
+  action('nova-router-clear-cache',async()=>{
+    const res=await api('/nova/play-router/clear-cache',{});
+    await refreshNovaStatus(false);
+    toast('已清空 '+res.cleared+' 条分流路径缓存');
+  });
+}
+if($('tg-proxy-form')){
+  $('tg-proxy-form').addEventListener('submit',async e=>{
+    e.preventDefault();const f=e.target,btn=f.querySelector('button[type="submit"]');btn.disabled=true;
+    try{
+      await api('/telegram/proxy',{url:f.elements.url.value.trim()});
+      f.elements.url.value='';
+      await refreshState();
+      toast('Telegram 代理配置已保存，正在重新连接');
+    }catch(error){toast(error.message);}finally{btn.disabled=false;}
+  });
+}
+if($('tg-proxy-clear')){
+  action('tg-proxy-clear',async()=>{
+    await api('/telegram/proxy',{url:''});
+    if($('tg-proxy-url'))$('tg-proxy-url').value='';
+    await refreshState();
+    toast('已清除 Telegram 代理，恢复直连');
+  });
+}
+if($('guangya-mount-form')){
+  $('guangya-mount').oninput=()=>{guangyaMountDirty=true;};
+  $('guangya-mount-form').addEventListener('submit',async e=>{
+    e.preventDefault();const btn=e.target.querySelector('button[type="submit"]');btn.disabled=true;
+    try{
+      await api('/settings/guangya-mount',{path:$('guangya-mount').value.trim()});
+      guangyaMountDirty=false;
+      await refreshState();
+      toast('光鸭 CD2 挂载根路径已保存');
+    }catch(error){toast(error.message);}finally{btn.disabled=false;}
+  });
 }
 action('refresh-media-cache',()=>refreshMediaCache());
 action('clear-media-cache',async()=>{
@@ -353,7 +484,7 @@ async function poll(){
   try{
     await refreshState();
     if(!initialPollDone||currentPage==='jobs')await refreshJobs();
-    if(!initialPollDone||currentPage==='media')await refreshMediaCache();
+    if(!initialPollDone||currentPage==='media'){await refreshMediaCache();await refreshNovaStatus(false);}
     initialPollDone=true;
   }catch(error){toast('管理服务连接异常：'+error.message);}
   finally{polling=false;if(!document.hidden)pollTimer=setTimeout(poll,4000);}

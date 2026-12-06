@@ -8,7 +8,7 @@ import socks
 from telethon import TelegramClient, events, helpers, types, utils
 from telethon.errors import SessionPasswordNeededError, PasswordHashInvalidError, FloodWaitError
 from .extract import extract, resource_title
-from .proxy import http_proxy, ProxyConfigError
+from .proxy import http_proxy, describe_proxy, ProxyConfigError
 
 
 # Telethon may log raw network exceptions and protocol request objects. Keep
@@ -77,13 +77,53 @@ class Telegram:
         self.state = 'connected'
         self.error = ''
 
+    def proxy_url(self):
+        saved = self.store.get('telegram_proxy_url')
+        if isinstance(saved, dict) and saved.get('override'):
+            return saved.get('url') or ''
+        if isinstance(saved, str):
+            return saved
+        return os.environ.get('TELEGRAM_PROXY_URL') or ''
+
+    def proxy_info(self):
+        saved = self.store.get('telegram_proxy_url')
+        if isinstance(saved, dict) and saved.get('override'):
+            raw = saved.get('url') or ''
+            source = 'webui' if raw else 'none'
+        elif isinstance(saved, str) and saved:
+            raw = saved
+            source = 'webui'
+        else:
+            raw = os.environ.get('TELEGRAM_PROXY_URL') or ''
+            source = 'env' if raw else 'none'
+        return {'source': source, **describe_proxy(raw, 'Telegram 代理')}
+
+    async def set_proxy(self, raw_url):
+        cleaned = (raw_url or '').strip()
+        if cleaned:
+            http_proxy(cleaned, 'Telegram 代理')
+        async with self.lock:
+            self.store.set('telegram_proxy_url', {'override': True, 'url': cleaned})
+            self.ready_at = None
+            self.initialized = False
+            self.error = ''
+            if self.client is not None:
+                try:
+                    await self.client.disconnect()
+                except Exception:
+                    pass
+                self.client = None
+            if self.store.get('telegram'):
+                self.state = 'connecting'
+        return self.proxy_info()
+
     async def ensure(self):
         async with self.lock:
             config = self.store.get('telegram')
             if not config:
                 return
             if self.client is None:
-                proxy = http_proxy(os.environ.get('TELEGRAM_PROXY_URL'))
+                proxy = http_proxy(self.proxy_url(), 'Telegram 代理')
                 self.client = TelegramClient(str(self.directory / 'telegram'), config['api_id'], config['api_hash'],
                                              auto_reconnect=False, connection_retries=1, catch_up=False,
                                              flood_sleep_threshold=0, proxy=proxy, base_logger=TRANSPORT_LOG)
@@ -113,7 +153,7 @@ class Telegram:
         except Exception as error:
             self.ready_at = None
             self.state = 'proxy_config_error' if isinstance(error, ProxyConfigError) else 'disconnected'
-            self.error = connection_error(error, bool(os.environ.get('TELEGRAM_PROXY_URL')))
+            self.error = connection_error(error, bool(self.proxy_url()))
             if previous != self.state:
                 LISTENER_LOG.warning('Telegram listener state=%s error_type=%s', self.state, type(error).__name__)
             return False

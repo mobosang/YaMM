@@ -118,13 +118,14 @@ class DirectoryClear:
             return False
         record = rows[0]
         config = json.loads(record['settings'])
+        mount = self.store.guangya_mount()
         root = record['retired_root']
-        relative = root.removeprefix('/光鸭云盘')
+        relative = root.removeprefix(mount)
         return (config.get('retired_cleanup') is True and config.get('retired') == root
                 and config.get('retired_keep_days') == record['keep_days']
                 and config.get('retired_cleanup_time') == record['scheduled_time']
                 and record['cloud_owner'] == self.store.get('cloud_cache_owner')
-                and root.startswith('/光鸭云盘/')
+                and root.startswith(mount + '/')
                 and (job['parent_name'] == relative or job['parent_name'].startswith(relative + '/')))
 
     def latest(self):

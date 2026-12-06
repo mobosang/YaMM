@@ -8,6 +8,7 @@ from pathlib import Path
 
 BYTES_PER_GB = 1_000_000_000
 DEFAULT_DAILY_TRANSFER_LIMIT_GB = 1_000
+DEFAULT_GUANGYA_MOUNT = '/光鸭云盘'
 TRANSFER_DAY_TIMEZONE = timezone(timedelta(hours=8))
 
 
@@ -140,6 +141,7 @@ class Store:
                 self.db.execute(f"ALTER TABLE organizer_lookup_calls ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
         self.db.execute('CREATE INDEX IF NOT EXISTS directory_clears_retirement ON directory_clears(retirement_run_id)')
         self.db.execute('CREATE INDEX IF NOT EXISTS organizer_profile_history ON organizer_files(profile_id,updated DESC,id DESC)')
+        self.db.execute('CREATE INDEX IF NOT EXISTS organizer_profile_state_source ON organizer_files(profile_id,state,source)')
         if 'resource_name' not in {row[1] for row in self.db.execute('PRAGMA table_info(jobs)')}:
             self.db.execute("ALTER TABLE jobs ADD COLUMN resource_name TEXT NOT NULL DEFAULT ''")
         columns = {row[1] for row in self.db.execute('PRAGMA table_info(jobs)')}
@@ -193,6 +195,26 @@ class Store:
     def set(self, key, value):
         self.db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', (key, json.dumps(value)))
         self.db.commit()
+
+    def guangya_mount(self):
+        value = self.get('guangya_mount', DEFAULT_GUANGYA_MOUNT)
+        if not isinstance(value, str):
+            return DEFAULT_GUANGYA_MOUNT
+        cleaned = '/' + '/'.join(part for part in value.strip().split('/') if part)
+        return cleaned if cleaned != '/' else DEFAULT_GUANGYA_MOUNT
+
+    def set_guangya_mount(self, value):
+        if not isinstance(value, str):
+            raise ValueError('光鸭挂载根路径格式错误')
+        raw = value.strip()
+        if not raw or any(ord(c) < 32 or c == '\\' for c in raw):
+            raise ValueError('光鸭挂载根路径包含无效字符')
+        parts = [part for part in raw.split('/') if part]
+        if not parts or any(part in ('.', '..') for part in parts):
+            raise ValueError('请输入有效的 CD2 光鸭挂载根路径，例如 /光鸭云盘')
+        cleaned = '/' + '/'.join(parts)
+        self.set('guangya_mount', cleaned)
+        return cleaned
 
     def transfer_quota(self):
         now = datetime.fromtimestamp(time.time(), TRANSFER_DAY_TIMEZONE)

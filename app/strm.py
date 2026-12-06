@@ -49,6 +49,7 @@ class StrmSettings(BaseModel):
     emby_url: str = Field('', max_length=2048)
     emby_token: str = Field('', max_length=8192)
     emby_root: str = Field('', max_length=4096)
+    nova_series_index: str = Field('', max_length=4096)
     emby_delay: int = Field(10, ge=0, le=600)
 
 
@@ -141,7 +142,7 @@ class Strm:
     def __init__(self, store, organizer, root, output_mounts=(), om_directory=None):
         self.store, self.organizer = store, organizer
         self.root = Path(root).resolve()
-        self.output_roots = tuple(dict.fromkeys([self.root, *(Path(p).resolve() for p in output_mounts)]))
+        self.env_output_mounts = tuple(Path(p).resolve() for p in output_mounts)
         index = os.environ.get('STRM_NOVA_SERIES_INDEX')
         self.nova_index = Path(index) if index else None
         self.om = None
@@ -158,6 +159,50 @@ class Strm:
         self.pending = {}
         self.watchers = {}
         self.connections = {}
+
+    @property
+    def output_roots(self):
+        saved = self.store.get('strm_output_mounts', [])
+        extras = []
+        if isinstance(saved, list):
+            for raw in saved:
+                if isinstance(raw, str) and raw.strip():
+                    try:
+                        extras.append(Path(raw.strip()).resolve())
+                    except OSError:
+                        continue
+        default_mount = Path('/strm')
+        if os.name != 'nt' and default_mount.is_dir():
+            try:
+                extras.append(default_mount.resolve())
+            except OSError:
+                pass
+        return tuple(dict.fromkeys([self.root, *self.env_output_mounts, *extras]))
+
+    def save_mounts(self, paths):
+        cleaned = []
+        for raw in paths:
+            if not isinstance(raw, str):
+                continue
+            val = raw.strip()
+            if not val:
+                continue
+            if '\x00' in val or any(ord(c) < 32 for c in val):
+                raise ValueError('本地 STRM 挂载目录包含无效字符')
+            p = Path(val)
+            if not p.is_absolute():
+                raise ValueError(f'本地 STRM 挂载目录必须是绝对路径：{val}')
+            if len(p.parts) <= 1:
+                raise ValueError('不能将系统根目录作为 STRM 挂载目录')
+            if not p.is_dir():
+                raise ValueError(f'容器内找不到该目录，请先在 Docker 中挂载：{val}')
+            if p.resolve() != p:
+                raise ValueError(f'本地 STRM 挂载目录不能包含符号链接：{val}')
+            norm = p.as_posix()
+            if norm not in cleaned:
+                cleaned.append(norm)
+        self.store.set('strm_output_mounts', cleaned)
+        return cleaned
 
     def plans(self):
         return {r['id']: json.loads(r['settings']) for r in self.store.rows('SELECT * FROM strm_plans ORDER BY id')}
@@ -260,6 +305,16 @@ class Strm:
             elif not url.path.endswith('/emby'):
                 config['emby_url'] += '/emby'
         config['emby_root'] = drive_path(config['emby_root']) if config['emby_root'].strip() else ''
+        raw_index = config.get('nova_series_index', '').strip()
+        if raw_index:
+            if '\x00' in raw_index or any(ord(c) < 32 for c in raw_index):
+                raise ValueError('NovaEmby 剧名索引路径包含无效字符')
+            idx_path = Path(raw_index)
+            if not idx_path.is_absolute() or len(idx_path.parts) <= 1:
+                raise ValueError('NovaEmby 剧名索引必须填写容器内绝对路径，例如 /series-index/guangya')
+            config['nova_series_index'] = idx_path.as_posix()
+        else:
+            config['nova_series_index'] = ''
         if config['emby_notify']:
             if not (config['emby_url'] and config['emby_token'] and config['emby_root']):
                 raise ValueError('通知媒体库需要填写服务地址、令牌和容器内 STRM 路径')
@@ -268,8 +323,9 @@ class Strm:
                     != (config['notify_target'], config['emby_url'])):
                 raise ValueError('媒体库服务已切换，请重新填写 API 令牌')
             if config['notify_target'] == 'novaemby':
-                if self.nova_index and (self.nova_index.is_relative_to(output_path)
-                                        or output_path.is_relative_to(self.nova_index)):
+                effective_index = Path(config['nova_series_index']) if config['nova_series_index'] else self.nova_index
+                if effective_index and (effective_index.is_relative_to(output_path)
+                                        or output_path.is_relative_to(effective_index)):
                     raise ValueError('NovaEmby 剧名索引须使用独立的本地挂载目录')
             elif not config['probe']:
                 raise ValueError('通知 Emby 需要启用媒体流 JSON')
@@ -282,7 +338,7 @@ class Strm:
             self.store.execute('UPDATE strm_plans SET settings=? WHERE id=?',
                                (json.dumps(config, ensure_ascii=False), plan_id))
             if (config['notify_target'] != current.get('notify_target', 'emby')
-                    or any(config[k] != current[k] for k in ('emby_notify', 'emby_url', 'emby_token', 'emby_root', 'mount'))):
+                    or any(config.get(k) != current.get(k) for k in ('emby_notify', 'emby_url', 'emby_token', 'emby_root', 'nova_series_index', 'mount'))):
                 self.store.execute("""UPDATE strm_items SET notice_due=NULL,notice_status='配置已变化，已取消'
                     WHERE plan_id=? AND notice_due IS NOT NULL""", (plan_id,))
         if config['mode'] != 'manual':
@@ -340,7 +396,11 @@ class Strm:
                     'connection': self.connections.get(i, ''), 'running': i == self.plan_running,
                     **by_plan.get(i, {'today': 0, 'month': 0, 'total': 0})}
                    for i, c in plans.items()]
+        saved_mounts = self.store.get('strm_output_mounts', [])
         public = {'root': str(self.root), 'probe_available': self.probe.available(),
+                  'mounts': saved_mounts if isinstance(saved_mounts, list) else [],
+                  'effective_mounts': [p.as_posix() for p in self.output_roots if p == self.root or p.is_dir()],
+                  'default_nova_series_index': self.nova_index.as_posix() if self.nova_index else '',
                   'stats': stats,
                   'profiles': [{'id': p['id'], 'name': p['name'], 'archive': p['archive']} for p in profiles],
                   'plans': summary}
@@ -862,8 +922,9 @@ class Strm:
             return 'Emby 媒体库仍启用了视频截图提供器'
         return ''
 
-    def nova_index_dir(self):
-        index = self.nova_index
+    def nova_index_dir(self, config=None):
+        configured = (config or {}).get('nova_series_index', '').strip() if isinstance(config, dict) else ''
+        index = Path(configured) if configured else self.nova_index
         if (index is None or not index.is_absolute() or not index.is_dir() or index.resolve() != index
                 or not os.access(index, os.W_OK | os.X_OK)):
             raise Review('NovaEmby 剧名索引未挂载或不可写')
@@ -956,7 +1017,7 @@ class Strm:
                     if (not folder.parts or folder == relative or not relative.is_relative_to(folder)
                             or not exports.file(str(folder / 'tvshow.nfo')).is_file()):
                         raise Review('剧集的 STRM 或 tvshow.nfo 不完整')
-                    index = self.nova_index_dir()
+                    index = self.nova_index_dir(config)
                     library_id = self.nova_library_id(libraries, 'tvshows', index.as_posix())
                     if aliases is None:
                         aliases = {}

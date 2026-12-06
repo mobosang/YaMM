@@ -71,7 +71,9 @@ class OrganizerTraffic:
         self.error = ''
 
     def config(self):
-        return {**TrafficSettings().model_dump(), **self.store.get('organizer_traffic', {})}
+        defaults = TrafficSettings().model_dump()
+        defaults['cloud_path'] = self.store.guangya_mount()
+        return {**defaults, **self.store.get('organizer_traffic', {})}
 
     def save(self, values):
         config = {**self.config(), **{k: v for k, v in values.items() if v is not None}}
