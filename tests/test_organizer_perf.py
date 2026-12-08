@@ -8,7 +8,7 @@ from posixpath import basename, dirname
 from types import SimpleNamespace
 
 from app.cd2 import Entry
-from app.organizer import CachedDrive, Organizer
+from app.organizer import PLAN_SETTINGS, CachedDrive, Organizer
 from app.organizer_lookup import TMDB
 from app.organizer_rules import Clues
 from app.store import Store
@@ -52,7 +52,9 @@ class CountingFakeDrive:
         self.tree.setdefault(parent, []).append(entry)
         return entry
 
-    async def move(self, source, dest_dir):
+    async def move(self, source, dest_dir, *, before_send=None):
+        if before_send is not None:
+            before_send()
         self.move_calls.append((source, dest_dir))
         src_parent = dirname(source)
         moved = None
@@ -69,7 +71,9 @@ class CountingFakeDrive:
         self.tree.setdefault(dest_dir, []).append(new_entry)
         return True
 
-    async def rename(self, source, new_name):
+    async def rename(self, source, new_name, *, before_send=None):
+        if before_send is not None:
+            before_send()
         self.rename_calls.append((source, new_name))
         parent = dirname(source)
         for i, e in enumerate(self.tree.get(parent, [])):
@@ -339,7 +343,10 @@ class OrganizerPerformanceTests(unittest.IsolatedAsyncioTestCase):
         self.organizer.drive = lambda addr, tok: drive
         self.organizer.rules = lambda cfg: SimpleNamespace(naming={'standard': {}})
 
-        async def fake_plan(drv, lookup, rules, cfg, entry, scope):
+        async def identify(lookup, rules, cfg, entry):
+            return ()
+
+        async def fake_plan(drv, lookup, rules, cfg, entry, scope, *, identified=None):
             events.append(('plan', entry.path))
             return {
                 'title': 'Show', 'tmdb': 1, 'kind': 'tv', 'destination': f'{archive}/{entry.name}',
@@ -352,10 +359,190 @@ class OrganizerPerformanceTests(unittest.IsolatedAsyncioTestCase):
                 first_archived.set()
 
         self.organizer.plan = fake_plan
+        self.organizer.identify_candidate = identify
         self.organizer.apply = fake_apply
         await self.organizer.scan(preview=False, profile_id=1)
 
         self.assertEqual(events, [('plan', first), ('apply', first), ('plan', second), ('apply', second)])
+
+    def configure_pipeline(self, drive, source, archive, stable_seconds):
+        self.organizer.save_recognition({'tmdb_token': 'tmdb-tok'})
+        self.organizer.save({
+            'enabled': True, 'stable_seconds': stable_seconds,
+            'cd2_url': 'http://127.0.0.1:19798', 'cd2_token': 'tok', 'source': source, 'archive': archive,
+        })
+        self.organizer.drive = lambda addr, tok: drive
+        self.organizer.rules = lambda cfg: SimpleNamespace(naming={'standard': {}})
+
+        async def identify(lookup, rules, config, entry):
+            return ()
+
+        async def plan(drv, lookup, rules, config, entry, scope, *, identified=None):
+            destination = f'{archive}/{entry.name}'
+            item = {'path': entry.path, 'id': entry.id, 'size': entry.size, 'modified': entry.modified}
+            step = {'mode': 'move', 'source': entry.path, 'destination': destination, 'entry': item, 'retire': False}
+            return {
+                'title': entry.name, 'tmdb': None, 'destination': destination, 'retired': [], 'message': 'ok',
+                'settings': {key: config[key] for key in PLAN_SETTINGS}, 'incoming': item, 'steps': [step],
+            }
+
+        self.organizer.plan = plan
+        self.organizer.identify_candidate = identify
+
+    async def test_stable_file_enters_library_while_another_directory_is_waiting(self):
+        source, archive = '/光鸭云盘/in', '/光鸭云盘/Media'
+        slow = source + '/slow'
+        first = source + '/first.mkv'
+        waiting, release = asyncio.Event(), asyncio.Event()
+
+        class BlockingDirectory(CountingFakeDrive):
+            async def children(self, path, refresh=False):
+                if path == slow:
+                    waiting.set()
+                    await release.wait()
+                return await super().children(path, refresh)
+
+        drive = BlockingDirectory({
+            source: [Entry(first, 'first', size=5000, modified='1'), Entry(slow, 'slow', directory=True)],
+            archive: [], slow: [],
+        })
+        self.assertEqual(self.organizer.config()['stable_seconds'], 5)
+        self.configure_pipeline(drive, source, archive, 1)
+        run_id = self.organizer.start(1)
+        task = asyncio.create_task(self.organizer.execute_run(self.organizer.ready_run()))
+
+        async def first_is_done():
+            while not self.store.rows("SELECT id FROM organizer_files WHERE source=? AND state='done'", (first,)):
+                await asyncio.sleep(.01)
+
+        try:
+            await asyncio.wait_for(waiting.wait(), 2)
+            self.assertFalse(drive.move_calls)
+            await asyncio.wait_for(first_is_done(), 3)
+            self.assertFalse(task.done())
+            self.assertEqual(drive.move_calls, [(first, archive)])
+            status = self.organizer.live_status()['running']
+            self.assertIn(slow, status['pipeline']['directory_action'])
+        finally:
+            release.set()
+            await asyncio.wait_for(task, 3)
+        self.assertEqual(self.organizer.logs(1, 1, run_id, 1)['run']['state'], 'done')
+
+    async def test_paused_run_resumes_from_saved_directory_after_reopening(self):
+        source, archive = '/光鸭云盘/in', '/光鸭云盘/Media'
+        next_dir = source + '/next'
+        first, second = source + '/first.mkv', next_dir + '/second.mkv'
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        class PausableDirectory(CountingFakeDrive):
+            async def children(self, path, refresh=False):
+                if path == next_dir:
+                    entered.set()
+                    await release.wait()
+                return await super().children(path, refresh)
+
+        drive = PausableDirectory({
+            source: [Entry(first, 'first', size=5000, modified='1'), Entry(next_dir, 'next', directory=True)],
+            archive: [], next_dir: [Entry(second, 'second', size=5000, modified='1')],
+        })
+        self.configure_pipeline(drive, source, archive, 0)
+        run_id = self.organizer.start(1, 'scheduled')
+        task = asyncio.create_task(self.organizer.execute_run(self.organizer.ready_run()))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            async def first_confirmed():
+                while not self.store.rows("SELECT id FROM organizer_files WHERE source=? AND state='done'", (first,)):
+                    await asyncio.sleep(.01)
+
+            await asyncio.wait_for(first_confirmed(), 2)
+            self.organizer.stop(1, pause=True)
+            await asyncio.wait_for(task, 2)
+        finally:
+            release.set()
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(self.organizer.live_status()['resumable'][0]['scanned'], 1)
+        self.assertIsNone(self.organizer.profile(1)['next_scan'])
+        await self.organizer.close()
+        self.organizer = Organizer(self.store, asyncio.Lock())
+        self.configure_pipeline(drive, source, archive, 0)
+        before = drive.children_calls.count((source, True))
+        self.assertEqual(self.organizer.start(1), run_id)
+        self.assertEqual(self.organizer.ready_run()['trigger'], 'manual')
+        await self.organizer.execute_run(self.organizer.ready_run())
+        self.assertEqual(drive.children_calls.count((source, True)), before)
+        self.assertEqual(drive.move_calls, [(first, archive), (second, archive)])
+        self.assertEqual(self.organizer.live_status()['resumable'], [])
+        self.assertEqual(self.organizer.logs(1, 1, run_id, 1)['run']['state'], 'done')
+
+    async def test_pipeline_keeps_discovery_and_checks_moving_and_saves_buffered_work_on_pause(self):
+        source, archive = '/光鸭云盘/in', '/光鸭云盘/Media'
+        first, second = source + '/first.mkv', source + '/second.mkv'
+        checking, allow_check = asyncio.Event(), asyncio.Event()
+        moving, allow_move = asyncio.Event(), asyncio.Event()
+
+        class SlowMoveDrive(CountingFakeDrive):
+            async def move(self, path, destination, *, before_send=None):
+                if before_send is not None:
+                    before_send()
+                if path == first:
+                    moving.set()
+                    await allow_move.wait()
+                return await super().move(path, destination)
+
+        drive = SlowMoveDrive({
+            source: [Entry(first, first, size=5000, modified='1')], archive: [],
+        })
+        self.configure_pipeline(drive, source, archive, 1)
+        await self.organizer.scan()
+        self.store.execute('UPDATE organizer_files SET created=0 WHERE source=?', (first,))
+        drive.tree[source].append(Entry(second, second, size=5000, modified='1'))
+
+        async def identify(lookup, rules, config, entry):
+            if entry.path == first:
+                checking.set()
+                await allow_check.wait()
+            return ()
+
+        self.organizer.identify_candidate = identify
+        run_id = self.organizer.start(1)
+        task = asyncio.create_task(self.organizer.execute_run(self.organizer.ready_run()))
+
+        async def wait_for_progress(predicate):
+            while not predicate(self.organizer.live_status()['running']):
+                await asyncio.sleep(.01)
+
+        try:
+            await asyncio.wait_for(checking.wait(), 2)
+            await asyncio.wait_for(wait_for_progress(lambda run: run['scanned'] == 2), 2)
+            self.assertFalse(drive.move_calls)
+            allow_check.set()
+            await asyncio.wait_for(moving.wait(), 2)
+            await asyncio.wait_for(wait_for_progress(lambda run: run['pipeline']['waiting_move'] == 1), 3)
+            self.organizer.stop(1, pause=True)
+            await asyncio.sleep(0)
+            self.assertFalse(task.done())
+            allow_move.set()
+            await asyncio.wait_for(task, 2)
+        finally:
+            allow_check.set()
+            allow_move.set()
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        self.assertEqual(drive.move_calls, [(first, archive)])
+        saved = self.store.rows('SELECT payload FROM organizer_scan_checkpoints WHERE run_id=?', (run_id,))[0]
+        checkpoint = json.loads(saved['payload'])
+        self.assertEqual([entry['path'] for entry in checkpoint['pending_entries']], [second])
+        await self.organizer.close()
+        self.organizer = Organizer(self.store, asyncio.Lock())
+        self.configure_pipeline(drive, source, archive, 1)
+        self.assertEqual(self.organizer.start(1), run_id)
+        await self.organizer.execute_run(self.organizer.ready_run())
+        self.assertEqual(drive.move_calls, [(first, archive), (second, archive)])
+        self.assertEqual(self.organizer.logs(1, 1, run_id, 1)['run']['state'], 'done')
 
 
 if __name__ == '__main__':

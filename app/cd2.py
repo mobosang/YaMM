@@ -1,10 +1,15 @@
 import re
-from asyncio import sleep
-from dataclasses import dataclass
+from asyncio import Event, get_running_loop, timeout as async_timeout
+from collections import deque
+from contextlib import asynccontextmanager, contextmanager, nullcontext
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
+from enum import Enum, auto
 from posixpath import basename
 from threading import Lock
-from time import monotonic_ns
+from time import monotonic, monotonic_ns
 from urllib.parse import urlsplit
+from weakref import WeakKeyDictionary
 
 import grpc
 from google.protobuf.message import DecodeError
@@ -15,22 +20,161 @@ from .store import DEFAULT_GUANGYA_MOUNT
 
 
 GUANGYA_ERROR_166 = re.compile(r'(?<!\d)166(?!\d)')
-# Pace GetSubFiles across scans because each scan opens its own CD2 client.
-GUANGYA_LIST_INTERVAL_NS = 1_000_000_000 // 5
-_guangya_list_lock = Lock()
-_next_guangya_list_ns = 0
+GUANGYA_REQUEST_INTERVAL_NS = 1_000_000_000 // 5
+GUANGYA_LANE_INTERVAL_NS = 1_000_000_000
+GUANGYA_LANES = ('directory', 'status', 'mutation', 'receipt')
+_guangya_clock_lock = Lock()
+_guangya_queues = WeakKeyDictionary()
+_next_guangya_request_ns = 0
+_read_lane = ContextVar('cd2_read_lane', default=None)
+CD2_MUTATIONS = frozenset(('CreateFolder', 'MoveFile', 'RenameFile'))
 
 
-async def _wait_for_guangya_list_slot():
-    global _next_guangya_list_ns
-    while True:
-        with _guangya_list_lock:
-            now = monotonic_ns()
-            delay = _next_guangya_list_ns - now
-            if delay <= 0:
-                _next_guangya_list_ns = now + GUANGYA_LIST_INTERVAL_NS
-                return
-        await sleep(delay / 1_000_000_000)
+class DirectoryPhase(Enum):
+    QUEUED = auto()
+    RESPONSE = auto()
+
+
+@dataclass
+class DirectoryMetrics:
+    directory_requests: int = 0
+    directory_throttle_seconds: float = 0
+    directory_rpc_seconds: float = 0
+
+    def __add__(self, other):
+        return DirectoryMetrics(
+            self.directory_requests + other.directory_requests,
+            self.directory_throttle_seconds + other.directory_throttle_seconds,
+            self.directory_rpc_seconds + other.directory_rpc_seconds,
+        )
+
+
+@contextmanager
+def cd2_read_lane(lane):
+    token = _read_lane.set(lane)
+    try:
+        yield
+    finally:
+        _read_lane.reset(token)
+
+
+class GuangyaRequestQueue:
+    """FIFO within each lane, round-robin across lanes, one shared send clock."""
+
+    def __init__(self):
+        self.pending = {lane: deque() for lane in GUANGYA_LANES}
+        self.active = dict.fromkeys(GUANGYA_LANES, 0)
+        self.next_send = dict.fromkeys(GUANGYA_LANES, 0)
+        self.next_spare = 0
+        self.next_lane = 0
+        self.pump = None
+        self.changed = Event()
+
+    def next_request(self, now):
+        earliest = None
+        extra_in_use = self.active['directory'] > 1 or self.active['status'] > 1
+        for offset in range(len(GUANGYA_LANES)):
+            index = (self.next_lane + offset) % len(GUANGYA_LANES)
+            lane = GUANGYA_LANES[index]
+            queue = self.pending[lane]
+            while queue and queue[0].cancelled():
+                queue.popleft()
+            # Each lane has one place. Directory or status may borrow the fourth
+            # ordinary place, leaving the confirmation lane free for sent writes.
+            available = self.active[lane] == 0 or (
+                lane in ('directory', 'status') and self.active[lane] == 1 and not extra_in_use)
+            if queue and available:
+                due = self.next_send[lane]
+                if lane == 'receipt':
+                    due = min(due, self.next_spare)
+                if due <= now:
+                    return (index, lane), due
+                if earliest is None or due < earliest:
+                    earliest = due
+        return None, earliest
+
+    async def wait_for_turn(self, delay):
+        self.changed.clear()
+        try:
+            async with async_timeout(delay):
+                await self.changed.wait()
+        except TimeoutError:
+            pass
+
+    async def dispatch(self):
+        global _next_guangya_request_ns
+        try:
+            while True:
+                now = monotonic_ns()
+                ready, due = self.next_request(now)
+                if due is None:
+                    return
+                with _guangya_clock_lock:
+                    delay = max(due, _next_guangya_request_ns) - now
+                    if ready is not None and delay <= 0:
+                        _next_guangya_request_ns = now + GUANGYA_REQUEST_INTERVAL_NS
+                if delay > 0:
+                    await self.wait_for_turn(delay / 1_000_000_000)
+                    continue
+                index, lane = ready
+                self.active[lane] += 1
+                self.next_lane = (index + 1) % len(GUANGYA_LANES)
+                admitted = get_running_loop().create_future()
+                self.pending[lane].popleft().set_result(admitted)
+                await admitted
+                started = monotonic_ns()
+                with _guangya_clock_lock:
+                    _next_guangya_request_ns = max(_next_guangya_request_ns, started + GUANGYA_REQUEST_INTERVAL_NS)
+                if now >= self.next_send[lane]:
+                    self.next_send[lane] = started + GUANGYA_LANE_INTERVAL_NS
+                else:
+                    self.next_spare = started + GUANGYA_LANE_INTERVAL_NS
+        finally:
+            self.pump = None
+
+    def wake(self):
+        self.changed.set()
+        if self.pump is None or self.pump.done():
+            self.pump = get_running_loop().create_task(self.dispatch())
+
+    @asynccontextmanager
+    async def slot(self, lane):
+        turn = get_running_loop().create_future()
+        self.pending[lane].append(turn)
+        self.wake()
+        try:
+            try:
+                async with async_timeout(30):
+                    admitted = await turn
+            except TimeoutError:
+                raise DriveError('等待光鸭 CD2 请求名额超时') from None
+            admitted.set_result(None)
+            yield
+        finally:
+            if turn.done() and not turn.cancelled():
+                admitted = turn.result()
+                if not admitted.done():
+                    admitted.set_result(None)
+                self.active[lane] -= 1
+            elif turn in self.pending[lane]:
+                turn.cancel()
+                self.pending[lane].remove(turn)
+            self.wake()
+
+    def status(self):
+        return {
+            lane: {'active': self.active[lane], 'queued': sum(not turn.done() for turn in self.pending[lane])}
+            for lane in GUANGYA_LANES
+        }
+
+
+def guangya_request_queue():
+    loop = get_running_loop()
+    with _guangya_clock_lock:
+        queue = _guangya_queues.get(loop)
+        if queue is None:
+            queue = _guangya_queues[loop] = GuangyaRequestQueue()
+        return queue
 
 
 def _clean_detail(value):
@@ -113,6 +257,17 @@ class CD2:
                         if parsed.scheme == 'https' else grpc.aio.insecure_channel(parsed.netloc, options=options))
         self.metadata = (('authorization', f'Bearer {token}'),)
         self.directory_bytes = 0
+        self._directory_metrics = DirectoryMetrics()
+        self._directory_requests = {}
+
+    def directory_metrics(self):
+        return replace(self._directory_metrics)
+
+    def directory_phase(self, path, *, lane='directory'):
+        active = self._directory_requests.get((path, lane))
+        if not active:
+            return None
+        return DirectoryPhase.RESPONSE if DirectoryPhase.RESPONSE in active.values() else DirectoryPhase.QUEUED
 
     async def __aenter__(self):
         return self
@@ -150,10 +305,35 @@ class CD2:
             operation=operation, grpc_code=code.name, detail=detail, upstream_code=upstream_code,
         )
 
-    async def unary(self, name, request, reply, timeout=15):
+    def uses_guangya(self, *paths):
+        return any(path == self.guangya_mount or path.startswith(self.guangya_mount + '/') for path in paths)
+
+    @staticmethod
+    def request_slot(lane, regulated):
+        if not regulated:
+            return nullcontext()
+        if lane != 'mutation':
+            lane = _read_lane.get() or lane
+        return guangya_request_queue().slot(lane)
+
+    @staticmethod
+    def observe_rate_limit(error, regulated):
+        global _next_guangya_request_ns
+        if not regulated or error.code() != grpc.StatusCode.RESOURCE_EXHAUSTED:
+            return
+        with _guangya_clock_lock:
+            _next_guangya_request_ns = max(_next_guangya_request_ns, monotonic_ns() + 5_000_000_000)
+
+    async def unary(self, name, request, reply, timeout=15, *, paths=(), before_send=None):
+        regulated = self.uses_guangya(*paths)
+        lane = 'mutation' if name in CD2_MUTATIONS else 'status'
         try:
-            return await self.method(name, reply)(request, metadata=self.metadata, timeout=timeout)
+            async with self.request_slot(lane, regulated):
+                if before_send is not None:
+                    before_send()
+                return await self.method(name, reply)(request, metadata=self.metadata, timeout=timeout)
         except grpc.aio.AioRpcError as error:
+            self.observe_rate_limit(error, regulated)
             if name == 'FindFileByPath' and error.code() == grpc.StatusCode.NOT_FOUND:
                 return None
             if name == 'GetDownloadFileList' and error.code() in (grpc.StatusCode.PERMISSION_DENIED, grpc.StatusCode.UNAUTHENTICATED):
@@ -183,24 +363,43 @@ class CD2:
     async def children(self, path, refresh=False):
         request = wire.ListSubFileRequest(path=path, forceRefresh=refresh, checkExpires=True)
         reader = self.method('GetSubFiles', wire.SubFilesReply, stream=True)
-        if path == self.guangya_mount or path.startswith(self.guangya_mount + '/'):
-            await _wait_for_guangya_list_slot()
+        regulated = self.uses_guangya(path)
+        queued_at = monotonic()
+        response_at = None
+        key = (path, _read_lane.get() or 'directory')
+        token = object()
+        active = self._directory_requests.setdefault(key, {})
         try:
-            result = []
-            async for response in reader(request, metadata=self.metadata, timeout=30):
-                self.directory_bytes += response.ByteSize()
-                for row in response.subFiles:
-                    entry = self.entry(row, path + '/' + path_segment(row.name))
-                    if entry is not None:
-                        result.append(entry)
-            return result
+            active[token] = DirectoryPhase.QUEUED if regulated else DirectoryPhase.RESPONSE
+            async with self.request_slot('directory', regulated):
+                response_at = monotonic()
+                self._directory_metrics.directory_requests += 1
+                active[token] = DirectoryPhase.RESPONSE
+                result = []
+                async for response in reader(request, metadata=self.metadata, timeout=30):
+                    self.directory_bytes += response.ByteSize()
+                    for row in response.subFiles:
+                        entry = self.entry(row, path + '/' + path_segment(row.name))
+                        if entry is not None:
+                            result.append(entry)
+                return result
         except grpc.aio.AioRpcError as error:
-            raise self.rpc_error(error) from None
+            self.observe_rate_limit(error, regulated)
+            raise self.rpc_error(error, operation='GetSubFiles') from None
         except DecodeError:
             raise DriveError('CD2 返回的目录列表无法识别') from None
+        finally:
+            now = monotonic()
+            if regulated:
+                self._directory_metrics.directory_throttle_seconds += (response_at if response_at is not None else now) - queued_at
+            if response_at is not None:
+                self._directory_metrics.directory_rpc_seconds += now - response_at
+            del active[token]
+            if not active:
+                del self._directory_requests[key]
 
     async def stat(self, path):
-        row = await self.unary('FindFileByPath', wire.FindFileByPathRequest(path=path), wire.CloudDriveFile)
+        row = await self.unary('FindFileByPath', wire.FindFileByPathRequest(path=path), wire.CloudDriveFile, paths=(path,))
         if row is not None:
             self.directory_bytes += row.ByteSize()
         return self.entry(row, path) if row is not None else None
@@ -223,11 +422,11 @@ class CD2:
 
     async def download_link(self, path):
         request = wire.GetDownloadUrlPathRequest(path=path, lazy_read=True, get_direct_url=True)
-        return await self.unary('GetDownloadUrlPath', request, wire.DownloadUrlPathInfo)
+        return await self.unary('GetDownloadUrlPath', request, wire.DownloadUrlPathInfo, paths=(path,))
 
     async def mkdir(self, parent, name):
         response = await self.unary('CreateFolder', wire.CreateFolderRequest(parentPath=parent, folderName=name),
-                                    wire.CreateFolderResult)
+                                    wire.CreateFolderResult, paths=(parent,))
         if not response.result.success:
             detail = _clean_detail(response.result.errorMessage)
             if _extract_upstream_code(detail) == 166:
@@ -237,14 +436,15 @@ class CD2:
                 )
         return response.result.success
 
-    async def move(self, source, destination):
+    async def move(self, source, destination, *, before_send=None):
         request = wire.MoveFileRequest(theFilePaths=[source], destPath=destination,
                                        conflictPolicy=wire.MoveFileRequest.Skip, moveAcrossClouds=False)
-        return (await self.unary('MoveFile', request, wire.FileOperationResult)).success
+        return (await self.unary('MoveFile', request, wire.FileOperationResult, paths=(source, destination),
+                                 before_send=before_send)).success
 
-    async def rename(self, source, name):
+    async def rename(self, source, name, *, before_send=None):
         response = await self.unary('RenameFile', wire.RenameFileRequest(theFilePath=source, newName=name),
-                                    wire.FileOperationResult)
+                                    wire.FileOperationResult, paths=(source,), before_send=before_send)
         if not response.success:
             detail = _clean_detail(response.errorMessage)
             if _extract_upstream_code(detail) == 166:

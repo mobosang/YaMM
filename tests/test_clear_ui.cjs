@@ -106,6 +106,10 @@ test('StrmPage reads mounts, guards unloaded mount save, and guards stale plan e
   assert.match(src, /\/api\/strm\/settings\$\{qs\}/);
   assert.match(src, /\/api\/strm\/preview\?plan_id=/);
   assert.match(src, /\/api\/strm\/run\?plan_id=/);
+  assert.match(src, /aria-label="启用定时补扫"/);
+  assert.match(src, /"补扫周期（分钟）"/);
+  assert.match(src, /push_rescan_enabled: false/);
+  assert.match(src, /id="strm-poll-minutes"[\s\S]*disabled=\{!scheduledScan\}/);
 });
 
 test('SourcesPage preserves empty-string cloud root target_id instead of coercing to null', () => {
@@ -194,7 +198,7 @@ test('OrganizerPage permits only one pending plan save and unlocks after an erro
 test('STRM preview opens while the request is pending and handles errors and empty results in place', () => {
   const strm = readSrc('pages/StrmPage.tsx');
   const loadPreview = strm.slice(strm.indexOf('const loadPreview'), strm.indexOf('const closePreview'));
-  assert.match(loadPreview, /setPreview\(\{ plan, status: "loading" \}\)[\s\S]*await api/);
+  assert.match(loadPreview, /setPreview\(\{ plan, status: "loading", requestId \}\)[\s\S]*await api/);
   assert.match(loadPreview, /signal: request\.controller\.signal/);
   assert.match(loadPreview, /if \(previewRequestRef\.current === request\)/);
   assert.match(loadPreview, /timeoutMs:\s*60000/);
@@ -215,8 +219,8 @@ test('STRM and Organizer pages poll live progress without reloading settings', (
   assert.match(organizer, /已发现视频", liveRunning\.scanned/);
   assert.match(organizer, /已整理入库", liveRunning\.counts\.done/);
   assert.match(organizer, /liveRunning\.current_action/);
-  assert.match(polling, /window\.setTimeout\(tick, 2000\)/);
-  assert.match(polling, /request\?\.abort\(\)/);
+  assert.match(polling, /window\.setTimeout\(tick, intervalMs\)/);
+  assert.match(polling, /requestRef\.current\?\.abort\(\)/);
 });
 
 test('CleanupPage uses extended timeouts, historyListSeqRef, and duplicate-enqueue reconciliation', () => {

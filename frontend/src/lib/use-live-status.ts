@@ -1,37 +1,44 @@
-import { useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { api } from "./api"
 
-export function useLiveStatus<T>(path: string) {
+export function useLiveStatus<T>(path: string, intervalMs = 2000) {
   const [status, setStatus] = useState<{ data: T | null; updatedAt: number | null; failed: boolean }>({
     data: null,
     updatedAt: null,
     failed: false,
   })
+  const requestRef = useRef<AbortController | null>(null)
+  const [revision, setRevision] = useState(0)
+
+  const updateData = useCallback((update: (data: T) => T) => {
+    requestRef.current?.abort()
+    setStatus((previous) => previous.data === null ? previous : { ...previous, data: update(previous.data) })
+    setRevision((previous) => previous + 1)
+  }, [])
 
   useEffect(() => {
     let active = true
     let timer: number | undefined
-    let request: AbortController | undefined
-
     const tick = async () => {
-      request = new AbortController()
+      const request = new AbortController()
+      requestRef.current = request
       try {
         const data = await api<T>(path, { signal: request.signal, timeoutMs: 5000 })
-        if (active) setStatus({ data, updatedAt: Date.now(), failed: false })
+        if (active && !request.signal.aborted) setStatus({ data, updatedAt: Date.now(), failed: false })
       } catch {
-        if (active) setStatus((previous) => ({ ...previous, failed: true }))
+        if (active && !request.signal.aborted) setStatus((previous) => ({ ...previous, failed: true }))
       } finally {
-        if (active) timer = window.setTimeout(tick, 2000)
+        if (active && !request.signal.aborted) timer = window.setTimeout(tick, intervalMs)
       }
     }
 
     void tick()
     return () => {
       active = false
-      request?.abort()
+      requestRef.current?.abort()
       if (timer !== undefined) window.clearTimeout(timer)
     }
-  }, [path])
+  }, [path, intervalMs, revision])
 
-  return status
+  return { ...status, updateData }
 }

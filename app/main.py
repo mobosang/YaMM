@@ -409,8 +409,8 @@ async def strm_status(plan_id: int | None = Query(None, ge=1), page: int = Query
 
 
 @app.get('/api/strm/live')
-async def strm_live():
-    return app.state.strm.live_status()
+async def strm_live(preview_id: str | None = Query(None, pattern=r'^[0-9a-f]{24}$')):
+    return app.state.strm.live_status(preview_id)
 
 
 @app.post('/api/strm/settings')
@@ -436,8 +436,9 @@ async def strm_om_cache(page: int = Query(1, ge=1, le=1_000_000),
 
 
 @app.post('/api/strm/preview')
-async def strm_preview(plan_id: int = Query(..., ge=1)):
-    return await app.state.strm.preview(plan_id)
+async def strm_preview(plan_id: int = Query(..., ge=1),
+                       preview_id: str | None = Query(None, pattern=r'^[0-9a-f]{24}$')):
+    return await app.state.strm.preview(plan_id, preview_id)
 
 
 @app.post('/api/strm/run')
@@ -509,8 +510,14 @@ async def organizer_preview(profile_id: int = Query(1, ge=1)):
 
 
 @app.post('/api/organizer/run')
-async def organizer_run(profile_id: int = Query(1, ge=1)):
-    return {'run_id': app.state.organizer.start(profile_id)}
+async def organizer_run(profile_id: int = Query(1, ge=1), fresh: bool = False):
+    return {'run_id': app.state.organizer.start(profile_id, fresh=fresh)}
+
+
+@app.post('/api/organizer/pause')
+async def organizer_pause(profile_id: int = Query(1, ge=1)):
+    app.state.organizer.stop(profile_id, pause=True)
+    return {'ok': True}
 
 
 @app.post('/api/organizer/stop')

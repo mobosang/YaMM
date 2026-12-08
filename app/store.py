@@ -45,6 +45,9 @@ class Store:
         CREATE INDEX IF NOT EXISTS organizer_run_history ON organizer_runs(profile_id,id DESC);
         CREATE UNIQUE INDEX IF NOT EXISTS organizer_run_active ON organizer_runs(profile_id)
           WHERE state IN ('queued','running','stopping');
+        CREATE TABLE IF NOT EXISTS organizer_scan_checkpoints (
+          profile_id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, payload TEXT NOT NULL,
+          scanned INTEGER NOT NULL, processed INTEGER NOT NULL, paused INTEGER NOT NULL, updated REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS organizer_events (
           id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, created REAL NOT NULL,
           level TEXT NOT NULL, message TEXT NOT NULL);

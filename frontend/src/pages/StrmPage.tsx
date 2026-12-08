@@ -13,10 +13,33 @@ import { Sheet } from "@/components/ui/sheet"
 type PreviewPlan = { id: number; name?: string }
 type PreviewItem = { output: string; path: string }
 type Preview = { plan: PreviewPlan } & (
-  | { status: "loading" }
+  | { status: "loading"; requestId: string }
   | { status: "ready"; items: PreviewItem[] }
   | { status: "error"; message: string }
 )
+
+const stepLabels = {
+  checking_output: "检查本地输出目录",
+  checking_source: "核对 CD2 归档目录",
+  listing: "读取 CD2 目录列表",
+  directory_queue: "等待光鸭目录请求名额",
+  directory_response: "等待 CD2 返回目录列表",
+  checking_video: "核对现有 STRM",
+  generating: "生成 STRM",
+  pruning: "核对失效的本地 STRM",
+}
+type StrmStep = {
+  phase: keyof typeof stepLabels
+  directory: string
+  resource: string
+  directories: number
+  videos: number
+  generated: number
+  unchanged: number
+  elapsed: number
+  step_elapsed: number
+}
+type StrmLive = { plan_id: number | null; resource: string; step?: StrmStep; preview?: (StrmStep & { id: string }) | null }
 
 export function StrmPage() {
   const [data, setData] = React.useState<any>({ plans: [], stats: {}, mounts: [], effective_mounts: [], items: [] })
@@ -26,7 +49,9 @@ export function StrmPage() {
   const [planOpen, setPlanOpen] = React.useState(false)
   const [editingPlanId, setEditingPlanId] = React.useState<number | null>(null)
   const [preview, setPreview] = React.useState<Preview | null>(null)
-  const progress = useLiveStatus<{ plan_id: number | null; resource: string }>("/api/strm/live")
+  const previewId = preview?.status === "loading" ? preview.requestId : null
+  const progress = useLiveStatus<StrmLive>(previewId ? `/api/strm/live?preview_id=${previewId}` : "/api/strm/live")
+  const previewStep = progress.data?.preview?.id === previewId ? progress.data.preview : null
   const editSeqRef = React.useRef(0)
   const previewRequestRef = React.useRef<{ planId: number; controller: AbortController } | null>(null)
 
@@ -37,7 +62,8 @@ export function StrmPage() {
     mount: "",
     output: "",
     mode: "manual" as "manual" | "poll" | "push",
-    poll_minutes: 30,
+    poll_minutes: "30",
+    push_rescan_enabled: false,
     push_delay: 30,
     push_token: "",
     probe: false,
@@ -79,10 +105,11 @@ export function StrmPage() {
     if (previewRequestRef.current?.planId === plan.id) return
     cancelPreviewRequest()
     const request = { planId: plan.id, controller: new AbortController() }
+    const requestId = Array.from(crypto.getRandomValues(new Uint8Array(12)), (byte) => byte.toString(16).padStart(2, "0")).join("")
     previewRequestRef.current = request
-    setPreview({ plan, status: "loading" })
+    setPreview({ plan, status: "loading", requestId })
     try {
-      const res = await api<{ items: PreviewItem[] }>(`/api/strm/preview?plan_id=${encodeURIComponent(plan.id)}`, {
+      const res = await api<{ items: PreviewItem[] }>(`/api/strm/preview?plan_id=${encodeURIComponent(plan.id)}&preview_id=${requestId}`, {
         method: "POST",
         signal: request.controller.signal,
         timeoutMs: 60000,
@@ -114,7 +141,8 @@ export function StrmPage() {
       mount: "",
       output: "",
       mode: "manual",
-      poll_minutes: 30,
+      poll_minutes: "30",
+      push_rescan_enabled: false,
       push_delay: 30,
       push_token: "",
       probe: false,
@@ -144,7 +172,8 @@ export function StrmPage() {
         mount: s.mount || "",
         output: s.output || "",
         mode: s.mode || "manual",
-        poll_minutes: Number(s.poll_minutes ?? 30),
+        poll_minutes: String(s.poll_minutes ?? 30),
+        push_rescan_enabled: s.push_rescan_enabled === true,
         push_delay: Number(s.push_delay ?? 30),
         push_token: "",
         probe: Boolean(s.probe),
@@ -165,7 +194,15 @@ export function StrmPage() {
     }
   }
 
+  const scheduledScan = planForm.mode === "poll" || (planForm.mode === "push" && planForm.push_rescan_enabled)
+
   const savePlan = async () => {
+    const scanMinutes = Number(planForm.poll_minutes)
+    const validPeriod = Number.isInteger(scanMinutes) && scanMinutes >= 1 && scanMinutes <= 1440
+    if (scheduledScan && !validPeriod) {
+      toast.error("扫描周期需要填写 1 到 1440 之间的整数分钟")
+      return
+    }
     try {
       const qs = editingPlanId ? `?plan_id=${editingPlanId}` : ""
       await api(`/api/strm/settings${qs}`, {
@@ -173,7 +210,7 @@ export function StrmPage() {
         body: JSON.stringify({
           ...planForm,
           profile_id: Number(planForm.profile_id),
-          poll_minutes: Number(planForm.poll_minutes),
+          poll_minutes: validPeriod ? scanMinutes : undefined,
           push_delay: Number(planForm.push_delay),
           probe_mib: Number(planForm.probe_mib),
           emby_delay: Number(planForm.emby_delay),
@@ -288,6 +325,8 @@ export function StrmPage() {
                 data.plans.map((p: any) => {
                   const running = progress.data ? progress.data.plan_id === p.id : Boolean(p.running)
                   const resource = running ? progress.data?.resource : undefined
+                  const step = running ? progress.data?.step : undefined
+                  const currentPath = step?.resource || resource || step?.directory || ""
                   return <tr key={p.id} className="border-b border-border last:border-0 hover:bg-accent/50">
                     <td className="py-2.5 px-3">
                       <div className="font-medium">{p.name || `方案 #${p.id}`}</div>
@@ -301,12 +340,17 @@ export function StrmPage() {
                           {running ? "运行中" : p.mode === "push" ? "推送监听" : p.mode === "poll" ? "定时轮询" : "手动模式"}
                         </Badge>
                         {running && progress.failed && <span className="text-xs text-muted-foreground">进度刷新失败</span>}
-                        {running && !progress.failed && progress.data && (
-                          <span className="max-w-72 truncate text-xs text-muted-foreground" title={resource}>
-                            {resource ? resource.split("/").pop() : "正在检查目录"}
+                        {running && !progress.failed && (
+                          <span className="max-w-80 truncate text-xs text-muted-foreground" title={currentPath}>
+                            {step ? stepLabels[step.phase] : "等待进度"}{currentPath && ` · ${currentPath.split("/").pop()}`}
                           </span>
                         )}
                       </div>
+                      {step && (
+                        <p className="mt-1.5 text-xs tabular-nums text-muted-foreground">
+                          本步 {step.step_elapsed} 秒 · 已读 {step.directories} 个目录 · 已发现 {step.videos} 个视频 · 已生成 {step.generated} · 无变化 {step.unchanged}
+                        </p>
+                      )}
                     </td>
                     <td className="py-2.5 px-3 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1">
@@ -373,9 +417,20 @@ export function StrmPage() {
         footer={<Button variant="outline" onClick={closePreview}>关闭</Button>}
       >
         {preview?.status === "loading" && (
-          <p role="status" className="flex items-center gap-2 py-4 text-sm text-muted-foreground">
-            <LoaderCircle className="size-4 animate-spin" /> 正在读取 CD2 目录…
-          </p>
+          <div role="status" className="flex flex-col gap-2 py-4 text-sm text-muted-foreground">
+            <p className="flex items-center gap-2">
+              <LoaderCircle className="size-4 animate-spin" />
+              {previewStep ? stepLabels[previewStep.phase] : "等待预览进度"}
+              {previewStep && <span className="tabular-nums">· 本步 {previewStep.step_elapsed} 秒</span>}
+            </p>
+            {previewStep && (
+              <>
+                <p className="break-all font-mono text-xs">{previewStep.directory}</p>
+                <p className="text-xs tabular-nums">已用时 {previewStep.elapsed} 秒 · 已读 {previewStep.directories} 个目录 · 已找到 {previewStep.videos}/20 条视频路径</p>
+              </>
+            )}
+            {progress.failed && <p className="text-xs">进度刷新失败，稍后重试。</p>}
+          </div>
         )}
         {preview?.status === "error" && (
           <div className="flex items-start justify-between gap-3">
@@ -542,10 +597,11 @@ export function StrmPage() {
             />
           </div>
           <div className="flex flex-col gap-1">
-            <label className="text-xs font-medium">同步模式</label>
+            <label htmlFor="strm-plan-mode" className="text-xs font-medium">同步模式</label>
             <select
+              id="strm-plan-mode"
               value={planForm.mode}
-              onChange={(e) => setPlanForm((f) => ({ ...f, mode: e.target.value as any }))}
+              onChange={(e) => setPlanForm((f) => ({ ...f, mode: e.target.value as typeof f.mode }))}
               className="h-8 rounded-md border border-border bg-background px-2.5 text-xs"
             >
               <option value="manual">手动触发</option>
@@ -553,6 +609,34 @@ export function StrmPage() {
               <option value="push">CD2 推送监听</option>
             </select>
           </div>
+          {planForm.mode === "push" && (
+            <div className="flex items-center justify-between py-1 text-xs">
+              <span>启用定时补扫</span>
+              <Switch
+                aria-label="启用定时补扫"
+                checked={planForm.push_rescan_enabled}
+                onCheckedChange={(enabled) => setPlanForm((f) => ({ ...f, push_rescan_enabled: enabled }))}
+              />
+            </div>
+          )}
+          {planForm.mode !== "manual" && (
+            <div className="flex flex-col gap-1">
+              <label htmlFor="strm-poll-minutes" className="text-xs font-medium">
+                {planForm.mode === "push" ? "补扫周期（分钟）" : "轮询周期（分钟）"}
+              </label>
+              <Input
+                id="strm-poll-minutes"
+                type="number"
+                min={1}
+                max={1440}
+                step={1}
+                value={planForm.poll_minutes}
+                disabled={!scheduledScan}
+                onChange={(e) => setPlanForm((f) => ({ ...f, poll_minutes: e.target.value }))}
+              />
+              {scheduledScan && <p className="text-xs text-muted-foreground">从每次全量扫描结束起计时。</p>}
+            </div>
+          )}
           <div className="flex items-center justify-between py-1 text-xs">
             <span>启用 OneMedia 媒体探测</span>
             <Switch

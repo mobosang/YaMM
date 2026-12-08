@@ -2,21 +2,22 @@ import json
 import tempfile
 import time
 import unittest
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from posixpath import basename, dirname, splitext
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import asyncio
 import grpc
 import httpx
 
 from app import cd2_pb2 as wire
-from app.cd2 import CD2, DriveError, Entry
+from app.cd2 import CD2, DirectoryPhase, DriveError, Entry, GuangyaRequestQueue
 from app.cleanup import targets_manifest
 from app.cloud import Cloud
-from app.organizer import Organizer
+from app.organizer import Organizer, ScanStopped
 from app.organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB
 from app.organizer_rules import Rules, filename_quality, parse_name
 from app.store import Store
@@ -106,10 +107,14 @@ class FakeDrive:
             raise DriveError('模拟移动后超时')
         return True
 
-    async def move(self, source, destination):
+    async def move(self, source, destination, *, before_send=None):
+        if before_send is not None:
+            before_send()
         return self.change('move', source, destination + '/' + basename(source))
 
-    async def rename(self, source, name):
+    async def rename(self, source, name, *, before_send=None):
+        if before_send is not None:
+            before_send()
         return self.change('rename', source, dirname(source) + '/' + name)
 
 
@@ -205,6 +210,22 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(old, self.drive.entries)
         self.assertEqual(self.scan.status()['items'][0]['state'], 'done')
         self.assertEqual([m[1] for m in self.drive.writes if m[0] == 'move'], [new, old])
+
+    async def test_move_that_times_out_in_cd2_queue_remains_retryable(self):
+        self.scan.save({'stable_seconds': 0})
+        source = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        self.drive.add(source, 'new')
+        real_move = self.drive.move
+        self.drive.move = AsyncMock(side_effect=DriveError('等待光鸭 CD2 请求名额超时'))
+        await self.scan.scan()
+        self.assertEqual(self.scan.status()['items'][0]['state'], 'planned')
+        self.assertIn(source, self.drive.entries)
+        self.assertFalse(any(write[0] == 'move' for write in self.drive.writes))
+
+        self.drive.move = real_move
+        await self.scan.scan()
+        self.assertEqual(self.scan.status()['items'][0]['state'], 'done')
+        self.assertEqual([write[1] for write in self.drive.writes if write[0] == 'move'], [source])
 
     async def test_equal_quality_retires_candidate_and_unconfirmed_upgrade_keeps_resident(self):
         self.scan.save({'wash': True})
@@ -584,9 +605,9 @@ tv:
         worker.cloud.task.assert_awaited_once_with('cloud-task')
         self.assertEqual(self.scan.ready_run()['id'], run_id)
         self.assertEqual(worker.next_jobs('queued')[0]['id'], sibling)
-        with patch('app.organizer.STABLE_SECONDS', .01):
-            self.scan.wake.set()
-            self.assertEqual((await self.wait_for_run(run_id))['state'], 'done')
+        self.scan.save({'stable_seconds': 0})
+        self.scan.wake.set()
+        self.assertEqual((await self.wait_for_run(run_id))['state'], 'done')
 
         self.assertEqual(self.scan.logs(1, 1, run_id, 1)['run']['message'], '已整理 1 个 · 待处理 0 个')
         self.assertEqual(self.scan.status()['items'][0]['state'], 'done')
@@ -663,10 +684,10 @@ tv:
     async def test_manual_start_rechecks_new_files_and_records_run_details(self):
         candidate = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
         self.drive.add(candidate, 'new')
+        self.scan.save({'stable_seconds': 1})
         await self.start_scheduler()
-        with patch('app.organizer.STABLE_SECONDS', .01):
-            run_id = self.scan.start(1)
-            result = await self.wait_for_run(run_id)
+        run_id = self.scan.start(1)
+        result = await self.wait_for_run(run_id)
         self.assertEqual(result['state'], 'done')
         self.assertIn('已整理 1 个', result['message'])
         events = self.scan.logs(1, 1, run_id, 1)['events']
@@ -726,6 +747,7 @@ tv:
         self.assertNotIn('token in exception body', str(calls))
 
     async def test_ai_timeout_records_review_and_finishes_the_rest_of_the_run(self):
+        self.scan.save({'stable_seconds': 0})
         self.scan.save_recognition({'ai_url': 'https://model.example/v1/chat/completions', 'ai_model': 'mock'})
         stalled = SOURCE + '/需要 AI 的样本 (1989).mkv'
         candidate = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
@@ -743,9 +765,8 @@ tv:
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
             self.scan.http = client
             try:
-                with patch('app.organizer.STABLE_SECONDS', .01):
-                    run_id = self.scan.start(1)
-                    await self.scan.execute_run(self.scan.ready_run())
+                run_id = self.scan.start(1)
+                await self.scan.execute_run(self.scan.ready_run())
                 next_run = self.scan.start(1, 'scheduled')
                 await self.scan.execute_run(self.scan.ready_run())
             finally:
@@ -773,7 +794,9 @@ tv:
         entered, release = asyncio.Event(), asyncio.Event()
         original_move = self.drive.move
 
-        async def wait_for_receipt(source, folder):
+        async def wait_for_receipt(source, folder, *, before_send=None):
+            if before_send is not None:
+                before_send()
             if source == new:
                 entered.set()
                 await release.wait()
@@ -1039,7 +1062,9 @@ tv:
                                  detail='166 名称不可用，请更换后重试', upstream_code=166)
             return await orig_mkdir(parent, name)
 
-        async def rename_166(source, name):
+        async def rename_166(source, name, *, before_send=None):
+            if before_send is not None:
+                before_send()
             if '树大招风' in name:
                 raise DriveError('CD2 RenameFile 被光鸭拒绝（166：名称不可用，请更换后重试）',
                                  operation='RenameFile', grpc_code='INTERNAL',
@@ -1093,7 +1118,9 @@ tv:
                                  detail='166 名称不可用', upstream_code=166)
             return await orig_mkdir(parent, name)
 
-        async def rename_166(source, name):
+        async def rename_166(source, name, *, before_send=None):
+            if before_send is not None:
+                before_send()
             if '萤火虫之婚' in name:
                 raise DriveError('CD2 RenameFile 被光鸭拒绝（166：名称不可用）',
                                  operation='RenameFile', grpc_code='INTERNAL',
@@ -1300,7 +1327,9 @@ tv:
 
         # 1) Simulate crash right AFTER source rename succeeded (move fails with DriveError)
         orig_move = self.drive.move
-        async def fail_move_once(src, dst):
+        async def fail_move_once(src, dst, *, before_send=None):
+            if before_send is not None:
+                before_send()
             self.drive.move = orig_move
             raise DriveError('timeout during move')
         self.drive.move = fail_move_once
@@ -1627,7 +1656,7 @@ tv:
         run = ScanRun(run_id, 1)
         run.scanned = 5
         run.processed = 3
-        run.unstable = 1
+        run.stability_due['/尚未稳定.mkv'] = time.time() + 5
         run.results = {10: 'done', 11: 'done', 12: 'review'}
         run.set_stage('applying', '正在移动至 电影.mkv', '电影.mkv')
         run.push_event('info', '已整理 电影.mkv')
@@ -1858,11 +1887,110 @@ tv:
 
 
 class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pause_after_enqueue_blocks_the_native_move_before_it_is_sent(self):
+        queued, admit = asyncio.Event(), asyncio.Event()
+        send = AsyncMock(return_value=wire.FileOperationResult(success=True))
+        check = Mock(side_effect=ScanStopped)
+
+        @asynccontextmanager
+        async def slot(lane, regulated):
+            self.assertEqual(lane, 'mutation')
+            self.assertTrue(regulated)
+            queued.set()
+            await admit.wait()
+            yield
+
+        async with CD2('http://127.0.0.1:19798', 'test') as drive:
+            with patch.object(drive, 'request_slot', side_effect=slot), patch.object(drive, 'method', return_value=send):
+                move = asyncio.create_task(drive.move('/光鸭云盘/in/a.mkv', '/光鸭云盘/Media', before_send=check))
+                try:
+                    await asyncio.wait_for(queued.wait(), 2)
+                    check.assert_not_called()
+                    admit.set()
+                    with self.assertRaises(ScanStopped):
+                        await asyncio.wait_for(move, 2)
+                    check.assert_called_once_with()
+                    send.assert_not_awaited()
+                finally:
+                    admit.set()
+                    await asyncio.gather(move, return_exceptions=True)
+
+    async def test_same_directory_reads_report_response_until_last_request_finishes(self):
+        path = '/115/in'
+        entered = [asyncio.Event(), asyncio.Event()]
+        release = [asyncio.Event(), asyncio.Event()]
+        calls = 0
+
+        async def list_files(request, **kwargs):
+            nonlocal calls
+            index = calls
+            calls += 1
+            entered[index].set()
+            await release[index].wait()
+            yield wire.SubFilesReply()
+
+        async with CD2('http://127.0.0.1:19798', 'test') as drive:
+            with patch.object(drive, 'method', return_value=list_files):
+                reads = [asyncio.create_task(drive.children(path)) for _ in range(2)]
+                try:
+                    await asyncio.wait_for(asyncio.gather(*(event.wait() for event in entered)), 2)
+                    release[0].set()
+                    await asyncio.wait_for(reads[0], 2)
+                    self.assertIs(drive.directory_phase(path), DirectoryPhase.RESPONSE)
+                finally:
+                    for event in release:
+                        event.set()
+                    await asyncio.wait_for(asyncio.gather(*reads), 2)
+                self.assertIsNone(drive.directory_phase(path))
+                self.assertEqual(drive.directory_metrics().directory_requests, 2)
+
+    async def test_shared_budget_keeps_a_slot_for_receipts_and_preserves_fifo(self):
+        now = 0
+        requests = []
+        queue = GuangyaRequestQueue()
+        release = asyncio.Event()
+        all_admitted = asyncio.Event()
+
+        async def advance_clock(delay):
+            nonlocal now
+            now += round(delay * 1_000_000_000)
+            await asyncio.sleep(0)
+
+        async def request(lane, name):
+            async with queue.slot(lane):
+                requests.append((lane, name, now))
+                if len(requests) == 5:
+                    all_admitted.set()
+                await release.wait()
+
+        with (patch('app.cd2.monotonic_ns', side_effect=lambda: now),
+              patch.object(queue, 'wait_for_turn', new=advance_clock),
+              patch('app.cd2._next_guangya_request_ns', 0)):
+            tasks = [
+                asyncio.create_task(request(lane, name)) for lane, name in (
+                    ('directory', 'first'), ('directory', 'second'), ('directory', 'cancelled'),
+                    ('directory', 'last'), ('status', 'check'), ('mutation', 'move'), ('receipt', 'verify'),
+                )
+            ]
+            try:
+                await asyncio.wait_for(all_admitted.wait(), timeout=2)
+                self.assertEqual([n for l, n, _ in requests if l == 'directory'], ['first', 'second'])
+                self.assertEqual(sum(state['active'] for state in queue.status().values()), 5)
+                self.assertEqual(queue.status()['receipt']['active'], 1)
+                tasks[2].cancel()
+            finally:
+                release.set()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            self.assertEqual([n for l, n, _ in requests if l == 'directory'], ['first', 'second', 'last'])
+            starts = [at for _, _, at in requests]
+            self.assertTrue(all(b - a >= 200_000_000 for a, b in zip(starts, starts[1:])))
+            self.assertEqual(sum(state['active'] + state['queued'] for state in queue.status().values()), 0)
+
     async def test_guangya_directory_rate_is_shared_across_clients_and_mounts(self):
         now = 0
         sent = []
 
-        async def advance_clock(delay):
+        async def advance_clock(queue, delay):
             nonlocal now
             now += round(delay * 1_000_000_000)
             await asyncio.sleep(0)
@@ -1878,16 +2006,15 @@ class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
             with (patch.object(organizer, 'method', return_value=list_files),
                   patch.object(strm, 'method', return_value=list_files),
                   patch('app.cd2.monotonic_ns', side_effect=lambda: now),
-                  patch('app.cd2.sleep', new=advance_clock),
-                  patch('app.cd2._next_guangya_list_ns', 0)):
+                  patch('app.cd2.GuangyaRequestQueue.wait_for_turn', new=advance_clock),
+                  patch('app.cd2._next_guangya_request_ns', 0)):
                 paths = ['/光鸭云盘'] + [f'/光鸭云盘/整理/{i}' for i in range(3)]
                 alias_paths = [f'/挂载/光鸭/STRM/{i}' for i in range(3)]
                 await asyncio.gather(*(organizer.children(path) for path in paths),
                                      *(strm.children(path, refresh=True) for path in alias_paths))
                 self.assertCountEqual([path for path, _ in sent], paths + alias_paths)
                 times = [started for _, started in sent]
-                self.assertTrue(all(later - earlier >= 1_000_000_000
-                                    for earlier, later in zip(times, times[5:])))
+                self.assertTrue(all(later - earlier >= 1_000_000_000 for earlier, later in zip(times, times[1:])))
 
                 before = now
                 await organizer.children('/光鸭云盘2/其他网盘')

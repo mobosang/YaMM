@@ -14,7 +14,7 @@ from xml.etree import ElementTree as ET
 import httpx
 
 from app import cd2_pb2 as cd2_wire
-from app.cd2 import CD2, DriveError, Entry
+from app.cd2 import CD2, DirectoryPhase, DriveError, Entry
 from app.store import Store
 from app.strm import FLAG_FIELDS, Strm, StrmSettings
 from app.strm_metadata import MIB, Probe, StrmMetadata, mediainfo
@@ -145,13 +145,46 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
             self.strm.start(self.plan)
             try:
                 await asyncio.wait_for(describing.wait(), timeout=2)
-                self.assertEqual(self.strm.live_status(), {'plan_id': self.plan, 'resource': FILE})
+                status = self.strm.live_status()
+                self.assertEqual((status['plan_id'], status['resource']), (self.plan, FILE))
+                self.assertEqual(status['step']['phase'], 'generating')
+                self.assertEqual(status['step']['videos'], 1)
                 self.assertFalse((self.out / STREAM).exists())
             finally:
                 resume.set()
                 await self.strm.running
         self.assertTrue((self.out / STREAM).exists())
         self.assertEqual(self.strm.live_status(), {'plan_id': None, 'resource': ''})
+
+    async def test_preview_exposes_directory_progress_for_the_requested_id(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        folder = SOURCE + '/电影'
+        children = self.drive.children
+        directory_phases = {}
+        self.drive.directory_phase = directory_phases.get
+
+        async def read(path):
+            if path == folder:
+                directory_phases[path] = DirectoryPhase.QUEUED
+                entered.set()
+                await release.wait()
+                directory_phases.pop(path, None)
+            return await children(path)
+
+        self.drive.children = read
+        preview_id = 'a' * 24
+        request = asyncio.create_task(self.strm.preview(self.plan, preview_id))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            self.assertIsNone(self.strm.live_status('b' * 24)['preview'])
+            progress = self.strm.live_status(preview_id)['preview']
+            self.assertEqual((progress['phase'], progress['directory'], progress['directories']),
+                             ('directory_queue', folder, 1))
+        finally:
+            release.set()
+            result = await asyncio.wait_for(request, 2)
+        self.assertEqual(result['items'][0]['path'], MOUNT + '/' + FILE)
+        self.assertIsNone(self.strm.live_status(preview_id)['preview'])
 
     async def test_local_output_picker_and_generation_in_mounted_directory(self):
         library = self.shared / '1'
@@ -258,6 +291,59 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
         change.path = SOURCE + '/old/video.mp4'
         self.strm.queue(self.plan, SOURCE, change, 16)
         self.assertEqual(set(self.strm.pending[self.plan]), {change.path, change.newPath})
+
+    def test_push_rescan_is_off_by_default_for_legacy_plans_and_can_be_enabled(self):
+        push = self.settings.model_copy(update={'mode': 'push'})
+        self.strm.save(push, self.plan)
+        stored = self.strm.plan(self.plan)
+        self.assertFalse(stored.pop('push_rescan_enabled'))
+        self.store.execute('UPDATE strm_plans SET settings=? WHERE id=?', (json.dumps(stored), self.plan))
+        self.strm.next_full[self.plan] = 0
+        self.assertFalse(self.strm.status(self.plan)['settings']['push_rescan_enabled'])
+        self.assertIsNone(self.strm.next_full_scan(self.plan, self.strm.plan(self.plan)))
+
+        enabled = push.model_copy(update={'push_rescan_enabled': True, 'poll_minutes': 17})
+        self.strm.save(enabled, self.plan)
+        with patch('app.strm.time', SimpleNamespace(time=lambda: 1000)):
+            due = self.strm.next_full_scan(self.plan, self.strm.plan(self.plan))
+        self.assertEqual(due, 1000 + 17 * 60)
+        self.strm.save(push.model_copy(update={'name': '改名'}), self.plan)
+        self.assertEqual(self.strm.next_full_scan(self.plan, self.strm.plan(self.plan)), due)
+
+        disabled = push.model_copy(update={'push_rescan_enabled': False})
+        self.strm.save(disabled, self.plan)
+        self.assertNotIn(self.plan, self.strm.next_full)
+        self.assertIsNone(self.strm.next_full_scan(self.plan, self.strm.plan(self.plan)))
+        self.assertEqual(self.strm.plan(self.plan)['poll_minutes'], 17)
+        self.strm.save(disabled.model_copy(update={'mode': 'poll'}), self.plan)
+        self.assertEqual(self.strm.next_full_scan(self.plan, self.strm.plan(self.plan)), 0)
+
+    async def test_long_full_scan_reschedules_from_finish_and_push_does_not_postpone_it(self):
+        self.strm.save(self.settings.model_copy(update={
+            'mode': 'push', 'push_rescan_enabled': True, 'poll_minutes': 1,
+        }), self.plan)
+        now = 1000
+        children = self.drive.children
+
+        async def slow_children(path):
+            nonlocal now
+            if path == SOURCE:
+                now += 180
+            return await children(path)
+
+        self.drive.children = slow_children
+        with patch('app.strm.time', SimpleNamespace(time=lambda: now, monotonic=time.monotonic)):
+            full = await self.scan()
+            self.assertGreater(full['finished'] - full['started'], 60)
+            due = full['finished'] + 60
+            self.assertEqual(self.strm.next_full[self.plan], due)
+            now += 1
+            run_id = self.strm.start(self.plan, 'push', paths=(SOURCE + '/' + FILE,))
+            await self.strm.running
+            self.assertEqual(self.store.rows('SELECT finished FROM strm_runs WHERE id=?', (run_id,))[0]['finished'], now)
+            self.assertEqual(self.strm.next_full[self.plan], due)
+            self.strm.next_full.clear()
+            self.assertEqual(self.strm.next_full_scan(self.plan, self.strm.plan(self.plan)), due)
 
     async def test_nova_indexes_only_changed_series_and_retries_readonly_refresh(self):
         show = '电视剧/样本 (2026) [tmdbid-321]'

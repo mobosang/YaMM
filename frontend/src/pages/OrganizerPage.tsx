@@ -1,8 +1,9 @@
 import * as React from "react"
-import { Play, Square, Eye, Save, RefreshCw, Plus, RotateCcw, KeyRound, Trash2 } from "lucide-react"
+import { Play, Pause, Square, Eye, Save, RefreshCw, Plus, RotateCcw, KeyRound, Trash2 } from "lucide-react"
 import { toast } from "@/components/ui/toaster"
 import { api, fmtTime } from "@/lib/api"
 import { useLiveStatus } from "@/lib/use-live-status"
+import { OrganizerTrafficCard } from "@/components/OrganizerTrafficCard"
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -32,16 +33,33 @@ interface OrganizerLive {
     profile_id: number
     profile_name: string
     state: "running" | "stopping"
+    pausing?: boolean
     phase_label: string
     elapsed: number
     scanned: number
-    counts: { done: number; retired: number; review: number }
+    counts: { done: number; retired: number; review: number; unstable?: number }
     current_file: string
     current_action: string
+    directory_requests?: number
+    directory_throttle_seconds?: number
+    directory_rpc_seconds?: number
+    history_seconds?: number
+    history_skipped?: number
+    cd2_queue?: Record<"directory" | "status" | "mutation" | "receipt", { active: number; queued: number }> | null
+    pipeline?: {
+      directory_action: string
+      checking_file: string
+      moving_file: string
+      waiting_check: number
+      waiting_move: number
+    } | null
     recent: { at: number; message: string }[]
   } | null
   queued: { run_id: number; profile_id: number; profile_name: string }[]
+  resumable?: { profile_id: number; run_id: number; scanned: number; processed: number; message: string }[]
 }
+
+const cd2Lanes = [["directory", "列目录"], ["status", "查状态"], ["mutation", "移动与改名"], ["receipt", "核对回执"]] as const
 
 export function OrganizerPage() {
   const [profileId, setProfileId] = React.useState<number>(1)
@@ -56,8 +74,9 @@ export function OrganizerPage() {
   })
   const [loadedProfileId, setLoadedProfileId] = React.useState<number | null>(null)
   const [events, setEvents] = React.useState<any[]>([])
-  const [traffic, setTraffic] = React.useState<any>({ settings: { enabled: false } })
   const progress = useLiveStatus<OrganizerLive>("/api/organizer/live")
+  const [runActionPending, setRunActionPending] = React.useState(false)
+  const runActionRef = React.useRef(false)
   const [cfgSheetOpen, setCfgSheetOpen] = React.useState(false)
   const [cfgSaving, setCfgSaving] = React.useState(false)
   const cfgSavingRef = React.useRef(false)
@@ -82,6 +101,7 @@ export function OrganizerPage() {
     retired_cleanup_time: "03:00",
     retired_keep_days: 7,
     scan_concurrency: 4,
+    stable_seconds: 5,
     minutes: 5,
   })
 
@@ -115,17 +135,15 @@ export function OrganizerPage() {
       const seq = ++loadSeqRef.current
       const recognitionEditor = recognitionEditorRef.current
       try {
-        const [org, logRes, trRes] = await Promise.all([
+        const [org, logRes] = await Promise.all([
           api<any>(`/api/organizer?page=1&profile_id=${targetProfileId}`),
           api<any>(`/api/organizer/logs?profile_id=${targetProfileId}&page=1&events=1`).catch(() => ({
             events: [],
           })),
-          api<any>("/api/organizer/traffic").catch(() => ({ settings: { enabled: false } })),
         ])
         if (seq !== loadSeqRef.current) return
         setData(org)
         setEvents(logRes.events || [])
-        setTraffic(trRes)
         const s = org.settings
         if (s && loadSettings) {
           setForm({
@@ -139,6 +157,7 @@ export function OrganizerPage() {
             retired_cleanup_time: s.retired_cleanup_time ?? "03:00",
             retired_keep_days: s.retired_keep_days ?? 7,
             scan_concurrency: s.scan_concurrency ?? 4,
+            stable_seconds: s.stable_seconds ?? 5,
             minutes: s.minutes ?? 5,
           })
           setLoadedProfileId(org.profile?.id ?? targetProfileId)
@@ -189,6 +208,11 @@ export function OrganizerPage() {
       toast.error("请填写淘汰清理时间和保留天数")
       return
     }
+    const stableSeconds = Number(form.stable_seconds)
+    if (form.stable_seconds === "" || !Number.isInteger(stableSeconds) || stableSeconds < 0 || stableSeconds > 300) {
+      toast.error("文件稳定观察期需要填写 0 到 300 之间的整数")
+      return
+    }
     cfgSavingRef.current = true
     setCfgSaving(true)
     try {
@@ -202,6 +226,7 @@ export function OrganizerPage() {
         ...(form.retired_cleanup_time && { retired_cleanup_time: form.retired_cleanup_time }),
         ...(form.retired_keep_days !== "" && { retired_keep_days: Number(form.retired_keep_days) }),
         scan_concurrency: Number(form.scan_concurrency),
+        stable_seconds: stableSeconds,
         minutes: Number(form.minutes),
       }
       if (form.cd2_token) payload.cd2_token = form.cd2_token
@@ -291,15 +316,39 @@ export function OrganizerPage() {
 
   const live: OrganizerLive = progress.data ?? data.live
   const liveRunning = live?.running
+  const pipeline = liveRunning?.pipeline
   const liveQueued = live?.queued ?? []
   const selectedRun = liveRunning?.profile_id === profileId ? liveRunning : null
   const queuePosition = liveQueued.findIndex((run) => run.profile_id === profileId) + 1
+  const checkpoint = live?.resumable?.find((run) => run.profile_id === profileId)
   const isRunning = Boolean(selectedRun || queuePosition)
-  const selectedStatus = selectedRun ? (selectedRun.state === "stopping" ? "正在停止" : "整理中") : queuePosition ? "排队中" : "空闲"
+  const selectedStatus = selectedRun
+    ? (selectedRun.state === "stopping" ? (selectedRun.pausing ? "正在暂停" : "正在停止") : "整理中")
+    : queuePosition ? "排队中" : checkpoint ? "有可用断点" : "空闲"
   const terminalMessage = data.profile?.id === profileId && ["done", "failed", "stopped", "interrupted"].includes(data.profile.run_state)
     ? data.profile.run_message
     : ""
-  const trafficEnabled = Boolean(traffic?.settings?.enabled ?? traffic?.enabled)
+
+  const changeRun = async (action: "run" | "fresh" | "pause" | "stop") => {
+    if (runActionRef.current) return
+    runActionRef.current = true
+    setRunActionPending(true)
+    try {
+      const endpoint = action === "fresh" ? "run" : action
+      const params = new URLSearchParams({ profile_id: String(profileId) })
+      if (action === "fresh") params.set("fresh", "true")
+      await api(`/api/organizer/${endpoint}?${params}`, { method: "POST" })
+      const status = await api<OrganizerLive>("/api/organizer/live", { timeoutMs: 5000 }).catch(() => null)
+      progress.updateData((previous) => status ?? previous)
+      toast.info(action === "pause" ? "正在暂停并保存断点" : action === "stop" ? "已取消排队" : "已提交整理任务")
+      void load(profileId, false)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "整理操作未成功")
+    } finally {
+      runActionRef.current = false
+      setRunActionPending(false)
+    }
+  }
 
   return (
     <div className="flex flex-col gap-5">
@@ -307,13 +356,14 @@ export function OrganizerPage() {
         <div>
           <h1 className="text-xl font-semibold tracking-tight">自动整理</h1>
           <p className="text-[13px] text-muted-foreground mt-0.5">
-            扫描 CD2 源目录并按影视识别规则归档；光雅目录请求已内置全局 5 req/s 限速。
+            扫描 CD2 源目录并按影视识别规则归档。发往光鸭挂载的文件请求共用每秒 5 次的发起上限。
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {Array.isArray(data.profiles) && data.profiles.length > 0 && (
             <select
               value={profileId}
+              disabled={runActionPending}
               onChange={(e) => {
                 setLoadedProfileId(null)
                 setProfileId(Number(e.target.value))
@@ -351,35 +401,23 @@ export function OrganizerPage() {
           >
             <Eye /> 预览
           </Button>
-          {isRunning ? (
+          {selectedRun ? (
             <Button
               variant="destructive"
-              onClick={async () => {
-                try {
-                  await api(`/api/organizer/stop?profile_id=${profileId}`, { method: "POST" })
-                  toast.info("已发送停止信号")
-                  load(profileId)
-                } catch (e: any) {
-                  toast.error(e.message)
-                }
-              }}
+              disabled={runActionPending || selectedRun.state === "stopping"}
+              onClick={() => void changeRun("pause")}
             >
-              <Square /> 停止整理
+              <Pause /> {selectedRun.state === "stopping" ? selectedStatus : "暂停整理"}
             </Button>
+          ) : queuePosition ? (
+            <Button variant="outline" disabled={runActionPending} onClick={() => void changeRun("stop")}><Square /> 取消排队</Button>
+          ) : checkpoint ? (
+            <>
+              <Button disabled={runActionPending} onClick={() => void changeRun("run")}><Play /> 继续整理</Button>
+              <Button variant="outline" disabled={runActionPending} onClick={() => void changeRun("fresh")}><RotateCcw /> 全新整理</Button>
+            </>
           ) : (
-            <Button
-              onClick={async () => {
-                try {
-                  await api(`/api/organizer/run?profile_id=${profileId}`, { method: "POST" })
-                  toast.success("已启动自动整理")
-                  load(profileId)
-                } catch (e: any) {
-                  toast.error(e.message)
-                }
-              }}
-            >
-              <Play /> 立即整理
-            </Button>
+            <Button disabled={runActionPending || loadedProfileId !== profileId} onClick={() => void changeRun("run")}><Play /> 立即整理</Button>
           )}
         </div>
       </div>
@@ -395,7 +433,7 @@ export function OrganizerPage() {
           </CardHeader>
           <div className="text-sm font-medium truncate">
             {selectedRun?.current_action || selectedRun?.phase_label ||
-              (queuePosition ? `排队第 ${queuePosition} 位` : terminalMessage || "等待下一次调度或手动触发")}
+              (queuePosition ? `排队第 ${queuePosition} 位` : checkpoint?.message || terminalMessage || "等待下一次调度或手动触发")}
           </div>
           <div className="text-xs text-muted-foreground font-mono truncate">
             源目录：{data.settings?.source || "未配置"}
@@ -415,30 +453,7 @@ export function OrganizerPage() {
           </div>
         </Card>
 
-        <Card>
-          <CardHeader>
-            <span className="text-xs font-medium text-muted-foreground">流量统计与限额</span>
-            <Switch
-              checked={trafficEnabled}
-              onCheckedChange={async (v) => {
-                try {
-                  await api("/api/organizer/traffic", {
-                    method: "POST",
-                    body: JSON.stringify({ enabled: v }),
-                  })
-                  toast.success(v ? "已启用整理流量统计" : "已关闭整理流量统计")
-                  load(profileId)
-                } catch (e: any) {
-                  toast.error(e.message)
-                }
-              }}
-            />
-          </CardHeader>
-          <div className="text-sm font-medium">
-            {trafficEnabled ? "实时统计中（Go 数据面）" : "当前未启用流量统计"}
-          </div>
-          <div className="text-xs text-muted-foreground">支持自动与手动整理并发扫描</div>
-        </Card>
+        <OrganizerTrafficCard />
       </div>
 
       <Card>
@@ -474,11 +489,51 @@ export function OrganizerPage() {
               ))}
             </dl>
             <div className="flex flex-col gap-1 text-sm">
-              <p>{liveRunning.state === "stopping" ? "正在停止，等待当前步骤结束" : liveRunning.current_action || liveRunning.phase_label}</p>
+              <p>{liveRunning.state === "stopping"
+                ? (liveRunning.pausing ? "正在保存断点。已提交的移动会先核对回执。" : "正在停止，等待当前步骤结束")
+                : liveRunning.current_action || liveRunning.phase_label}</p>
               {liveRunning.current_file && (
                 <p className="break-all text-xs text-muted-foreground">当前资源：{liveRunning.current_file}</p>
               )}
             </div>
+            {pipeline && (
+              <dl className="grid gap-2 text-xs sm:grid-cols-3" aria-label="整理队列">
+                <div className="min-w-0 rounded-md bg-secondary/50 px-2.5 py-2">
+                  <dt className="font-medium">发现文件</dt>
+                  <dd className="mt-0.5 break-all text-muted-foreground">{pipeline.directory_action}</dd>
+                </div>
+                <div className="min-w-0 rounded-md bg-secondary/50 px-2.5 py-2">
+                  <dt className="font-medium">核对与识别 <span className="text-muted-foreground">· 待核对 {pipeline.waiting_check}</span></dt>
+                  <dd className="mt-0.5 break-all text-muted-foreground">{pipeline.checking_file || "空闲"}</dd>
+                </div>
+                <div className="min-w-0 rounded-md bg-secondary/50 px-2.5 py-2">
+                  <dt className="font-medium">移动与回执 <span className="text-muted-foreground">· 待移动 {pipeline.waiting_move}</span></dt>
+                  <dd className="mt-0.5 break-all text-muted-foreground">{pipeline.moving_file || "空闲"}</dd>
+                </div>
+              </dl>
+            )}
+            {liveRunning.cd2_queue && (
+              <dl className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4" aria-label="光鸭 CD2 请求队列">
+                {cd2Lanes.map(([lane, label]) => (
+                  <div key={lane} className="rounded-md bg-secondary/50 px-2.5 py-2">
+                    <dt className="font-medium">{label}</dt>
+                    <dd className="mt-0.5 tabular-nums text-muted-foreground">
+                      执行 {liveRunning.cd2_queue![lane].active} · 排队 {liveRunning.cd2_queue![lane].queued}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+            )}
+            {liveRunning.directory_requests != null && (
+              <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs tabular-nums text-muted-foreground">
+                <span>目录请求 {liveRunning.directory_requests} 次</span>
+                <span>累计目录排队 {liveRunning.directory_throttle_seconds ?? 0} 秒</span>
+                <span>累计 CD2 目录响应 {liveRunning.directory_rpc_seconds ?? 0} 秒</span>
+                <span>累计历史归档核对 {liveRunning.history_seconds ?? 0} 秒</span>
+                <span>已略过历史记录 {liveRunning.history_skipped ?? 0} 条</span>
+                <span>待稳定 {liveRunning.counts.unstable ?? 0} 个</span>
+              </div>
+            )}
             {liveRunning.recent.length > 0 && (
               <ul className="flex flex-col gap-1.5 border-t border-border pt-2 text-xs text-muted-foreground">
                 {liveRunning.recent.slice(0, 3).map((event, index) => (
@@ -494,7 +549,10 @@ export function OrganizerPage() {
         {liveQueued.length > 0 && (
           <p className="break-all text-xs text-muted-foreground">排队中：{liveQueued.map((run) => run.profile_name).join("、")}</p>
         )}
-        {!liveRunning && liveQueued.length === 0 && !progress.failed && (
+        {checkpoint && !isRunning && (
+          <p className="text-sm">已保存扫描断点 · 已发现 {checkpoint.scanned} 个视频 · 已处理 {checkpoint.processed} 个。</p>
+        )}
+        {!liveRunning && liveQueued.length === 0 && !checkpoint && !progress.failed && (
           <p className="text-sm text-muted-foreground">{progress.data ? "暂无正在入库的任务" : "正在读取入库状态…"}</p>
         )}
       </Card>
@@ -700,6 +758,20 @@ export function OrganizerPage() {
                 onChange={(e) => setForm((f: any) => ({ ...f, minutes: e.target.value }))}
               />
             </div>
+          </div>
+          <div className="flex flex-col gap-1">
+            <label htmlFor="organizer-stable-seconds" className="text-xs font-medium">文件稳定观察期（秒）</label>
+            <Input
+              id="organizer-stable-seconds"
+              type="number"
+              min={0}
+              max={300}
+              step={1}
+              value={form.stable_seconds}
+              onChange={(e) => setForm((f: any) => ({ ...f, stable_seconds: e.target.value }))}
+              aria-describedby="organizer-stable-help"
+            />
+            <p id="organizer-stable-help" className="text-xs text-muted-foreground">默认 5 秒。填写 0 可跳过观察期，移动前仍会复核源文件。</p>
           </div>
           <div className="flex flex-col gap-1">
             <label htmlFor="organizer-retired" className="text-xs font-medium">淘汰目录</label>

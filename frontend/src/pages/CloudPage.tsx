@@ -94,7 +94,7 @@ export function CloudPage({
             <div>
               <CardTitle>CD2 光雅挂载根路径</CardTitle>
               <CardDescription>
-                用于识别光鸭路径并应用进程全局 5 req/s 目录限速，默认 <span className="font-mono">/光鸭云盘</span>
+                该挂载下的 CD2 文件请求共用每秒 5 次的发起上限，默认 <span className="font-mono">/光鸭云盘</span>
               </CardDescription>
             </div>
           </CardHeader>

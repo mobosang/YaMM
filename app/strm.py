@@ -9,6 +9,7 @@ import tempfile
 import time
 from collections import Counter
 from contextlib import suppress
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
@@ -18,7 +19,7 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import BaseModel, Field
 
-from .cd2 import CD2, DriveError, drive_path, path_segment
+from .cd2 import CD2, DirectoryPhase, DriveError, drive_path, path_segment
 from .organizer import SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS, subtitle_suffix_for_video
 from .organizer_lookup import LookupError
 from .organizer_rules import Review
@@ -37,6 +38,42 @@ FLAG_FIELDS = ('EnableRealtimeMonitor', 'EnableChapterImageExtraction', 'Extract
 _URL_QUERY_RE = re.compile(r'(https?://[^\s?#"\'<>]+)\?[^\s"\'<>]+')
 
 
+@dataclass
+class StrmProgress:
+    directory: str
+    phase: str = 'checking_source'
+    resource: str = ''
+    directories: int = 0
+    videos: int = 0
+    started: float = field(default_factory=time.monotonic)
+    phase_started: float = field(default_factory=time.monotonic)
+    counts: Counter = field(default_factory=Counter)
+    drive: CD2 | None = None
+
+    def set_stage(self, phase, *, directory=None, resource=''):
+        self.phase, self.resource = phase, resource
+        if directory is not None:
+            self.directory = directory
+        self.phase_started = time.monotonic()
+
+    def status(self):
+        now = time.monotonic()
+        phase = self.phase
+        if phase == 'listing':
+            read_phase = getattr(self.drive, 'directory_phase', None)
+            directory_phase = read_phase(self.directory) if read_phase else None
+            if directory_phase is DirectoryPhase.QUEUED:
+                phase = 'directory_queue'
+            elif directory_phase is DirectoryPhase.RESPONSE:
+                phase = 'directory_response'
+        return {
+            'phase': phase, 'directory': self.directory, 'resource': self.resource,
+            'directories': self.directories, 'videos': self.videos, 'elapsed': int(now - self.started),
+            'step_elapsed': int(now - self.phase_started), 'generated': self.counts['generated'],
+            'unchanged': self.counts['unchanged'],
+        }
+
+
 def _sanitize_error_urls(text):
     return _URL_QUERY_RE.sub(r'\1', str(text))
 
@@ -49,6 +86,7 @@ class StrmSettings(BaseModel):
     output: str = Field(max_length=4096)
     mode: Literal['manual', 'poll', 'push'] = 'manual'
     poll_minutes: int = Field(30, ge=1, le=1440)
+    push_rescan_enabled: bool = Field(False, strict=True)
     push_delay: int = Field(30, ge=1, le=600)
     push_token: str = Field('', max_length=8192)
     probe: bool = Field(False, strict=True)
@@ -64,6 +102,13 @@ class StrmSettings(BaseModel):
 
 def under(path, base):
     return path == base or path.startswith(base + '/')
+
+
+def full_scan_interval(config):
+    mode = config.get('mode')
+    if mode == 'poll' or (mode == 'push' and config.get('push_rescan_enabled', False)):
+        return config.get('poll_minutes', 30) * 60
+    return None
 
 
 def checksum(path):
@@ -167,6 +212,8 @@ class Strm:
         self.running = None
         self.plan_running = None
         self.current_resource = ''
+        self.scan_progress = None
+        self.preview_progress = {}
         self.next_full = {}
         self.pending = {}
         self.watchers = {}
@@ -282,6 +329,9 @@ class Strm:
         if self.plan_running == plan_id and plan_id is not None:
             raise ValueError('生成任务运行中，请完成后修改方案')
         config = settings.model_dump()
+        for key in ('poll_minutes', 'push_rescan_enabled'):
+            if key not in settings.model_fields_set and key in current:
+                config[key] = current[key]
         config['name'] = config['name'].strip()
         if not config['name']:
             raise ValueError('请填写 STRM 方案名称')
@@ -356,11 +406,26 @@ class Strm:
                     or any(config.get(k) != current.get(k) for k in ('emby_notify', 'emby_url', 'emby_token', 'emby_root', 'mount'))):
                 self.store.execute("""UPDATE strm_items SET notice_due=NULL,notice_status='配置已变化，已取消'
                     WHERE plan_id=? AND notice_due IS NOT NULL""", (plan_id,))
-        if config['mode'] != 'manual':
-            self.next_full[plan_id] = 0
-        else:
+        interval = full_scan_interval(config)
+        if interval is None or interval != full_scan_interval(current) or config['mode'] != current.get('mode'):
+            self.next_full.pop(plan_id, None)
+        if config['mode'] != 'push':
             self.pending.pop(plan_id, None)
         return plan_id
+
+    def next_full_scan(self, plan_id, config):
+        interval = full_scan_interval(config)
+        if interval is None:
+            return None
+        if plan_id not in self.next_full:
+            last = self.store.rows("""SELECT finished FROM strm_runs WHERE plan_id=?
+                AND trigger IN ('manual','poll') AND state IN ('done','failed') AND finished IS NOT NULL
+                ORDER BY id DESC LIMIT 1""", (plan_id,))
+            if last:
+                self.next_full[plan_id] = last[0]['finished'] + interval
+            else:
+                self.next_full[plan_id] = time.time() + interval if config['mode'] == 'push' else 0
+        return self.next_full[plan_id]
 
     def delete(self, plan_id):
         self.plan(plan_id)
@@ -422,6 +487,7 @@ class Strm:
         if plan_id is not None:
             config = self.plan(plan_id)
             settings = {k: v for k, v in config.items() if k not in SECRET_FIELDS}
+            settings.setdefault('push_rescan_enabled', False)
             settings['output_path'] = self.output_path(config['output']).as_posix()
             settings.update({k + '_saved': bool(config[k]) for k in SECRET_FIELDS})
             public.update(settings=settings, runs=self.store.rows(
@@ -432,22 +498,33 @@ class Strm:
                 total=self.store.rows('SELECT COUNT(*) n FROM strm_items WHERE plan_id=?', (plan_id,))[0]['n'])
         return public
 
-    def live_status(self):
+    def live_status(self, preview_id=None):
         if not self.running or self.running.done():
-            return {'plan_id': None, 'resource': ''}
-        return {'plan_id': self.plan_running, 'resource': self.current_resource}
+            status = {'plan_id': None, 'resource': ''}
+        else:
+            status = {'plan_id': self.plan_running, 'resource': self.current_resource}
+            if self.scan_progress is not None:
+                status['step'] = self.scan_progress.status()
+        if preview_id is not None:
+            progress = self.preview_progress.get(preview_id)
+            status['preview'] = {'id': preview_id, **progress.status()} if progress else None
+        return status
 
     def drive(self, config, push=False):
         base = self.organizer.config(config['profile_id'])
         token = (config['push_token'] if push else '') or base['cd2_token']
         return CD2(base['cd2_url'], token, guangya_mount=self.store.guangya_mount())
 
-    async def walk(self, drive, entry, dir_cache=None):
+    async def walk(self, drive, entry, dir_cache=None, progress=None):
         stack = [entry]
         while stack:
             item = stack.pop()
             if item.directory:
+                if progress is not None:
+                    progress.set_stage('listing', directory=item.path)
                 children = await drive.children(item.path)
+                if progress is not None:
+                    progress.directories += 1
                 if dir_cache is not None:
                     dir_cache[item.path] = children
                 for child in reversed(children):
@@ -455,6 +532,8 @@ class Strm:
                         raise DriveError('CD2 目录条目越界')
                     stack.append(child)
             elif PurePosixPath(item.path).suffix.lower() in VIDEO_EXTENSIONS:
+                if progress is not None:
+                    progress.videos += 1
                 yield item
 
     @staticmethod
@@ -572,20 +651,30 @@ class Strm:
                 log.warning('Subtitle download failed for %s: %s', sub_entry.path, _sanitize_error_urls(error))
         return next_subs, changed
 
-    async def preview(self, plan_id):
+    async def preview(self, plan_id, preview_id=None):
         config = self.plan(plan_id)
         _, output = self.local_output(config['output'])
         paths = []
-        async with self.drive(config) as drive:
-            root = await drive.stat(config['source'])
-            if not root or not root.directory:
-                raise DriveError('CD2 归档目录不可读取')
-            async for item in self.walk(drive, root):
-                rel = item.path[len(config['source']) + 1:]
-                paths.append({'path': config['mount'] + '/' + rel,
-                              'output': (output / Path(rel).with_suffix('.strm')).as_posix()})
-                if len(paths) == 20:
-                    break
+        progress = StrmProgress(config['source'])
+        if preview_id is not None:
+            if preview_id in self.preview_progress:
+                raise ValueError('这次预览已经开始')
+            self.preview_progress[preview_id] = progress
+        try:
+            async with self.drive(config) as drive:
+                progress.drive = drive
+                root = await drive.stat(config['source'])
+                if not root or not root.directory:
+                    raise DriveError('CD2 归档目录不可读取')
+                async for item in self.walk(drive, root, progress=progress):
+                    rel = item.path[len(config['source']) + 1:]
+                    paths.append({'path': config['mount'] + '/' + rel,
+                                  'output': (output / Path(rel).with_suffix('.strm')).as_posix()})
+                    if len(paths) == 20:
+                        break
+        finally:
+            if preview_id is not None:
+                self.preview_progress.pop(preview_id, None)
         return {'items': paths}
 
     def start(self, plan_id, trigger='manual', paths=()):
@@ -595,6 +684,7 @@ class Strm:
         run_id = self.store.execute("INSERT INTO strm_runs(plan_id,trigger,state,started) VALUES (?,?,'running',?)",
                                     (plan_id, trigger, time.time())).lastrowid
         self.plan_running = plan_id
+        self.scan_progress = StrmProgress(config['source'], phase='checking_output')
         self.running = asyncio.create_task(self.scan(plan_id, config, run_id, paths))
         return run_id
 
@@ -741,6 +831,8 @@ class Strm:
                 if old_pointer != (destination + '\n').encode() and hashlib.sha256(old_pointer).hexdigest() != owned.get(pointer):
                     raise Review('已存在指向其他视频的同名 STRM')
             self.current_resource = rel.as_posix()
+            if self.scan_progress is not None:
+                self.scan_progress.set_stage('generating', resource=self.current_resource)
             catalog = self.catalog_for(config, entry, rel, metadata)
             locations = catalog.locations(rel)
             key = self.om_key(entry, catalog)
@@ -872,9 +964,9 @@ class Strm:
             counts['removed'] += int(removed_pointer)
 
     async def scan(self, plan_id, config, run_id, paths):
-        started = time.time()
         metadata = StrmMetadata(self.http, self.organizer.recognition_config(), self.store, config['profile_id'])
-        counts = Counter()
+        progress = self.scan_progress or StrmProgress(config['source'])
+        counts = progress.counts
         state, message, directory_bytes = 'done', '', 0
         try:
             base, directory = self.local_output(config['output'])
@@ -883,6 +975,8 @@ class Strm:
                 raise Review('容器没有本地输出目录的写入权限')
             exports = Exports(directory)
             async with self.drive(config) as drive:
+                progress.drive = drive
+                progress.set_stage('checking_source', directory=config['source'])
                 root = await drive.stat(config['source'])
                 if not root or not root.directory:
                     raise DriveError('CD2 归档目录不可读取，本地文件保留')
@@ -894,12 +988,16 @@ class Strm:
                     raise DriveError('CD2 归档目录身份已变化，本地文件保留')
                 dir_cache = {}
                 for scope in paths or [config['source']]:
+                    if scope != root.path:
+                        progress.set_stage('checking_source', directory=scope)
                     node = root if scope == root.path else await drive.stat(scope)
                     seen = set()
                     if node:
-                        async for entry in self.walk(drive, node, dir_cache=dir_cache):
+                        async for entry in self.walk(drive, node, dir_cache=dir_cache, progress=progress):
                             seen.add(entry.path)
+                            progress.set_stage('checking_video', directory=str(PurePosixPath(entry.path).parent), resource=entry.name)
                             await self.generate(plan_id, config, drive, metadata, exports, entry, counts, run_id, dir_cache=dir_cache)
+                    progress.set_stage('pruning', directory=scope)
                     await self.prune(plan_id, config, drive, exports, root, scope, seen, counts)
                 directory_bytes = drive.directory_bytes
         except asyncio.CancelledError:
@@ -913,13 +1011,16 @@ class Strm:
             state, message = 'failed', '运行发生错误，请查看服务日志'
         finally:
             self.plan_running = None
+            self.scan_progress = None
+            finished = time.time()
             self.store.execute('''UPDATE strm_runs SET finished=?,state=?,message=?,generated=?,unchanged=?,
                 removed=?,issues=?,probe_bytes=?,probe_unknown=?,om_hits=?,directory_bytes=? WHERE id=?''',
-                               (time.time(), state, message, counts['generated'], counts['unchanged'], counts['removed'],
+                               (finished, state, message, counts['generated'], counts['unchanged'], counts['removed'],
                                 counts['issues'], counts['probe_bytes'], counts['probe_unknown'], counts['om_hits'],
                                 directory_bytes, run_id))
-            if not paths:
-                self.next_full[plan_id] = max(started + config['poll_minutes'] * 60, time.time() + 10)
+            interval = full_scan_interval(config)
+            if not paths and interval is not None:
+                self.next_full[plan_id] = finished + interval
 
     def queue(self, plan_id, source, change, delay):
         paths = self.pending.setdefault(plan_id, {})
@@ -1290,7 +1391,8 @@ class Strm:
                         continue
                     paths = self.pending.get(plan_id, {})
                     now = time.time()
-                    if now >= self.next_full.get(plan_id, 0):
+                    due = self.next_full_scan(plan_id, live)
+                    if due is not None and now >= due:
                         for path in [p for p, due in paths.items() if due <= now]:
                             del paths[path]
                         try:
@@ -1298,7 +1400,7 @@ class Strm:
                         except ValueError:
                             self.pending.pop(plan_id, None)
                             continue
-                    else:
+                    elif live['mode'] == 'push':
                         ready = sorted((p for p, due in paths.items() if due <= now), key=len)
                         if ready:
                             scopes = []

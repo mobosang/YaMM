@@ -396,9 +396,9 @@ class GoDataplaneBridgeTests(unittest.IsolatedAsyncioTestCase):
             emby_token='nova-secret',
             emby_root='/strm/out-b',
         ))
-        # Defer full poll so we observe push scheduling cleanly.
-        strm.next_full[plan_a] = time.time() + 3600
-        strm.next_full[plan_b] = time.time() + 3600
+        # A cached deadline must not enable full scans for plans in push-only mode.
+        strm.next_full[plan_a] = 0
+        strm.next_full[plan_b] = 0
 
         dp.queued_events[str(plan_a)] = [{'path': '/光鸭云盘/Media/A/gone.mkv', 'new_path': '', 'is_directory': False}]
         dp.queued_events[str(plan_b)] = [{'path': '/光鸭云盘/Media/B/new.mkv', 'new_path': '', 'is_directory': False}]
@@ -436,6 +436,7 @@ class GoDataplaneBridgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(plan_a, strm.pending)
             self.assertTrue(all(pid != plan_a for pid, _, _ in started))
             self.assertIn((plan_b, 'push', ('/光鸭云盘/Media/B/new.mkv',)), started)
+            self.assertTrue(all(trigger == 'push' for _, trigger, _ in started))
             self.assertIn(plan_b, notified)
         finally:
             release_events.set()
