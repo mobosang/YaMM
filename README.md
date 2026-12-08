@@ -1,4 +1,4 @@
-# TG → 光鸭 · sbtg2cloud
+# TG → 光鸭 · YaMM
 
 在 Unraid（amd64）中运行的 Telegram 分享监听与光鸭云盘自动转存服务。中文 Web 管理页，Telegram 用户账号扫码、光鸭扫码、按频道选择目标目录，文件只在云端转存。
 
