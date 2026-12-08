@@ -2,6 +2,7 @@ import * as React from "react"
 import { Play, Square, Eye, Save, RefreshCw, Plus, RotateCcw, KeyRound, Trash2 } from "lucide-react"
 import { toast } from "@/components/ui/toaster"
 import { api, fmtTime } from "@/lib/api"
+import { useLiveStatus } from "@/lib/use-live-status"
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -26,6 +27,22 @@ interface RecognitionReceipt {
   ai_providers: { id: string; name: string; url: string; model: string; token_set: boolean }[]
 }
 
+interface OrganizerLive {
+  running: {
+    profile_id: number
+    profile_name: string
+    state: "running" | "stopping"
+    phase_label: string
+    elapsed: number
+    scanned: number
+    counts: { done: number; retired: number; review: number }
+    current_file: string
+    current_action: string
+    recent: { at: number; message: string }[]
+  } | null
+  queued: { run_id: number; profile_id: number; profile_name: string }[]
+}
+
 export function OrganizerPage() {
   const [profileId, setProfileId] = React.useState<number>(1)
   const [data, setData] = React.useState<any>({
@@ -40,6 +57,7 @@ export function OrganizerPage() {
   const [loadedProfileId, setLoadedProfileId] = React.useState<number | null>(null)
   const [events, setEvents] = React.useState<any[]>([])
   const [traffic, setTraffic] = React.useState<any>({ settings: { enabled: false } })
+  const progress = useLiveStatus<OrganizerLive>("/api/organizer/live")
   const [cfgSheetOpen, setCfgSheetOpen] = React.useState(false)
   const [cfgSaving, setCfgSaving] = React.useState(false)
   const cfgSavingRef = React.useRef(false)
@@ -271,12 +289,16 @@ export function OrganizerPage() {
     }
   }
 
-  const liveRunning = data.live?.running
-  const liveQueued = Array.isArray(data.live?.queued) ? data.live.queued : []
-  const isRunning =
-    Boolean(data.active) ||
-    Boolean(liveRunning && liveRunning.profile_id === profileId) ||
-    liveQueued.some((q: any) => q.profile_id === profileId)
+  const live: OrganizerLive = progress.data ?? data.live
+  const liveRunning = live?.running
+  const liveQueued = live?.queued ?? []
+  const selectedRun = liveRunning?.profile_id === profileId ? liveRunning : null
+  const queuePosition = liveQueued.findIndex((run) => run.profile_id === profileId) + 1
+  const isRunning = Boolean(selectedRun || queuePosition)
+  const selectedStatus = selectedRun ? (selectedRun.state === "stopping" ? "正在停止" : "整理中") : queuePosition ? "排队中" : "空闲"
+  const terminalMessage = data.profile?.id === profileId && ["done", "failed", "stopped", "interrupted"].includes(data.profile.run_state)
+    ? data.profile.run_message
+    : ""
   const trafficEnabled = Boolean(traffic?.settings?.enabled ?? traffic?.enabled)
 
   return (
@@ -368,11 +390,12 @@ export function OrganizerPage() {
           <CardHeader>
             <span className="text-xs font-medium text-muted-foreground">运行状态</span>
             <Badge variant={isRunning ? "success" : "outline"} dot>
-              {isRunning ? "运行 / 排队中" : data.profile?.run_state || "空闲"}
+              {selectedStatus}
             </Badge>
           </CardHeader>
           <div className="text-sm font-medium truncate">
-            {data.profile?.run_message || "等待下一次调度或手动触发"}
+            {selectedRun?.current_action || selectedRun?.phase_label ||
+              (queuePosition ? `排队第 ${queuePosition} 位` : terminalMessage || "等待下一次调度或手动触发")}
           </div>
           <div className="text-xs text-muted-foreground font-mono truncate">
             源目录：{data.settings?.source || "未配置"}
@@ -417,6 +440,64 @@ export function OrganizerPage() {
           <div className="text-xs text-muted-foreground">支持自动与手动整理并发扫描</div>
         </Card>
       </div>
+
+      <Card>
+        <CardHeader>
+          <div>
+            <CardTitle>入库进度</CardTitle>
+            {liveRunning && (
+              <CardDescription>
+                {liveRunning.profile_name} · {liveRunning.phase_label} · 已运行 {Math.floor(liveRunning.elapsed / 60)} 分 {liveRunning.elapsed % 60} 秒
+              </CardDescription>
+            )}
+          </div>
+          {progress.updatedAt !== null && (
+            <span className="shrink-0 text-xs text-muted-foreground">
+              刷新于 {new Date(progress.updatedAt).toLocaleTimeString("zh-CN", { hour12: false })}
+            </span>
+          )}
+        </CardHeader>
+        {progress.failed && <p role="status" className="text-xs text-muted-foreground">进度刷新失败，稍后自动重试。</p>}
+        {liveRunning && (
+          <>
+            <dl className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+              {[
+                ["已发现视频", liveRunning.scanned],
+                ["已整理入库", liveRunning.counts.done],
+                ["待核对", liveRunning.counts.review],
+                ["已淘汰", liveRunning.counts.retired],
+              ].map(([label, value]) => (
+                <div key={label} className="rounded-md border border-border p-2.5">
+                  <dt className="text-xs text-muted-foreground">{label}</dt>
+                  <dd className="mt-1 text-xl font-semibold tabular-nums">{value}</dd>
+                </div>
+              ))}
+            </dl>
+            <div className="flex flex-col gap-1 text-sm">
+              <p>{liveRunning.state === "stopping" ? "正在停止，等待当前步骤结束" : liveRunning.current_action || liveRunning.phase_label}</p>
+              {liveRunning.current_file && (
+                <p className="break-all text-xs text-muted-foreground">当前资源：{liveRunning.current_file}</p>
+              )}
+            </div>
+            {liveRunning.recent.length > 0 && (
+              <ul className="flex flex-col gap-1.5 border-t border-border pt-2 text-xs text-muted-foreground">
+                {liveRunning.recent.slice(0, 3).map((event, index) => (
+                  <li key={`${event.at}-${index}`} className="flex items-start gap-2">
+                    <time className="shrink-0 tabular-nums">{fmtTime(event.at)}</time>
+                    <span className="min-w-0 break-all">{event.message}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </>
+        )}
+        {liveQueued.length > 0 && (
+          <p className="break-all text-xs text-muted-foreground">排队中：{liveQueued.map((run) => run.profile_name).join("、")}</p>
+        )}
+        {!liveRunning && liveQueued.length === 0 && !progress.failed && (
+          <p className="text-sm text-muted-foreground">{progress.data ? "暂无正在入库的任务" : "正在读取入库状态…"}</p>
+        )}
+      </Card>
 
       {/* Recent Organizer Items */}
       <Card>

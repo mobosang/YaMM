@@ -166,6 +166,7 @@ class Strm:
         self.http = httpx.AsyncClient(timeout=15, trust_env=False)
         self.running = None
         self.plan_running = None
+        self.current_resource = ''
         self.next_full = {}
         self.pending = {}
         self.watchers = {}
@@ -430,6 +431,11 @@ class Strm:
                                       (plan_id, (page - 1) * 25)),
                 total=self.store.rows('SELECT COUNT(*) n FROM strm_items WHERE plan_id=?', (plan_id,))[0]['n'])
         return public
+
+    def live_status(self):
+        if not self.running or self.running.done():
+            return {'plan_id': None, 'resource': ''}
+        return {'plan_id': self.plan_running, 'resource': self.current_resource}
 
     def drive(self, config, push=False):
         base = self.organizer.config(config['profile_id'])
@@ -734,6 +740,7 @@ class Strm:
                 old_pointer = path.read_bytes()
                 if old_pointer != (destination + '\n').encode() and hashlib.sha256(old_pointer).hexdigest() != owned.get(pointer):
                     raise Review('已存在指向其他视频的同名 STRM')
+            self.current_resource = rel.as_posix()
             catalog = self.catalog_for(config, entry, rel, metadata)
             locations = catalog.locations(rel)
             key = self.om_key(entry, catalog)
@@ -832,6 +839,8 @@ class Strm:
                         message='本地写入或校验失败' if isinstance(error, OSError) else str(error),
                         notice_due=None)
             counts['issues'] += 1
+        finally:
+            self.current_resource = ''
 
     async def prune(self, plan_id, config, drive, exports, root, scope, seen, counts):
         prefix = scope + '/'
@@ -903,6 +912,7 @@ class Strm:
             log.exception('STRM plan %d failed', plan_id)
             state, message = 'failed', '运行发生错误，请查看服务日志'
         finally:
+            self.plan_running = None
             self.store.execute('''UPDATE strm_runs SET finished=?,state=?,message=?,generated=?,unchanged=?,
                 removed=?,issues=?,probe_bytes=?,probe_unknown=?,om_hits=?,directory_bytes=? WHERE id=?''',
                                (time.time(), state, message, counts['generated'], counts['unchanged'], counts['removed'],
@@ -910,7 +920,6 @@ class Strm:
                                 directory_bytes, run_id))
             if not paths:
                 self.next_full[plan_id] = max(started + config['poll_minutes'] * 60, time.time() + 10)
-            self.plan_running = None
 
     def queue(self, plan_id, source, change, delay):
         paths = self.pending.setdefault(plan_id, {})

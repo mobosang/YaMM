@@ -17,7 +17,7 @@ from app import cd2_pb2 as cd2_wire
 from app.cd2 import CD2, DriveError, Entry
 from app.store import Store
 from app.strm import FLAG_FIELDS, Strm, StrmSettings
-from app.strm_metadata import MIB, Probe, mediainfo
+from app.strm_metadata import MIB, Probe, StrmMetadata, mediainfo
 
 
 SOURCE = '/光鸭云盘/Media'
@@ -130,6 +130,28 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.scan())['unchanged'], 1)
         self.assertEqual(len(self.requests), count)
         self.drive.download_link.assert_not_called()
+
+    async def test_live_status_follows_the_resource_being_generated(self):
+        describing = asyncio.Event()
+        resume = asyncio.Event()
+        describe = StrmMetadata.describe
+
+        async def wait_for_metadata(metadata, rel, catalog):
+            describing.set()
+            await resume.wait()
+            return await describe(metadata, rel, catalog)
+
+        with patch.object(StrmMetadata, 'describe', wait_for_metadata):
+            self.strm.start(self.plan)
+            try:
+                await asyncio.wait_for(describing.wait(), timeout=2)
+                self.assertEqual(self.strm.live_status(), {'plan_id': self.plan, 'resource': FILE})
+                self.assertFalse((self.out / STREAM).exists())
+            finally:
+                resume.set()
+                await self.strm.running
+        self.assertTrue((self.out / STREAM).exists())
+        self.assertEqual(self.strm.live_status(), {'plan_id': None, 'resource': ''})
 
     async def test_local_output_picker_and_generation_in_mounted_directory(self):
         library = self.shared / '1'

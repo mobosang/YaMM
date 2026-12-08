@@ -408,6 +408,11 @@ async def strm_status(plan_id: int | None = Query(None, ge=1), page: int = Query
     return app.state.strm.status(plan_id, page)
 
 
+@app.get('/api/strm/live')
+async def strm_live():
+    return app.state.strm.live_status()
+
+
 @app.post('/api/strm/settings')
 async def strm_save(value: StrmSettings, plan_id: int | None = Query(None, ge=1)):
     saved_id = app.state.strm.save(value, plan_id)
@@ -450,6 +455,11 @@ async def strm_delete(plan_id: int):
 @app.get('/api/organizer')
 async def organizer_status(page: int = Query(1, ge=1, le=1_000_000), profile_id: int = Query(1, ge=1)):
     return app.state.organizer.status(page, profile_id)
+
+
+@app.get('/api/organizer/live')
+async def organizer_live():
+    return app.state.organizer.live_status()
 
 
 @app.post('/api/organizer/profiles')

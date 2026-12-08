@@ -1,13 +1,22 @@
 import * as React from "react"
-import { Plus, FolderCog, Play, Eye, Trash2, RefreshCw } from "lucide-react"
+import { Plus, FolderCog, Play, Eye, Trash2, RefreshCw, LoaderCircle } from "lucide-react"
 import { toast } from "@/components/ui/toaster"
 import { api, fmtTime } from "@/lib/api"
+import { useLiveStatus } from "@/lib/use-live-status"
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input, Textarea } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Badge } from "@/components/ui/badge"
 import { Sheet } from "@/components/ui/sheet"
+
+type PreviewPlan = { id: number; name?: string }
+type PreviewItem = { output: string; path: string }
+type Preview = { plan: PreviewPlan } & (
+  | { status: "loading" }
+  | { status: "ready"; items: PreviewItem[] }
+  | { status: "error"; message: string }
+)
 
 export function StrmPage() {
   const [data, setData] = React.useState<any>({ plans: [], stats: {}, mounts: [], effective_mounts: [], items: [] })
@@ -16,10 +25,10 @@ export function StrmPage() {
   const [mountsText, setMountsText] = React.useState("")
   const [planOpen, setPlanOpen] = React.useState(false)
   const [editingPlanId, setEditingPlanId] = React.useState<number | null>(null)
-  const [selectedPlanId, setSelectedPlanId] = React.useState<number | null>(null)
-  const [previewItems, setPreviewItems] = React.useState<any[] | null>(null)
+  const [preview, setPreview] = React.useState<Preview | null>(null)
+  const progress = useLiveStatus<{ plan_id: number | null; resource: string }>("/api/strm/live")
   const editSeqRef = React.useRef(0)
-  const previewSeqRef = React.useRef(0)
+  const previewRequestRef = React.useRef<{ planId: number; controller: AbortController } | null>(null)
 
   const [planForm, setPlanForm] = React.useState({
     name: "",
@@ -55,9 +64,45 @@ export function StrmPage() {
     }
   }, [])
 
+  const cancelPreviewRequest = React.useCallback(() => {
+    const request = previewRequestRef.current
+    previewRequestRef.current = null
+    request?.controller.abort()
+  }, [])
+
   React.useEffect(() => {
     load()
-  }, [load])
+    return cancelPreviewRequest
+  }, [load, cancelPreviewRequest])
+
+  const loadPreview = async (plan: PreviewPlan) => {
+    if (previewRequestRef.current?.planId === plan.id) return
+    cancelPreviewRequest()
+    const request = { planId: plan.id, controller: new AbortController() }
+    previewRequestRef.current = request
+    setPreview({ plan, status: "loading" })
+    try {
+      const res = await api<{ items: PreviewItem[] }>(`/api/strm/preview?plan_id=${encodeURIComponent(plan.id)}`, {
+        method: "POST",
+        signal: request.controller.signal,
+        timeoutMs: 60000,
+      })
+      if (previewRequestRef.current === request) {
+        setPreview({ plan, status: "ready", items: res.items || [] })
+      }
+    } catch (e) {
+      if (previewRequestRef.current === request) {
+        setPreview({ plan, status: "error", message: e instanceof Error ? e.message : "读取 STRM 预览失败" })
+      }
+    } finally {
+      if (previewRequestRef.current === request) previewRequestRef.current = null
+    }
+  }
+
+  const closePreview = () => {
+    cancelPreviewRequest()
+    setPreview(null)
+  }
 
   const openNewPlan = () => {
     editSeqRef.current++
@@ -240,8 +285,10 @@ export function StrmPage() {
                   </td>
                 </tr>
               ) : (
-                data.plans.map((p: any) => (
-                  <tr key={p.id} className="border-b border-border last:border-0 hover:bg-accent/50">
+                data.plans.map((p: any) => {
+                  const running = progress.data ? progress.data.plan_id === p.id : Boolean(p.running)
+                  const resource = running ? progress.data?.resource : undefined
+                  return <tr key={p.id} className="border-b border-border last:border-0 hover:bg-accent/50">
                     <td className="py-2.5 px-3">
                       <div className="font-medium">{p.name || `方案 #${p.id}`}</div>
                       <div className="text-xs text-muted-foreground font-mono">
@@ -249,30 +296,25 @@ export function StrmPage() {
                       </div>
                     </td>
                     <td className="py-2.5 px-3">
-                      <Badge variant={p.running ? "success" : "outline"} dot>
-                        {p.running ? "运行中" : p.mode === "push" ? "推送监听" : p.mode === "poll" ? "定时轮询" : "手动模式"}
-                      </Badge>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge variant={running ? "success" : "outline"} dot>
+                          {running ? "运行中" : p.mode === "push" ? "推送监听" : p.mode === "poll" ? "定时轮询" : "手动模式"}
+                        </Badge>
+                        {running && progress.failed && <span className="text-xs text-muted-foreground">进度刷新失败</span>}
+                        {running && !progress.failed && progress.data && (
+                          <span className="max-w-72 truncate text-xs text-muted-foreground" title={resource}>
+                            {resource ? resource.split("/").pop() : "正在检查目录"}
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="py-2.5 px-3 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1">
                         <Button
                           variant="outline"
                           size="sm"
-                          onClick={async () => {
-                            const seq = ++previewSeqRef.current
-                            try {
-                              const res = await api<any>(`/api/strm/preview?plan_id=${encodeURIComponent(p.id)}`, {
-                                method: "POST",
-                                timeoutMs: 60000,
-                              })
-                              if (seq !== previewSeqRef.current) return
-                              setSelectedPlanId(p.id)
-                              setPreviewItems(res.items || [])
-                              toast.success(`预览到 ${(res.items || []).length} 条路径`)
-                            } catch (e: any) {
-                              if (seq === previewSeqRef.current) toast.error(e.message)
-                            }
-                          }}
+                          disabled={preview?.status === "loading" && preview.plan.id === p.id}
+                          onClick={() => loadPreview({ id: p.id, name: p.name })}
                         >
                           <Eye /> 预览
                         </Button>
@@ -315,44 +357,57 @@ export function StrmPage() {
                       </div>
                     </td>
                   </tr>
-                ))
+                })
               )}
             </tbody>
           </table>
         </div>
       </Card>
 
-      {previewItems && (
-        <Card>
-          <CardHeader>
-            <div>
-              <CardTitle>路径预览（方案 #{selectedPlanId}）</CardTitle>
-              <CardDescription>最多展示 20 条，仅读取 CD2 目录与文件属性</CardDescription>
-            </div>
-            <Button variant="ghost" size="sm" onClick={() => setPreviewItems(null)}>
-              收起
-            </Button>
-          </CardHeader>
-          <div className="rounded-lg border border-border overflow-x-auto">
-            <table className="w-full text-xs border-collapse">
-              <thead>
-                <tr className="border-b border-border bg-secondary/60 text-muted-foreground">
-                  <th className="py-2 px-3 text-left font-medium">本地输出文件</th>
-                  <th className="py-2 px-3 text-left font-medium">写入 STRM 原片路径</th>
-                </tr>
-              </thead>
-              <tbody>
-                {previewItems.map((it, i) => (
-                  <tr key={i} className="border-b border-border last:border-0">
-                    <td className="py-2 px-3 font-mono">{it.output || it.local_path}</td>
-                    <td className="py-2 px-3 font-mono text-muted-foreground">{it.path || it.strm || it.target || it.source_path}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+      <Sheet
+        open={preview !== null}
+        onOpenChange={(open) => { if (!open) closePreview() }}
+        title={preview ? `路径预览 · ${preview.plan.name || `方案 #${preview.plan.id}`}` : "路径预览"}
+        description="最多展示 20 条路径，仅读取 CD2 目录与文件属性。"
+        className="w-[min(760px,calc(100vw-16px))]"
+        footer={<Button variant="outline" onClick={closePreview}>关闭</Button>}
+      >
+        {preview?.status === "loading" && (
+          <p role="status" className="flex items-center gap-2 py-4 text-sm text-muted-foreground">
+            <LoaderCircle className="size-4 animate-spin" /> 正在读取 CD2 目录…
+          </p>
+        )}
+        {preview?.status === "error" && (
+          <div className="flex items-start justify-between gap-3">
+            <p role="alert" className="py-1 text-sm text-destructive">{preview.message}</p>
+            <Button variant="outline" size="sm" onClick={() => loadPreview(preview.plan)}>重试</Button>
           </div>
-        </Card>
-      )}
+        )}
+        {preview?.status === "ready" && (
+          preview.items.length === 0 ? (
+            <p role="status" className="py-4 text-sm text-muted-foreground">归档目录中没有视频</p>
+          ) : (
+            <div className="rounded-lg border border-border overflow-hidden">
+              <table className="w-full table-fixed text-xs border-collapse">
+                <thead>
+                  <tr className="border-b border-border bg-secondary/60 text-muted-foreground">
+                    <th className="py-2 px-3 text-left font-medium">本地输出文件</th>
+                    <th className="py-2 px-3 text-left font-medium">写入 STRM 原片路径</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {preview.items.map((item) => (
+                    <tr key={item.path} className="border-b border-border last:border-0">
+                      <td className="py-2 px-3 align-top break-all font-mono">{item.output}</td>
+                      <td className="py-2 px-3 align-top break-all font-mono text-muted-foreground">{item.path}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )
+        )}
+      </Sheet>
 
       {Array.isArray(data.items) && data.items.length > 0 && (
         <Card>

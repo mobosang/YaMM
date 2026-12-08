@@ -1214,10 +1214,9 @@ class Organizer:
                     async for entry in walker:
                         if run:
                             run.check()
-                            if not only_paths:
-                                run.scanned += 1
+                            run.scanned += 1
                             if run.processed > 0:
-                                run.set_stage('scanning', f'已发现 {run.scanned} 个视频（已整理 {run.processed} 个），继续扫描', entry.name)
+                                run.set_stage('scanning', f'已发现 {run.scanned} 个视频（已处理 {run.processed} 个），继续扫描', entry.name)
                             else:
                                 run.set_stage('scanning', f'已发现 {run.scanned} 个视频，正在核对', entry.name)
                         if not preview and not self.config(profile_id)['enabled']:

@@ -90,7 +90,7 @@ test('OrganizerPage reads settings, live.running object, minutes, and exposes sh
   const src = readSrc('pages/OrganizerPage.tsx');
   assert.match(src, /org\.settings/);
   assert.match(src, /loadedProfileId\s*!==\s*profileId/);
-  assert.match(src, /liveRunning\s*&&\s*liveRunning\.profile_id\s*===\s*profileId/);
+  assert.match(src, /liveRunning\?\.profile_id\s*===\s*profileId/);
   assert.match(src, /minutes:\s*Number\(form\.minutes\)/);
   assert.match(src, /\/api\/organizer\/recognition/);
   assert.match(src, /data\.items/);
@@ -191,13 +191,37 @@ test('OrganizerPage permits only one pending plan save and unlocks after an erro
   assert.match(src, /disabled=\{cfgSaving \|\| loadedProfileId !== profileId\}/);
 });
 
-test('StrmPage and CleanupPage use extended timeouts, historyListSeqRef, and duplicate-enqueue reconciliation', () => {
+test('STRM preview opens while the request is pending and handles errors and empty results in place', () => {
   const strm = readSrc('pages/StrmPage.tsx');
+  const loadPreview = strm.slice(strm.indexOf('const loadPreview'), strm.indexOf('const closePreview'));
+  assert.match(loadPreview, /setPreview\(\{ plan, status: "loading" \}\)[\s\S]*await api/);
+  assert.match(loadPreview, /signal: request\.controller\.signal/);
+  assert.match(loadPreview, /if \(previewRequestRef\.current === request\)/);
+  assert.match(loadPreview, /timeoutMs:\s*60000/);
+  assert.match(strm, /open=\{preview !== null\}/);
+  assert.match(strm, /role="alert"[^>]*>\{preview\.message\}/);
+  assert.match(strm, /归档目录中没有视频/);
+  assert.match(strm, /\{item\.output\}/);
+  assert.match(strm, /\{item\.path\}/);
+});
+
+test('STRM and Organizer pages poll live progress without reloading settings', () => {
+  const strm = readSrc('pages/StrmPage.tsx');
+  const organizer = readSrc('pages/OrganizerPage.tsx');
+  const polling = readSrc('lib/use-live-status.ts');
+  assert.match(strm, /useLiveStatus.*\/api\/strm\/live/);
+  assert.match(strm, /progress\.data\?\.resource/);
+  assert.match(organizer, /useLiveStatus.*\/api\/organizer\/live/);
+  assert.match(organizer, /已发现视频", liveRunning\.scanned/);
+  assert.match(organizer, /已整理入库", liveRunning\.counts\.done/);
+  assert.match(organizer, /liveRunning\.current_action/);
+  assert.match(polling, /window\.setTimeout\(tick, 2000\)/);
+  assert.match(polling, /request\?\.abort\(\)/);
+});
+
+test('CleanupPage uses extended timeouts, historyListSeqRef, and duplicate-enqueue reconciliation', () => {
   const cleanup = readSrc('pages/CleanupPage.tsx');
   const mainPy = fs.readFileSync(path.join(ROOT, 'app', 'main.py'), 'utf8');
-  assert.match(strm, /previewSeqRef/);
-  assert.match(strm, /it\.path\s*\|\|/);
-  assert.match(strm, /timeoutMs:\s*60000/);
   assert.match(cleanup, /state\?\.directory_clear/);
   assert.match(cleanup, /timeoutMs:\s*55000/);
   assert.match(cleanup, /historyOpSeqRef/);
