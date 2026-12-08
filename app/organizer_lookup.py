@@ -15,6 +15,9 @@ from .organizer_rules import Clues, Review, SEASON, TMDB_TAG, category_field, na
 
 AI_TIMEOUT_REVIEW = 'AI 识别超时，待核对'
 MAX_CALL_DETAIL_CHARS = 16000
+MOVIE_DIRECTORY_NAMES = {'电影', 'movie', 'movies', 'movie电影', 'movies电影', '电影movie', '电影movies'}
+TV_DIRECTORY_NAMES = {'电视剧', '剧集', 'tv', 'tvshow', 'tvshows', 'tvseries', 'tvdrama', 'tvdramas',
+                      'tv电视剧', 'tvdrama电视剧', 'tvseries电视剧'}
 
 
 def _truncate_detail(value, limit=MAX_CALL_DETAIL_CHARS):
@@ -238,8 +241,47 @@ class TMDB:
         date = item.get('release_date' if kind == 'movie' else 'first_air_date') or ''
         return int(date[:4]) if isinstance(date, str) and date[:4].isdigit() else None
 
-    async def match(self, clues, filename=''):
+    @staticmethod
+    def directory_type(clues, source_path):
+        if clues.kind or not source_path:
+            return '', ()
+        folders = dirname(source_path).split('/')
+        directory_names = {name_key(folder) for folder in folders}
+        movie = bool(directory_names & MOVIE_DIRECTORY_NAMES)
+        tv = bool(directory_names & TV_DIRECTORY_NAMES) or any(
+            SEASON.fullmatch(TMDB_TAG.sub('', folder).strip()) for folder in folders
+        )
+        if movie == tv or (movie and (clues.episodes or clues.season is not None)):
+            return '', ()
+        kind = 'movie' if movie else 'tv'
+        hints = [clues]
+        for folder in folders[-2:]:
+            if str(clues.tmdb) not in TMDB_TAG.findall(folder):
+                continue
+            try:
+                tagged = parse_name(folder)
+            except Review:
+                return '', ()
+            if clues.year is not None and tagged.year is not None and clues.year != tagged.year:
+                return '', ()
+            if kind == 'movie' and (tagged.kind or tagged.season is not None):
+                return '', ()
+            hints.append(tagged)
+        return kind, hints
+
+    def matches_title_and_year(self, data, kind, hints):
+        year = self.year(data, kind)
+        names = self.names(data, kind) - {''}
+        return year is not None and any(
+            hint.year == year and any(name_key(title) in names for title in (hint.title, hint.en_title) if title)
+            for hint in hints
+        )
+
+    async def match(self, clues, filename='', *, source_path=''):
+        preferred_kind, directory_hints = self.directory_type(clues, source_path)
         kinds = [clues.kind] if clues.kind else ['movie', 'tv']
+        if preferred_kind == 'tv':
+            kinds.reverse()
         query_keys = []
         queries = []
         for raw_title in (clues.title, getattr(clues, 'en_title', '')):
@@ -253,6 +295,8 @@ class TMDB:
             for kind in kinds:
                 data = await self.detail(kind, clues.tmdb, filename)
                 if data:
+                    if kind == preferred_kind and self.matches_title_and_year(data, kind, directory_hints):
+                        return kind, clues.tmdb
                     results.append((kind, clues.tmdb, data))
             if len(results) == 1:
                 return results[0][:2]
@@ -311,6 +355,10 @@ class TMDB:
                         if score > prev:
                             scored[(kind, fid)] = score
                             candidate_items[(kind, fid)] = item
+                if kind == preferred_kind and len(candidate_items) == 1:
+                    item = next(iter(candidate_items.values()))
+                    if self.matches_title_and_year(item, kind, directory_hints):
+                        return
 
         await search_and_score(use_year=True)
         if not scored and clues.year is not None:
@@ -453,7 +501,7 @@ class TMDB:
                                    'episodes': list(clues.episodes)}
         else:
             try:
-                kind, fid = await self.match(clues, file.name)
+                kind, fid = await self.match(clues, file.name, source_path=source)
             except Review:
                 if clues.tmdb:
                     raise
@@ -521,7 +569,7 @@ class TMDB:
                                     episodes=clues.episodes or suggested.episodes)
                     if clues.episodes:
                         clues = replace(clues, kind='tv')
-                    kind, fid = await self.match(clues, file.name)
+                    kind, fid = await self.match(clues, file.name, source_path=source)
 
         clues = replace(clues, kind=kind, tmdb=fid)
         if kind == 'tv' and not verified_season:

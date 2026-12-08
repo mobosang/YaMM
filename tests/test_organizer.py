@@ -19,7 +19,7 @@ from app.cleanup import targets_manifest
 from app.cloud import Cloud
 from app.organizer import Organizer, ScanProgress, ScanStopped
 from app.organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB, TMDBRequestPool
-from app.organizer_rules import Rules, filename_quality, parse_name
+from app.organizer_rules import Review, Rules, filename_quality, parse_name
 from app.store import Store
 from app.strm_metadata import StrmMetadata
 from app.worker import Worker
@@ -1235,7 +1235,10 @@ tv:
             self.assertEqual(ai_calls, 1)
 
     async def test_tagged_obfuscated_folder_disambiguates_movie_vs_tv_by_year(self):
+        requests = []
+
         def handler(request):
+            requests.append(request.url.path)
             if request.url.path == '/3/movie/23168':
                 return httpx.Response(200, json={'id': 23168, 'title': '城中大盗', 'original_title': 'The Town', 'release_date': '2010-09-15'})
             if request.url.path == '/3/tv/23168':
@@ -1244,9 +1247,81 @@ tv:
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             lookup = TMDB(client, {'tmdb_token': 'test-token'}, Rules([RULES], '', ''))
-            entry = Entry('/光鸭云盘/Media待刮削/C_中=大盗 (2010) [tmdbid=23168]/movie.2160p.mkv', 'm1', size=100)
+            entry = Entry(f'{SOURCE}/🎬MOVIE - 电影/C_中=大盗 (2010) [tmdbid=23168]/movie.2160p.mkv', 'm1', size=100)
             clues, media = await lookup.recognize(entry)
             self.assertEqual((clues.kind, clues.tmdb, media['title'], media['year']), ('movie', 23168, '城中大盗', 2010))
+        self.assertEqual(requests, ['/3/movie/23168', '/3/tv/23168'])
+
+    async def test_verified_movie_directory_and_title_use_only_movie_endpoints(self):
+        requests = []
+        movie = {'id': 25539, 'title': '奇谋妙计五福星', 'original_title': 'Winners & Sinners',
+                 'release_date': '1983-07-07'}
+
+        def handler(request):
+            path = request.url.path
+            requests.append(path)
+            if path == '/3/movie/25539':
+                return httpx.Response(200, json=movie)
+            if path == '/3/search/movie':
+                return httpx.Response(200, json={'results': [movie]})
+            if path == '/3/tv/25539':
+                return httpx.Response(200, json={'id': 25539, 'name': '同编号剧集', 'first_air_date': '1995-01-01'})
+            return httpx.Response(200, json={'results': []})
+
+        samples = (
+            ('奇谋妙计五福星 (1983) [tmdbid-25539]/Winners.&.Sinners.BluRay.mkv', ['/3/movie/25539']),
+            ('合集/Winners.&.Sinners.1983.1080p.mkv', ['/3/search/movie', '/3/movie/25539']),
+        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            for path, expected in samples:
+                with self.subTest(path=path):
+                    requests.clear()
+                    lookup = TMDB(client, {'tmdb_token': 'test-token'}, Rules([RULES], '', ''))
+                    entry = Entry(f'{SOURCE}/🎬MOVIE - 电影/{path}', 'm1', size=100)
+                    clues, media = await lookup.recognize(entry)
+                    self.assertEqual((clues.kind, clues.tmdb, media['year']), ('movie', 25539, 1983))
+                    self.assertEqual(requests, expected)
+
+    async def test_short_episode_marker_uses_tv_and_missing_movie_falls_back(self):
+        requests = []
+
+        def handler(request):
+            path = request.url.path
+            requests.append(path)
+            if path == '/3/tv/123':
+                return httpx.Response(200, json={'id': 123, 'name': '测试剧集', 'first_air_date': '2020-01-01'})
+            if path == '/3/tv/123/season/1':
+                return httpx.Response(200, json={'episodes': [{'episode_number': 1}]})
+            return httpx.Response(404)
+
+        folder = f'{SOURCE}/🎬MOVIE - 电影/测试剧集 (2020) [tmdbid-123]'
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            lookup = TMDB(client, {'tmdb_token': 'test-token'}, Rules([RULES], '', ''))
+            entry = Entry(f'{folder}/测试剧集.S1E1.1080p.mkv', 'series1', size=100)
+            clues, _ = await lookup.recognize(entry)
+            self.assertEqual((clues.kind, clues.season, clues.episodes), ('tv', 1, (1,)))
+            self.assertEqual(requests, ['/3/tv/123', '/3/tv/123/season/1'])
+
+            requests.clear()
+            lookup = TMDB(client, {'tmdb_token': 'test-token'}, Rules([RULES], '', ''))
+            entry = Entry(f'{folder}/测试剧集.1080p.mkv', 'series2', size=100)
+            with self.assertRaisesRegex(Review, '季集尚未识别'):
+                await lookup.recognize(entry)
+            self.assertEqual(requests, ['/3/movie/123', '/3/tv/123'])
+
+    async def test_series_directory_confirms_tv_before_probing_movie(self):
+        requests = []
+
+        def handler(request):
+            requests.append(request.url.path)
+            return httpx.Response(200, json={'id': 123, 'name': '测试剧集', 'first_air_date': '2020-01-01'})
+
+        path = f'{SOURCE}/📺TV DRAMA - 电视剧/测试剧集 (2020) [tmdbid-123]/video.mkv'
+        clues = parse_name('video', '测试剧集 (2020) [tmdbid-123]')
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            lookup = TMDB(client, {'tmdb_token': 'test-token'}, Rules([RULES], '', ''))
+            self.assertEqual(await lookup.match(clues, 'video.mkv', source_path=path), ('tv', 123))
+        self.assertEqual(requests, ['/3/tv/123'])
 
     async def test_guangya_166_falls_back_to_english_folder_and_resumes_rename(self):
         self.scan.save({'mode': 'builtin', 'enabled': True, 'rename': True, 'wash': False,
