@@ -49,8 +49,10 @@ interface OrganizerLive {
     pipeline?: {
       directory_action: string
       checking_file: string
+      checking_action?: string
       moving_file: string
       waiting_check: number
+      check_capacity?: number
       waiting_move: number
     } | null
     recent: { at: number; message: string }[]
@@ -503,8 +505,13 @@ export function OrganizerPage() {
                   <dd className="mt-0.5 break-all text-muted-foreground">{pipeline.directory_action}</dd>
                 </div>
                 <div className="min-w-0 rounded-md bg-secondary/50 px-2.5 py-2">
-                  <dt className="font-medium">核对与识别 <span className="text-muted-foreground">· 待核对 {pipeline.waiting_check}</span></dt>
-                  <dd className="mt-0.5 break-all text-muted-foreground">{pipeline.checking_file || "空闲"}</dd>
+                  <dt className="font-medium">
+                    核对与识别 <span className="text-muted-foreground">· 待核对 {pipeline.waiting_check}{pipeline.check_capacity ? `/${pipeline.check_capacity}` : ""}</span>
+                  </dt>
+                  <dd className="mt-0.5 break-all text-muted-foreground">
+                    {pipeline.checking_action && <span className="block">{pipeline.checking_action}</span>}
+                    {pipeline.checking_file || (!pipeline.checking_action && "空闲")}
+                  </dd>
                 </div>
                 <div className="min-w-0 rounded-md bg-secondary/50 px-2.5 py-2">
                   <dt className="font-medium">移动与回执 <span className="text-muted-foreground">· 待移动 {pipeline.waiting_move}</span></dt>
@@ -739,14 +746,19 @@ export function OrganizerPage() {
           </div>
           <div className="grid grid-cols-2 gap-2.5">
             <div className="flex flex-col gap-1">
-              <label className="text-xs font-medium">扫描并发数</label>
+              <label htmlFor="organizer-scan-concurrency" className="text-xs font-medium">目录预读并发数</label>
               <Input
+                id="organizer-scan-concurrency"
+                aria-describedby="organizer-scan-concurrency-help"
                 type="number"
                 min={1}
                 max={16}
                 value={form.scan_concurrency}
                 onChange={(e) => setForm((f: any) => ({ ...f, scan_concurrency: e.target.value }))}
               />
+              <p id="organizer-scan-concurrency-help" className="text-xs text-muted-foreground">
+                完整扫描和预览的预读上限。光鸭列目录平时每秒 1 次，独占时最高每秒 4 次，最多同时等待 2 个响应。
+              </p>
             </div>
             <div className="flex flex-col gap-1">
               <label className="text-xs font-medium">轮询间隔（分钟）</label>

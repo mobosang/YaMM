@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from app.cd2 import Entry
 from app.organizer import PLAN_SETTINGS, CachedDrive, Organizer
 from app.organizer_lookup import TMDB
-from app.organizer_rules import Clues
+from app.organizer_rules import Clues, parse_name
 from app.store import Store
 
 
@@ -344,16 +344,17 @@ class OrganizerPerformanceTests(unittest.IsolatedAsyncioTestCase):
         self.organizer.rules = lambda cfg: SimpleNamespace(naming={'standard': {}})
 
         async def identify(lookup, rules, cfg, entry):
-            return ()
+            return SimpleNamespace(clues=Clues(entry.name, None, 'movie', None, None, ()))
 
-        async def fake_plan(drv, lookup, rules, cfg, entry, scope, *, identified=None):
+        async def fake_plan(drv, lookup, rules, cfg, entry, scope, *, identified=None, fresh_dirs=None):
             events.append(('plan', entry.path))
             return {
                 'title': 'Show', 'tmdb': 1, 'kind': 'tv', 'destination': f'{archive}/{entry.name}',
                 'retired': [], 'message': 'ok', 'steps': [],
             }
 
-        async def fake_apply(drv, rec, cfg, run=None, lookup=None, refreshed_parents=None):
+        async def fake_apply(drv, rec, cfg, run=None, lookup=None, refreshed_parents=None, *, prepare=None):
+            await prepare({})
             events.append(('apply', rec['source']))
             if rec['source'] == first:
                 first_archived.set()
@@ -375,9 +376,9 @@ class OrganizerPerformanceTests(unittest.IsolatedAsyncioTestCase):
         self.organizer.rules = lambda cfg: SimpleNamespace(naming={'standard': {}})
 
         async def identify(lookup, rules, config, entry):
-            return ()
+            return SimpleNamespace(clues=Clues(entry.name, None, 'movie', None, None, ()))
 
-        async def plan(drv, lookup, rules, config, entry, scope, *, identified=None):
+        async def plan(drv, lookup, rules, config, entry, scope, *, identified=None, fresh_dirs=None):
             destination = f'{archive}/{entry.name}'
             item = {'path': entry.path, 'id': entry.id, 'size': entry.size, 'modified': entry.modified}
             step = {'mode': 'move', 'source': entry.path, 'destination': destination, 'entry': item, 'retire': False}
@@ -388,6 +389,68 @@ class OrganizerPerformanceTests(unittest.IsolatedAsyncioTestCase):
 
         self.organizer.plan = plan
         self.organizer.identify_candidate = identify
+
+    async def test_waits_for_series_evidence_only_when_identification_can_use_it(self):
+        source, archive = '/光鸭云盘/in', '/光鸭云盘/Media'
+        folder = f'{source}/合集'
+        first = f'{folder}/Sample.S01E01.[tmdbid-1].mkv'
+        movie = f'{folder}/Movie (2025).mkv'
+        tagged = f'{folder}/Sample.S01E02.[tmdbid-1].mkv'
+        untagged = f'{folder}/Sample.S01E03.mkv'
+        order = [first, movie, tagged, untagged]
+        moving = {path: asyncio.Event() for path in (first, tagged)}
+        release = {path: asyncio.Event() for path in moving}
+        identified = []
+
+        class BlockingMoveDrive(CountingFakeDrive):
+            async def move(self, path, destination, *, before_send=None):
+                if path in moving:
+                    moving[path].set()
+                    await release[path].wait()
+                return await super().move(path, destination, before_send=before_send)
+
+        raw = BlockingMoveDrive({
+            source: [Entry(folder, 'folder', directory=True)], archive: [],
+            folder: [Entry(path, path, size=5000, modified='1') for path in order],
+        })
+        self.configure_pipeline(raw, source, archive, 0)
+        self.organizer.rules = lambda cfg: SimpleNamespace(naming={'standard': {}}, name_rules=parse_name)
+
+        async def identify(lookup, rules, config, entry):
+            identified.append(entry.path)
+            return SimpleNamespace(clues=rules.name_rules(entry.name.removesuffix('.mkv'), basename(folder), basename(source)))
+
+        async def wait_for_series():
+            while True:
+                pipeline = self.organizer.live_status()['running']['pipeline']
+                if pipeline['checking_action'] == '等待同剧前一项确认':
+                    return pipeline
+                await asyncio.sleep(.01)
+
+        self.organizer.identify_candidate = identify
+        self.organizer.start(1)
+        task = asyncio.create_task(self.organizer.execute_run(self.organizer.ready_run()))
+        try:
+            await asyncio.wait_for(moving[first].wait(), 2)
+            pipeline = await asyncio.wait_for(wait_for_series(), 2)
+            self.assertEqual(pipeline['check_capacity'], 64)
+            self.assertEqual(pipeline['checking_file'], basename(untagged))
+            self.assertEqual(identified, order[:3])
+            self.assertEqual(pipeline['waiting_move'], 2)
+            release[first].set()
+            await asyncio.wait_for(moving[tagged].wait(), 2)
+            self.assertEqual(identified, order[:3])
+            release[tagged].set()
+            await asyncio.wait_for(task, 2)
+        finally:
+            for gate in release.values():
+                gate.set()
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        self.assertEqual(identified, order)
+        self.assertEqual([path for path, _ in raw.move_calls], order)
 
     async def test_stable_file_enters_library_while_another_directory_is_waiting(self):
         source, archive = '/光鸭云盘/in', '/光鸭云盘/Media'

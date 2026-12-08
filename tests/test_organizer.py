@@ -14,7 +14,7 @@ import grpc
 import httpx
 
 from app import cd2_pb2 as wire
-from app.cd2 import CD2, DirectoryPhase, DriveError, Entry, GuangyaRequestQueue
+from app.cd2 import CD2, DirectoryPhase, DriveError, Entry, GuangyaRequestQueue, cd2_read_lane
 from app.cleanup import targets_manifest
 from app.cloud import Cloud
 from app.organizer import Organizer, ScanStopped
@@ -196,6 +196,26 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record['state'], 'done')
         self.assertIn('最低分差', record['message'])
         self.assertEqual(record['retired'][0]['source'], old)
+
+    async def test_wash_reuses_archive_listing_for_move_checks(self):
+        self.scan.save({'wash': True, 'stable_seconds': 0})
+        old = self.old_movie()
+        new = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        self.drive.add(new, 'new')
+        children = self.drive.children
+        archive_reads = []
+
+        async def record_children(path, refresh=False):
+            if path == MOVIE:
+                archive_reads.append((len(self.drive.writes), refresh))
+            return await children(path, refresh=refresh)
+
+        self.drive.children = record_children
+        await self.scan.scan()
+
+        self.assertEqual([write[1] for write in self.drive.writes], [new, old])
+        self.assertEqual(self.scan.status()['items'][0]['state'], 'done')
+        self.assertEqual(archive_reads, [(0, True), (1, True), (2, True)])
 
     async def test_source_uncertainty_is_reconciled_without_resubmission(self):
         self.scan.save({'wash': True})
@@ -1985,6 +2005,101 @@ class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
             starts = [at for _, _, at in requests]
             self.assertTrue(all(b - a >= 200_000_000 for a, b in zip(starts, starts[1:])))
             self.assertEqual(sum(state['active'] + state['queued'] for state in queue.status().values()), 0)
+
+    async def test_move_preflight_borrows_idle_rate_without_delaying_the_next_receipt(self):
+        now = 0
+        starts = []
+        queue = GuangyaRequestQueue()
+        preflights_sent = asyncio.Event()
+        receipt_queued = asyncio.Event()
+
+        async def advance_clock(delay):
+            nonlocal now
+            if len(starts) == 3 and not receipt_queued.is_set():
+                preflights_sent.set()
+                await receipt_queued.wait()
+                return
+            now += round(delay * 1_000_000_000)
+            await asyncio.sleep(0)
+
+        async def request(lane, name, *, borrow_idle=False):
+            async with queue.slot(lane, borrow_idle=borrow_idle):
+                starts.append((name, now))
+
+        with (patch('app.cd2.monotonic_ns', side_effect=lambda: now),
+              patch.object(queue, 'wait_for_turn', new=advance_clock),
+              patch('app.cd2._next_guangya_request_ns', 0)):
+            tasks = [asyncio.create_task(request('status', str(index), borrow_idle=True)) for index in range(4)]
+            try:
+                await asyncio.wait_for(preflights_sent.wait(), timeout=2)
+                tasks.append(asyncio.create_task(request('receipt', 'receipt')))
+                tasks.append(asyncio.create_task(request('status', 'ordinary')))
+                await asyncio.sleep(0)
+                receipt_queued.set()
+                await asyncio.wait_for(asyncio.gather(*tasks), timeout=2)
+            finally:
+                receipt_queued.set()
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+        self.assertEqual(starts, [
+            ('0', 0), ('1', 200_000_000), ('2', 400_000_000),
+            ('receipt', 600_000_000), ('3', 1_000_000_000), ('ordinary', 2_000_000_000),
+        ])
+
+    async def test_discovery_borrows_idle_rate_only_while_other_lanes_are_empty(self):
+        now = 0
+        starts = []
+        queue = GuangyaRequestQueue()
+        directories_sent = asyncio.Event()
+        status_queued = asyncio.Event()
+        release_status = asyncio.Event()
+
+        async def advance_clock(delay):
+            nonlocal now
+            if len(starts) == 4 and not status_queued.is_set():
+                directories_sent.set()
+                await status_queued.wait()
+                return
+            now += round(delay * 1_000_000_000)
+            await asyncio.sleep(0)
+
+        async def directory(index):
+            with cd2_read_lane('directory', borrow_idle=True):
+                async with CD2.request_slot('directory', regulated=True):
+                    starts.append((index, now))
+
+        async def status():
+            async with queue.slot('status'):
+                starts.append(('status', now))
+                await release_status.wait()
+
+        with (patch('app.cd2.monotonic_ns', side_effect=lambda: now),
+              patch('app.cd2.guangya_request_queue', return_value=queue),
+              patch.object(queue, 'wait_for_turn', new=advance_clock),
+              patch('app.cd2._next_guangya_request_ns', 0)):
+            reads = [asyncio.create_task(directory(index)) for index in range(6)]
+            status_task = None
+            try:
+                await asyncio.wait_for(directories_sent.wait(), timeout=2)
+                status_task = asyncio.create_task(status())
+                await asyncio.sleep(0)
+                status_queued.set()
+                await asyncio.wait_for(asyncio.gather(*reads), timeout=2)
+            finally:
+                status_queued.set()
+                release_status.set()
+                for task in reads:
+                    task.cancel()
+                if status_task is not None:
+                    reads.append(status_task)
+                await asyncio.gather(*reads, return_exceptions=True)
+
+        self.assertEqual(starts, [
+            (0, 0), (1, 250_000_000), (2, 500_000_000), (3, 750_000_000),
+            ('status', 950_000_000), (4, 1_750_000_000), (5, 2_750_000_000),
+        ])
 
     async def test_guangya_directory_rate_is_shared_across_clients_and_mounts(self):
         now = 0

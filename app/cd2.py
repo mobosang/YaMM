@@ -1,5 +1,5 @@
 import re
-from asyncio import Event, get_running_loop, timeout as async_timeout
+from asyncio import Event, Future, get_running_loop, timeout as async_timeout
 from collections import deque
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -22,11 +22,13 @@ from .store import DEFAULT_GUANGYA_MOUNT
 GUANGYA_ERROR_166 = re.compile(r'(?<!\d)166(?!\d)')
 GUANGYA_REQUEST_INTERVAL_NS = 1_000_000_000 // 5
 GUANGYA_LANE_INTERVAL_NS = 1_000_000_000
-GUANGYA_LANES = ('directory', 'status', 'mutation', 'receipt')
+GUANGYA_IDLE_DIRECTORY_INTERVAL_NS = GUANGYA_LANE_INTERVAL_NS // 4
+GUANGYA_ORDINARY_LANES = ('directory', 'status', 'mutation')
+GUANGYA_LANES = (*GUANGYA_ORDINARY_LANES, 'receipt')
 _guangya_clock_lock = Lock()
 _guangya_queues = WeakKeyDictionary()
 _next_guangya_request_ns = 0
-_read_lane = ContextVar('cd2_read_lane', default=None)
+_read_context = ContextVar('cd2_read_context', default=(None, False))
 CD2_MUTATIONS = frozenset(('CreateFolder', 'MoveFile', 'RenameFile'))
 
 
@@ -50,47 +52,69 @@ class DirectoryMetrics:
 
 
 @contextmanager
-def cd2_read_lane(lane):
-    token = _read_lane.set(lane)
+def cd2_read_lane(lane, *, borrow_idle=False):
+    token = _read_context.set((lane, borrow_idle))
     try:
         yield
     finally:
-        _read_lane.reset(token)
+        _read_context.reset(token)
+
+
+@dataclass(frozen=True)
+class _RequestWaiter:
+    turn: Future
+    borrow_idle: bool
 
 
 class GuangyaRequestQueue:
-    """FIFO within each lane, round-robin across lanes, one shared send clock."""
+    """FIFO within lanes, priority for receipts, and one shared send clock."""
 
     def __init__(self):
         self.pending = {lane: deque() for lane in GUANGYA_LANES}
         self.active = dict.fromkeys(GUANGYA_LANES, 0)
-        self.next_send = dict.fromkeys(GUANGYA_LANES, 0)
-        self.next_spare = 0
+        self.next_send = dict.fromkeys((*GUANGYA_LANES, 'spare', 'receipt_loan'), 0)
+        self.next_idle_directory_send = 0
         self.next_lane = 0
         self.pump = None
         self.changed = Event()
 
     def next_request(self, now):
-        earliest = None
         extra_in_use = self.active['directory'] > 1 or self.active['status'] > 1
-        for offset in range(len(GUANGYA_LANES)):
-            index = (self.next_lane + offset) % len(GUANGYA_LANES)
-            lane = GUANGYA_LANES[index]
-            queue = self.pending[lane]
-            while queue and queue[0].cancelled():
+        ready = {}
+        for lane, queue in self.pending.items():
+            while queue and queue[0].turn.cancelled():
                 queue.popleft()
             # Each lane has one place. Directory or status may borrow the fourth
             # ordinary place, leaving the confirmation lane free for sent writes.
             available = self.active[lane] == 0 or (
                 lane in ('directory', 'status') and self.active[lane] == 1 and not extra_in_use)
             if queue and available:
-                due = self.next_send[lane]
-                if lane == 'receipt':
-                    due = min(due, self.next_spare)
-                if due <= now:
-                    return (index, lane), due
-                if earliest is None or due < earliest:
-                    earliest = due
+                ready[lane] = queue[0]
+
+        lanes = GUANGYA_ORDINARY_LANES
+        ordinary = lanes[self.next_lane:] + lanes[:self.next_lane]
+        budgets = [('receipt', 'receipt'), ('receipt', 'spare')] if 'receipt' in ready else []
+        budgets.extend((lane, lane) for lane in ordinary if lane in ready)
+        status = ready.get('status')
+        if status and status.borrow_idle and not self.active['receipt'] and not self.pending['receipt']:
+            budgets.extend((('status', 'spare'), ('status', 'receipt_loan')))
+        directory = ready.get('directory')
+        idle_directory = directory and directory.borrow_idle and not any(
+            self.active[lane] or self.pending[lane] for lane in GUANGYA_LANES if lane != 'directory'
+        )
+
+        earliest = None
+        for lane, budget in budgets:
+            due = self.next_send[budget]
+            if lane == 'directory' and idle_directory:
+                due = self.next_idle_directory_send
+            if budget == 'receipt_loan':
+                # An idle loan must not postpone the next real confirmation.
+                due = max(due, self.next_send['receipt'])
+            if due <= now:
+                return (lane, budget), due
+            if earliest is None or due < earliest:
+                earliest = due
         return None, earliest
 
     async def wait_for_turn(self, delay):
@@ -116,19 +140,19 @@ class GuangyaRequestQueue:
                 if delay > 0:
                     await self.wait_for_turn(delay / 1_000_000_000)
                     continue
-                index, lane = ready
+                lane, budget = ready
                 self.active[lane] += 1
-                self.next_lane = (index + 1) % len(GUANGYA_LANES)
+                if lane != 'receipt':
+                    self.next_lane = (GUANGYA_ORDINARY_LANES.index(lane) + 1) % len(GUANGYA_ORDINARY_LANES)
                 admitted = get_running_loop().create_future()
-                self.pending[lane].popleft().set_result(admitted)
+                self.pending[lane].popleft().turn.set_result(admitted)
                 await admitted
                 started = monotonic_ns()
                 with _guangya_clock_lock:
                     _next_guangya_request_ns = max(_next_guangya_request_ns, started + GUANGYA_REQUEST_INTERVAL_NS)
-                if now >= self.next_send[lane]:
-                    self.next_send[lane] = started + GUANGYA_LANE_INTERVAL_NS
-                else:
-                    self.next_spare = started + GUANGYA_LANE_INTERVAL_NS
+                self.next_send[budget] = started + GUANGYA_LANE_INTERVAL_NS
+                if lane == 'directory':
+                    self.next_idle_directory_send = started + GUANGYA_IDLE_DIRECTORY_INTERVAL_NS
         finally:
             self.pump = None
 
@@ -138,9 +162,10 @@ class GuangyaRequestQueue:
             self.pump = get_running_loop().create_task(self.dispatch())
 
     @asynccontextmanager
-    async def slot(self, lane):
+    async def slot(self, lane, *, borrow_idle=False):
         turn = get_running_loop().create_future()
-        self.pending[lane].append(turn)
+        waiter = _RequestWaiter(turn, borrow_idle)
+        self.pending[lane].append(waiter)
         self.wake()
         try:
             try:
@@ -156,14 +181,14 @@ class GuangyaRequestQueue:
                 if not admitted.done():
                     admitted.set_result(None)
                 self.active[lane] -= 1
-            elif turn in self.pending[lane]:
+            elif waiter in self.pending[lane]:
                 turn.cancel()
-                self.pending[lane].remove(turn)
+                self.pending[lane].remove(waiter)
             self.wake()
 
     def status(self):
         return {
-            lane: {'active': self.active[lane], 'queued': sum(not turn.done() for turn in self.pending[lane])}
+            lane: {'active': self.active[lane], 'queued': sum(not waiter.turn.done() for waiter in self.pending[lane])}
             for lane in GUANGYA_LANES
         }
 
@@ -312,9 +337,10 @@ class CD2:
     def request_slot(lane, regulated):
         if not regulated:
             return nullcontext()
-        if lane != 'mutation':
-            lane = _read_lane.get() or lane
-        return guangya_request_queue().slot(lane)
+        if lane == 'mutation':
+            return guangya_request_queue().slot(lane)
+        override, borrow_idle = _read_context.get()
+        return guangya_request_queue().slot(override or lane, borrow_idle=borrow_idle)
 
     @staticmethod
     def observe_rate_limit(error, regulated):
@@ -366,7 +392,8 @@ class CD2:
         regulated = self.uses_guangya(path)
         queued_at = monotonic()
         response_at = None
-        key = (path, _read_lane.get() or 'directory')
+        override, _ = _read_context.get()
+        key = (path, override or 'directory')
         token = object()
         active = self._directory_requests.setdefault(key, {})
         try:
