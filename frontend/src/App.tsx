@@ -1,0 +1,217 @@
+import * as React from "react"
+import { Toaster, toast } from "@/components/ui/toaster"
+import { api } from "@/lib/api"
+import { AppShell, type PageId } from "@/components/AppShell"
+import { Sheet } from "@/components/ui/sheet"
+import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
+import { OverviewPage } from "@/pages/OverviewPage"
+import { JobsPage } from "@/pages/JobsPage"
+import { SourcesPage } from "@/pages/SourcesPage"
+import { OrganizerPage } from "@/pages/OrganizerPage"
+import { StrmPage } from "@/pages/StrmPage"
+import { CleanupPage } from "@/pages/CleanupPage"
+import { TelegramPage } from "@/pages/TelegramPage"
+import { CloudPage } from "@/pages/CloudPage"
+import { MediaPage } from "@/pages/MediaPage"
+
+const VALID_PAGES = new Set<PageId>([
+  "overview",
+  "jobs",
+  "sources",
+  "organizer",
+  "strm",
+  "cleanup",
+  "telegram",
+  "cloud",
+  "media",
+])
+
+function readHashPage(): PageId {
+  const h = window.location.hash.replace(/^#/, "") as PageId
+  return VALID_PAGES.has(h) ? h : "overview"
+}
+
+export function App() {
+  const [page, setPage] = React.useState<PageId>(readHashPage)
+  const [jobFilter, setJobFilter] = React.useState<string>("all")
+  const [state, setState] = React.useState<any>(null)
+  const stateSeqRef = React.useRef(0)
+  const [mountSaving, setMountSaving] = React.useState(false)
+  const mountSaveSeqRef = React.useRef(0)
+  const [manualOpen, setManualOpen] = React.useState(false)
+  const [manualLink, setManualLink] = React.useState("")
+  const [manualSubmitting, setManualSubmitting] = React.useState(false)
+
+  const loadState = React.useCallback(async (): Promise<boolean> => {
+    const seq = ++stateSeqRef.current
+    try {
+      const s = await api<any>("/api/state")
+      if (seq === stateSeqRef.current) {
+        setState(s)
+      }
+      return true
+    } catch {
+      return false
+    }
+  }, [])
+
+  const patchState = React.useCallback((patch: Record<string, any>) => {
+    stateSeqRef.current++
+    setState((prev: any) => (prev ? { ...prev, ...patch } : prev))
+  }, [])
+
+  const saveGuangyaMount = React.useCallback(
+    async (path: string): Promise<{ path?: string; refreshed: boolean } | null> => {
+      if (mountSaving) return null
+      const seq = ++mountSaveSeqRef.current
+      setMountSaving(true)
+      try {
+        const res = await api<{ guangya_mount?: string }>("/api/settings/guangya-mount", {
+          method: "POST",
+          body: JSON.stringify({ path }),
+        })
+        if (seq !== mountSaveSeqRef.current) return null
+        if (res?.guangya_mount) {
+          patchState({ guangya_mount: res.guangya_mount })
+        }
+        toast.success("已更新光鸭挂载根路径")
+        const refreshed = await loadState()
+        return { path: res?.guangya_mount, refreshed }
+      } catch (e: any) {
+        if (seq === mountSaveSeqRef.current) {
+          toast.error(e.message)
+        }
+        return null
+      } finally {
+        if (seq === mountSaveSeqRef.current) {
+          setMountSaving(false)
+        }
+      }
+    },
+    [mountSaving, patchState, loadState]
+  )
+
+  React.useEffect(() => {
+    let alive = true
+    let timer: number | undefined
+    const tick = async () => {
+      await loadState()
+      if (alive) {
+        timer = window.setTimeout(tick, 5000)
+      }
+    }
+    tick()
+    return () => {
+      alive = false
+      if (timer !== undefined) window.clearTimeout(timer)
+    }
+  }, [loadState])
+
+  React.useEffect(() => {
+    const onHash = () => setPage(readHashPage())
+    window.addEventListener("hashchange", onHash)
+    return () => window.removeEventListener("hashchange", onHash)
+  }, [])
+
+  const navigate = (nextPage: PageId, nextJobFilter?: string) => {
+    if (nextJobFilter) setJobFilter(nextJobFilter)
+    window.location.hash = nextPage
+    setPage(nextPage)
+  }
+
+  const submitManualShare = async () => {
+    if (!manualLink.trim() || manualSubmitting) return
+    setManualSubmitting(true)
+    try {
+      const res = await api<{ created: boolean; job_id: number; status: string }>("/api/jobs/manual", {
+        method: "POST",
+        body: JSON.stringify({ text: manualLink.trim() }),
+      })
+      setManualLink("")
+      setManualOpen(false)
+      if (res.created) {
+        toast.success(`已加入转存队列（任务 #${res.job_id}）`)
+      } else {
+        toast.info(`手动添加与原任务 #${res.job_id}（${res.status}）重复，已跳过`)
+      }
+      loadState()
+    } catch (e: any) {
+      toast.error(e.message)
+    } finally {
+      setManualSubmitting(false)
+    }
+  }
+
+  return (
+    <>
+      <AppShell
+        page={page}
+        onPageChange={(p) => navigate(p)}
+        state={state}
+        onOpenManualShare={() => setManualOpen(true)}
+      >
+        {page === "overview" && (
+          <OverviewPage
+            state={state}
+            onRefresh={loadState}
+            onNavigate={navigate}
+            onOpenManualShare={() => setManualOpen(true)}
+          />
+        )}
+        {page === "jobs" && <JobsPage initialFilter={jobFilter} />}
+        {page === "sources" && <SourcesPage state={state} onRefresh={loadState} />}
+        {page === "organizer" && <OrganizerPage />}
+        {page === "strm" && <StrmPage />}
+        {page === "cleanup" && <CleanupPage state={state} onRefresh={loadState} />}
+        {page === "telegram" && <TelegramPage state={state} onRefresh={loadState} />}
+        {page === "cloud" && (
+          <CloudPage
+            state={state}
+            onRefresh={loadState}
+            mountSaving={mountSaving}
+            onSaveMount={saveGuangyaMount}
+          />
+        )}
+        {page === "media" && <MediaPage />}
+      </AppShell>
+
+      <Sheet
+        open={manualOpen}
+        onOpenChange={setManualOpen}
+        title="手动添加光鸭分享"
+        description={`将保存到默认目录：${state?.target?.name || "/"}`}
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setManualOpen(false)}>
+              取消
+            </Button>
+            <Button disabled={manualSubmitting} onClick={submitManualShare}>
+              加入转存队列
+            </Button>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-2">
+          <label className="text-xs font-medium">分享链接（可附提取码）</label>
+          <Input
+            autoFocus
+            value={manualLink}
+            onChange={(e) => setManualLink(e.target.value)}
+            placeholder="https://www.guangyapan.com/s/…"
+            onKeyDown={(e) => {
+              if (e.key === "Enter") submitManualShare()
+            }}
+          />
+          <p className="text-xs text-muted-foreground">
+            与 Telegram 监听任务共用转存队列、去重规则及每日额度上限。
+          </p>
+        </div>
+      </Sheet>
+
+      <Toaster />
+    </>
+  )
+}
+
+export default App

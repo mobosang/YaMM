@@ -22,3 +22,4 @@ tools/onemedia/obj/
 !.env.example
 *.pem
 *.key
+frontend/node_modules/

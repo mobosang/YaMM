@@ -2,6 +2,7 @@ import asyncio
 import json
 import signal
 import socket
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -67,6 +68,61 @@ class ReviewFixesRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('/光鸭云盘', r_bad.json()['detail'])
         finally:
             main_mod.DATA = orig_data
+
+    def test_recognition_http_writers_check_version_and_keep_the_stored_token(self):
+        import app.main as main_mod
+
+        headers = {'X-Sbtg-Client': 'web'}
+        recognition = '/api/organizer/recognition'
+        settings = '/api/organizer/settings?profile_id=1'
+        with mock.patch.object(main_mod, 'DATA', self.data / 'recognition-e2e'), TestClient(main_mod.app) as client:
+            saved = client.post(recognition, headers=headers, json={
+                'expected_version': 0,
+                'ai_providers': [{'name': 'Primary', 'url': 'https://ai.test/v1/chat/completions',
+                                  'model': 'initial', 'token': 'test-key', 'keep_token': False}],
+            })
+            self.assertEqual(saved.status_code, 200)
+            version = saved.json()['recognition_version']
+            provider, = saved.json()['ai_providers']
+            self.assertTrue(provider['id'])
+            self.assertTrue(provider['token_set'])
+            self.assertNotIn('test-key', saved.text)
+            edited = {**provider, 'model': 'edited', 'token': '', 'keep_token': True}
+
+            unversioned = client.post(settings, headers=headers, json={'ai_providers': [edited]})
+            self.assertEqual(unversioned.status_code, 400)
+            updated = client.post(settings, headers=headers, json={'expected_version': version, 'ai_providers': [edited]})
+            self.assertEqual(updated.status_code, 200)
+            for path in (recognition, settings):
+                stale = client.post(path, headers=headers, json={
+                    'expected_version': version, 'ai_providers': [{**edited, 'keep_token': False}],
+                })
+                self.assertEqual(stale.status_code, 400)
+
+            ordinary = client.post(settings, headers=headers, json={'minutes': 11})
+            self.assertEqual(ordinary.status_code, 200)
+            status = client.get('/api/organizer', headers=headers).json()['settings']
+            self.assertEqual(status['recognition_version'], version + 1)
+            self.assertEqual(status['ai_providers'], [{**provider, 'model': 'edited'}])
+            self.assertEqual(status['minutes'], 11)
+            no_change = client.post(recognition, headers=headers, json={
+                'expected_version': version + 1, 'ai_providers': [edited],
+            })
+            self.assertEqual(no_change.status_code, 200)
+            self.assertEqual(no_change.json()['recognition_version'], version + 1)
+
+    def test_failed_recognition_version_write_rolls_back_both_settings(self):
+        initial = self.organizer.save_recognition({'tmdb_token': 'initial-key'})
+        version = initial['recognition_version']
+        self.store.db.execute("""CREATE TRIGGER fail_recognition_version BEFORE INSERT ON settings
+            WHEN NEW.key='organizer_recognition_version' BEGIN SELECT RAISE(ABORT, 'test version write failure'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.organizer.save_recognition({'tmdb_token': 'new-key', 'expected_version': version})
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.organizer.save({'tmdb_token': 'new-key', 'expected_version': version, 'minutes': 11})
+        self.assertEqual(self.organizer.recognition_config()['tmdb_token'], 'initial-key')
+        self.assertEqual(self.organizer.recognition_version(), version)
+        self.assertEqual(self.organizer.config()['minutes'], 5)
 
     async def test_p1_malformed_episode_range_does_not_abort_whole_scan(self):
         raw = CountingFakeDrive({

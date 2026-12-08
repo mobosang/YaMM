@@ -1,0 +1,802 @@
+import * as React from "react"
+import { Play, Square, Eye, Save, RefreshCw, Plus, RotateCcw, KeyRound, Trash2 } from "lucide-react"
+import { toast } from "@/components/ui/toaster"
+import { api, fmtTime } from "@/lib/api"
+import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
+import { Switch } from "@/components/ui/switch"
+import { Badge } from "@/components/ui/badge"
+import { Sheet } from "@/components/ui/sheet"
+
+interface AIProviderRow {
+  id: string
+  name: string
+  url: string
+  model: string
+  token: string
+  origUrl: string
+  keepToken: boolean
+}
+
+interface RecognitionReceipt {
+  recognition_version: number
+  tmdb_token_set: boolean
+  ai_timeout: number
+  ai_providers: { id: string; name: string; url: string; model: string; token_set: boolean }[]
+}
+
+export function OrganizerPage() {
+  const [profileId, setProfileId] = React.useState<number>(1)
+  const [data, setData] = React.useState<any>({
+    profiles: [],
+    profile: null,
+    settings: null,
+    live: { running: null, queued: [] },
+    active: false,
+    items: [],
+    total: 0,
+  })
+  const [loadedProfileId, setLoadedProfileId] = React.useState<number | null>(null)
+  const [events, setEvents] = React.useState<any[]>([])
+  const [traffic, setTraffic] = React.useState<any>({ settings: { enabled: false } })
+  const [cfgSheetOpen, setCfgSheetOpen] = React.useState(false)
+  const [cfgSaving, setCfgSaving] = React.useState(false)
+  const cfgSavingRef = React.useRef(false)
+  const [recSheetOpen, setRecSheetOpen] = React.useState(false)
+  const recognitionEditorRef = React.useRef({ open: false })
+  const loadSeqRef = React.useRef(0)
+
+  const changeRecognitionSheet = React.useCallback((open: boolean) => {
+    if (recognitionEditorRef.current.open === open) return
+    recognitionEditorRef.current = { open }
+    setRecSheetOpen(open)
+  }, [])
+
+  const [form, setForm] = React.useState<any>({
+    enabled: false,
+    cd2_url: "",
+    cd2_token: "",
+    source: "",
+    archive: "",
+    retired: "",
+    retired_cleanup: false,
+    retired_cleanup_time: "03:00",
+    retired_keep_days: 7,
+    scan_concurrency: 4,
+    minutes: 5,
+  })
+
+  const [tmdbToken, setTmdbToken] = React.useState("")
+  const [tmdbTokenSaved, setTmdbTokenSaved] = React.useState(false)
+  const [aiProviders, setAiProviders] = React.useState<AIProviderRow[]>([])
+  const [aiTimeout, setAiTimeout] = React.useState(30)
+  const recognitionVersionRef = React.useRef<number | null>(null)
+  const [savingRecognition, setSavingRecognition] = React.useState<"tmdb" | "ai" | null>(null)
+
+  const applyRecognition = React.useCallback((receipt: RecognitionReceipt, updateProviders: boolean) => {
+    if (receipt.recognition_version < (recognitionVersionRef.current ?? 0)) return
+    recognitionVersionRef.current = receipt.recognition_version
+    setTmdbTokenSaved(receipt.tmdb_token_set)
+    if (updateProviders) {
+      setAiProviders(receipt.ai_providers.map((p, idx) => ({
+        id: p.id || "",
+        name: p.name || `AI #${idx + 1}`,
+        url: p.url || "",
+        model: p.model || "",
+        token: "",
+        origUrl: p.url || "",
+        keepToken: p.token_set,
+      })))
+      setAiTimeout(receipt.ai_timeout)
+    }
+  }, [])
+
+  const load = React.useCallback(
+    async (targetProfileId = profileId, loadSettings = true) => {
+      const seq = ++loadSeqRef.current
+      const recognitionEditor = recognitionEditorRef.current
+      try {
+        const [org, logRes, trRes] = await Promise.all([
+          api<any>(`/api/organizer?page=1&profile_id=${targetProfileId}`),
+          api<any>(`/api/organizer/logs?profile_id=${targetProfileId}&page=1&events=1`).catch(() => ({
+            events: [],
+          })),
+          api<any>("/api/organizer/traffic").catch(() => ({ settings: { enabled: false } })),
+        ])
+        if (seq !== loadSeqRef.current) return
+        setData(org)
+        setEvents(logRes.events || [])
+        setTraffic(trRes)
+        const s = org.settings
+        if (s && loadSettings) {
+          setForm({
+            enabled: Boolean(s.enabled),
+            cd2_url: s.cd2_url || "",
+            cd2_token: "",
+            source: s.source || "",
+            archive: s.archive || "",
+            retired: s.retired || "",
+            retired_cleanup: Boolean(s.retired_cleanup),
+            retired_cleanup_time: s.retired_cleanup_time ?? "03:00",
+            retired_keep_days: s.retired_keep_days ?? 7,
+            scan_concurrency: s.scan_concurrency ?? 4,
+            minutes: s.minutes ?? 5,
+          })
+          setLoadedProfileId(org.profile?.id ?? targetProfileId)
+          if (recognitionEditor.open || recognitionEditor !== recognitionEditorRef.current) return
+          const providers = Array.isArray(s.ai_providers) && s.ai_providers.length > 0
+            ? s.ai_providers.map((p: RecognitionReceipt["ai_providers"][number] & { token_saved?: boolean }) => ({
+                ...p,
+                token_set: Boolean(p.token_set ?? p.token_saved ?? s.ai_token_set ?? s.ai_saved),
+              }))
+            : s.ai_url
+              ? [
+                  {
+                    id: "legacy-0",
+                    name: "AI #1",
+                    url: s.ai_url,
+                    model: s.ai_model || "",
+                    token_set: Boolean(s.ai_token_set ?? s.ai_saved),
+                  },
+                ]
+              : []
+          applyRecognition({
+            recognition_version: s.recognition_version ?? 0,
+            tmdb_token_set: Boolean(s.tmdb_token_set ?? s.tmdb_saved),
+            ai_timeout: s.ai_timeout ?? 30,
+            ai_providers: providers,
+          }, true)
+        }
+      } catch (e: any) {
+        if (loadSettings && seq === loadSeqRef.current) {
+          toast.error(e.message || "加载整理配置失败")
+        }
+      }
+    },
+    [profileId, applyRecognition]
+  )
+
+  React.useEffect(() => {
+    load(profileId)
+  }, [load, profileId])
+
+  const saveSettings = async () => {
+    if (cfgSavingRef.current) return
+    if (loadedProfileId !== profileId) {
+      toast.error("方案配置尚未加载完成，请稍后再试")
+      return
+    }
+    if (form.retired_cleanup && (!form.retired_cleanup_time || form.retired_keep_days === "")) {
+      toast.error("请填写淘汰清理时间和保留天数")
+      return
+    }
+    cfgSavingRef.current = true
+    setCfgSaving(true)
+    try {
+      const payload: any = {
+        enabled: Boolean(form.enabled),
+        cd2_url: form.cd2_url,
+        source: form.source,
+        archive: form.archive,
+        retired: form.retired,
+        retired_cleanup: form.retired_cleanup,
+        ...(form.retired_cleanup_time && { retired_cleanup_time: form.retired_cleanup_time }),
+        ...(form.retired_keep_days !== "" && { retired_keep_days: Number(form.retired_keep_days) }),
+        scan_concurrency: Number(form.scan_concurrency),
+        minutes: Number(form.minutes),
+      }
+      if (form.cd2_token) payload.cd2_token = form.cd2_token
+      await api(`/api/organizer/settings?profile_id=${profileId}`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      })
+      toast.success("整理方案配置已保存")
+      setCfgSheetOpen(false)
+      load(profileId)
+    } catch (e: any) {
+      toast.error(e.message)
+    } finally {
+      cfgSavingRef.current = false
+      setCfgSaving(false)
+    }
+  }
+
+  const saveTmdbOnly = async () => {
+    const recognitionVersion = recognitionVersionRef.current
+    if (savingRecognition || recognitionVersion === null) return
+    if (!tmdbToken.trim()) {
+      toast.error("请输入新的 TMDB API 令牌")
+      return
+    }
+    setSavingRecognition("tmdb")
+    try {
+      const receipt = await api<RecognitionReceipt>("/api/organizer/recognition", {
+        method: "POST",
+        body: JSON.stringify({
+          tmdb_token: tmdbToken.trim(),
+          expected_version: recognitionVersion,
+        }),
+      })
+      applyRecognition(receipt, false)
+      setTmdbToken("")
+      toast.success("TMDB 令牌已更新")
+    } catch (e: any) {
+      toast.error(e.message)
+    } finally {
+      setSavingRecognition(null)
+    }
+  }
+
+  const saveAiProvidersOnly = async () => {
+    const recognitionVersion = recognitionVersionRef.current
+    if (savingRecognition || recognitionVersion === null) return
+    for (const p of aiProviders) {
+      const u = p.url.trim()
+      if (!u) continue
+      if (p.origUrl && u !== p.origUrl && p.keepToken && !p.token.trim()) {
+        toast.error(`「${p.name || u}」更换了接口地址，请填写新服务的 Token 或点击清除令牌`)
+        return
+      }
+    }
+    const loadSeq = loadSeqRef.current
+    setSavingRecognition("ai")
+    try {
+      const receipt = await api<RecognitionReceipt>("/api/organizer/recognition", {
+        method: "POST",
+        body: JSON.stringify({
+          ai_providers: aiProviders.map((p, idx) => {
+            const hasNewToken = Boolean(p.token.trim())
+            const keep = !hasNewToken && Boolean(p.id) && p.keepToken && p.url.trim() === p.origUrl
+            return {
+              ...(p.id ? { id: p.id } : {}),
+              name: p.name.trim() || `AI #${idx + 1}`,
+              url: p.url.trim(),
+              model: p.model.trim(),
+              token: hasNewToken ? p.token.trim() : "",
+              keep_token: keep,
+            }
+          }),
+          ai_timeout: Number(aiTimeout),
+          expected_version: recognitionVersion,
+        }),
+      })
+      applyRecognition(receipt, true)
+      toast.success("AI 识别服务配置已保存")
+      if (loadSeq === loadSeqRef.current) void load(profileId, false)
+    } catch (e: any) {
+      toast.error(e.message)
+    } finally {
+      setSavingRecognition(null)
+    }
+  }
+
+  const liveRunning = data.live?.running
+  const liveQueued = Array.isArray(data.live?.queued) ? data.live.queued : []
+  const isRunning =
+    Boolean(data.active) ||
+    Boolean(liveRunning && liveRunning.profile_id === profileId) ||
+    liveQueued.some((q: any) => q.profile_id === profileId)
+  const trafficEnabled = Boolean(traffic?.settings?.enabled ?? traffic?.enabled)
+
+  return (
+    <div className="flex flex-col gap-5">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight">自动整理</h1>
+          <p className="text-[13px] text-muted-foreground mt-0.5">
+            扫描 CD2 源目录并按影视识别规则归档；光雅目录请求已内置全局 5 req/s 限速。
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {Array.isArray(data.profiles) && data.profiles.length > 0 && (
+            <select
+              value={profileId}
+              onChange={(e) => {
+                setLoadedProfileId(null)
+                setProfileId(Number(e.target.value))
+              }}
+              className="h-8 rounded-md border border-border bg-background px-2.5 text-xs"
+            >
+              {data.profiles.map((p: any) => (
+                <option key={p.id} value={p.id}>
+                  {p.name || `方案 #${p.id}`}
+                </option>
+              ))}
+            </select>
+          )}
+          <Button variant="outline" disabled={loadedProfileId !== profileId} onClick={() => changeRecognitionSheet(true)}>
+            <KeyRound /> 共享 TMDB / AI 凭据
+          </Button>
+          <Button
+            variant="outline"
+            disabled={loadedProfileId !== profileId}
+            onClick={() => setCfgSheetOpen(true)}
+          >
+            <Save /> 方案配置
+          </Button>
+          <Button
+            variant="outline"
+            onClick={async () => {
+              try {
+                await api(`/api/organizer/preview?profile_id=${profileId}`, { method: "POST" })
+                toast.success("已触发整理预览")
+                load(profileId)
+              } catch (e: any) {
+                toast.error(e.message)
+              }
+            }}
+          >
+            <Eye /> 预览
+          </Button>
+          {isRunning ? (
+            <Button
+              variant="destructive"
+              onClick={async () => {
+                try {
+                  await api(`/api/organizer/stop?profile_id=${profileId}`, { method: "POST" })
+                  toast.info("已发送停止信号")
+                  load(profileId)
+                } catch (e: any) {
+                  toast.error(e.message)
+                }
+              }}
+            >
+              <Square /> 停止整理
+            </Button>
+          ) : (
+            <Button
+              onClick={async () => {
+                try {
+                  await api(`/api/organizer/run?profile_id=${profileId}`, { method: "POST" })
+                  toast.success("已启动自动整理")
+                  load(profileId)
+                } catch (e: any) {
+                  toast.error(e.message)
+                }
+              }}
+            >
+              <Play /> 立即整理
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {/* Profiles & Runtime Summary */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-3.5">
+        <Card>
+          <CardHeader>
+            <span className="text-xs font-medium text-muted-foreground">运行状态</span>
+            <Badge variant={isRunning ? "success" : "outline"} dot>
+              {isRunning ? "运行 / 排队中" : data.profile?.run_state || "空闲"}
+            </Badge>
+          </CardHeader>
+          <div className="text-sm font-medium truncate">
+            {data.profile?.run_message || "等待下一次调度或手动触发"}
+          </div>
+          <div className="text-xs text-muted-foreground font-mono truncate">
+            源目录：{data.settings?.source || "未配置"}
+          </div>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <span className="text-xs font-medium text-muted-foreground">归档目标与识别凭据</span>
+            <Badge variant={data.settings?.tmdb_token_set || data.settings?.tmdb_saved ? "success" : "warning"}>
+              {data.settings?.tmdb_token_set || data.settings?.tmdb_saved ? "TMDB 已配置" : "TMDB 未配置"}
+            </Badge>
+          </CardHeader>
+          <div className="text-sm font-mono truncate">{data.settings?.archive || "未配置"}</div>
+          <div className="text-xs text-muted-foreground font-mono truncate">
+            CD2：{data.settings?.cd2_url || "未配置"} · 每 {data.settings?.minutes ?? 5} 分钟
+          </div>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <span className="text-xs font-medium text-muted-foreground">流量统计与限额</span>
+            <Switch
+              checked={trafficEnabled}
+              onCheckedChange={async (v) => {
+                try {
+                  await api("/api/organizer/traffic", {
+                    method: "POST",
+                    body: JSON.stringify({ enabled: v }),
+                  })
+                  toast.success(v ? "已启用整理流量统计" : "已关闭整理流量统计")
+                  load(profileId)
+                } catch (e: any) {
+                  toast.error(e.message)
+                }
+              }}
+            />
+          </CardHeader>
+          <div className="text-sm font-medium">
+            {trafficEnabled ? "实时统计中（Go 数据面）" : "当前未启用流量统计"}
+          </div>
+          <div className="text-xs text-muted-foreground">支持自动与手动整理并发扫描</div>
+        </Card>
+      </div>
+
+      {/* Recent Organizer Items */}
+      <Card>
+        <CardHeader>
+          <div>
+            <CardTitle>整理记录</CardTitle>
+            <CardDescription>展示最近整理的媒体文件及归档路径（共 {data.total || 0} 条）</CardDescription>
+          </div>
+          <div className="flex items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={async () => {
+                const name = window.prompt("输入新整理方案名称：")
+                if (!name?.trim()) return
+                try {
+                  const res = await api<{ id: number }>("/api/organizer/profiles", {
+                    method: "POST",
+                    body: JSON.stringify({ name: name.trim(), copy_from: profileId }),
+                  })
+                  toast.success(`已创建方案：${name.trim()}`)
+                  setLoadedProfileId(null)
+                  setProfileId(res.id)
+                } catch (e: any) {
+                  toast.error(e.message)
+                }
+              }}
+            >
+              <Plus /> 新建方案
+            </Button>
+            <Button variant="ghost" size="sm" onClick={() => load(profileId)}>
+              <RefreshCw /> 刷新
+            </Button>
+          </div>
+        </CardHeader>
+
+        <div className="rounded-lg border border-border overflow-x-auto">
+          <table className="w-full text-[13px] border-collapse">
+            <thead>
+              <tr className="border-b border-border bg-secondary/60 text-xs text-muted-foreground">
+                <th className="py-2 px-3 text-left font-medium">源文件 / 目标路径</th>
+                <th className="py-2 px-3 text-left font-medium">状态</th>
+                <th className="py-2 px-3 text-left font-medium">时间</th>
+                <th className="py-2 px-3 text-right font-medium">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(data.items || []).length === 0 ? (
+                <tr>
+                  <td colSpan={4} className="py-8 text-center text-xs text-muted-foreground">
+                    暂无整理记录
+                  </td>
+                </tr>
+              ) : (
+                data.items.slice(0, 20).map((j: any) => (
+                  <tr key={j.id} className="border-b border-border last:border-0 hover:bg-accent/50">
+                    <td className="py-2 px-3 max-w-[380px]">
+                      <div className="font-mono text-xs truncate">{j.source || j.title || j.name}</div>
+                      {j.destination && (
+                        <div className="font-mono text-xs text-muted-foreground truncate">→ {j.destination}</div>
+                      )}
+                      {j.message && <div className="text-xs text-muted-foreground truncate">{j.message}</div>}
+                    </td>
+                    <td className="py-2 px-3">
+                      <Badge
+                        variant={
+                          j.state === "done" || j.state === "success"
+                            ? "success"
+                            : j.state === "review" || j.state === "failed"
+                              ? "destructive"
+                              : "outline"
+                        }
+                        dot
+                      >
+                        {j.state}
+                      </Badge>
+                    </td>
+                    <td className="py-2 px-3 text-xs tabular-nums text-muted-foreground">
+                      {fmtTime(j.updated || j.created)}
+                    </td>
+                    <td className="py-2 px-3 text-right">
+                      {j.retryable && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={async () => {
+                            try {
+                              await api(`/api/organizer/${j.id}/retry?profile_id=${profileId}`, {
+                                method: "POST",
+                              })
+                              toast.success("已提交重新识别")
+                              load(profileId)
+                            } catch (e: any) {
+                              toast.error(e.message)
+                            }
+                          }}
+                        >
+                          <RotateCcw /> 重试
+                        </Button>
+                      )}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </Card>
+
+      {/* Logs */}
+      {events.length > 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle>近期运行日志</CardTitle>
+          </CardHeader>
+          <div className="rounded-lg border border-border bg-secondary/40 p-3 max-h-52 overflow-y-auto font-mono text-xs flex flex-col gap-1">
+            {events.map((l, i) => (
+              <div key={i} className="text-muted-foreground">
+                <span className="text-foreground/70">[{fmtTime(l.created)}]</span> {l.message || JSON.stringify(l)}
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
+
+      {/* Config Sheet */}
+      <Sheet
+        open={cfgSheetOpen}
+        onOpenChange={setCfgSheetOpen}
+        title="自动整理方案配置"
+        description="管理 CD2 连接、整理目录和淘汰清理"
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setCfgSheetOpen(false)}>
+              取消
+            </Button>
+            <Button disabled={cfgSaving || loadedProfileId !== profileId} onClick={saveSettings}>
+              {cfgSaving ? "保存中…" : "保存配置"}
+            </Button>
+          </>
+        }
+      >
+        <fieldset disabled={cfgSaving} className="flex min-w-0 flex-col gap-3">
+          <div className="flex items-center justify-between py-1 text-xs">
+            <span className="font-medium">启用定时自动整理</span>
+            <Switch checked={form.enabled} onCheckedChange={(v) => setForm((f: any) => ({ ...f, enabled: v }))} />
+          </div>
+          <div className="flex flex-col gap-1">
+            <label className="text-xs font-medium">CD2 地址</label>
+            <Input
+              className="font-mono"
+              value={form.cd2_url}
+              onChange={(e) => setForm((f: any) => ({ ...f, cd2_url: e.target.value }))}
+              placeholder="http://192.168.100.250:19798"
+            />
+          </div>
+          <div className="flex flex-col gap-1">
+            <label className="text-xs font-medium">CD2 Token（留空保持不变）</label>
+            <Input
+              type="password"
+              value={form.cd2_token}
+              onChange={(e) => setForm((f: any) => ({ ...f, cd2_token: e.target.value }))}
+              placeholder="不修改请留空"
+            />
+          </div>
+          <div className="flex flex-col gap-1">
+            <label className="text-xs font-medium">待整理源目录</label>
+            <Input
+              className="font-mono"
+              value={form.source}
+              onChange={(e) => setForm((f: any) => ({ ...f, source: e.target.value }))}
+            />
+          </div>
+          <div className="flex flex-col gap-1">
+            <label className="text-xs font-medium">归档目标目录</label>
+            <Input
+              className="font-mono"
+              value={form.archive}
+              onChange={(e) => setForm((f: any) => ({ ...f, archive: e.target.value }))}
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-2.5">
+            <div className="flex flex-col gap-1">
+              <label className="text-xs font-medium">扫描并发数</label>
+              <Input
+                type="number"
+                min={1}
+                max={16}
+                value={form.scan_concurrency}
+                onChange={(e) => setForm((f: any) => ({ ...f, scan_concurrency: e.target.value }))}
+              />
+            </div>
+            <div className="flex flex-col gap-1">
+              <label className="text-xs font-medium">轮询间隔（分钟）</label>
+              <Input
+                type="number"
+                min={1}
+                max={1440}
+                value={form.minutes}
+                onChange={(e) => setForm((f: any) => ({ ...f, minutes: e.target.value }))}
+              />
+            </div>
+          </div>
+          <div className="flex flex-col gap-1">
+            <label htmlFor="organizer-retired" className="text-xs font-medium">淘汰目录</label>
+            <Input
+              id="organizer-retired"
+              className="font-mono"
+              value={form.retired}
+              onChange={(e) => setForm((f: any) => ({ ...f, retired: e.target.value }))}
+            />
+          </div>
+          <details className="rounded-lg border border-border p-3 text-xs">
+            <summary className="cursor-pointer font-medium">
+              淘汰计划清理{form.retired_cleanup ? " · 已启用" : ""}
+            </summary>
+            <div className="mt-3 flex flex-col gap-3">
+              <div className="flex items-center justify-between">
+                <span>启用淘汰计划清理</span>
+                <Switch
+                  aria-label="启用淘汰计划清理"
+                  checked={form.retired_cleanup}
+                  onCheckedChange={(enabled) => setForm((f: any) => ({ ...f, retired_cleanup: enabled }))}
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="flex flex-col gap-1">
+                  每日清理时间（北京时间）
+                  <Input
+                    type="time"
+                    value={form.retired_cleanup_time}
+                    onChange={(e) => setForm((f: any) => ({ ...f, retired_cleanup_time: e.target.value }))}
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  淘汰后保留天数
+                  <Input
+                    type="number"
+                    min={0}
+                    max={365}
+                    value={form.retired_keep_days}
+                    onChange={(e) => setForm((f: any) => ({ ...f, retired_keep_days: e.target.value }))}
+                  />
+                </label>
+              </div>
+              <p className="text-muted-foreground">到期后将本方案已登记的淘汰文件移入回收站。</p>
+            </div>
+          </details>
+        </fieldset>
+      </Sheet>
+
+      {/* Shared TMDB & AI Recognition Sheet (Independent saves) */}
+      <Sheet
+        open={recSheetOpen}
+        onOpenChange={changeRecognitionSheet}
+        title="共享 TMDB / AI 识别凭据"
+        description="TMDB 令牌与多级 AI 后备服务独立保存，互不覆盖"
+        footer={
+          <Button variant="outline" onClick={() => changeRecognitionSheet(false)}>
+            关闭
+          </Button>
+        }
+      >
+        <fieldset disabled={savingRecognition !== null} className="flex min-w-0 flex-col gap-5">
+          {/* TMDB Section */}
+          <div className="rounded-lg border border-border p-3 flex flex-col gap-2.5">
+            <div className="text-xs font-semibold">1. TMDB 凭据（整理与 STRM 共用）</div>
+            <Input
+              type="password"
+              value={tmdbToken}
+              onChange={(e) => setTmdbToken(e.target.value)}
+              placeholder={tmdbTokenSaved ? "已保存，输入新令牌即可更新" : "输入 TMDB API Key 或 Bearer Token"}
+            />
+            <div className="flex justify-end">
+              <Button size="sm" onClick={saveTmdbOnly}>
+                <Save /> {savingRecognition === "tmdb" ? "保存中…" : "保存 TMDB 令牌"}
+              </Button>
+            </div>
+          </div>
+
+          {/* AI Providers Section */}
+          <div className="rounded-lg border border-border p-3 flex flex-col gap-3">
+            <div className="flex items-center justify-between">
+              <div className="text-xs font-semibold">2. AI 辅助识别服务列表（按顺序后备）</div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() =>
+                  setAiProviders((prev) => [
+                    ...prev,
+                    { id: "", name: `AI #${prev.length + 1}`, url: "", model: "", token: "", origUrl: "", keepToken: false },
+                  ])
+                }
+              >
+                <Plus /> 添加 AI
+              </Button>
+            </div>
+
+            {aiProviders.map((p, idx) => (
+              <div key={idx} className="rounded-md border border-border bg-secondary/20 p-2.5 flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <Input
+                    value={p.name}
+                    onChange={(e) =>
+                      setAiProviders((prev) => prev.map((x, i) => (i === idx ? { ...x, name: e.target.value } : x)))
+                    }
+                    placeholder={`AI #${idx + 1}`}
+                    className="h-7 text-xs"
+                  />
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setAiProviders((prev) => prev.filter((_, i) => i !== idx))}
+                  >
+                    <Trash2 />
+                  </Button>
+                </div>
+                <Input
+                  className="font-mono h-7 text-xs"
+                  value={p.url}
+                  onChange={(e) =>
+                    setAiProviders((prev) => prev.map((x, i) => (i === idx ? { ...x, url: e.target.value } : x)))
+                  }
+                  placeholder="https://.../v1/chat/completions"
+                />
+                <div className="grid grid-cols-2 gap-2">
+                  <Input
+                    className="font-mono h-7 text-xs"
+                    value={p.model}
+                    onChange={(e) =>
+                      setAiProviders((prev) => prev.map((x, i) => (i === idx ? { ...x, model: e.target.value } : x)))
+                    }
+                    placeholder="模型名称"
+                  />
+                  <Input
+                    type="password"
+                    className="h-7 text-xs"
+                    value={p.token}
+                    onChange={(e) =>
+                      setAiProviders((prev) => prev.map((x, i) => (i === idx ? { ...x, token: e.target.value } : x)))
+                    }
+                    placeholder={p.keepToken && p.url === p.origUrl ? "已保存，留空不变" : "匿名留空或填写 Token"}
+                  />
+                </div>
+                {p.keepToken && !p.token.trim() && (
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAiProviders((prev) => prev.map((x, i) => (i === idx ? { ...x, keepToken: false } : x)))
+                      }
+                      className="text-[11px] text-muted-foreground hover:text-foreground underline cursor-pointer"
+                    >
+                      清除已有令牌（改为匿名）
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+
+            <div className="flex items-end justify-between gap-2">
+              <div className="flex flex-col gap-1 w-32">
+                <label className="text-xs font-medium">超时（秒）</label>
+                <Input
+                  type="number"
+                  min={5}
+                  max={300}
+                  value={aiTimeout}
+                  onChange={(e) => setAiTimeout(Number(e.target.value))}
+                />
+              </div>
+              <Button size="sm" onClick={saveAiProvidersOnly}>
+                <Save /> {savingRecognition === "ai" ? "保存中…" : "保存 AI 服务列表"}
+              </Button>
+            </div>
+          </div>
+        </fieldset>
+      </Sheet>
+    </div>
+  )
+}

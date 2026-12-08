@@ -5,6 +5,7 @@ import logging
 import re
 import sqlite3
 import time
+import uuid
 from collections import Counter
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import asdict, dataclass, field, replace
@@ -47,10 +48,13 @@ WAITING_CLOUD = '同目录暂停提交新转存，等待在途转存或清理完
 
 
 class AIProvider(BaseModel):
+    id: str | None = Field(default=None, max_length=64)
     name: str = Field(default='', max_length=100)
     url: str = Field(default='', max_length=2048)
     model: str = Field(default='', max_length=200)
     token: str | None = Field(default=None, max_length=8192)
+    keep_token: bool | None = None
+    source_index: int | None = Field(default=None, ge=0)
 
 
 class OrganizerRecognition(BaseModel):
@@ -60,6 +64,7 @@ class OrganizerRecognition(BaseModel):
     ai_token: str | None = Field(default=None, max_length=8192)
     ai_providers: list[AIProvider] | None = Field(default=None, max_length=10)
     ai_timeout: int = Field(default=30, ge=5, le=300)
+    expected_version: int | None = Field(default=None, ge=0)
 
 
 class OrganizerSettings(OrganizerRecognition):
@@ -482,18 +487,28 @@ class Organizer:
 
     @staticmethod
     def profile_config(profile):
-        return {**OrganizerSettings().model_dump(), **json.loads(profile['settings'])}
+        config = {**OrganizerSettings().model_dump(), **json.loads(profile['settings'])}
+        config.pop('expected_version', None)
+        return config
 
     @staticmethod
     def profile_json(config):
-        return json.dumps({k: v for k, v in config.items() if k not in RECOGNITION_KEYS})
+        return json.dumps({k: v for k, v in config.items() if k not in RECOGNITION_KEYS and k != 'expected_version'})
 
-    def recognition_config(self):
-        saved = self.store.get('organizer_recognition', {})
-        config = {**OrganizerRecognition().model_dump(), **saved}
+    def recognition_version(self):
+        return int(self.store.get('organizer_recognition_version', 0) or 0)
+
+    def recognition_config(self, saved=None):
+        if saved is None:
+            saved = self.store.get('organizer_recognition', {})
+        defaults = OrganizerRecognition().model_dump()
+        config = {k: saved.get(k, defaults[k]) for k in RECOGNITION_KEYS}
+        config['tmdb_token'] = config['tmdb_token'] or ''
+        config['ai_token'] = config['ai_token'] or ''
         if not config.get('ai_providers'):
             if config.get('ai_url'):
                 config['ai_providers'] = [{
+                    'id': 'legacy-0',
                     'name': 'AI #1',
                     'url': config['ai_url'],
                     'model': config.get('ai_model', ''),
@@ -501,7 +516,30 @@ class Organizer:
                 }]
             else:
                 config['ai_providers'] = []
+        else:
+            config['ai_providers'] = [
+                {**p, 'id': p.get('id') or f'legacy-{idx}'}
+                for idx, p in enumerate(config['ai_providers'])
+            ]
         return config
+
+    def recognition_snapshot(self):
+        rows = self.store.rows("SELECT key,value FROM settings WHERE key IN ('organizer_recognition','organizer_recognition_version')")
+        settings = {row['key']: json.loads(row['value']) for row in rows}
+        return self.recognition_config(settings.get('organizer_recognition', {})), int(settings.get('organizer_recognition_version') or 0)
+
+    @staticmethod
+    def public_recognition(config, version):
+        return {
+            'recognition_version': version,
+            'tmdb_token_set': bool(config['tmdb_token']),
+            'ai_timeout': config['ai_timeout'],
+            'ai_providers': [
+                {'id': p['id'], 'name': p.get('name', ''), 'url': p.get('url', ''),
+                 'model': p.get('model', ''), 'token_set': bool(p.get('token'))}
+                for p in config['ai_providers']
+            ],
+        }
 
     def config(self, profile_id=1):
         return {**self.profile_config(self.profile(profile_id)), **self.recognition_config()}
@@ -575,29 +613,52 @@ class Organizer:
         raw_providers = config.get('ai_providers')
         if raw_providers is not None:
             previous = existing_providers or []
+            prev_by_id = {p.get('id'): p for p in previous if p.get('id')}
+            used_ids = set()
             cleaned = []
             for idx, entry in enumerate(raw_providers):
                 item = entry.model_dump() if isinstance(entry, AIProvider) else dict(entry)
+                entry_id = (item.get('id') or '').strip()
                 name = (item.get('name') or '').strip()[:100]
                 url = (item.get('url') or '').strip()
                 model = (item.get('model') or '').strip()
                 raw_token = item.get('token')
+                keep_token = item.get('keep_token')
                 if not url and not model:
                     continue
+                matched_prev = prev_by_id.get(entry_id) if entry_id and entry_id not in used_ids else None
                 if raw_token is None or raw_token == '':
-                    prev_match = previous[idx] if idx < len(previous) and previous[idx].get('url') == url else next(
-                        (p for p in previous if p.get('url') == url and p.get('model') == model), None
-                    )
-                    raw_token = prev_match.get('token', '') if prev_match else ''
+                    if keep_token is False:
+                        raw_token = ''
+                    elif keep_token is True:
+                        if not matched_prev or matched_prev.get('url') != url:
+                            raise ValueError('AI 服务列表已变更，请刷新页面后重试')
+                        raw_token = matched_prev.get('token', '')
+                    else:
+                        prev_match = previous[idx] if idx < len(previous) and previous[idx].get('url') == url else next(
+                            (p for p in previous if p.get('url') == url and p.get('model') == model), None
+                        )
+                        raw_token = prev_match.get('token', '') if prev_match else ''
                 url, model, token = self._validate_ai_endpoint(url, model, raw_token, label=name or f'第 {idx + 1} 级 AI')
-                cleaned.append({'name': name or f'AI #{len(cleaned) + 1}', 'url': url, 'model': model, 'token': token})
+                if matched_prev and matched_prev.get('url') == url:
+                    assigned_id = entry_id
+                else:
+                    assigned_id = uuid.uuid4().hex[:12]
+                used_ids.add(assigned_id)
+                cleaned.append({'id': assigned_id, 'name': name or f'AI #{len(cleaned) + 1}', 'url': url, 'model': model, 'token': token})
             config['ai_providers'] = cleaned
             primary = cleaned[0] if cleaned else {'url': '', 'model': '', 'token': ''}
             config['ai_url'], config['ai_model'], config['ai_token'] = primary['url'], primary['model'], primary['token']
         else:
             url, model, token = self._validate_ai_endpoint(config.get('ai_url'), config.get('ai_model'), config.get('ai_token'))
             config['ai_url'], config['ai_model'], config['ai_token'] = url, model, token
-            config['ai_providers'] = [{'name': 'AI #1', 'url': url, 'model': model, 'token': token}] if url else []
+            config['ai_providers'] = []
+            if url:
+                previous = existing_providers[0] if existing_providers else {}
+                entry_id = previous.get('id') if previous.get('url') == url else None
+                config['ai_providers'] = [
+                    {'id': entry_id or uuid.uuid4().hex[:12], 'name': 'AI #1', 'url': url, 'model': model, 'token': token},
+                ]
         raw_timeout = config.get('ai_timeout')
         if raw_timeout is None:
             raw_timeout = 30
@@ -606,16 +667,39 @@ class Organizer:
         config['ai_timeout'] = raw_timeout
         return config
 
-    def save_recognition(self, values):
-        current = self.recognition_config()
+    @staticmethod
+    def check_recognition_version(values, current_version, require_version):
+        expected = values.get('expected_version')
+        if require_version and expected is None:
+            raise ValueError('共享识别配置版本缺失，请刷新页面后重试')
+        if expected is not None and expected != current_version:
+            raise ValueError('共享识别配置已被其他页面更新，请刷新页面后重试')
+
+    def recognition_update(self, current, values):
         merged = {**current, **{k: v for k, v in values.items() if v is not None}}
-        if 'ai_providers' not in values and any(k in values for k in ('ai_url', 'ai_model', 'ai_token')):
+        if values.get('ai_providers') is None and any(values.get(k) is not None for k in ('ai_url', 'ai_model', 'ai_token')):
             merged['ai_providers'] = None
-        config = self.validate_recognition(merged, existing_providers=current.get('ai_providers'))
-        if config != current:
-            self.store.set('organizer_recognition', config)
-            if self.active_run:
-                self.stop(self.active_run.profile_id)
+        return self.validate_recognition(merged, existing_providers=current['ai_providers'])
+
+    def write_recognition(self, config, version):
+        self.store.db.executemany('INSERT OR REPLACE INTO settings VALUES (?,?)', [
+            ('organizer_recognition', json.dumps(config)),
+            ('organizer_recognition_version', json.dumps(version)),
+        ])
+
+    def save_recognition(self, values, *, require_version=False):
+        with self.store.db:
+            self.store.db.execute('BEGIN IMMEDIATE')
+            current, version = self.recognition_snapshot()
+            self.check_recognition_version(values, version, require_version)
+            config = self.recognition_update(current, values)
+            changed = config != current
+            if changed:
+                version += 1
+                self.write_recognition(config, version)
+        if changed and self.active_run:
+            self.stop(self.active_run.profile_id)
+        return self.public_recognition(config, version)
 
     def validate(self, config):
         for key in ('source', 'archive', 'retired', 'processed_dir'):
@@ -634,7 +718,6 @@ class Organizer:
         if config['cd2_url'].strip():
             config['cd2_url'] = cd2_address(config['cd2_url'])
         config['cd2_token'] = self.token(config['cd2_token'])
-        config.update(self.validate_recognition(config))
         mode = config.get('mode', 'builtin')
         if config['enabled']:
             if mode == 'external':
@@ -654,6 +737,7 @@ class Organizer:
 
     def checked_config(self, current, values, profile_id=None):
         config = {**current, **{k: v for k, v in values.items() if k in current and v is not None}}
+        config.update(self.recognition_update(current, values))
         address = cd2_address(config['cd2_url']) if config['cd2_url'].strip() else ''
         if address != current['cd2_url'] and not values.get('cd2_token'):
             config['cd2_token'] = ''
@@ -704,23 +788,29 @@ class Organizer:
             self.store.db.execute('DELETE FROM organizer_profiles WHERE id=?', (profile_id,))
         self.wake.set()
 
-    def save(self, values, profile_id=1, name=None):
-        profile = self.profile(profile_id)
-        current = self.config(profile_id)
-        config = self.checked_config(current, values, profile_id)
-        due = profile['next_scan']
-        if not config['enabled'] or config.get('mode') == 'external':
-            due = None
-        elif due is None or config['minutes'] != current['minutes']:
-            due = time.time() + config['minutes'] * 60
-        next_retirement = profile['next_retired_cleanup']
-        if not config['retired_cleanup']:
-            next_retirement = None
-        elif next_retirement is None or any(config[k] != current[k] for k in ('retired', 'retired_cleanup_time', 'retired_keep_days')):
-            next_retirement = next_retirement_cleanup(time.time(), config['retired_cleanup_time'])
-        recognition = {k: config[k] for k in RECOGNITION_KEYS}
-        recognition_changed = any(config[k] != current[k] for k in RECOGNITION_KEYS)
+    def save(self, values, profile_id=1, name=None, *, require_version=False):
         with self.store.db:
+            self.store.db.execute('BEGIN IMMEDIATE')
+            profile = self.profile(profile_id)
+            current_recognition, version = self.recognition_snapshot()
+            updates_recognition = any(k in values for k in RECOGNITION_KEYS)
+            if updates_recognition:
+                self.check_recognition_version(values, version, require_version)
+            current = {**self.profile_config(profile), **current_recognition}
+            config = self.checked_config(current, values, profile_id)
+            due = profile['next_scan']
+            if not config['enabled'] or config.get('mode') == 'external':
+                due = None
+            elif due is None or config['minutes'] != current['minutes']:
+                due = time.time() + config['minutes'] * 60
+            next_retirement = profile['next_retired_cleanup']
+            if not config['retired_cleanup']:
+                next_retirement = None
+            elif next_retirement is None or any(config[k] != current[k] for k in ('retired', 'retired_cleanup_time', 'retired_keep_days')):
+                next_retirement = next_retirement_cleanup(time.time(), config['retired_cleanup_time'])
+            recognition = {k: config[k] for k in RECOGNITION_KEYS}
+            recognition_changed = updates_recognition and recognition != current_recognition
+            profile_changed = any(config[k] != current[k] for k in config if k not in RECOGNITION_KEYS)
             self.store.db.execute('UPDATE organizer_profiles SET name=?,settings=?,next_scan=? WHERE id=?',
                                   (profile['name'] if name is None else self.profile_name(name),
                                    self.profile_json(config), due, profile_id))
@@ -730,10 +820,10 @@ class Organizer:
                 self.store.db.execute('''INSERT INTO organizer_retirement_schedule VALUES (?,?)
                     ON CONFLICT(profile_id) DO UPDATE SET next_at=excluded.next_at''', (profile_id, next_retirement))
             if recognition_changed:
-                self.store.db.execute('UPDATE settings SET value=? WHERE key=?', (json.dumps(recognition), 'organizer_recognition'))
+                self.write_recognition(recognition, version + 1)
         if recognition_changed and self.active_run and self.active_run.profile_id != profile_id:
             self.stop(self.active_run.profile_id)
-        if not config['enabled'] or (config != current and self.active_run and self.active_run.profile_id == profile_id):
+        if not config['enabled'] or ((profile_changed or recognition_changed) and self.active_run and self.active_run.profile_id == profile_id):
             self.stop(profile_id)
         self.wake.set()
 
@@ -754,14 +844,12 @@ class Organizer:
             raise ValueError('整理配置不存在')
         if not any(item['id'] == profile_id for item in profiles):
             profile_id = profiles[0]['id']
-        config = self.config(profile_id)
+        recognition, version = self.recognition_snapshot()
+        config = {**self.profile_config(self.profile(profile_id)), **recognition}
         public = {k: v for k, v in config.items() if k not in SECRET_KEYS}
         for key in SECRET_KEYS:
             public[key + '_set'] = bool(config.get(key))
-        public['ai_providers'] = [
-            {'name': p.get('name', ''), 'url': p.get('url', ''), 'model': p.get('model', ''), 'token_set': bool(p.get('token'))}
-            for p in (config.get('ai_providers') or [])
-        ]
+        public.update(self.public_recognition(recognition, version))
         rules = self.rules(config)
         profile = next(item for item in profiles if item['id'] == profile_id)
         count = self.store.rows('SELECT COUNT(*) AS n FROM organizer_files WHERE profile_id=?', (profile_id,))[0]['n']
@@ -1061,7 +1149,9 @@ class Organizer:
         async with self.lock:
             if run:
                 run.check()
-            config = self.validate(self.config(profile_id))
+            config = self.config(profile_id)
+            config.update(self.recognition_update(config, {}))
+            config = self.validate(config)
             mode = config.get('mode', 'builtin')
             if mode == 'external':
                 raise ValueError('当前方案为 MoviePilot V3 外部整理模式，由 MoviePilot 执行整理')

@@ -62,6 +62,7 @@ async def lifespan(app):
     app.state.store, app.state.cloud, app.state.tg = store, cloud, tg
     app.state.directory_clear = DirectoryClear(store, cloud)
     app.state.cloud_qr = {'state': 'idle'}
+    app.state.cloud_qr_lock = asyncio.Lock()
     app.state.cloud_login_task = None
     app.state.organizer = Organizer(store, cloud.operation_lock)
     app.state.worker = Worker(store, cloud, app.state.directory_clear, organizer=app.state.organizer)
@@ -467,7 +468,7 @@ async def organizer_delete(profile_id: int):
 
 @app.post('/api/organizer/settings')
 async def organizer_settings(value: OrganizerProfileForm, profile_id: int = Query(1, ge=1)):
-    app.state.organizer.save(value.model_dump(exclude_unset=True), profile_id, value.name)
+    app.state.organizer.save(value.model_dump(exclude_unset=True), profile_id, value.name, require_version=True)
     await app.state.nova_cd2.arefresh_runtime()
     app.state.organizer_traffic.bump_version()
     await app.state.organizer_traffic.async_dataplane()
@@ -476,8 +477,8 @@ async def organizer_settings(value: OrganizerProfileForm, profile_id: int = Quer
 
 @app.post('/api/organizer/recognition')
 async def organizer_recognition(value: OrganizerRecognition):
-    app.state.organizer.save_recognition(value.model_dump(exclude_unset=True))
-    return {'ok': True}
+    receipt = app.state.organizer.save_recognition(value.model_dump(exclude_unset=True), require_version=True)
+    return {'ok': True, **receipt}
 
 
 @app.post('/api/organizer/rules/sync')
@@ -644,6 +645,16 @@ class HistoryTarget(BaseModel):
     name: str = Field(min_length=1, max_length=2048)
 
 
+@app.get('/api/cleanup/history/{job_id}')
+async def cleanup_history_status(job_id: int):
+    rows = app.state.store.rows(
+        'SELECT id,cleanup_enabled,cleanup_folder,cleanup_name,cleanup_state FROM jobs WHERE id=?', (job_id,)
+    )
+    if not rows:
+        raise HTTPException(404, '记录不存在')
+    return rows[0]
+
+
 @app.post('/api/cleanup/history/{job_id}')
 async def cleanup_history_target(job_id: int, value: HistoryTarget):
     await queue_history(app.state.store, app.state.cloud, job_id, value.file_id, value.name)
@@ -701,38 +712,51 @@ async def telegram_logout():
 
 
 async def poll_cloud(device, expires, interval):
+    me = asyncio.current_task()
     try:
         deadline = time.time() + expires
         while time.time() < deadline:
             await asyncio.sleep(interval)
+            if app.state.cloud_login_task is not me:
+                return
             try:
                 result = await app.state.cloud.poll_qr(device)
             except httpx.HTTPError:
                 continue
+            if app.state.cloud_login_task is not me:
+                return
             if result == 'authorized':
                 app.state.cloud_qr = {'state': 'authorized'}
                 return
             if result == 'slow_down':
                 interval += 5
-        app.state.cloud_qr = {'state': 'expired'}
+        if app.state.cloud_login_task is me:
+            app.state.cloud_qr = {'state': 'expired'}
     except CloudError as error:
-        app.state.cloud_qr = {'state': 'failed', 'error': str(error)}
+        if app.state.cloud_login_task is me:
+            app.state.cloud_qr = {'state': 'failed', 'error': str(error)}
     except Exception:
-        app.state.cloud_qr = {'state': 'failed', 'error': '扫码登录异常，请重新生成二维码'}
+        if app.state.cloud_login_task is me:
+            app.state.cloud_qr = {'state': 'failed', 'error': '扫码登录异常，请重新生成二维码'}
 
 
 @app.post('/api/cloud/qr')
 async def cloud_qr():
-    previous = app.state.cloud_login_task
-    if previous:
-        previous.cancel()
-        await asyncio.gather(previous, return_exceptions=True)
-    data = await app.state.cloud.qr()
-    if not data.get('verification_uri_complete') or not data.get('device_code'):
-        raise CloudError('二维码返回格式异常')
-    app.state.cloud_qr = {'state': 'scan_qr', 'qr': qr_image(data['verification_uri_complete'])}
-    app.state.cloud_login_task = asyncio.create_task(poll_cloud(data['device_code'], min(int(data.get('expires_in', 300)), 900), max(int(data.get('interval', 5)), 2)))
-    return {'ok': True}
+    lock = getattr(app.state, 'cloud_qr_lock', None)
+    if lock is None:
+        lock = asyncio.Lock()
+        app.state.cloud_qr_lock = lock
+    async with lock:
+        previous = app.state.cloud_login_task
+        if previous:
+            previous.cancel()
+            await asyncio.gather(previous, return_exceptions=True)
+        data = await app.state.cloud.qr()
+        if not data.get('verification_uri_complete') or not data.get('device_code'):
+            raise CloudError('二维码返回格式异常')
+        app.state.cloud_qr = {'state': 'scan_qr', 'qr': qr_image(data['verification_uri_complete'])}
+        app.state.cloud_login_task = asyncio.create_task(poll_cloud(data['device_code'], min(int(data.get('expires_in', 300)), 900), max(int(data.get('interval', 5)), 2)))
+        return {'ok': True}
 
 
 @app.get('/api/folders')

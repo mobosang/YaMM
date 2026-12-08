@@ -1,342 +1,209 @@
-const {test}=require('node:test');
-const assert=require('node:assert/strict');
-const fs=require('node:fs');
-const vm=require('node:vm');
-const path=require('node:path');
-const emptyQuota={limit_gb:1000,used_bytes:0,remaining_bytes:1e12,completed_bytes:0};
-function setup(fetch,confirm=()=>true,hash=''){
-  const elements=new Map(), timers=new Map(), events={};let timer=0;
-  function element(){return {value:'parent',disabled:false,textContent:'',handlers:{},children:[],attributes:{},dataset:{},
-    addEventListener(event,fn){this.handlers[event]=fn;},setAttribute(name,value){this.attributes[name]=value;},
-    removeAttribute(name){delete this.attributes[name];},focus(){},scrollIntoView(){},
-    replaceChildren(...items){this.children=items;},append(...items){this.children.push(...items);},
-    prepend(...items){this.children.unshift(...items);}};}
-  const get=id=>{if(!elements.has(id))elements.set(id,element());return elements.get(id);};
-  const context={document:{getElementById:get,createElement:element,querySelectorAll(){return [];}},fetch,AbortController,confirm,
-    location:{hostname:'192.0.2.1',hash},window:{addEventListener(event,fn){events[event]=fn;}},
-    setTimeout(fn,ms){timers.set(++timer,{fn,ms});return timer;},clearTimeout(id){timers.delete(id);},setInterval(){}};
-  const source=fs.readFileSync(path.join(__dirname,'../app/static/app.js'),'utf8');
-  vm.runInNewContext(source.replace('refreshSources().catch(e=>toast(e.message));poll();',''),context);
-  return {get,timers,context,events,click:id=>get(id).handlers.click({preventDefault(){}})};
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const ROOT = path.resolve(__dirname, '..');
+const STATIC_DIR = path.join(ROOT, 'app', 'static');
+const SRC_DIR = path.join(ROOT, 'frontend', 'src');
+
+function readSrc(rel) {
+  return fs.readFileSync(path.join(SRC_DIR, rel), 'utf8');
 }
 
-test('sidebar shows only the selected feature and follows back navigation',()=>{
-  const ui=setup(undefined,undefined,'#sources');
-  for(const page of ['overview','telegram','cloud','sources','jobs','cleanup','media'])
-    assert.equal(ui.get('page-'+page).hidden,page!=='sources');
-  assert.equal(ui.get('nav-sources').attributes['aria-current'],'page');
-  ui.context.location.hash='#media';ui.events.hashchange();
-  assert.equal(ui.get('page-media').hidden,false);
-  assert.equal(ui.get('page-sources').hidden,true);
-  assert.equal(ui.get('nav-sources').attributes['aria-current'],undefined);
-  ui.context.location.hash='#sources';ui.events.hashchange();
-  assert.equal(ui.get('page-sources').hidden,false);
-  ui.context.location.hash='#invalid';ui.events.hashchange();
-  assert.equal(ui.get('page-overview').hidden,false);
+test('production build emits index.html and CSP-safe static assets', () => {
+  const html = fs.readFileSync(path.join(STATIC_DIR, 'index.html'), 'utf8');
+  const jsMatch = html.match(/src="(\/static\/assets\/[^"]+\.js)"/);
+  const cssMatch = html.match(/href="(\/static\/assets\/[^"]+\.css)"/);
+  assert.ok(jsMatch, 'built index.html must reference /static/assets/*.js');
+  assert.ok(cssMatch, 'built index.html must reference /static/assets/*.css');
+  const jsPath = path.join(STATIC_DIR, jsMatch[1].replace(/^\/static\//, ''));
+  const cssPath = path.join(STATIC_DIR, cssMatch[1].replace(/^\/static\//, ''));
+  assert.ok(fs.existsSync(jsPath), 'built JS bundle must exist');
+  assert.ok(fs.existsSync(cssPath), 'built CSS bundle must exist');
+  assert.equal(/<style[\s>]/i.test(html), false, 'index.html must not contain inline <style> under CSP');
 });
 
-test('record shortcuts open the records page as well as its filter',async()=>{
-  const ui=setup();ui.context.refreshJobs=async()=>{};
-  await ui.click('show-cleanup');
-  assert.equal(ui.context.location.hash,'jobs');
-  assert.equal(ui.get('page-jobs').hidden,false);
-  assert.equal(ui.get('page-overview').hidden,true);
-  assert.equal(ui.get('job-filter').value,'cleanup');
+test('api helper attaches X-Sbtg-Client: web header on all requests', () => {
+  const apiSrc = readSrc('lib/api.ts');
+  assert.match(apiSrc, /["']X-Sbtg-Client["']\s*:\s*["']web["']/);
 });
 
-test('view log reveals and focuses the selected organizer run only once',()=>{
-  const ui=setup();
-  const source=fs.readFileSync(path.join(__dirname,'../app/static/organizer.js'),'utf8');
-  vm.runInNewContext(source,ui.context);
-  ui.context.location.hash='#organizer';
-  let requests=0, focused=0, scrolled=0;
-  ui.context.refreshOrganizer=()=>{requests++;};
-  const heading=ui.get('organizer-log-heading');
-  const panel=ui.get('organizer-events');
-  heading.focus=()=>{focused++;};
-  panel.scrollIntoView=()=>{scrolled++;};
-  const run={id:421,state:'done',trigger:'manual'};
-  const logs={runs:[run],run,events:[{level:'info',message:'已整理 3 个',created:1}],total:1,event_total:1};
-  ui.get('organizer-runs').handlers.click({target:{closest:()=>({dataset:{organizerRun:'421'}})}});
-  assert.equal(requests,1);
-  ui.context.renderOrganizerLogs({...logs,run:{...run,id:420}},{run_state:'done'});
-  assert.equal(scrolled,0);
-  for(let i=0;i<2;i++) ui.context.renderOrganizerLogs(logs,{run_state:'done'});
-  assert.equal(panel.hidden,false);
-  assert.match(heading.textContent,/#421/);
-  assert.equal(focused,1);
-  assert.equal(scrolled,1);
+test('UI uses CSP-safe custom Toaster instead of runtime style-injecting sonner', () => {
+  const appSrc = readSrc('App.tsx');
+  const toasterSrc = readSrc('components/ui/toaster.tsx');
+  assert.doesNotMatch(appSrc, /from\s+["']sonner["']/);
+  assert.match(appSrc, /from\s+["']@\/components\/ui\/toaster["']/);
+  assert.match(toasterSrc, /role="status"/);
 });
 
-test('manual share queues once, refreshes records and reports existing tasks',async()=>{
-  for(const created of [true,false]){
-    const calls=[];
-    const ui=setup(async(url,options)=>{calls.push({url,body:JSON.parse(options.body)});
-      return {ok:true,json:async()=>({created,job_id:42,status:created?'queued':'success'})};});
-    let refreshed=0;ui.context.filterJobs=async value=>{assert.equal(value,'all');refreshed++;};
-    ui.context.refreshState=async()=>{refreshed++;};
-    ui.get('manual-share-link').value=' https://www.guangyapan.com/s/example 提取码：A123 ';
-    await ui.get('manual-share-form').onsubmit({preventDefault(){}});
-    assert.deepEqual(calls,[{url:'/api/jobs/manual',body:{text:'https://www.guangyapan.com/s/example 提取码：A123'}}]);
-    assert.equal(ui.get('manual-share-link').value,'');
-    assert.equal(ui.get('manual-share-submit').disabled,false);
-    assert.equal(refreshed,2);
-    assert.match(ui.get('notice').textContent,created?/已加入转存队列.*#42/:/手动添加.*原任务 #42.*重复.*已完成.*重复跳过/);
-  }
+test('Sheet sets inert and invisible when closed to prevent offscreen Tab focus', () => {
+  const sheetSrc = readSrc('components/ui/sheet.tsx');
+  assert.match(sheetSrc, /\.inert\s*=\s*!open/);
+  assert.match(sheetSrc, /invisible/);
 });
 
-test('transfer records identify the manual duplicate and original job even when collapsed',async()=>{
-  const ui=setup(async()=>({ok:true,json:async()=>({
-    items:[],page:1,pages:1,total:0,
-    duplicates:[{job_id:42,created:1,manual:1,source_title:'手动提交',title:'Example',status:'success'}]
-  })}));
-  await ui.context.refreshJobs();
-  for(const line of [ui.get('duplicate-summary').textContent,ui.get('duplicate-list').children[0].textContent])
-    assert.match(line,/手动添加.*Example.*原任务 #42.*重复.*已完成.*已跳过/);
+test('FolderPickerDialog queries parent and supports array response from /api/folders', () => {
+  const pickerSrc = readSrc('components/FolderPickerDialog.tsx');
+  assert.match(pickerSrc, /\/api\/folders\?parent=/);
+  assert.match(pickerSrc, /Array\.isArray\(data\)/);
 });
 
-test('manual share preserves input on failure and blocks duplicate submissions in flight',async()=>{
-  let resolve;const calls=[];
-  const ui=setup(url=>{calls.push(url);return new Promise(r=>{resolve=r;});});
-  const input=ui.get('manual-share-link');input.value='https://re0.me/resource/example';
-  const pending=ui.get('manual-share-form').onsubmit({preventDefault(){}});
-  await ui.get('manual-share-form').onsubmit({preventDefault(){}});
-  assert.equal(calls.length,1);assert.equal(ui.get('manual-share-submit').disabled,true);
-  resolve({ok:false,json:async()=>({detail:'不支持中转站链接'})});await pending;
-  assert.equal(input.value,'https://re0.me/resource/example');
-  assert.equal(ui.get('manual-share-submit').disabled,false);
-  assert.match(ui.get('notice').textContent,/不支持中转站/);
+test('OverviewPage requests valid page_size=10 and handles active transfer statuses', () => {
+  const src = readSrc('pages/OverviewPage.tsx');
+  assert.match(src, /\/api\/job-pages\?status_filter=all&page=1&page_size=10/);
+  assert.match(src, /preparing/);
+  assert.match(src, /submitting/);
+  assert.match(src, /submitted/);
 });
 
-test('manual share does not clear another link typed while the request is pending',async()=>{
-  let resolve;
-  const ui=setup(()=>new Promise(r=>{resolve=r;}));
-  ui.context.filterJobs=async()=>{};ui.context.refreshState=async()=>{};
-  const input=ui.get('manual-share-link');input.value='https://www.guangyapan.com/s/first';
-  const pending=ui.get('manual-share-form').onsubmit({preventDefault(){}});
-  input.value='https://www.guangyapan.com/s/second';
-  resolve({ok:true,json:async()=>({created:true,job_id:1,status:'queued'})});await pending;
-  assert.equal(input.value,'https://www.guangyapan.com/s/second');
-});
-test('preview failure is visible in dialog and clears loading state',async()=>{
-  const ui=setup(async()=>({ok:false,json:async()=>({detail:'有云端任务正在处理'})}));
-  await ui.click('preview-clear');
-  assert.match(ui.get('clear-summary').textContent,/预览失败.*有云端任务/);
-  assert.equal(ui.get('confirm-clear').disabled,true);
-  assert.equal(ui.get('preview-clear').disabled,false);
-});
-test('preview timeout releases button without any deletion request',async()=>{
-  const calls=[];
-  const ui=setup((url,options)=>{calls.push(url);return new Promise((resolve,reject)=>{
-    options.signal.addEventListener('abort',()=>reject(Object.assign(new Error(),{name:'AbortError'})));
-  });});
-  const pending=ui.click('preview-clear');
-  [...ui.timers.values()].find(x=>x.ms===50000).fn();await pending;
-  assert.match(ui.get('clear-summary').textContent,/超时.*未提交删除/);
-  assert.equal(ui.get('preview-clear').disabled,false);
-  assert.deepEqual(calls,['/api/clear/preview']);
-});
-test('late preview cannot enable deletion after changing destination',async()=>{
-  let resolve;
-  const ui=setup(()=>new Promise(r=>{resolve=r;}));
-  const pending=ui.click('preview-clear');ui.get('clear-target').onchange();
-  resolve({ok:true,json:async()=>({id:'draft',name:'/Media',files:1,folders:0,count:1,items:[]})});
-  await pending;
-  assert.equal(ui.get('confirm-clear').disabled,true);
-  assert.match(ui.get('clear-summary').textContent,/请重新预览/);
-});
-test('successful preview enables confirmation, submission error remains visible',async()=>{
-  const ui=setup(async url=>url.endsWith('/preview')?{ok:true,json:async()=>({id:'draft',name:'/Media',files:1,folders:0,count:1,items:[]})}:{ok:false,json:async()=>({detail:'预览已超过五分钟'})});
-  await ui.click('preview-clear');assert.equal(ui.get('confirm-clear').disabled,false);
-  await ui.click('confirm-clear');assert.match(ui.get('clear-summary').textContent,/提交未获确认.*五分钟/);
-});
-test('bulk discard submits the confirmed cross-page snapshot once',async()=>{
-  const ids=Array.from({length:575},(_,i)=>i+1),calls=[];
-  let message;
-  const ui=setup(async(url,options)=>{
-    calls.push({url,body:options.body});
-    return {ok:true,json:async()=>url.endsWith('discard-preview')?{ids,count:575,uncertain:1}:{discarded:574,skipped:1}};
-  },text=>{message=text;return true;});
-  ui.context.refreshJobs=async()=>{};ui.context.refreshState=async()=>{};
-  await ui.click('discard-attention');
-  assert.match(message,/575.*跨全部分页/);
-  assert.match(message,/可能已在云盘转存/);
-  assert.equal(calls.length,2);
-  assert.deepEqual(JSON.parse(calls[1].body),{ids});
-  assert.match(ui.get('notice').textContent,/574.*1.*跳过/);
-});
-test('cancelling bulk discard sends no mutation',async()=>{
-  const calls=[];
-  const ui=setup(async url=>{calls.push(url);return {ok:true,json:async()=>({ids:[1],count:1,uncertain:0})};},()=>false);
-  await ui.click('discard-attention');
-  assert.deepEqual(calls,['/api/jobs/discard-preview']);
-});
-test('bulk retry queues all confirmed IDs and refreshes counts',async()=>{
-  const ids=Array.from({length:575},(_,i)=>i+1),calls=[];
-  const ui=setup(async(url,options)=>{
-    calls.push({url,body:options.body});
-    return {ok:true,json:async()=>url.endsWith('retry-preview')?{ids,count:575,uncertain:0}:{retried:574,skipped:1}};
-  });
-  let refreshed=0;ui.context.refreshJobs=async()=>{refreshed++;};ui.context.refreshState=async()=>{refreshed++;};
-  await ui.click('retry-attention');
-  assert.equal(calls.length,2);
-  assert.deepEqual(JSON.parse(calls[1].body),{ids,confirm_uncertain:false});
-  assert.equal(refreshed,2);
-  assert.match(ui.get('notice').textContent,/574.*1.*跳过/);
-});
-test('uncertain bulk retry requires a separate confirmation',async()=>{
-  const calls=[],messages=[];
-  const ui=setup(async url=>{
-    calls.push(url);return {ok:true,json:async()=>({ids:[1,2],count:2,uncertain:1})};
-  },message=>{messages.push(message);return messages.length===1;});
-  await ui.click('retry-attention');
-  assert.equal(messages.length,2);
-  assert.match(messages[1],/均尚未转存/);
-  assert.deepEqual(calls,['/api/jobs/retry-preview']);
-});
-test('confirmed uncertain bulk retry passes explicit permission',async()=>{
-  const calls=[];
-  const ui=setup(async(url,options)=>{
-    calls.push({url,body:options.body});
-    return {ok:true,json:async()=>url.endsWith('retry-preview')?{ids:[1,2],count:2,uncertain:1}:{retried:2,skipped:0}};
-  });
-  ui.context.refreshJobs=async()=>{};ui.context.refreshState=async()=>{};
-  await ui.click('retry-attention');
-  assert.deepEqual(JSON.parse(calls[1].body),{ids:[1,2],confirm_uncertain:true});
-});
-test('share size limit saves GB and polling preserves unsaved input',async()=>{
-  const state={telegram:{state:'connected',error:'',configured:true},cloud:{state:'idle',configured:true},
-    target:{name:'/Media'},share_size_limit_gb:200,auto_cleanup:true,cleanup_minutes:30,cleanup_interval_seconds:30,
-    daily_transfer_quota:emptyQuota,
-    cleanup_queue:{},cleanup_progress:{last:null,current:null,next:null},directory_clear:null,counts:{}};
-  const calls=[];
-  const ui=setup(async(url,options)=>{
-    calls.push({url,body:options.body});
-    if(url.endsWith('/shares/limit'))state.share_size_limit_gb=JSON.parse(options.body).gb;
-    return {ok:true,json:async()=>url.endsWith('/state')?state:{ok:true}};
-  });
-  await ui.context.refreshState();
-  assert.equal(ui.get('share-limit').value,200);
-  const input=ui.get('share-limit');input.value='500';input.oninput();
-  await ui.context.refreshState();assert.equal(input.value,'500');
-  const button={disabled:false};
-  await ui.get('share-limit-form').onsubmit({preventDefault(){},target:{querySelector:()=>button}});
-  assert.equal(state.share_size_limit_gb,500);
-  assert.equal(button.disabled,false);
-  assert.match(ui.get('share-limit-current').textContent,/500 GB/);
-  assert.deepEqual(JSON.parse(calls.find(x=>x.url.endsWith('/shares/limit')).body),{gb:500});
+test('JobsPage uses status_filter, pages, race guard, and exact retry/discard payloads', () => {
+  const src = readSrc('pages/JobsPage.tsx');
+  assert.match(src, /status_filter=/);
+  assert.match(src, /data\.pages/);
+  assert.match(src, /reqSeqRef/);
+  assert.match(src, /ids:\s*preview\.ids/);
+  assert.match(src, /confirm_uncertain/);
 });
 
-test('failed limit save keeps the input editable and reports the error',async()=>{
-  const ui=setup(async()=>({ok:false,json:async()=>({detail:'输入格式有误'})}));
-  ui.get('share-limit').value='0';ui.get('share-limit').oninput();
-  const button={disabled:false};
-  await ui.get('share-limit-form').onsubmit({preventDefault(){},target:{querySelector:()=>button}});
-  assert.equal(button.disabled,false);
-  assert.equal(ui.get('share-limit').value,'0');
-  assert.equal(ui.get('notice').textContent,'输入格式有误');
+test('SourcesPage handles array /api/sources, preserves target, and checks manual share created flag', () => {
+  const src = readSrc('pages/SourcesPage.tsx');
+  assert.match(src, /Array\.isArray\(res\)/);
+  assert.match(src, /target:\s*s\.target_id/);
+  assert.match(src, /res\.created/);
+  assert.match(src, /dirtyShare/);
 });
 
-test('daily transfer limit displays usage and saves the edited value',async()=>{
-  const quota={limit_gb:1000,used_bytes:25e9,remaining_bytes:975e9,completed_bytes:20e9};
-  const state={telegram:{state:'connected',error:'',configured:true},cloud:{state:'idle',configured:true},
-    target:{name:'/Media'},share_size_limit_gb:200,daily_transfer_quota:quota,auto_cleanup:true,
-    cleanup_minutes:30,cleanup_interval_seconds:30,cleanup_queue:{},cleanup_progress:{},counts:{}};
-  const calls=[];
-  const ui=setup(async(url,options)=>{
-    if(url.endsWith('/shares/daily-limit')){
-      const body=JSON.parse(options.body);calls.push(body);
-      quota.limit_gb=body.gb;quota.remaining_bytes=body.gb*1e9-quota.used_bytes;
-    }
-    return {ok:true,json:async()=>url.endsWith('/state')?state:{ok:true}};
-  });
-  await ui.context.refreshState();
-  const input=ui.get('daily-transfer-limit');assert.equal(input.value,1000);
-  assert.match(ui.get('daily-transfer-current').textContent,/成功合计 20 GB.*25 \/ 1000 GB.*975 GB/);
-  input.value='750';input.oninput();
-  await ui.context.refreshState();assert.equal(input.value,'750');
-  const button={disabled:false};
-  await ui.get('daily-transfer-form').onsubmit({preventDefault(){},target:{querySelector:()=>button}});
-  assert.deepEqual(calls,[{gb:750}]);assert.equal(button.disabled,false);
-  assert.match(ui.get('daily-transfer-current').textContent,/25 \/ 750 GB.*725 GB/);
+test('CleanupPage guards stale previews, requires explicit candidate selection, and reads resource_name', () => {
+  const src = readSrc('pages/CleanupPage.tsx');
+  assert.match(src, /\/api\/clear\/targets/);
+  assert.match(src, /JSON\.stringify\(\{\s*id:\s*targetAtStart\s*\}\)/);
+  assert.match(src, /previewSeqRef/);
+  assert.match(src, /clearPreview\.targetId\s*!==\s*selectedTarget/);
+  assert.match(src, /selectedCandidates/);
+  assert.match(src, /progress\.last\?\.resource_name/);
+  assert.match(src, /file_id:\s*String\(chosen\.id\)/);
+  assert.match(src, /window\.confirm/);
 });
 
-test('interval form saves seconds and polling preserves unsaved input',async()=>{
-  const state={telegram:{state:'connected',error:'',configured:true},cloud:{state:'idle',configured:true},
-    target:{name:'/Media'},share_size_limit_gb:200,auto_cleanup:true,cleanup_minutes:30,cleanup_interval_seconds:30,
-    daily_transfer_quota:emptyQuota,
-    cleanup_queue:{pending:75,submitted:1},cleanup_progress:{last:null,current:null,next:null},directory_clear:null,counts:{}};
-  const calls=[];
-  const ui=setup(async(url,options)=>{
-    calls.push({url,body:options.body});
-    if(url.endsWith('/cleanup/interval'))state.cleanup_interval_seconds=JSON.parse(options.body).seconds;
-    return {ok:true,json:async()=>url.endsWith('/state')?state:{ok:true}};
-  });
-  await ui.context.refreshState();
-  assert.match(ui.get('cleanup-queue-summary').textContent,/全部分页.*75.*1/);
-  const input=ui.get('cleanup-interval');input.value='5';input.oninput();
-  await ui.context.refreshState();assert.equal(input.value,'5');
-  const button={disabled:false};
-  await ui.get('cleanup-interval-form').onsubmit({preventDefault(){},target:{querySelector:()=>button}});
-  assert.equal(state.cleanup_interval_seconds,5);
-  assert.equal(state.cleanup_minutes,30);
-  assert.equal(button.disabled,false);
-  assert.deepEqual(JSON.parse(calls.find(x=>x.url.endsWith('/cleanup/interval')).body),{seconds:5});
-});
-test('cleanup shortcut opens the full cleanup filter',async()=>{
-  const ui=setup();let selected;
-  ui.context.filterJobs=async(value,scroll)=>{selected={value,scroll};};
-  await ui.click('show-cleanup');
-  assert.deepEqual(selected,{value:'cleanup',scroll:true});
+test('OrganizerPage reads settings, live.running object, minutes, and exposes shared TMDB recognition', () => {
+  const src = readSrc('pages/OrganizerPage.tsx');
+  assert.match(src, /org\.settings/);
+  assert.match(src, /loadedProfileId\s*!==\s*profileId/);
+  assert.match(src, /liveRunning\s*&&\s*liveRunning\.profile_id\s*===\s*profileId/);
+  assert.match(src, /minutes:\s*Number\(form\.minutes\)/);
+  assert.match(src, /\/api\/organizer\/recognition/);
+  assert.match(src, /data\.items/);
+  assert.match(src, /logRes\.events/);
 });
 
-test('cleanup resource cards show safe names, real stages and empty states',()=>{
-  const ui=setup();
-  for(const [phase,label] of [['checking','正在核对目录内容'],['deleting','正在提交删除'],
-                            ['submitted','云端删除中'],['polling','正在查询'],['queued','已到期'],['paused','已暂停']]){
-    ui.context.cleanupResource('cleanup-current',{id:7,resource_name:'<img src=x onerror=alert(1)>',phase},'空');
-    const children=ui.get('cleanup-current').children;
-    assert.equal(children[0].textContent,'#7 <img src=x onerror=alert(1)>');
-    assert.ok(children[1].textContent.includes(label));
-  }
-  ui.context.cleanupResource('cleanup-current',null,'当前没有正在处理的清理任务');
-  assert.equal(ui.get('cleanup-current').children.length,1);
-  assert.match(ui.get('cleanup-current').children[0].textContent,/没有正在处理/);
-  ui.context.cleanupResource('cleanup-last',{id:8,share_id:'share',phase:'legacy_done'},'空');
-  assert.match(ui.get('cleanup-last').children[1].textContent,/历史完成时间未记录/);
+test('StrmPage reads mounts, guards unloaded mount save, and guards stale plan editor fetches', () => {
+  const src = readSrc('pages/StrmPage.tsx');
+  assert.match(src, /res\.mounts/);
+  assert.match(src, /editSeqRef/);
+  assert.match(src, /disabled=\{!loaded\}/);
+  assert.match(src, /mount:/);
+  assert.match(src, /\/api\/strm\/settings\$\{qs\}/);
+  assert.match(src, /\/api\/strm\/preview\?plan_id=/);
+  assert.match(src, /\/api\/strm\/run\?plan_id=/);
 });
 
-test('cache list shows safe names, expiry, hit counts and pagination without exposing URLs',async()=>{
-  const calls=[];
-  const entry={path:'/Media/<video>.mkv',created:100,expires_at:200,retained_until:200,last_used:150,hits:7,usable:true};
-  const ui=setup(async url=>{
-    calls.push(url);const page=url.includes('page=2')?2:1;
-    return {ok:true,json:async()=>({page,pages:2,page_size:20,total:21,valid:21,
-      items:[{...entry,usable:page===1}]})};
-  });
-  await ui.context.refreshMediaCache();
-  assert.match(ui.get('media-cache-summary').textContent,/21 条有效缓存/);
-  const row=ui.get('media-cache-items').children[0];
-  assert.equal(row.children[0].children[0].textContent,'<video>.mkv');
-  assert.equal(row.children[3].textContent,'7');
-  assert.equal(ui.get('media-cache-prev').disabled,true);
-  await ui.get('media-cache-next').onclick();
-  assert.equal(ui.get('media-cache-next').disabled,true);
-  assert.match(ui.get('media-cache-items').children[0].children[2].children[0].textContent,/已到期.*等待列表刷新/);
-  assert.equal(calls.length,2);
+test('SourcesPage preserves empty-string cloud root target_id instead of coercing to null', () => {
+  const src = readSrc('pages/SourcesPage.tsx');
+  assert.match(src, /s\.target_id\s*!==\s*null\s*&&\s*s\.target_id\s*!==\s*undefined/);
 });
 
-test('clear cache requires confirmation and then refreshes the local list',async()=>{
-  const calls=[];
-  const ui=setup(async url=>{
-    calls.push(url);return {ok:true,json:async()=>url.endsWith('/clear')?{cleared:2}:
-      {page:1,pages:1,page_size:20,total:0,valid:0,items:[]}};
-  });
-  await ui.click('clear-media-cache');
-  assert.deepEqual(calls,['/api/media/cache/clear','/api/media/cache?page=1']);
-  assert.match(ui.get('notice').textContent,/2.*直链缓存/);
-  assert.match(ui.get('media-cache-items').children[0].children[0].textContent,/暂无缓存/);
-  const cancelled=[];
-  const other=setup(async url=>{cancelled.push(url);},()=>false);
-  await other.click('clear-media-cache');assert.deepEqual(cancelled,[]);
+test('OverviewPage computes limitBytes from limit_gb and JobsPage uses actual batch counts + code override', () => {
+  const ov = readSrc('pages/OverviewPage.tsx');
+  const jobs = readSrc('pages/JobsPage.tsx');
+  assert.match(ov, /quota\.limit_gb\s*\*\s*1_000_000_000/);
+  assert.match(jobs, /res\.retried/);
+  assert.match(jobs, /res\.discarded/);
+  assert.match(jobs, /window\.prompt/);
+});
+
+test('CloudPage defaults to /光鸭云盘 and guards QR double-click; FolderPickerDialog guards stale fetches', () => {
+  const cloud = readSrc('pages/CloudPage.tsx');
+  const picker = readSrc('components/FolderPickerDialog.tsx');
+  assert.match(cloud, /\/光鸭云盘/);
+  assert.doesNotMatch(cloud, /\/光雅云盘/);
+  assert.match(cloud, /qrLoading/);
+  assert.match(picker, /reqSeqRef/);
+});
+
+test('OrganizerPage separates TMDB and AI provider saves, validates URL change token, and guards stale profile loads', () => {
+  const src = readSrc('pages/OrganizerPage.tsx');
+  assert.match(src, /saveTmdbOnly/);
+  assert.match(src, /saveAiProvidersOnly/);
+  assert.match(src, /ai_providers:/);
+  assert.match(src, /p\.origUrl/);
+  assert.match(src, /loadSeqRef/);
+});
+
+test('MediaPage separates cd2Loaded/routerLoaded and supports in-place reload; CloudPage serializes mount save', () => {
+  const media = readSrc('pages/MediaPage.tsx');
+  const cloud = readSrc('pages/CloudPage.tsx');
+  const app = readSrc('App.tsx');
+  const jobs = readSrc('pages/JobsPage.tsx');
+  const apiSrc = readSrc('lib/api.ts');
+  assert.match(apiSrc, /AbortController/);
+  assert.match(apiSrc, /timeoutMs\s*=\s*15000/);
+  // Ensure timer is cleared after res.text() so hung response bodies also time out
+  assert.ok(apiSrc.indexOf('res.text()') < apiSrc.indexOf('clearTimeout(timer)'));
+  assert.match(media, /if\s*\(!cd2Loaded\)/);
+  assert.match(media, /if\s*\(!routerLoaded\)/);
+  assert.match(media, /disabled=\{!cd2Loaded\}/);
+  assert.match(media, /disabled=\{!routerLoaded\}/);
+  assert.match(media, /重新加载配置/);
+  assert.doesNotMatch(media, /setStatusLoaded/);
+  assert.match(cloud, /disabled=\{!stateLoaded \|\| mountSaving\}/);
+  assert.match(cloud, /onSaveMount\(/);
+  assert.match(app, /mountSaveSeqRef/);
+  assert.match(app, /saveGuangyaMount/);
+  assert.match(app, /window\.setTimeout\(tick,\s*5000\)/);
+  assert.match(jobs, /window\.setTimeout\(tick,\s*5000\)/);
+  assert.doesNotMatch(app, /setInterval/);
+  assert.doesNotMatch(jobs, /setInterval/);
+});
+
+test('OrganizerPage applies the saved AI receipt and keeps status refreshes separate from settings', () => {
+  const src = readSrc('pages/OrganizerPage.tsx');
+  assert.match(src, /p\.token_set/);
+  assert.match(src, /keep_token:\s*keep/);
+  assert.match(src, /expected_version:\s*recognitionVersion/);
+  assert.match(src, /if \(s && loadSettings\)/);
+  assert.match(src, /receipt\.recognition_version </);
+  assert.match(src, /recognitionEditor\.open \|\| recognitionEditor !== recognitionEditorRef\.current/);
+  const aiBlock = src.slice(src.indexOf('const saveAiProvidersOnly'), src.indexOf('const liveRunning'));
+  assert.match(aiBlock, /applyRecognition\(receipt, true\)/);
+  assert.match(aiBlock, /load\(profileId, false\)/);
+  assert.ok(aiBlock.indexOf('applyRecognition(receipt, true)') < aiBlock.indexOf('load(profileId, false)'));
+  const tmdbBlock = src.slice(src.indexOf('const saveTmdbOnly'), src.indexOf('const saveAiProvidersOnly'));
+  assert.match(tmdbBlock, /applyRecognition\(receipt, false\)/);
+});
+
+test('OrganizerPage permits only one pending plan save and unlocks after an error', () => {
+  const src = readSrc('pages/OrganizerPage.tsx');
+  const save = src.slice(src.indexOf('const saveSettings'), src.indexOf('const saveTmdbOnly'));
+  assert.match(save, /if \(cfgSavingRef\.current\) return/);
+  assert.match(save, /cfgSavingRef\.current = true[\s\S]*await api\(/);
+  assert.match(save, /finally \{\s*cfgSavingRef\.current = false/);
+  assert.match(src, /disabled=\{cfgSaving \|\| loadedProfileId !== profileId\}/);
+});
+
+test('StrmPage and CleanupPage use extended timeouts, historyListSeqRef, and duplicate-enqueue reconciliation', () => {
+  const strm = readSrc('pages/StrmPage.tsx');
+  const cleanup = readSrc('pages/CleanupPage.tsx');
+  const mainPy = fs.readFileSync(path.join(ROOT, 'app', 'main.py'), 'utf8');
+  assert.match(strm, /previewSeqRef/);
+  assert.match(strm, /it\.path\s*\|\|/);
+  assert.match(strm, /timeoutMs:\s*60000/);
+  assert.match(cleanup, /state\?\.directory_clear/);
+  assert.match(cleanup, /timeoutMs:\s*55000/);
+  assert.match(cleanup, /historyOpSeqRef/);
+  assert.match(cleanup, /historyListSeqRef/);
+  assert.match(cleanup, /includes\("已加入清理"\)/);
+  assert.match(cleanup, /for\s*\(let attempt = 0;\s*attempt < 6;/);
+  assert.match(cleanup, /String\(st\.cleanup_folder\)\s*===\s*String\(chosen\.id\)/);
+  assert.match(mainPy, /@app\.get\('\/api\/cleanup\/history\/\{job_id\}'\)/);
 });
