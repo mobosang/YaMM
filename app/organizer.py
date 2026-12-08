@@ -1853,9 +1853,23 @@ class Organizer:
         entry, record, identified = move.entry, move.record, move.identified
         jid = record['id']
         async def prepare(fresh_dirs):
-            plan = await state.wait_interruptible(self.plan(
-                drive, lookup, rules, config, entry, scope, identified=identified, fresh_dirs=fresh_dirs,
-            ))
+            async def read_plan():
+                return await state.wait_interruptible(self.plan(
+                    drive, lookup, rules, config, entry, scope, identified=identified, fresh_dirs=fresh_dirs,
+                ))
+
+            plan = await read_plan()
+            target_dir = dirname(plan['destination'])
+            if not plan.get('wash_rejection') and target_dir not in fresh_dirs:
+                try:
+                    await state.wait_interruptible(
+                        self.folder(drive, config['archive'], target_dir, fresh_dirs=fresh_dirs))
+                    if fresh_dirs:
+                        # The refreshed parent may have exposed a directory missing from the original plan.
+                        plan = await read_plan()
+                except DriveError as error:
+                    self.update(jid, state='waiting', plan='', destination='', message=str(error))
+                    return None
             state.check()
             if not self.config(state.profile_id)['enabled']:
                 raise ScanStopped
@@ -2131,7 +2145,7 @@ class Organizer:
         self.store.execute('UPDATE organizer_files SET ' + ','.join(k + '=?' for k in changes) + ' WHERE id=?',
                            (*changes.values(), jid))
 
-    async def folder(self, drive, root, path, create=False, run=None):
+    async def folder(self, drive, root, path, create=False, run=None, *, fresh_dirs=None):
         if path == root:
             return await self.require_folder(drive, path, not create)
         if not path.startswith(root + '/'):
@@ -2139,16 +2153,23 @@ class Organizer:
         current = root
         result = None
         for name in path[len(root)+1:].split('/'):
-            result = find_exact(await drive.children(current), name)
+            checked = fresh_dirs is not None and current in fresh_dirs
+            entries = fresh_dirs[current] if checked else await drive.children(current)
+            result = find_exact(entries, name)
+            if result is None and not checked and (create or fresh_dirs is not None):
+                entries = await drive.children(current, refresh=True)
+                if fresh_dirs is not None:
+                    fresh_dirs[current] = entries
+                result = find_exact(entries, name)
             if result is None:
                 if not create:
                     return None
+                if run:
+                    run.check()
+                if fresh_dirs is not None:
+                    fresh_dirs.pop(current, None)
+                await drive.mkdir(current, name)
                 result = find_exact(await drive.children(current, refresh=True), name)
-                if result is None:
-                    if run:
-                        run.check()
-                    await drive.mkdir(current, name)
-                    result = find_exact(await drive.children(current, refresh=True), name)
             if not result or not result.directory or (create and result.read_only):
                 raise DriveError(f'CD2 无法确认可用目录 {current}/{name}')
             current = result.path
@@ -2201,7 +2222,7 @@ class Organizer:
         existing = await self.folder(drive, archive, folder_path)
         children = []
         if existing:
-            if fresh_dirs is not None and config['wash']:
+            if fresh_dirs is not None and (config['wash'] or fresh_dirs):
                 children = await self.fresh_children(drive, folder_path, fresh_dirs)
             else:
                 children = await drive.children(folder_path)
@@ -2379,6 +2400,8 @@ class Organizer:
                 # Read the archive for a new decision and its first write under the same lock.
                 if prepare is not None:
                     record = await prepare(fresh_dirs)
+                    if record is None:
+                        return
                 plan = json.loads(record['plan'])
                 rejection = plan.get('wash_rejection')
                 cursor = record['cursor']
@@ -2396,8 +2419,11 @@ class Organizer:
                     self.update(jid, state='waiting', plan='', destination='', message='淘汰目录规则已变化，将重新核对')
                     return
                 basis = plan.get('wash_basis')
-                if basis and unsubmitted and basis['folder'] not in fresh_dirs:
-                    folder = await drive.stat(basis['folder'])
+                if basis and unsubmitted and prepare is None and basis['folder'] not in fresh_dirs:
+                    if rejection:
+                        folder = await drive.stat(basis['folder'])
+                    else:
+                        folder = await self.folder(drive, config['archive'], basis['folder'], fresh_dirs=fresh_dirs)
                     entries = await self.fresh_children(drive, folder.path, fresh_dirs) if folder and folder.directory else []
                     if archive_video_key(entries) != basis['videos']:
                         self.update(jid, state='waiting', plan='', destination='', message='归档目录的版本已变化，将重新核对')
@@ -2468,7 +2494,8 @@ class Organizer:
                             reserved_retire_names.add(basename(destination).casefold())
                         else:
                             try:
-                                await self.folder(drive, config['archive'], dirname(destination), create=True, run=run)
+                                await self.folder(drive, config['archive'], dirname(destination),
+                                                  create=True, run=run, fresh_dirs=fresh_dirs)
                             except DriveError as error:
                                 if not (error.is_name_rejected and error.operation == 'CreateFolder'):
                                     raise

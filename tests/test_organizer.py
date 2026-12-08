@@ -217,6 +217,102 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.scan.status()['items'][0]['state'], 'done')
         self.assertEqual(archive_reads, [(0, True), (1, True), (2, True)])
 
+    async def test_new_archive_reuses_parent_check_and_reads_move_and_rename_receipts(self):
+        self.scan.save({'wash': True, 'rename': True, 'stable_seconds': 0})
+        parent = dirname(MOVIE)
+        self.drive.add_folder(parent)
+        source = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        final = MOVIE + '/哥斯拉vs碧奥兰蒂 (1989).mkv'
+        self.drive.add(source, 'new')
+        parent_refreshes, receipt_reads = [], []
+        children = self.drive.children
+
+        async def record_children(path, refresh=False):
+            if path == parent and refresh:
+                parent_refreshes.append(len(self.drive.writes))
+            if path in (SOURCE, MOVIE) and self.drive.writes and self.drive.writes[-1][0] in ('move', 'rename'):
+                receipt_reads.append((self.drive.writes[-1][0], path, refresh))
+            return await children(path, refresh=refresh)
+
+        with (patch.object(self.drive, 'stat', wraps=self.drive.stat) as stat,
+              patch.object(self.drive, 'children', side_effect=record_children)):
+            await self.scan.scan()
+
+        self.assertEqual([write[0] for write in self.drive.writes], ['mkdir', 'move', 'rename'])
+        self.assertEqual(self.drive.entries[final].id, 'new')
+        self.assertEqual(self.scan.status()['items'][0]['state'], 'done')
+        self.assertEqual([call.args[0] for call in stat.await_args_list], [SOURCE, ARCHIVE])
+        self.assertEqual(parent_refreshes, [0, 1])
+        self.assertEqual(receipt_reads, [('move', SOURCE, True), ('move', MOVIE, True), ('rename', MOVIE, True)])
+
+    async def test_archive_found_by_parent_refresh_is_checked_against_wash_rules(self):
+        self.scan.save({'wash': True, 'stable_seconds': 0})
+        parent = dirname(MOVIE)
+        self.drive.add_folder(parent)
+        source = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 480p.mkv'
+        old = MOVIE + '/现有版本 1080p.mkv'
+        self.drive.add(source, 'new')
+        children = self.drive.children
+
+        async def reveal_archive(path, refresh=False):
+            if path == parent and refresh and MOVIE not in self.drive.entries:
+                self.drive.add_folder(MOVIE)
+                self.drive.add(old, 'old')
+            return await children(path, refresh=refresh)
+
+        with patch.object(self.drive, 'children', side_effect=reveal_archive):
+            await self.scan.scan()
+
+        self.assertEqual(self.drive.entries[old].id, 'old')
+        self.assertEqual(self.drive.writes, [('move', source, RETIRED + '/' + basename(source))])
+        self.assertEqual(self.scan.status()['items'][0]['state'], 'retired')
+
+    async def test_archive_found_by_parent_refresh_checks_final_name_before_the_first_write(self):
+        self.scan.save({'wash': False, 'rename': True, 'stable_seconds': 0})
+        parent = dirname(MOVIE)
+        self.drive.add_folder(parent)
+        source = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        occupied = MOVIE + '/哥斯拉vs碧奥兰蒂 (1989).mkv'
+        self.drive.add(source, 'new')
+        children = self.drive.children
+
+        async def reveal_conflict(path, refresh=False):
+            if path == parent and refresh and MOVIE not in self.drive.entries:
+                self.drive.add_folder(MOVIE)
+                self.drive.add_folder(occupied)
+            return await children(path, refresh=refresh)
+
+        with patch.object(self.drive, 'children', side_effect=reveal_conflict):
+            await self.scan.scan()
+
+        self.assertEqual(self.drive.entries[source].id, 'new')
+        self.assertTrue(self.drive.entries[occupied].directory)
+        self.assertEqual(self.drive.writes, [])
+        row = self.store.rows('SELECT state,message,plan FROM organizer_files')[0]
+        self.assertEqual(row['state'], 'review')
+        self.assertIn('归档文件名与目标中的其他文件冲突', row['message'])
+        self.assertEqual(row['plan'], '')
+
+    async def test_unsubmitted_archive_plan_reuses_parent_check_after_resume(self):
+        self.scan.save({'wash': True, 'stable_seconds': 0})
+        self.drive.add_folder(dirname(MOVIE))
+        name = '哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        self.drive.add(SOURCE + '/' + name, 'new')
+        with patch.object(self.scan, 'active_deletion', return_value=True):
+            await self.scan.scan()
+        self.assertEqual(self.scan.status()['items'][0]['state'], 'planned')
+        self.assertEqual(self.drive.writes, [])
+
+        with (patch.object(self.drive, 'stat', wraps=self.drive.stat) as stat,
+              patch.object(self.drive, 'children', wraps=self.drive.children) as children):
+            await self.scan.scan()
+
+        self.assertEqual(self.drive.entries[MOVIE + '/' + name].id, 'new')
+        self.assertEqual(self.scan.status()['items'][0]['state'], 'done')
+        self.assertNotIn(MOVIE, [call.args[0] for call in stat.await_args_list])
+        self.assertEqual(sum(call.args[0] == dirname(MOVIE) and call.kwargs.get('refresh', False)
+                             for call in children.await_args_list), 2)
+
     async def test_source_uncertainty_is_reconciled_without_resubmission(self):
         self.scan.save({'wash': True})
         old = self.old_movie()
