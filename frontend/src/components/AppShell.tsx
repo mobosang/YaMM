@@ -159,9 +159,11 @@ export function AppShell({ page, onPageChange, state, onOpenManualShare, childre
         {(!collapsed || isMobile) && (
           <div className="min-w-0 flex-1">
             <div className="text-[13px] font-semibold leading-tight truncate">鸭妈妈 YaMM</div>
-            <div className="text-[11px] text-muted-foreground font-mono mt-0.5 truncate">
-              {state?.version || "v2026.12"}
-            </div>
+            {state?.version && (
+              <div title={state.version} className="text-[11px] text-muted-foreground font-mono mt-0.5 truncate">
+                {state.version}
+              </div>
+            )}
           </div>
         )}
       </button>

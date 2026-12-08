@@ -29,6 +29,8 @@
 
 将本项目源代码放到 Unraid 的一个目录，例如 `/mnt/user/appdata/sbtg2cloud-src`。源码目录和运行数据目录请分开。以下在 **Unraid 终端**执行。
 
+WebUI 左侧显示提交日期、版本号和 7 位 Git 提交号，例如 `2026-12-08-v1.1-081cf38`。日期按北京时间计算。构建时可从 Git 工作区传入提交信息，`git archive HEAD` 导出的源码也已包含这项信息。
+
 ### 方式一：Docker Compose
 
 需要 Unraid 已有 Docker Compose 命令（可通过 Compose Manager 使用）。
@@ -42,7 +44,7 @@ cp .env.example .env
 
 ```sh
 install -d -m 700 -o 99 -g 100 /mnt/user/appdata/sbtg2cloud
-docker compose up -d --build
+YAMM_BUILD_REF="$(git show -s --format='%H %cI' HEAD 2>/dev/null)" docker compose up -d --build
 docker compose logs --tail=100
 ```
 
@@ -53,7 +55,9 @@ docker compose logs --tail=100
 ```sh
 cd /mnt/user/appdata/sbtg2cloud-src
 install -d -m 700 -o 99 -g 100 /mnt/user/appdata/sbtg2cloud
-docker build --platform linux/amd64 -t sbtg2cloud:local .
+docker build --platform linux/amd64 \
+  --build-arg YAMM_BUILD_REF="$(git show -s --format='%H %cI' HEAD 2>/dev/null)" \
+  -t sbtg2cloud:local .
 ```
 
 在 Unraid Docker 页面“添加容器”，填写：
@@ -74,8 +78,8 @@ docker build --platform linux/amd64 -t sbtg2cloud:local .
 
 在左侧进入「自动整理」。可保存多个整理方案。已有单方案会自动迁移，新增及复制的方案初始暂停。方案列表提供编辑、立即开始、停止、只读预览和日志入口。
 
-- 每条方案填写自己的 CD2 地址、令牌、目录、扫描间隔和规则选择。TMDB 及 AI 在各自的设置页配置一次，由所有方案共用。CD2 令牌需允许相应的读取、创建目录和移动操作。开启改名时需要重命名权限。源目录、归档目录和淘汰目录使用同一 CD2 网盘的完整路径。
-- 「识别调用记录」可按接口、方案或整理任务查看实际的 TMDB 与 AI 请求。记录包含时间、操作、文件名、HTTP 结果及用时，覆盖整理和只读预览。
+- 每条方案填写自己的 CD2 地址、令牌、目录、扫描间隔和规则选择。点击右上角「共享 TMDB / AI 凭据」，在 TMDB 区域点击「添加凭据」，填入 API Key 或 Bearer Token 后点击「保存 TMDB 凭据」。所有整理方案与 STRM 共用这组 TMDB 凭据。CD2 令牌需允许相应的读取、创建目录和移动操作。开启改名时需要重命名权限。源目录、归档目录和淘汰目录使用同一 CD2 网盘的完整路径。
+- 「自动整理」右上角的「TMDB 请求记录」显示当前整理方案与预览发出的请求。「STRM 生成」可从对应方案的「日志」切换到「TMDB 请求记录」。记录包含时间、接口、文件名、HTTP 结果、用时，以及凭据前 4 位和后 4 位。旧记录缺少凭据信息时显示「未记录」。
 - 「同步订阅」读取 MediaTidy 的识别、命名、评分和 TMDB 覆盖规则。导入 `effective-rules.yaml` 后，同类型的本地规则优先，其余类型沿用订阅。分类模板单独填写 MediaTidy 的 `movie` / `tv` 分类 YAML，从上到下匹配。留空时用 `电影` 和 `电视剧` 两个目录。
 - 启用后按方案间隔扫描。目录发现、稳定性核对与识别、归档写入分队列推进。核对优先处理已登记且到期的候选，目录遍历可以同时查漏。新发现的文件默认观察 5 秒，可在方案配置设为 0–300 秒。归档写入串行处理，每部影片移动前会按当前归档状态确认同名冲突和洗版条件。
 - 「暂停整理」会保存剩余目录、待复查文件和队列里尚未移动的文件，已提交的移动先核对回执。暂停后可选择「继续整理」或「全新整理」。「入库进度」显示当前目录、核对和移动队列，以及 CD2 目录排队、响应和待稳定文件。
@@ -175,7 +179,7 @@ Compose 只从 `.env` 读取 Telegram 代理地址，代理设置仅作用于 **
 升级代码/依赖后执行：
 
 ```sh
-docker compose up -d --build --force-recreate sbtg2cloud
+YAMM_BUILD_REF="$(git show -s --format='%H %cI' HEAD 2>/dev/null)" docker compose up -d --build --force-recreate sbtg2cloud
 ```
 
 只修改代理环境变量时也必须重建容器，单纯 `docker restart` 不会加载新环境。原 `/data` 挂载保持不变；不要删除会话、重置数据库或同时启动第二个实例。
@@ -202,7 +206,7 @@ docker compose up -d --build --force-recreate sbtg2cloud
 
 ## 更新现有部署
 
-用新版源码覆盖旧源码目录，保留 `.env` 和原 `/data` 挂载。Compose 部署执行 `docker compose up -d --build`；Unraid 模板部署重新执行 `docker build --platform linux/amd64 -t sbtg2cloud:local .` 后，在模板编辑页面应用配置以重建容器。仅重启旧容器不会换成新镜像。
+用新版源码覆盖旧源码目录，保留 `.env` 和原 `/data` 挂载。按上面的部署方式重新构建镜像。使用 Unraid 模板时，在模板编辑页面应用配置以重建容器。
 
 新版本启动时自动添加资源名称字段，保留原登录、监听配置、任务和去重记录。建议更新前停容器并备份数据目录。
 

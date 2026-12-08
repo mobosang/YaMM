@@ -1,9 +1,10 @@
 import * as React from "react"
-import { Play, Pause, Square, Eye, Save, RefreshCw, Plus, RotateCcw, KeyRound, Trash2 } from "lucide-react"
+import { Play, Pause, Square, Eye, Save, RefreshCw, Plus, RotateCcw, KeyRound, Trash2, ScrollText } from "lucide-react"
 import { toast } from "@/components/ui/toaster"
 import { api, fmtTime } from "@/lib/api"
 import { useLiveStatus } from "@/lib/use-live-status"
 import { OrganizerTrafficCard } from "@/components/OrganizerTrafficCard"
+import { TmdbRequestLog } from "@/components/TmdbRequestLog"
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -21,9 +22,16 @@ interface AIProviderRow {
   keepToken: boolean
 }
 
+interface TMDBCredentialRow {
+  id: string
+  name: string
+  token: string
+}
+
 interface RecognitionReceipt {
   recognition_version: number
   tmdb_token_set: boolean
+  tmdb_credentials?: { id: string; name: string }[]
   ai_timeout: number
   ai_providers: { id: string; name: string; url: string; model: string; token_set: boolean }[]
 }
@@ -91,6 +99,7 @@ export function OrganizerPage() {
   const [cfgSaving, setCfgSaving] = React.useState(false)
   const cfgSavingRef = React.useRef(false)
   const [recSheetOpen, setRecSheetOpen] = React.useState(false)
+  const [tmdbLogOpen, setTmdbLogOpen] = React.useState(false)
   const recognitionEditorRef = React.useRef({ open: false })
   const loadSeqRef = React.useRef(0)
 
@@ -115,17 +124,19 @@ export function OrganizerPage() {
     minutes: 5,
   })
 
-  const [tmdbToken, setTmdbToken] = React.useState("")
-  const [tmdbTokenSaved, setTmdbTokenSaved] = React.useState(false)
+  const [tmdbCredentials, setTmdbCredentials] = React.useState<TMDBCredentialRow[]>([])
   const [aiProviders, setAiProviders] = React.useState<AIProviderRow[]>([])
   const [aiTimeout, setAiTimeout] = React.useState(30)
   const recognitionVersionRef = React.useRef<number | null>(null)
   const [savingRecognition, setSavingRecognition] = React.useState<"tmdb" | "ai" | null>(null)
 
-  const applyRecognition = React.useCallback((receipt: RecognitionReceipt, updateProviders: boolean) => {
+  const applyRecognition = React.useCallback((receipt: RecognitionReceipt, updateProviders: boolean, updateTmdb = !updateProviders) => {
     if (receipt.recognition_version < (recognitionVersionRef.current ?? 0)) return
     recognitionVersionRef.current = receipt.recognition_version
-    setTmdbTokenSaved(receipt.tmdb_token_set)
+    if (updateTmdb) {
+      const credentials = receipt.tmdb_credentials ?? (receipt.tmdb_token_set ? [{ id: "legacy-tmdb", name: "TMDB 1" }] : [])
+      setTmdbCredentials(credentials.map((item) => ({ ...item, token: "" })))
+    }
     if (updateProviders) {
       setAiProviders(receipt.ai_providers.map((p, idx) => ({
         id: p.id || "",
@@ -191,9 +202,10 @@ export function OrganizerPage() {
           applyRecognition({
             recognition_version: s.recognition_version ?? 0,
             tmdb_token_set: Boolean(s.tmdb_token_set ?? s.tmdb_saved),
+            tmdb_credentials: s.tmdb_credentials,
             ai_timeout: s.ai_timeout ?? 30,
             ai_providers: providers,
-          }, true)
+          }, true, true)
         }
       } catch (e: any) {
         if (loadSettings && seq === loadSeqRef.current) {
@@ -258,22 +270,27 @@ export function OrganizerPage() {
   const saveTmdbOnly = async () => {
     const recognitionVersion = recognitionVersionRef.current
     if (savingRecognition || recognitionVersion === null) return
-    if (!tmdbToken.trim()) {
-      toast.error("请输入新的 TMDB API 令牌")
+    if (tmdbCredentials.some((item) => !item.id && !item.token.trim())) {
+      toast.error("请填写新凭据的 API Key 或 Bearer Token")
       return
     }
+    const loadSeq = loadSeqRef.current
     setSavingRecognition("tmdb")
     try {
       const receipt = await api<RecognitionReceipt>("/api/organizer/recognition", {
         method: "POST",
         body: JSON.stringify({
-          tmdb_token: tmdbToken.trim(),
+          tmdb_credentials: tmdbCredentials.map((item) => ({
+            ...(item.id ? { id: item.id } : {}),
+            name: item.name.trim(),
+            token: item.token.trim(),
+          })),
           expected_version: recognitionVersion,
         }),
       })
       applyRecognition(receipt, false)
-      setTmdbToken("")
-      toast.success("TMDB 令牌已更新")
+      toast.success("TMDB 凭据已保存")
+      if (loadSeq === loadSeqRef.current) void load(profileId, false)
     } catch (e: any) {
       toast.error(e.message)
     } finally {
@@ -389,6 +406,9 @@ export function OrganizerPage() {
           )}
           <Button variant="outline" disabled={loadedProfileId !== profileId} onClick={() => changeRecognitionSheet(true)}>
             <KeyRound /> 共享 TMDB / AI 凭据
+          </Button>
+          <Button variant="outline" disabled={loadedProfileId !== profileId} onClick={() => setTmdbLogOpen(true)}>
+            <ScrollText /> TMDB 请求记录
           </Button>
           <Button
             variant="outline"
@@ -854,11 +874,17 @@ export function OrganizerPage() {
       </Sheet>
 
       {/* Shared TMDB & AI Recognition Sheet (Independent saves) */}
+      <Sheet open={tmdbLogOpen} onOpenChange={setTmdbLogOpen}
+        title={`TMDB 请求记录 · ${data.profile?.name || `方案 #${profileId}`}`}
+        className="w-[min(660px,calc(100vw-16px))]">
+        {tmdbLogOpen && <TmdbRequestLog key={profileId} endpoint={`/api/organizer/tmdb-calls?profile_id=${profileId}`} />}
+      </Sheet>
+
       <Sheet
         open={recSheetOpen}
         onOpenChange={changeRecognitionSheet}
         title="共享 TMDB / AI 识别凭据"
-        description="TMDB 令牌与多级 AI 后备服务独立保存，互不覆盖"
+        description="分别保存 TMDB 凭据和多级 AI 后备服务"
         footer={
           <Button variant="outline" onClick={() => changeRecognitionSheet(false)}>
             关闭
@@ -868,16 +894,41 @@ export function OrganizerPage() {
         <fieldset disabled={savingRecognition !== null} className="flex min-w-0 flex-col gap-5">
           {/* TMDB Section */}
           <div className="rounded-lg border border-border p-3 flex flex-col gap-2.5">
-            <div className="text-xs font-semibold">1. TMDB 凭据（整理与 STRM 共用）</div>
-            <Input
-              type="password"
-              value={tmdbToken}
-              onChange={(e) => setTmdbToken(e.target.value)}
-              placeholder={tmdbTokenSaved ? "已保存，输入新令牌即可更新" : "输入 TMDB API Key 或 Bearer Token"}
-            />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-semibold">TMDB 凭据（整理与 STRM 共用）</div>
+              <Button type="button" size="sm" variant="outline" disabled={tmdbCredentials.length >= 10}
+                onClick={() => setTmdbCredentials((items) => [...items, { id: "", name: "", token: "" }])}>
+                <Plus /> 添加凭据
+              </Button>
+            </div>
+            <p className="text-xs text-muted-foreground">请求在可用凭据间轮询，收到限流后按 TMDB 的等待时间退避。</p>
+            {tmdbCredentials.map((item, index) => (
+              <div key={item.id || index} className="flex items-center gap-2">
+                <div className="grid min-w-0 flex-1 gap-2 sm:grid-cols-[minmax(5rem,1fr)_minmax(0,2fr)]">
+                  <Input
+                    aria-label={`TMDB 凭据 ${index + 1} 的名称`}
+                    value={item.name}
+                    onChange={(e) => setTmdbCredentials((items) => items.map((x, i) => i === index ? { ...x, name: e.target.value } : x))}
+                    placeholder={`TMDB ${index + 1}`}
+                  />
+                  <Input
+                    aria-label={`TMDB 凭据 ${index + 1} 的令牌`}
+                    type="password"
+                    autoComplete="new-password"
+                    value={item.token}
+                    onChange={(e) => setTmdbCredentials((items) => items.map((x, i) => i === index ? { ...x, token: e.target.value } : x))}
+                    placeholder={item.id ? "已保存，留空保留" : "API Key 或 Bearer Token"}
+                  />
+                </div>
+                <Button type="button" size="icon" variant="ghost" aria-label={`移除 TMDB 凭据 ${index + 1}`}
+                  onClick={() => setTmdbCredentials((items) => items.filter((_, i) => i !== index))}>
+                  <Trash2 />
+                </Button>
+              </div>
+            ))}
             <div className="flex justify-end">
               <Button size="sm" onClick={saveTmdbOnly}>
-                <Save /> {savingRecognition === "tmdb" ? "保存中…" : "保存 TMDB 令牌"}
+                <Save /> {savingRecognition === "tmdb" ? "保存中…" : "保存 TMDB 凭据"}
               </Button>
             </div>
           </div>
@@ -885,7 +936,7 @@ export function OrganizerPage() {
           {/* AI Providers Section */}
           <div className="rounded-lg border border-border p-3 flex flex-col gap-3">
             <div className="flex items-center justify-between">
-              <div className="text-xs font-semibold">2. AI 辅助识别服务列表（按顺序后备）</div>
+              <div className="text-xs font-semibold">AI 辅助识别服务列表（按顺序后备）</div>
               <Button
                 type="button"
                 size="sm"

@@ -184,6 +184,10 @@ test('OrganizerPage applies the saved AI receipt and keeps status refreshes sepa
   assert.ok(aiBlock.indexOf('applyRecognition(receipt, true)') < aiBlock.indexOf('load(profileId, false)'));
   const tmdbBlock = src.slice(src.indexOf('const saveTmdbOnly'), src.indexOf('const saveAiProvidersOnly'));
   assert.match(tmdbBlock, /applyRecognition\(receipt, false\)/);
+  assert.match(tmdbBlock, /tmdb_credentials:\s*tmdbCredentials\.map/);
+  assert.doesNotMatch(tmdbBlock, /ai_providers:/);
+  assert.doesNotMatch(aiBlock, /tmdb_credentials:/);
+  assert.match(src, /updateTmdb = !updateProviders/);
 });
 
 test('OrganizerPage permits only one pending plan save and unlocks after an error', () => {
@@ -221,6 +225,17 @@ test('STRM and Organizer pages poll live progress without reloading settings', (
   assert.match(organizer, /liveRunning\.current_action/);
   assert.match(polling, /window\.setTimeout\(tick, intervalMs\)/);
   assert.match(polling, /requestRef\.current\?\.abort\(\)/);
+});
+
+test('Organizer and STRM request logs show the mask returned by their own history endpoint', () => {
+  const organizer = readSrc('pages/OrganizerPage.tsx');
+  const strm = readSrc('pages/StrmPage.tsx');
+  const history = readSrc('components/TmdbRequestLog.tsx');
+  assert.match(organizer, /tmdbLogOpen && <TmdbRequestLog[^>]*\/api\/organizer\/tmdb-calls\?profile_id=/);
+  assert.match(strm, /TmdbRequestLog[^>]*\/api\/strm\/tmdb-calls\?plan_id=/);
+  assert.match(history, /credential_mask \|\| "未记录"/);
+  assert.match(history, /data\?\.before === before/);
+  assert.doesNotMatch(history, /request_payload|response_detail/);
 });
 
 test('CleanupPage uses extended timeouts, historyListSeqRef, and duplicate-enqueue reconciliation', () => {

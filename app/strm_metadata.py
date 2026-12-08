@@ -250,9 +250,9 @@ class Catalog:
 
 
 class StrmMetadata:
-    def __init__(self, http, config, store, profile_id):
+    def __init__(self, http, config, store, profile_id, *, pool=None, plan_id=None):
         self.http = http
-        self.tmdb = TMDB(http, config, None, store=store, profile_id=profile_id)
+        self.tmdb = TMDB(http, config, None, store=store, profile_id=profile_id, pool=pool, strm_plan_id=plan_id)
 
     @staticmethod
     def identify(rel, recorded_id, source_root):

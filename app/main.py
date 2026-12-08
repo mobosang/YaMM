@@ -19,7 +19,6 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import VERSION
 from .cloud import Cloud, CloudError
 from .store import BYTES_PER_GB, Store
 from .extract import extract
@@ -37,6 +36,7 @@ from .organizer_retirement import OrganizerRetirement
 from .organizer_rules import RULE_SIZE
 from .organizer_traffic import OrganizerTraffic, TrafficSettings
 from .strm import Strm, StrmSettings
+from .version import display_version
 
 DATA = Path(os.environ.get('DATA_DIR', './data'))
 STATIC = Path(__file__).parent / 'static'
@@ -199,7 +199,8 @@ async def lifespan(app):
     store.db.close()
 
 
-app = FastAPI(title='鸭妈妈', version=VERSION, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title='鸭妈妈', version=display_version(), lifespan=lifespan,
+              docs_url=None, redoc_url=None, openapi_url=None)
 app.mount('/static', StaticFiles(directory=STATIC), name='static')
 
 
@@ -273,7 +274,7 @@ async def health():
 async def state():
     store, tg, cloud = app.state.store, app.state.tg, app.state.cloud
     return {
-        'version': os.environ.get('APP_VERSION') or VERSION,
+        'version': app.version,
         'guangya_mount': store.guangya_mount(),
         'telegram': {'state': tg.state, 'error': tg.error, 'configured': bool(store.get('telegram')),
                      'qr': qr_image(tg.qr_url), 'proxy': tg.proxy_info()},
@@ -413,6 +414,12 @@ async def strm_logs(plan_id: int = Query(..., ge=1), before: int | None = Query(
     return app.state.strm.logs(plan_id, before)
 
 
+@app.get('/api/strm/tmdb-calls')
+async def strm_tmdb_calls(plan_id: int = Query(..., ge=1), before: int | None = Query(None, ge=1)):
+    app.state.strm.plan(plan_id)
+    return app.state.store.tmdb_calls(strm_plan_id=plan_id, before=before)
+
+
 @app.get('/api/strm/live')
 async def strm_live(preview_id: str | None = Query(None, pattern=r'^[0-9a-f]{24}$')):
     return app.state.strm.live_status(preview_id)
@@ -546,6 +553,11 @@ async def organizer_calls(provider: Literal['tmdb', 'ai'] | None = None, profile
 @app.get('/api/organizer/calls/{call_id}')
 async def organizer_call_detail(call_id: int):
     return app.state.store.organizer_call_detail(call_id)
+
+
+@app.get('/api/organizer/tmdb-calls')
+async def organizer_tmdb_calls(profile_id: int = Query(1, ge=1), before: int | None = Query(None, ge=1)):
+    return app.state.store.tmdb_calls(profile_id=profile_id, before=before)
 
 
 @app.get('/api/organizer/memory')

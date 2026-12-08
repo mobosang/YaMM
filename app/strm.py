@@ -439,6 +439,7 @@ class Strm:
         self.connections.pop(plan_id, None)
         with self.store.db:
             self.store.db.execute('DELETE FROM strm_events WHERE plan_id=?', (plan_id,))
+            self.store.db.execute('DELETE FROM organizer_lookup_calls WHERE strm_plan_id=?', (plan_id,))
             self.store.db.execute(
                 'DELETE FROM strm_onemedia_reads WHERE run_id IN (SELECT id FROM strm_runs WHERE plan_id=?)',
                 (plan_id,),
@@ -994,7 +995,8 @@ class Strm:
             counts['removed'] += int(removed_pointer)
 
     async def scan(self, plan_id, config, run_id, paths):
-        metadata = StrmMetadata(self.http, self.organizer.recognition_config(), self.store, config['profile_id'])
+        metadata = StrmMetadata(self.http, self.organizer.recognition_config(), self.store, config['profile_id'],
+                                pool=self.organizer.tmdb_pool, plan_id=plan_id)
         progress = self.scan_progress or StrmProgress(config['source'])
         counts = progress.counts
         state, message, directory_bytes = 'done', '', 0

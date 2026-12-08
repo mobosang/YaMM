@@ -18,9 +18,10 @@ from app.cd2 import CD2, DirectoryPhase, DriveError, Entry, GuangyaRequestQueue,
 from app.cleanup import targets_manifest
 from app.cloud import Cloud
 from app.organizer import Organizer, ScanProgress, ScanStopped
-from app.organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB
+from app.organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB, TMDBRequestPool
 from app.organizer_rules import Rules, filename_quality, parse_name
 from app.store import Store
+from app.strm_metadata import StrmMetadata
 from app.worker import Worker
 
 
@@ -152,6 +153,89 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan.scan()
         self.store.execute("UPDATE organizer_files SET created=0 WHERE state='waiting'")
         await self.scan.scan()
+
+    async def test_tmdb_credentials_rotate_across_clients_and_cache_ignores_credentials(self):
+        key = 'abcd' + '1' * 24 + 'fed0'
+        bearer = 'eyJh-test-bearer-token-xY98'
+        config = {'tmdb_credentials': [{'token': key, 'name': key}, {'token': bearer}]}
+        used = []
+
+        def respond(request):
+            used.append((request.url.params.get('api_key'), request.headers.get('Authorization')))
+            return httpx.Response(200, json={'title': 'Fixture'})
+
+        pool = TMDBRequestPool()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            organizer = TMDB(client, config, None, pool=pool, store=self.store, preview=True)
+            strm = StrmMetadata(client, config, self.store, 1, pool=pool, plan_id=4).tmdb
+            await organizer.request('/movie/1')
+            await strm.request('/movie/2')
+            await organizer.request('/movie/1')
+            await strm.request('/movie/2')
+            await organizer.request('/movie/3')
+        self.assertEqual(used, [(key, None), (None, 'Bearer ' + bearer), (key, None)])
+        organizer_calls = self.store.tmdb_calls(profile_id=1)['items']
+        strm_calls = self.store.tmdb_calls(strm_plan_id=4)['items']
+        self.assertEqual([row['credential_mask'] for row in organizer_calls], ['abcd…fed0', 'abcd…fed0'])
+        self.assertEqual([row['credential_mask'] for row in strm_calls], ['eyJh…xY98'])
+        self.assertEqual([(row['operation'], row['preview']) for row in organizer_calls],
+                         [('/movie/3', 1), ('/movie/1', 1)])
+        details = [self.store.organizer_call_detail(row['id']) for row in organizer_calls + strm_calls]
+        self.assertNotIn(key, str(details))
+        self.assertNotIn(bearer, str(details))
+
+    async def test_tmdb_rate_limit_backoff_is_shared_by_all_credentials(self):
+        now = 100.0
+        attempts = []
+        config = {'tmdb_credentials': [{'token': 'one'}, {'token': 'two'}]}
+
+        async def advance(delay):
+            nonlocal now
+            now += delay
+
+        def respond(request):
+            attempts.append((now, request.headers['Authorization']))
+            if request.url.path.endswith('/1'):
+                return httpx.Response(429, headers={'Retry-After': '4'})
+            return httpx.Response(200, json={'title': 'Fixture'})
+
+        pool = TMDBRequestPool()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            organizer = TMDB(client, config, None, pool=pool, store=self.store)
+            strm = StrmMetadata(client, config, self.store, 1, pool=pool).tmdb
+            with (patch('app.organizer_lookup.monotonic', side_effect=lambda: now),
+                  patch('app.organizer_lookup.asyncio.sleep', side_effect=advance)):
+                with self.assertRaisesRegex(LookupError, '限流'):
+                    await organizer.request('/movie/1')
+                await strm.request('/movie/2')
+        self.assertEqual(attempts, [(100.0, 'Bearer one'), (104.0, 'Bearer two'), (108.0, 'Bearer one')])
+        calls = self.store.rows('SELECT state,credential_mask FROM organizer_lookup_calls ORDER BY id')
+        self.assertEqual([(row['state'], row['credential_mask']) for row in calls],
+                         [('rate_limited', '••••'), ('rate_limited', '••••'), ('success', '••••')])
+
+    async def test_tmdb_skips_rejected_credential_and_retries_temporary_network_error(self):
+        config = {'tmdb_credentials': [{'token': 'bad-token'}, {'token': 'valid-token'}]}
+        attempts = []
+
+        def respond(request):
+            authorization = request.headers['Authorization']
+            attempts.append(authorization)
+            if authorization == 'Bearer bad-token':
+                return httpx.Response(401, text='Invalid bad-token')
+            if len(attempts) == 2:
+                raise httpx.ConnectError('error with valid-token', request=request)
+            return httpx.Response(200, json={'title': 'Fixture'})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            lookup = TMDB(client, config, None, store=self.store)
+            await lookup.request('/movie/1')
+            await lookup.request('/movie/2')
+        self.assertEqual(attempts, ['Bearer bad-token', 'Bearer valid-token', 'Bearer valid-token', 'Bearer valid-token'])
+        calls = self.store.rows('SELECT state,credential_mask,request_payload,response_detail FROM organizer_lookup_calls ORDER BY id')
+        self.assertEqual([r['state'] for r in calls], ['http_error', 'network_error', 'success', 'success'])
+        self.assertEqual([r['credential_mask'] for r in calls], ['bad-…oken', 'vali…oken', 'vali…oken', 'vali…oken'])
+        for token in ('bad-token', 'valid-token'):
+            self.assertNotIn(token, str(calls))
 
     async def test_preview_is_read_only_then_scheduled_scan_moves_and_records(self):
         name = '哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
@@ -859,7 +943,8 @@ tv:
                 await lookup.request('/movie/2', '超时样本.mkv')
 
         calls = self.store.organizer_calls('tmdb', 1, None, 1)['items']
-        self.assertEqual([(row['state'], row['http_status']) for row in calls], [('timeout', None), ('success', 200)])
+        self.assertEqual([(row['state'], row['http_status']) for row in calls],
+                         [('timeout', None), ('timeout', None), ('success', 200)])
         self.assertNotIn('token in exception body', str(calls))
 
     async def test_ai_timeout_records_review_and_finishes_the_rest_of_the_run(self):

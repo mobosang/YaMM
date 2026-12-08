@@ -15,6 +15,7 @@ import httpx
 
 from app import cd2_pb2 as cd2_wire
 from app.cd2 import CD2, DirectoryPhase, DriveError, Entry
+from app.organizer_lookup import TMDBRequestPool
 from app.store import Store
 from app.strm import FLAG_FIELDS, Strm, StrmSettings
 from app.strm_metadata import MIB, Probe, StrmMetadata, mediainfo
@@ -64,6 +65,7 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.store.db.close)
         org = SimpleNamespace(config=lambda _: {'cd2_url': 'http://cd2:19798', 'cd2_token': 'a-secret'},
                               recognition_config=lambda: {'tmdb_token': 'tmdb-secret'},
+                              tmdb_pool=TMDBRequestPool(),
                               profiles=lambda: [{'id': 1, 'name': 'CD2', 'archive': SOURCE}])
         self.strm = Strm(self.store, org, self.root / 'strm', (self.shared,), self.root / 'om-cache')
         self.addCleanup(self.strm.om.close)
@@ -122,6 +124,10 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.requests, [])
         run = await self.scan()
         self.assertEqual((run['state'], run['generated'], run['probe_bytes']), ('done', 1, 0))
+        calls = self.store.tmdb_calls(strm_plan_id=self.plan)['items']
+        self.assertEqual([(r['operation'], r['credential_mask'], r['http_status']) for r in calls],
+                         [('/movie/123', 'tmdb…cret', 200)])
+        self.assertEqual(self.store.tmdb_calls(profile_id=1)['items'], [])
         self.assertEqual((self.out / STREAM).read_bytes(), (MOUNT + '/' + FILE + '\n').encode())
         self.assertEqual(ET.parse((self.out / STREAM).with_suffix('.nfo')).getroot().findtext('title'), '君 & 剑')
         self.assertEqual({file.name for file in (self.out / MOVIE).iterdir()},
@@ -156,6 +162,7 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('CD2', logs['events'][0]['message'])
         self.strm.delete(self.plan)
         self.assertEqual(self.store.rows('SELECT id FROM strm_events'), [])
+        self.assertEqual(self.store.tmdb_calls(strm_plan_id=self.plan)['items'], [])
 
     async def test_live_status_follows_the_resource_being_generated(self):
         describing = asyncio.Event()

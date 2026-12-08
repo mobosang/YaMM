@@ -6,6 +6,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -110,6 +111,90 @@ class ReviewFixesRegressionTests(unittest.IsolatedAsyncioTestCase):
             })
             self.assertEqual(no_change.status_code, 200)
             self.assertEqual(no_change.json()['recognition_version'], version + 1)
+
+    def test_tmdb_credentials_keep_tokens_by_id_and_legacy_save_preserves_other_rows(self):
+        import app.main as main_mod
+
+        headers = {'X-Sbtg-Client': 'web'}
+        path = '/api/organizer/recognition'
+        with mock.patch.object(main_mod, 'DATA', self.data / 'tmdb-pool-e2e'), TestClient(main_mod.app) as client:
+            initial = client.post(path, headers=headers, json={
+                'expected_version': 0, 'tmdb_token': 'old-tmdb-token',
+                'ai_providers': [{'url': 'https://ai.test/v1/chat/completions', 'model': 'fixture', 'token': 'ai-test-token'}],
+            })
+            self.assertEqual(initial.status_code, 200)
+            initial = initial.json()
+            existing, = initial['tmdb_credentials']
+            pool = client.post(path, headers=headers, json={
+                'expected_version': initial['recognition_version'],
+                'tmdb_credentials': [{**existing, 'token': ''}, {'name': 'Second', 'token': 'second-tmdb-token'}],
+            })
+            self.assertEqual(pool.status_code, 200)
+            self.assertNotIn('tmdb-token', pool.text)
+            saved = pool.json()
+            self.assertEqual(saved['ai_providers'], initial['ai_providers'])
+            self.assertEqual(saved['tmdb_credentials'][0], existing)
+            self.assertEqual(len(saved['tmdb_credentials']), 2)
+            read_recognition = main_mod.app.state.organizer.recognition_config
+            self.assertEqual(client.portal.call(read_recognition)['tmdb_token'], 'old-tmdb-token')
+
+            stale = client.post(path, headers=headers, json={'expected_version': initial['recognition_version'],
+                                                             'tmdb_token': 'stale-tmdb-token'})
+            self.assertEqual(stale.status_code, 400)
+            legacy = client.post(path, headers=headers, json={'expected_version': saved['recognition_version'],
+                                                              'tmdb_token': 'new-tmdb-token'})
+            self.assertEqual(legacy.status_code, 200)
+            self.assertEqual(legacy.json()['tmdb_credentials'], saved['tmdb_credentials'])
+            removed = client.post(path, headers=headers, json={
+                'expected_version': legacy.json()['recognition_version'],
+                'tmdb_credentials': [saved['tmdb_credentials'][1]],
+            })
+            self.assertEqual(removed.status_code, 200)
+            current = client.portal.call(read_recognition)
+            self.assertEqual(current['tmdb_token'], 'second-tmdb-token')
+            self.assertEqual(current['ai_token'], 'ai-test-token')
+            settings = client.get('/api/organizer', headers=headers).json()['settings']
+            self.assertEqual(settings['tmdb_credentials'], [saved['tmdb_credentials'][1]])
+            self.assertNotIn('second-tmdb-token', json.dumps(settings))
+
+    def test_tmdb_history_http_keeps_old_logs_and_paginates_without_mixing_sources(self):
+        import app.main as main_mod
+
+        data = self.data / 'tmdb-call-history'
+        data.mkdir()
+        with closing(sqlite3.connect(data / 'state.sqlite3')) as db:
+            db.executescript("""CREATE TABLE organizer_lookup_calls (
+                id INTEGER PRIMARY KEY, profile_id INTEGER, run_id INTEGER, preview INTEGER,
+                provider TEXT, operation TEXT, filename TEXT, started REAL,
+                state TEXT, http_status INTEGER, elapsed_ms INTEGER);
+                INSERT INTO organizer_lookup_calls VALUES
+                (1,1,100,0,'tmdb','/movie/1','old.mkv',1,'success',200,5);""")
+        with mock.patch.object(main_mod, 'DATA', data), TestClient(main_mod.app) as client:
+            def seed():
+                store = main_mod.app.state.store
+                store.execute("INSERT INTO strm_plans(id,settings) VALUES (2,'{}')")
+                with store.db:
+                    store.db.executemany("""INSERT INTO organizer_lookup_calls
+                        (profile_id,preview,provider,operation,filename,started,credential_mask,strm_plan_id)
+                        VALUES (?,?,?,?,?,?,?,?)""", [
+                            *[(1,1,'tmdb','/search/movie','title.mkv',2,'abcd…0123',None)] * 20,
+                            (2,1,'tmdb','/movie/3','other-profile.mkv',3,'0000…ffff',None),
+                            (1,0,'tmdb','/movie/2','strm.mkv',4,'eyJh…0987',2),
+                            (1,0,'ai','/chat/completions','ai.mkv',5,'',None),
+                        ])
+
+            client.portal.call(seed)
+            headers = {'X-Sbtg-Client': 'web'}
+            path = '/api/organizer/tmdb-calls?profile_id=1'
+            latest = client.get(path, headers=headers).json()
+            self.assertEqual([row['filename'] for row in latest['items']], ['title.mkv'] * 20)
+            earlier = client.get(f"{path}&before={latest['next_before']}", headers=headers).json()
+            self.assertEqual([(row['filename'], row['credential_mask']) for row in earlier['items']], [('old.mkv', '')])
+            self.assertEqual(earlier['before'], latest['next_before'])
+            self.assertIsNone(earlier['next_before'])
+            strm = client.get('/api/strm/tmdb-calls?plan_id=2', headers=headers).json()
+            self.assertEqual([(row['filename'], row['credential_mask']) for row in strm['items']],
+                             [('strm.mkv', 'eyJh…0987')])
 
     def test_failed_recognition_version_write_rolls_back_both_settings(self):
         initial = self.organizer.save_recognition({'tmdb_token': 'initial-key'})

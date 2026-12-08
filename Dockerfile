@@ -21,6 +21,8 @@ COPY scripts/nova_cd2_compat.py ./nova_cd2_compat.py
 COPY --from=dataplane-build /out/sbtg-dataplane /usr/local/bin/sbtg-dataplane
 COPY --from=onemedia-runtime /usr/share/dotnet /opt/onemedia/dotnet
 COPY --from=onemedia-build /out /opt/onemedia/probe
+ARG YAMM_BUILD_REF
+ENV YAMM_BUILD_REF="${YAMM_BUILD_REF}"
 USER app
 VOLUME ["/data"]
 EXPOSE 8080 19799 29991

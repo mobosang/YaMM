@@ -4,7 +4,9 @@ import json
 import re
 import time
 from dataclasses import dataclass, replace
+from email.utils import parsedate_to_datetime
 from posixpath import basename, dirname, splitext
+from time import monotonic
 
 import httpx
 
@@ -58,15 +60,52 @@ class LookupResult:
     response_detail: str = ''
 
 
+class TMDBRequestPool:
+    def __init__(self):
+        self.next_credential = 0
+        self.limited_until = 0.0
+        self.rejected_until = {}
+
+    async def acquire(self, tokens):
+        while (delay := self.limited_until - monotonic()) > 0:
+            await asyncio.sleep(delay)
+        now = monotonic()
+        self.rejected_until = {token: until for token, until in self.rejected_until.items() if until > now}
+        for offset in range(len(tokens)):
+            index = (self.next_credential + offset) % len(tokens)
+            token = tokens[index]
+            if token not in self.rejected_until:
+                self.next_credential = (index + 1) % len(tokens)
+                return token
+        raise LookupError('TMDB 凭据暂不可用，请检查配置')
+
+    def reject(self, token):
+        self.rejected_until[token] = monotonic() + 60
+
+    def back_off(self, retry_after):
+        try:
+            delay = int(retry_after)
+        except (TypeError, ValueError):
+            try:
+                delay = parsedate_to_datetime(retry_after or '').timestamp() - time.time()
+            except (TypeError, ValueError, OSError, OverflowError):
+                delay = 5
+        # The server may limit the account or network, so all credentials share the pause.
+        self.limited_until = max(self.limited_until, monotonic() + max(1, delay))
+
+
 class TMDB:
-    def __init__(self, http, config, rules, *, store=None, profile_id=1, run_id=None, preview=False):
+    def __init__(self, http, config, rules, *, store=None, profile_id=1, run_id=None, preview=False, pool=None,
+                 strm_plan_id=None):
         self.http, self.config, self.rules = http, config, rules
+        self.pool = pool if pool is not None else TMDBRequestPool()
         self.cache = {}
         self.series_cache = {}
         self.ai_folder_cache = {}
         self.evidence_cache = {}
         self.store = store
         self.profile_id, self.run_id, self.preview = profile_id, run_id, preview
+        self.strm_plan_id = strm_plan_id
 
     def ai_providers(self):
         providers = []
@@ -99,14 +138,15 @@ class TMDB:
         return 30
 
     @contextmanager
-    def log_call(self, provider, operation, filename):
+    def log_call(self, provider, operation, filename, *, credential_mask=''):
         result = LookupResult()
         call_id = None
         if self.store is not None:
             call_id = self.store.execute('''INSERT INTO organizer_lookup_calls
-                (profile_id,run_id,preview,provider,operation,filename,started) VALUES (?,?,?,?,?,?,?)''',
+                (profile_id,run_id,preview,provider,operation,filename,started,credential_mask,strm_plan_id)
+                VALUES (?,?,?,?,?,?,?,?,?)''',
                                          (self.profile_id, self.run_id, self.preview, provider, operation,
-                                          filename, time.time())).lastrowid
+                                          filename, time.time(), credential_mask, self.strm_plan_id)).lastrowid
         start = time.monotonic()
         try:
             yield result
@@ -122,50 +162,71 @@ class TMDB:
                 )
 
     async def request(self, path, filename='', *, expected_id=None, language='zh-CN', **parameters):
-        token = self.config['tmdb_token']
-        headers = {}
-        if re.fullmatch(r'[a-fA-F0-9]{32}', token):
-            parameters['api_key'] = token
-        else:
-            headers['Authorization'] = 'Bearer ' + token
+        parameters.pop('api_key', None)
         parameters['language'] = language
         key = path, tuple(parameters.items())
         if key in self.cache:
             return self.cache[key]
-        with self.log_call('tmdb', path, filename) as result:
-            safe_params = {k: v for k, v in parameters.items() if k != 'api_key'}
-            result.request_payload = _truncate_detail({'path': path, 'params': safe_params})
-            try:
-                response = await self.http.get('https://api.themoviedb.org/3' + path, params=parameters, headers=headers)
-                result.http_status = response.status_code
-                if response.status_code == 404:
-                    result.state = 'no_result'
-                    result.response_detail = 'HTTP 404 Not Found'
-                    return None
-                if not response.is_success:
-                    result.state = 'http_error'
-                    result.response_detail = _truncate_detail(response.text)
-                    raise LookupError(f'TMDB 请求失败（HTTP {response.status_code}）')
-                data = response.json()
-                if not isinstance(data, dict):
-                    result.response_detail = _truncate_detail(response.text)
-                    raise ValueError
-                result.response_detail = _summarize_tmdb_response(path, data)
-            except httpx.HTTPError as error:
-                result.state = 'timeout' if isinstance(error, httpx.TimeoutException) else 'network_error'
-                result.response_detail = str(error) or type(error).__name__
-                raise LookupError('连接 TMDB 失败或超时') from None
-            except ValueError:
-                result.state = 'invalid_response'
-                if not result.response_detail:
-                    result.response_detail = 'TMDB 返回非 JSON 对象'
-                raise LookupError('TMDB 返回格式无法识别') from None
-            if expected_id is not None and data.get('id') != expected_id:
-                result.state = 'invalid_response'
-                raise LookupError('TMDB 详情编号与请求不一致')
-            result.state = 'no_result' if path.startswith('/search/') and not data.get('results') else 'success'
-        self.cache[key] = data
-        return data
+        tokens = tuple(item['token'] for item in self.config.get('tmdb_credentials') or () if item.get('token'))
+        if not tokens and self.config.get('tmdb_token'):
+            tokens = (self.config['tmdb_token'],)
+        if not tokens:
+            raise LookupError('请先配置 TMDB 凭据')
+        retry = True
+        for _ in range(len(tokens) + 1):
+            token = await self.pool.acquire(tokens)
+            params, headers = dict(parameters), {}
+            if re.fullmatch(r'[a-fA-F0-9]{32}', token):
+                params['api_key'] = token
+            else:
+                headers['Authorization'] = 'Bearer ' + token
+            mask = f'{token[:4]}…{token[-4:]}' if len(token) > 8 else '••••'
+            with self.log_call('tmdb', path, filename, credential_mask=mask) as result:
+                result.request_payload = _truncate_detail({'path': path, 'params': parameters})
+                try:
+                    response = await self.http.get('https://api.themoviedb.org/3' + path, params=params, headers=headers)
+                except httpx.HTTPError as error:
+                    result.state = 'timeout' if isinstance(error, httpx.TimeoutException) else 'network_error'
+                    result.response_detail = type(error).__name__
+                    if not retry:
+                        raise LookupError('连接 TMDB 失败或超时') from None
+                else:
+                    result.http_status = response.status_code
+                    if response.status_code == 404:
+                        result.state, result.response_detail = 'no_result', 'HTTP 404 Not Found'
+                        return None
+                    if response.status_code == 429:
+                        result.state, result.response_detail = 'rate_limited', 'HTTP 429 Too Many Requests'
+                        self.pool.back_off(response.headers.get('Retry-After'))
+                        if retry:
+                            retry = False
+                            continue
+                        raise LookupError('TMDB 请求限流，请稍后重试')
+                    if not response.is_success:
+                        result.state = 'http_error'
+                        result.response_detail = _truncate_detail(response.text.replace(token, '〈已隐藏〉'))
+                        if response.status_code == 401 and len(tokens) > 1:
+                            self.pool.reject(token)
+                            continue
+                        raise LookupError(f'TMDB 请求失败（HTTP {response.status_code}）')
+                    try:
+                        data = response.json()
+                        if not isinstance(data, dict):
+                            raise ValueError
+                    except ValueError:
+                        result.state = 'invalid_response'
+                        result.response_detail = _truncate_detail(response.text.replace(token, '〈已隐藏〉'))
+                        raise LookupError('TMDB 返回格式无法识别') from None
+                    result.response_detail = _summarize_tmdb_response(path, data).replace(token, '〈已隐藏〉')
+                    if expected_id is not None and data.get('id') != expected_id:
+                        result.state = 'invalid_response'
+                        raise LookupError('TMDB 详情编号与请求不一致')
+                    result.state = 'no_result' if path.startswith('/search/') and not data.get('results') else 'success'
+                    self.cache[key] = data
+                    return data
+            retry = False
+            await asyncio.sleep(0.5)
+        raise LookupError('TMDB 凭据暂不可用，请检查配置')
 
     @staticmethod
     def names(item, kind):

@@ -1,6 +1,7 @@
 import * as React from "react"
 import { Plus, FolderCog, Play, Eye, Trash2, RefreshCw, LoaderCircle, ScrollText } from "lucide-react"
 import { toast } from "@/components/ui/toaster"
+import { TmdbRequestLog } from "@/components/TmdbRequestLog"
 import { api, fmtTime } from "@/lib/api"
 import { useLiveStatus } from "@/lib/use-live-status"
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -108,6 +109,7 @@ export function StrmPage() {
   const [editingPlanId, setEditingPlanId] = React.useState<number | null>(null)
   const [preview, setPreview] = React.useState<Preview | null>(null)
   const [logPlan, setLogPlan] = React.useState<PreviewPlan | null>(null)
+  const [logTab, setLogTab] = React.useState<"generation" | "tmdb">("generation")
   const previewId = preview?.status === "loading" ? preview.requestId : null
   const progress = useLiveStatus<StrmLive>(previewId ? `/api/strm/live?preview_id=${previewId}` : "/api/strm/live")
   const previewStep = progress.data?.preview?.id === previewId ? progress.data.preview : null
@@ -438,7 +440,10 @@ export function StrmPage() {
                         >
                           <Play /> 扫描
                         </Button>
-                        <Button variant="outline" size="sm" onClick={() => setLogPlan({ id: p.id, name: p.name })}>
+                        <Button variant="outline" size="sm" onClick={() => {
+                          setLogTab("generation")
+                          setLogPlan({ id: p.id, name: p.name })
+                        }}>
                           <ScrollText /> 日志
                         </Button>
                         <Button variant="ghost" size="sm" onClick={() => openEditPlan(p)}>
@@ -473,10 +478,21 @@ export function StrmPage() {
       <Sheet
         open={logPlan !== null}
         onOpenChange={(open) => { if (!open) setLogPlan(null) }}
-        title={logPlan ? `生成日志 · ${logPlan.name || `方案 #${logPlan.id}`}` : "生成日志"}
+        title={logPlan ? `方案日志 · ${logPlan.name || `方案 #${logPlan.id}`}` : "方案日志"}
         className="w-[min(660px,calc(100vw-16px))]"
       >
-        {logPlan && <StrmGenerationLog key={logPlan.id} planId={logPlan.id} />}
+        {logPlan && (
+          <>
+            <div role="group" aria-label="日志类型" className="flex items-center gap-2">
+              <Button size="sm" variant={logTab === "generation" ? "secondary" : "ghost"}
+                aria-pressed={logTab === "generation"} onClick={() => setLogTab("generation")}>生成日志</Button>
+              <Button size="sm" variant={logTab === "tmdb" ? "secondary" : "ghost"}
+                aria-pressed={logTab === "tmdb"} onClick={() => setLogTab("tmdb")}>TMDB 请求记录</Button>
+            </div>
+            {logTab === "generation" ? <StrmGenerationLog key={logPlan.id} planId={logPlan.id} /> :
+              <TmdbRequestLog key={logPlan.id} endpoint={`/api/strm/tmdb-calls?plan_id=${logPlan.id}`} />}
+          </>
+        )}
       </Sheet>
 
       <Sheet

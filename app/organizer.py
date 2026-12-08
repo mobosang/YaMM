@@ -22,7 +22,7 @@ from .cd2 import (
     drive_path, guangya_request_queue,
 )
 from .cleanup import cleanup_file_paths
-from .organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB
+from .organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB, TMDBRequestPool
 from .organizer_retirement import next_retirement_cleanup, retirement_status
 from .organizer_rules import RULE_SIZE, RULE_URLS, SEASON, TMDB_TAG, Clues, Review, Rules, filename_quality, parse_name
 
@@ -43,7 +43,7 @@ STABLE_SECONDS = 5
 DISCOVERY_QUEUE_SIZE = 64
 MOVE_QUEUE_SIZE = 16
 SECRET_KEYS = ('cd2_token', 'tmdb_token', 'ai_token')
-RECOGNITION_KEYS = ('tmdb_token', 'ai_url', 'ai_model', 'ai_token', 'ai_providers', 'ai_timeout')
+RECOGNITION_KEYS = ('tmdb_token', 'tmdb_credentials', 'ai_url', 'ai_model', 'ai_token', 'ai_providers', 'ai_timeout')
 PLAN_SETTINGS = ('cd2_url', 'source', 'archive', 'retired', 'wash', 'mode')
 WASH_EXCLUDED = '候选文件命中评分规则的排除条件'
 WASH_NO_SLOT = '候选文件未命中洗版版本槽位'
@@ -63,8 +63,15 @@ class AIProvider(BaseModel):
     source_index: int | None = Field(default=None, ge=0)
 
 
+class TMDBCredential(BaseModel):
+    id: str | None = Field(default=None, max_length=64)
+    name: str = Field(default='', max_length=100)
+    token: str | None = Field(default=None, max_length=8192)
+
+
 class OrganizerRecognition(BaseModel):
     tmdb_token: str | None = Field(default=None, max_length=8192)
+    tmdb_credentials: list[TMDBCredential] | None = Field(default=None, max_length=10)
     ai_url: str = Field(default='', max_length=2048)
     ai_model: str = Field(default='', max_length=200)
     ai_token: str | None = Field(default=None, max_length=8192)
@@ -675,6 +682,7 @@ class Organizer:
         self.store, self.operation_lock = store, operation_lock
         self.drive = drive if drive is not None else self._connect_cd2
         self.http = http or httpx.AsyncClient(timeout=15, trust_env=False, follow_redirects=False)
+        self.tmdb_pool = TMDBRequestPool()
         self.lock, self.sync_lock, self.wake = asyncio.Lock(), asyncio.Lock(), asyncio.Event()
         self.next_sync = 0
         self.active_run = None
@@ -727,7 +735,12 @@ class Organizer:
             saved = self.store.get('organizer_recognition', {})
         defaults = OrganizerRecognition().model_dump()
         config = {k: saved.get(k, defaults[k]) for k in RECOGNITION_KEYS}
-        config['tmdb_token'] = config['tmdb_token'] or ''
+        credentials = config['tmdb_credentials']
+        if credentials is None:
+            token = config['tmdb_token'] or ''
+            credentials = [{'id': 'legacy-tmdb', 'name': 'TMDB 1', 'token': token}] if token else []
+        config['tmdb_credentials'] = credentials
+        config['tmdb_token'] = credentials[0]['token'] if credentials else ''
         config['ai_token'] = config['ai_token'] or ''
         if not config.get('ai_providers'):
             if config.get('ai_url'):
@@ -757,6 +770,7 @@ class Organizer:
         return {
             'recognition_version': version,
             'tmdb_token_set': bool(config['tmdb_token']),
+            'tmdb_credentials': [{'id': item['id'], 'name': item['name']} for item in config['tmdb_credentials']],
             'ai_timeout': config['ai_timeout'],
             'ai_providers': [
                 {'id': p['id'], 'name': p.get('name', ''), 'url': p.get('url', ''),
@@ -831,9 +845,27 @@ class Organizer:
             raise ValueError(f'{label} 已填写模型名称，请同时填写 Chat Completions 地址')
         return url, model, token
 
-    def validate_recognition(self, config, existing_providers=None):
+    def validate_recognition(self, config, existing_providers=None, existing_tmdb_credentials=()):
         config = {k: config.get(k) for k in RECOGNITION_KEYS}
-        config['tmdb_token'] = self.token(config.get('tmdb_token'))
+        previous_tmdb = {item['id']: item for item in existing_tmdb_credentials}
+        credentials, used_ids, used_tokens = [], set(), set()
+        for entry in config['tmdb_credentials'] or []:
+            item = entry.model_dump() if isinstance(entry, TMDBCredential) else entry
+            entry_id = item.get('id') or ''
+            if entry_id and (entry_id not in previous_tmdb or entry_id in used_ids):
+                raise ValueError('TMDB 凭据列表已变更，请刷新页面后重试')
+            token = self.token(item.get('token')) or previous_tmdb.get(entry_id, {}).get('token', '')
+            if not token:
+                raise ValueError('请输入 TMDB API Key 或 Bearer Token')
+            if token in used_tokens:
+                raise ValueError('TMDB 凭据重复，请保留一条')
+            entry_id = entry_id or uuid.uuid4().hex[:12]
+            used_ids.add(entry_id)
+            used_tokens.add(token)
+            credentials.append({'id': entry_id, 'name': (item.get('name') or '').strip() or f'TMDB {len(credentials) + 1}',
+                                'token': token})
+        config['tmdb_credentials'] = credentials
+        config['tmdb_token'] = credentials[0]['token'] if credentials else ''
         raw_providers = config.get('ai_providers')
         if raw_providers is not None:
             previous = existing_providers or []
@@ -901,9 +933,16 @@ class Organizer:
 
     def recognition_update(self, current, values):
         merged = {**current, **{k: v for k, v in values.items() if v is not None}}
+        credentials = current['tmdb_credentials']
+        if values.get('tmdb_token') is not None and values.get('tmdb_credentials') is None:
+            token = self.token(values['tmdb_token'])
+            # Older clients edit only the primary credential.
+            primary = {**(credentials[0] if credentials else {}), 'token': token}
+            merged['tmdb_credentials'] = ([primary] if token else []) + credentials[1:]
         if values.get('ai_providers') is None and any(values.get(k) is not None for k in ('ai_url', 'ai_model', 'ai_token')):
             merged['ai_providers'] = None
-        return self.validate_recognition(merged, existing_providers=current['ai_providers'])
+        return self.validate_recognition(merged, existing_providers=current['ai_providers'],
+                                         existing_tmdb_credentials=credentials)
 
     def write_recognition(self, config, version):
         self.store.db.executemany('INSERT OR REPLACE INTO settings VALUES (?,?)', [
@@ -1004,7 +1043,8 @@ class Organizer:
                 'DELETE FROM organizer_events WHERE run_id IN (SELECT id FROM organizer_runs WHERE profile_id=?)',
                 (profile_id,),
             )
-            self.store.db.execute('DELETE FROM organizer_lookup_calls WHERE profile_id=?', (profile_id,))
+            self.store.db.execute('DELETE FROM organizer_lookup_calls WHERE profile_id=? AND strm_plan_id IS NULL',
+                                  (profile_id,))
             self.store.db.execute('DELETE FROM organizer_runs WHERE profile_id=?', (profile_id,))
             self.store.db.execute('DELETE FROM organizer_scan_checkpoints WHERE profile_id=?', (profile_id,))
             self.store.db.execute('DELETE FROM organizer_files WHERE profile_id=?', (profile_id,))
@@ -1073,7 +1113,7 @@ class Organizer:
             profile_id = profiles[0]['id']
         recognition, version = self.recognition_snapshot()
         config = {**self.profile_config(self.profile(profile_id)), **recognition}
-        public = {k: v for k, v in config.items() if k not in SECRET_KEYS}
+        public = {k: v for k, v in config.items() if k not in SECRET_KEYS and k != 'tmdb_credentials'}
         for key in SECRET_KEYS:
             public[key + '_set'] = bool(config.get(key))
         public.update(self.public_recognition(recognition, version))
@@ -1402,7 +1442,7 @@ class Organizer:
                 raise ValueError('请先同步 MediaTidy 规则并选择命名规则')
             lookup = None if mode == 'mp_wash' else TMDB(
                 self.http, config, rules, store=self.store, profile_id=profile_id,
-                run_id=run.id if run else None, preview=preview)
+                run_id=run.id if run else None, preview=preview, pool=self.tmdb_pool)
             async with self.scan_drive(config, run) as read_drive:
                 # Keep archive snapshots on the writer side when directory reads overlap a move.
                 drive = CachedDrive(read_drive)
@@ -2384,7 +2424,7 @@ class Organizer:
                 return ''
             active_lookup = lookup or TMDB(
                 self.http, config, self.rules(config), store=self.store, profile_id=profile_id,
-                run_id=run.id if run else None, preview=False,
+                run_id=run.id if run else None, preview=False, pool=self.tmdb_pool,
             )
             try:
                 title = _safe_name(await active_lookup.english_title(kind, tmdb, filename))

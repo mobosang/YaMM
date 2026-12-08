@@ -1,6 +1,9 @@
 services:
   sbtg2cloud:
-    build: .
+    build:
+      context: .
+      args:
+        YAMM_BUILD_REF: ${YAMM_BUILD_REF:-}
     image: sbtg2cloud:local
     platform: linux/amd64
     container_name: sbtg2cloud

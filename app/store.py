@@ -56,7 +56,8 @@ class Store:
           id INTEGER PRIMARY KEY, profile_id INTEGER NOT NULL, run_id INTEGER, preview INTEGER NOT NULL,
           provider TEXT NOT NULL, operation TEXT NOT NULL, filename TEXT NOT NULL, started REAL NOT NULL,
           state TEXT NOT NULL DEFAULT 'running', http_status INTEGER, elapsed_ms INTEGER,
-          request_payload TEXT NOT NULL DEFAULT '', response_detail TEXT NOT NULL DEFAULT '');
+          request_payload TEXT NOT NULL DEFAULT '', response_detail TEXT NOT NULL DEFAULT '',
+          credential_mask TEXT NOT NULL DEFAULT '', strm_plan_id INTEGER);
         CREATE INDEX IF NOT EXISTS organizer_call_provider ON organizer_lookup_calls(provider,id DESC);
         CREATE INDEX IF NOT EXISTS organizer_call_profile ON organizer_lookup_calls(profile_id,id DESC);
         CREATE INDEX IF NOT EXISTS organizer_call_run ON organizer_lookup_calls(run_id,id DESC);
@@ -144,9 +145,13 @@ class Store:
         if 'retirement_run_id' not in {row[1] for row in self.db.execute('PRAGMA table_info(directory_clears)')}:
             self.db.execute('ALTER TABLE directory_clears ADD COLUMN retirement_run_id INTEGER')
         call_columns = {row[1] for row in self.db.execute('PRAGMA table_info(organizer_lookup_calls)')}
-        for name in ('request_payload', 'response_detail'):
+        for name in ('request_payload', 'response_detail', 'credential_mask'):
             if name not in call_columns:
                 self.db.execute(f"ALTER TABLE organizer_lookup_calls ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+        if 'strm_plan_id' not in call_columns:
+            self.db.execute('ALTER TABLE organizer_lookup_calls ADD COLUMN strm_plan_id INTEGER')
+        self.db.execute('''CREATE INDEX IF NOT EXISTS organizer_call_strm_plan
+            ON organizer_lookup_calls(strm_plan_id,id DESC) WHERE strm_plan_id IS NOT NULL''')
         self.db.execute('CREATE INDEX IF NOT EXISTS directory_clears_retirement ON directory_clears(retirement_run_id)')
         self.db.execute('CREATE INDEX IF NOT EXISTS organizer_profile_history ON organizer_files(profile_id,updated DESC,id DESC)')
         self.db.execute('CREATE INDEX IF NOT EXISTS organizer_profile_state_source ON organizer_files(profile_id,state,source)')
@@ -291,12 +296,26 @@ class Store:
         total = self.rows('SELECT COUNT(*) AS n FROM organizer_lookup_calls c' + where, values)[0]['n']
         page = min(page, max(1, (total + 19) // 20))
         items = self.rows('''SELECT c.id,c.profile_id,c.run_id,c.preview,c.provider,c.operation,c.filename,
-            c.started,c.state,c.http_status,c.elapsed_ms,
+            c.started,c.state,c.http_status,c.elapsed_ms,c.credential_mask,c.strm_plan_id,
             (c.response_detail != '' OR c.request_payload != '') AS has_detail,
             p.name AS profile_name FROM organizer_lookup_calls c
             LEFT JOIN organizer_profiles p ON p.id=c.profile_id''' + where + ' ORDER BY c.id DESC LIMIT 20 OFFSET ?',
                           (*values, (page - 1) * 20))
         return {'items':items, 'page':page, 'total':total}
+
+    def tmdb_calls(self, *, profile_id=None, strm_plan_id=None, before=None):
+        if strm_plan_id is None:
+            where = """profile_id=? AND strm_plan_id IS NULL
+                AND (run_id IS NOT NULL OR preview=1 OR credential_mask!='')"""
+            params = (profile_id,)
+        else:
+            where, params = 'strm_plan_id=?', (strm_plan_id,)
+        if before is not None:
+            where += ' AND id<?'
+            params += (before,)
+        items = self.rows(f'''SELECT id,run_id,preview,operation,filename,started,state,http_status,elapsed_ms,credential_mask
+            FROM organizer_lookup_calls WHERE provider='tmdb' AND {where} ORDER BY id DESC LIMIT 21''', params)
+        return {'items': items[:20], 'before': before, 'next_before': items[19]['id'] if len(items) > 20 else None}
 
     def organizer_call_detail(self, call_id):
         rows = self.rows('''SELECT c.*,p.name AS profile_name FROM organizer_lookup_calls c
