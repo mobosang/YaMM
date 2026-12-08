@@ -78,6 +78,11 @@ class Store:
           om_hits INTEGER NOT NULL DEFAULT 0,
           directory_bytes INTEGER NOT NULL DEFAULT 0);
         CREATE INDEX IF NOT EXISTS strm_run_history ON strm_runs(plan_id,id DESC);
+        CREATE TABLE IF NOT EXISTS strm_events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id INTEGER NOT NULL, run_id INTEGER NOT NULL,
+          created REAL NOT NULL, state TEXT NOT NULL, source TEXT NOT NULL, output TEXT NOT NULL,
+          message TEXT NOT NULL DEFAULT '');
+        CREATE INDEX IF NOT EXISTS strm_event_history ON strm_events(plan_id,id DESC);
         CREATE TABLE IF NOT EXISTS strm_onemedia_reads (
           id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, cd2_address TEXT NOT NULL, source TEXT NOT NULL,
           started REAL NOT NULL, finished REAL, bytes INTEGER, media_kind TEXT NOT NULL DEFAULT '');

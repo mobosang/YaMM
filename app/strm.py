@@ -438,6 +438,7 @@ class Strm:
         self.pending.pop(plan_id, None)
         self.connections.pop(plan_id, None)
         with self.store.db:
+            self.store.db.execute('DELETE FROM strm_events WHERE plan_id=?', (plan_id,))
             self.store.db.execute(
                 'DELETE FROM strm_onemedia_reads WHERE run_id IN (SELECT id FROM strm_runs WHERE plan_id=?)',
                 (plan_id,),
@@ -497,6 +498,23 @@ class Strm:
                                       (plan_id, (page - 1) * 25)),
                 total=self.store.rows('SELECT COUNT(*) n FROM strm_items WHERE plan_id=?', (plan_id,))[0]['n'])
         return public
+
+    def logs(self, plan_id, before=None):
+        self.plan(plan_id)
+        where, params = 'plan_id=?', (plan_id,)
+        if before is not None:
+            where += ' AND id<?'
+            params += (before,)
+        events = self.store.rows(f'''SELECT id,run_id,created,state,source,output,message FROM strm_events
+            WHERE {where} ORDER BY id DESC LIMIT 26''', params)
+        runs = self.store.rows('''SELECT id,trigger,state,started,finished,generated,unchanged,removed,issues,message
+            FROM strm_runs WHERE plan_id=? ORDER BY id DESC LIMIT 1''', (plan_id,))
+        run = runs[0] if runs else None
+        if run and run['state'] == 'running' and self.plan_running == plan_id and self.scan_progress is not None:
+            for key in ('generated', 'unchanged', 'removed', 'issues'):
+                run[key] = self.scan_progress.counts[key]
+        return {'run': run, 'events': events[:25], 'before': before,
+                'next_before': events[24]['id'] if len(events) > 25 else None}
 
     def live_status(self, preview_id=None):
         if not self.running or self.running.done():
@@ -688,10 +706,18 @@ class Strm:
         self.running = asyncio.create_task(self.scan(plan_id, config, run_id, paths))
         return run_id
 
-    def update(self, plan_id, source, **fields):
+    def insert_generation_event(self, plan_id, run_id, created, state, source='', output='', message=''):
+        self.store.db.execute('''INSERT INTO strm_events(plan_id,run_id,created,state,source,output,message)
+            VALUES (?,?,?,?,?,?,?)''', (plan_id, run_id, created, state, source, output, _sanitize_error_urls(message)))
+
+    def update(self, plan_id, source, *, generation=None, **fields):
         values = {**fields, 'updated': time.time()}
-        self.store.execute('UPDATE strm_items SET ' + ','.join(k + '=?' for k in values) + ' WHERE plan_id=? AND source=?',
-                           (*values.values(), plan_id, source))
+        with self.store.db:
+            self.store.db.execute('UPDATE strm_items SET ' + ','.join(k + '=?' for k in values) + ' WHERE plan_id=? AND source=?',
+                                  (*values.values(), plan_id, source))
+            if generation is not None:
+                run_id, state, output = generation
+                self.insert_generation_event(plan_id, run_id, values['updated'], state, source, output, fields.get('message', ''))
 
     def catalog_for(self, config, entry, rel, metadata):
         recorded = self.store.rows("""SELECT plan FROM organizer_files WHERE profile_id=? AND destination=?
@@ -781,6 +807,7 @@ class Strm:
         source = entry.path
         rel = PurePosixPath(source[len(config['source']) + 1:])
         pointer = str(rel.with_suffix('.strm'))
+        output = (exports.root / pointer).as_posix()
         probe_file = str(rel.with_name(rel.stem + '-mediainfo.json'))
         destination = config['mount'] + '/' + rel.as_posix()
         fingerprint = json.dumps(entry.fingerprint)
@@ -814,7 +841,8 @@ class Strm:
                 )
                 if sub_changed:
                     self.update(plan_id, source, artifacts=json.dumps(owned, ensure_ascii=False),
-                                subtitle_state=json.dumps(next_subs, ensure_ascii=False))
+                                subtitle_state=json.dumps(next_subs, ensure_ascii=False),
+                                generation=(run_id, 'updated', output))
                     counts['generated'] += 1
                 else:
                     counts['unchanged'] += 1
@@ -921,6 +949,7 @@ class Strm:
             self.update(plan_id, source, fingerprint=fingerprint, artifacts=json.dumps(owned, ensure_ascii=False),
                         subtitle_state=json.dumps(next_subs, ensure_ascii=False),
                         state='done', message='', om_hash=optical_hash, om_status=om_status,
+                        generation=(run_id, 'updated' if existed else 'generated', output),
                         notice_type='Modified' if existed else 'Created',
                         notice_path=notice_path,
                         notice_due=time.time() + config['emby_delay'] if notify else None,
@@ -928,7 +957,8 @@ class Strm:
             counts['generated'] += 1
         except (DriveError, LookupError, Review, ValueError, OSError) as error:
             self.update(plan_id, source, state='review',
-                        message='本地写入或校验失败' if isinstance(error, OSError) else str(error),
+                        message='本地写入或校验失败' if isinstance(error, OSError) else _sanitize_error_urls(error),
+                        generation=(run_id, 'review', output),
                         notice_due=None)
             counts['issues'] += 1
         finally:
@@ -1005,7 +1035,7 @@ class Strm:
             raise
         except (DriveError, Review, ValueError, OSError) as error:
             state = 'failed'
-            message = '本地输出目录不可访问' if isinstance(error, OSError) else str(error)
+            message = '本地输出目录不可访问' if isinstance(error, OSError) else _sanitize_error_urls(error)
         except Exception:
             log.exception('STRM plan %d failed', plan_id)
             state, message = 'failed', '运行发生错误，请查看服务日志'
@@ -1013,11 +1043,14 @@ class Strm:
             self.plan_running = None
             self.scan_progress = None
             finished = time.time()
-            self.store.execute('''UPDATE strm_runs SET finished=?,state=?,message=?,generated=?,unchanged=?,
-                removed=?,issues=?,probe_bytes=?,probe_unknown=?,om_hits=?,directory_bytes=? WHERE id=?''',
-                               (finished, state, message, counts['generated'], counts['unchanged'], counts['removed'],
-                                counts['issues'], counts['probe_bytes'], counts['probe_unknown'], counts['om_hits'],
-                                directory_bytes, run_id))
+            with self.store.db:
+                self.store.db.execute('''UPDATE strm_runs SET finished=?,state=?,message=?,generated=?,unchanged=?,
+                    removed=?,issues=?,probe_bytes=?,probe_unknown=?,om_hits=?,directory_bytes=? WHERE id=?''',
+                                      (finished, state, message, counts['generated'], counts['unchanged'], counts['removed'],
+                                       counts['issues'], counts['probe_bytes'], counts['probe_unknown'], counts['om_hits'],
+                                       directory_bytes, run_id))
+                if state == 'failed':
+                    self.insert_generation_event(plan_id, run_id, finished, state, message=message)
             interval = full_scan_interval(config)
             if not paths and interval is not None:
                 self.next_full[plan_id] = finished + interval

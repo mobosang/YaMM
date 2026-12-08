@@ -390,6 +390,73 @@ class OrganizerPerformanceTests(unittest.IsolatedAsyncioTestCase):
         self.organizer.plan = plan
         self.organizer.identify_candidate = identify
 
+    async def test_registered_videos_keep_feeding_moves_while_discovery_continues(self):
+        source, archive = '/光鸭云盘/in', '/光鸭云盘/Media'
+        first, second = f'{source}/A', f'{source}/B'
+        new_path = f'{source}/新发现.mkv'
+        registered = {
+            folder: [Entry(f'{folder}/Movie-{number}.mkv', f'{folder}-{number}', size=5000, modified='1')
+                     for number in range(start, start + 34)]
+            for folder, start in ((first, 0), (second, 34))
+        }
+        allow_discovery = asyncio.Event()
+        new_archived = asyncio.Event()
+        all_archived = asyncio.Event()
+
+        class BlockedDiscoveryDrive(CountingFakeDrive):
+            blocking = False
+
+            async def children(self, path, refresh=False):
+                if self.blocking and path in registered and not refresh:
+                    await allow_discovery.wait()
+                if self.blocking and path == second and refresh:
+                    await new_archived.wait()
+                return await super().children(path, refresh=refresh)
+
+            async def move(self, path, destination, *, before_send=None):
+                moved = await super().move(path, destination, before_send=before_send)
+                if path == new_path:
+                    new_archived.set()
+                return moved
+
+        drive = BlockedDiscoveryDrive({source: [Entry(d, d, directory=True) for d in registered], archive: [], **registered})
+        self.configure_pipeline(drive, source, archive, 300)
+        await self.organizer.scan()
+        self.assertEqual(self.store.rows('SELECT COUNT(*) AS n FROM organizer_files')[0]['n'], 68)
+        self.organizer.save({'stable_seconds': 0})
+        drive.blocking = True
+        drive.tree[source].append(Entry(new_path, 'new', size=5000, modified='1'))
+        batches = []
+        original_walk = self.organizer.walk_targeted
+
+        def record_batch(drive, root, paths, *args, **kwargs):
+            batches.append({dirname(path) for path in paths})
+            return original_walk(drive, root, paths, *args, **kwargs)
+
+        original_log = self.organizer.log_result
+
+        def record_result(run, job_id):
+            original_log(run, job_id)
+            if run and list(run.results.values()).count('done') == 69:
+                all_archived.set()
+
+        self.organizer.walk_targeted = record_batch
+        self.organizer.log_result = record_result
+        self.organizer.start(1)
+        task = asyncio.create_task(self.organizer.execute_run(self.organizer.ready_run()))
+        try:
+            try:
+                await asyncio.wait_for(all_archived.wait(), 20)
+            except TimeoutError:
+                self.fail(f'后台遍历仍被阻塞时，只入库了 {len(drive.move_calls)} 个文件，已核对的目录批次为 {batches}')
+            self.assertEqual(batches, [{first}, {second}])
+        finally:
+            allow_discovery.set()
+            new_archived.set()
+            await asyncio.wait_for(task, 3)
+        self.assertEqual(len(drive.move_calls), 69)
+        self.assertEqual(self.store.rows("SELECT COUNT(*) AS n FROM organizer_files WHERE state='done'")[0]['n'], 69)
+
     async def test_waits_for_series_evidence_only_when_identification_can_use_it(self):
         source, archive = '/光鸭云盘/in', '/光鸭云盘/Media'
         folder = f'{source}/合集'

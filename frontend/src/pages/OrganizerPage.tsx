@@ -45,6 +45,7 @@ interface OrganizerLive {
     directory_rpc_seconds?: number
     history_seconds?: number
     history_skipped?: number
+    backlog_queued?: number
     cd2_queue?: Record<"directory" | "status" | "mutation" | "receipt", { active: number; queued: number }> | null
     pipeline?: {
       directory_action: string
@@ -54,6 +55,8 @@ interface OrganizerLive {
       waiting_check: number
       check_capacity?: number
       waiting_move: number
+      move_capacity?: number
+      qps?: { discovery: number; checking: number; moving: number }
     } | null
     recent: { at: number; message: string }[]
   } | null
@@ -62,6 +65,11 @@ interface OrganizerLive {
 }
 
 const cd2Lanes = [["directory", "列目录"], ["status", "查状态"], ["mutation", "移动与改名"], ["receipt", "核对回执"]] as const
+
+function StageQps({ value }: { value?: number }) {
+  if (value === undefined) return null
+  return <span className="shrink-0 tabular-nums text-muted-foreground" title="最近 1 秒发出的 CD2 请求数">{value} QPS</span>
+}
 
 export function OrganizerPage() {
   const [profileId, setProfileId] = React.useState<number>(1)
@@ -76,7 +84,7 @@ export function OrganizerPage() {
   })
   const [loadedProfileId, setLoadedProfileId] = React.useState<number | null>(null)
   const [events, setEvents] = React.useState<any[]>([])
-  const progress = useLiveStatus<OrganizerLive>("/api/organizer/live")
+  const progress = useLiveStatus<OrganizerLive>("/api/organizer/live", 1000)
   const [runActionPending, setRunActionPending] = React.useState(false)
   const runActionRef = React.useRef(false)
   const [cfgSheetOpen, setCfgSheetOpen] = React.useState(false)
@@ -501,12 +509,18 @@ export function OrganizerPage() {
             {pipeline && (
               <dl className="grid gap-2 text-xs sm:grid-cols-3" aria-label="整理队列">
                 <div className="min-w-0 rounded-md bg-secondary/50 px-2.5 py-2">
-                  <dt className="font-medium">发现文件</dt>
+                  <dt className="flex items-start justify-between gap-2 font-medium">
+                    <span>发现文件</span>
+                    <StageQps value={progress.failed ? undefined : pipeline.qps?.discovery} />
+                  </dt>
                   <dd className="mt-0.5 break-all text-muted-foreground">{pipeline.directory_action}</dd>
                 </div>
                 <div className="min-w-0 rounded-md bg-secondary/50 px-2.5 py-2">
-                  <dt className="font-medium">
-                    核对与识别 <span className="text-muted-foreground">· 待核对 {pipeline.waiting_check}{pipeline.check_capacity ? `/${pipeline.check_capacity}` : ""}</span>
+                  <dt className="flex items-start justify-between gap-2 font-medium">
+                    <span>
+                      核对与识别 <span className="text-muted-foreground">· 待核对 {pipeline.waiting_check}{pipeline.check_capacity ? `/${pipeline.check_capacity}` : ""}</span>
+                    </span>
+                    <StageQps value={progress.failed ? undefined : pipeline.qps?.checking} />
                   </dt>
                   <dd className="mt-0.5 break-all text-muted-foreground">
                     {pipeline.checking_action && <span className="block">{pipeline.checking_action}</span>}
@@ -514,7 +528,12 @@ export function OrganizerPage() {
                   </dd>
                 </div>
                 <div className="min-w-0 rounded-md bg-secondary/50 px-2.5 py-2">
-                  <dt className="font-medium">移动与回执 <span className="text-muted-foreground">· 待移动 {pipeline.waiting_move}</span></dt>
+                  <dt className="flex items-start justify-between gap-2 font-medium">
+                    <span>
+                      移动与回执 <span className="text-muted-foreground">· 待移动 {pipeline.waiting_move}{pipeline.move_capacity ? `/${pipeline.move_capacity}` : ""}</span>
+                    </span>
+                    <StageQps value={progress.failed ? undefined : pipeline.qps?.moving} />
+                  </dt>
                   <dd className="mt-0.5 break-all text-muted-foreground">{pipeline.moving_file || "空闲"}</dd>
                 </div>
               </dl>
@@ -538,6 +557,7 @@ export function OrganizerPage() {
                 <span>累计 CD2 目录响应 {liveRunning.directory_rpc_seconds ?? 0} 秒</span>
                 <span>累计历史归档核对 {liveRunning.history_seconds ?? 0} 秒</span>
                 <span>已略过历史记录 {liveRunning.history_skipped ?? 0} 条</span>
+                {liveRunning.backlog_queued !== undefined && <span>已补入登记候选 {liveRunning.backlog_queued} 条</span>}
                 <span>待稳定 {liveRunning.counts.unstable ?? 0} 个</span>
               </div>
             )}

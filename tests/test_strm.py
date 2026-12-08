@@ -131,6 +131,32 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.requests), count)
         self.drive.download_link.assert_not_called()
 
+    async def test_generation_logs_keep_outputs_and_failures_without_logging_unchanged_files(self):
+        generated = await self.scan()
+        entry = self.strm.logs(self.plan)['events'][0]
+        self.assertEqual((entry['run_id'], entry['state'], entry['source'], entry['output']),
+                         (generated['id'], 'generated', SOURCE + '/' + FILE, (self.out / STREAM).as_posix()))
+        await self.scan()
+        logs = self.strm.logs(self.plan)
+        self.assertEqual(logs['run']['unchanged'], 1)
+        self.assertEqual(logs['events'], [entry])
+
+        (self.out / STREAM).write_text('different source\n', encoding='utf-8')
+        review = await self.scan()
+        event = self.strm.logs(self.plan)['events'][0]
+        self.assertEqual((event['run_id'], event['state']), (review['id'], 'review'))
+        self.assertIn('同名 STRM', event['message'])
+        self.assertEqual(self.strm.logs(self.plan, before=event['id'])['events'], [entry])
+
+        self.drive.records.pop(SOURCE)
+        failed = await self.scan()
+        logs = self.strm.logs(self.plan)
+        self.assertEqual((logs['run']['state'], logs['events'][0]['state'], logs['events'][0]['run_id']),
+                         ('failed', 'failed', failed['id']))
+        self.assertIn('CD2', logs['events'][0]['message'])
+        self.strm.delete(self.plan)
+        self.assertEqual(self.store.rows('SELECT id FROM strm_events'), [])
+
     async def test_live_status_follows_the_resource_being_generated(self):
         describing = asyncio.Event()
         resume = asyncio.Event()

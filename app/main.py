@@ -408,6 +408,11 @@ async def strm_status(plan_id: int | None = Query(None, ge=1), page: int = Query
     return app.state.strm.status(plan_id, page)
 
 
+@app.get('/api/strm/logs')
+async def strm_logs(plan_id: int = Query(..., ge=1), before: int | None = Query(None, ge=1)):
+    return app.state.strm.logs(plan_id, before)
+
+
 @app.get('/api/strm/live')
 async def strm_live(preview_id: str | None = Query(None, pattern=r'^[0-9a-f]{24}$')):
     return app.state.strm.live_status(preview_id)

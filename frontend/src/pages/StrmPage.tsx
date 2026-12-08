@@ -1,5 +1,5 @@
 import * as React from "react"
-import { Plus, FolderCog, Play, Eye, Trash2, RefreshCw, LoaderCircle } from "lucide-react"
+import { Plus, FolderCog, Play, Eye, Trash2, RefreshCw, LoaderCircle, ScrollText } from "lucide-react"
 import { toast } from "@/components/ui/toaster"
 import { api, fmtTime } from "@/lib/api"
 import { useLiveStatus } from "@/lib/use-live-status"
@@ -41,6 +41,64 @@ type StrmStep = {
 }
 type StrmLive = { plan_id: number | null; resource: string; step?: StrmStep; preview?: (StrmStep & { id: string }) | null }
 
+const logLabels = { generated: "已生成", updated: "已更新", review: "待核对", failed: "任务失败" }
+const runLabels = { running: "生成中", done: "已完成", failed: "失败", interrupted: "已中断" }
+type GenerationLog = {
+  before: number | null
+  next_before: number | null
+  run: { started: number; state: keyof typeof runLabels; generated: number; unchanged: number; issues: number; message: string } | null
+  events: { id: number; run_id: number; created: number; state: keyof typeof logLabels; source: string; output: string; message: string }[]
+}
+
+function StrmGenerationLog({ planId }: { planId: number }) {
+  const [before, setBefore] = React.useState<number | null>(null)
+  const { data, failed } = useLiveStatus<GenerationLog>(`/api/strm/logs?plan_id=${planId}${before === null ? "" : `&before=${before}`}`)
+  const logs = data?.before === before ? data : null
+  const run = logs?.run
+
+  return (
+    <div className="space-y-3 text-sm">
+      {failed && <p role="status" className="text-sm text-muted-foreground">生成日志刷新失败</p>}
+      {!logs && !failed && <p role="status" className="text-sm text-muted-foreground">正在读取生成日志…</p>}
+      {run && (
+        <div className="rounded-md border border-border p-3 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-medium">最近一次任务</span>
+            <Badge variant="outline">{runLabels[run.state] || run.state}</Badge>
+            <span className="text-muted-foreground">{fmtTime(run.started)}</span>
+          </div>
+          <p className="mt-1.5 text-muted-foreground">已生成 {run.generated} · 无变化 {run.unchanged} · 待核对 {run.issues}</p>
+          {run.message && <p className="mt-1.5 break-all">{run.message}</p>}
+        </div>
+      )}
+      {logs && (logs.events.length ? (
+        <ul className="divide-y divide-border rounded-md border border-border">
+          {logs.events.map((event) => (
+            <li key={event.id} className="space-y-1 px-3 py-2.5">
+              <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                <Badge variant={event.state === "generated" || event.state === "updated" ? "success" : "outline"}>
+                  {logLabels[event.state] || event.state}
+                </Badge>
+                <time dateTime={new Date(event.created * 1000).toISOString()}>{fmtTime(event.created)}</time>
+                <span>任务 #{event.run_id}</span>
+              </div>
+              {event.source && <p className="break-all" title={event.source}>{event.source.split("/").pop()}</p>}
+              {event.output && <p className="break-all text-xs text-muted-foreground">{event.output}</p>}
+              {event.message && <p className="break-all text-xs">{event.message}</p>}
+            </li>
+          ))}
+        </ul>
+      ) : <p className="py-4 text-xs text-muted-foreground">暂无生成明细</p>)}
+      {(before !== null || logs?.next_before) && (
+        <div className="flex justify-end gap-2">
+          {before !== null && <Button variant="ghost" size="sm" onClick={() => setBefore(null)}>返回最新</Button>}
+          {logs?.next_before && <Button variant="outline" size="sm" onClick={() => setBefore(logs.next_before)}>更早的日志</Button>}
+        </div>
+      )}
+    </div>
+  )
+}
+
 export function StrmPage() {
   const [data, setData] = React.useState<any>({ plans: [], stats: {}, mounts: [], effective_mounts: [], items: [] })
   const [loaded, setLoaded] = React.useState(false)
@@ -49,6 +107,7 @@ export function StrmPage() {
   const [planOpen, setPlanOpen] = React.useState(false)
   const [editingPlanId, setEditingPlanId] = React.useState<number | null>(null)
   const [preview, setPreview] = React.useState<Preview | null>(null)
+  const [logPlan, setLogPlan] = React.useState<PreviewPlan | null>(null)
   const previewId = preview?.status === "loading" ? preview.requestId : null
   const progress = useLiveStatus<StrmLive>(previewId ? `/api/strm/live?preview_id=${previewId}` : "/api/strm/live")
   const previewStep = progress.data?.preview?.id === previewId ? progress.data.preview : null
@@ -379,6 +438,9 @@ export function StrmPage() {
                         >
                           <Play /> 扫描
                         </Button>
+                        <Button variant="outline" size="sm" onClick={() => setLogPlan({ id: p.id, name: p.name })}>
+                          <ScrollText /> 日志
+                        </Button>
                         <Button variant="ghost" size="sm" onClick={() => openEditPlan(p)}>
                           编辑
                         </Button>
@@ -407,6 +469,15 @@ export function StrmPage() {
           </table>
         </div>
       </Card>
+
+      <Sheet
+        open={logPlan !== null}
+        onOpenChange={(open) => { if (!open) setLogPlan(null) }}
+        title={logPlan ? `生成日志 · ${logPlan.name || `方案 #${logPlan.id}`}` : "生成日志"}
+        className="w-[min(660px,calc(100vw-16px))]"
+      >
+        {logPlan && <StrmGenerationLog key={logPlan.id} planId={logPlan.id} />}
+      </Sheet>
 
       <Sheet
         open={preview !== null}

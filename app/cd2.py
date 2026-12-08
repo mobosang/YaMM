@@ -1,6 +1,7 @@
 import re
 from asyncio import Event, Future, get_running_loop, timeout as async_timeout
 from collections import deque
+from collections.abc import Callable
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -29,6 +30,7 @@ _guangya_clock_lock = Lock()
 _guangya_queues = WeakKeyDictionary()
 _next_guangya_request_ns = 0
 _read_context = ContextVar('cd2_read_context', default=(None, False))
+_pipeline_pressure = ContextVar('cd2_pipeline_pressure', default=None)
 CD2_MUTATIONS = frozenset(('CreateFolder', 'MoveFile', 'RenameFile'))
 
 
@@ -60,19 +62,39 @@ def cd2_read_lane(lane, *, borrow_idle=False):
         _read_context.reset(token)
 
 
+@contextmanager
+def cd2_pipeline_pressure(queue_at_capacity):
+    token = _pipeline_pressure.set(queue_at_capacity)
+    try:
+        yield
+    finally:
+        _pipeline_pressure.reset(token)
+
+
+def _pipeline_stage(lane, borrow_idle):
+    if lane == 'directory':
+        return 'discovery'
+    if lane == 'status' and not borrow_idle:
+        return 'checking'
+    return 'moving'
+
+
 @dataclass(frozen=True)
 class _RequestWaiter:
     turn: Future
     borrow_idle: bool
+    queue_at_capacity: Callable[[str], bool] | None
 
 
 class GuangyaRequestQueue:
-    """FIFO within lanes, priority for receipts, and one shared send clock."""
+    """FIFO base quotas, priority receipts, and one shared send clock."""
 
     def __init__(self):
         self.pending = {lane: deque() for lane in GUANGYA_LANES}
         self.active = dict.fromkeys(GUANGYA_LANES, 0)
-        self.next_send = dict.fromkeys((*GUANGYA_LANES, 'spare', 'receipt_loan'), 0)
+        self.next_send = dict.fromkeys((
+            *GUANGYA_LANES, 'spare', 'receipt_loan', 'directory_loan', 'checking_boost', 'moving_boost',
+        ), 0)
         self.next_idle_directory_send = 0
         self.next_lane = 0
         self.pump = None
@@ -91,20 +113,41 @@ class GuangyaRequestQueue:
             if queue and available:
                 ready[lane] = queue[0]
 
+        budgets = [('receipt', budget, ready['receipt']) for budget in ('receipt', 'spare')] if 'receipt' in ready else []
+
+        def add_boost(lane, stage):
+            if lane not in ready:
+                return
+            waiter = next((item for item in self.pending[lane] if not item.turn.done()
+                           and item.queue_at_capacity is not None and _pipeline_stage(lane, item.borrow_idle) == stage
+                           and item.queue_at_capacity(stage)), None)
+            if waiter is not None:
+                budgets.append((lane, f'{stage}_boost', waiter))
+
         lanes = GUANGYA_ORDINARY_LANES
         ordinary = lanes[self.next_lane:] + lanes[:self.next_lane]
-        budgets = [('receipt', 'receipt'), ('receipt', 'spare')] if 'receipt' in ready else []
-        budgets.extend((lane, lane) for lane in ordinary if lane in ready)
-        status = ready.get('status')
-        if status and status.borrow_idle and not self.active['receipt'] and not self.pending['receipt']:
-            budgets.extend((('status', 'spare'), ('status', 'receipt_loan')))
+        add_boost('receipt', 'moving')
+        budgets.extend((lane, lane, ready[lane]) for lane in ordinary if lane in ready)
+        # Each pressured stage can use an extra turn on the same shared send clock.
+        add_boost('mutation', 'moving')
+        add_boost('status', 'moving')
+        add_boost('status', 'checking')
+        if 'status' in ready and not self.active['receipt'] and not self.pending['receipt']:
+            # A write's preflight can use its loan even when a normal check is first in line for the base rate.
+            preflight = next((item for item in self.pending['status'] if item.borrow_idle and not item.turn.done()), None)
+            if preflight is not None:
+                budgets.extend(('status', budget, preflight) for budget in ('spare', 'receipt_loan'))
+        if not self.active['directory'] and not self.pending['directory']:
+            # A blocked or finished walker frees its rate for draining the pipeline.
+            # Keep the real discovery clock free for when the walker resumes.
+            budgets.extend((lane, 'directory_loan', ready[lane]) for lane in ('mutation', 'status') if lane in ready)
         directory = ready.get('directory')
         idle_directory = directory and directory.borrow_idle and not any(
             self.active[lane] or self.pending[lane] for lane in GUANGYA_LANES if lane != 'directory'
         )
 
         earliest = None
-        for lane, budget in budgets:
+        for lane, budget, waiter in budgets:
             due = self.next_send[budget]
             if lane == 'directory' and idle_directory:
                 due = self.next_idle_directory_send
@@ -112,7 +155,7 @@ class GuangyaRequestQueue:
                 # An idle loan must not postpone the next real confirmation.
                 due = max(due, self.next_send['receipt'])
             if due <= now:
-                return (lane, budget), due
+                return (lane, budget, waiter), due
             if earliest is None or due < earliest:
                 earliest = due
         return None, earliest
@@ -140,12 +183,13 @@ class GuangyaRequestQueue:
                 if delay > 0:
                     await self.wait_for_turn(delay / 1_000_000_000)
                     continue
-                lane, budget = ready
+                lane, budget, waiter = ready
                 self.active[lane] += 1
                 if lane != 'receipt':
                     self.next_lane = (GUANGYA_ORDINARY_LANES.index(lane) + 1) % len(GUANGYA_ORDINARY_LANES)
                 admitted = get_running_loop().create_future()
-                self.pending[lane].popleft().turn.set_result(admitted)
+                self.pending[lane].remove(waiter)
+                waiter.turn.set_result(admitted)
                 await admitted
                 started = monotonic_ns()
                 with _guangya_clock_lock:
@@ -164,7 +208,7 @@ class GuangyaRequestQueue:
     @asynccontextmanager
     async def slot(self, lane, *, borrow_idle=False):
         turn = get_running_loop().create_future()
-        waiter = _RequestWaiter(turn, borrow_idle)
+        waiter = _RequestWaiter(turn, borrow_idle, _pipeline_pressure.get())
         self.pending[lane].append(waiter)
         self.wake()
         try:
@@ -284,9 +328,28 @@ class CD2:
         self.directory_bytes = 0
         self._directory_metrics = DirectoryMetrics()
         self._directory_requests = {}
+        self._sent_requests = deque()
 
     def directory_metrics(self):
         return replace(self._directory_metrics)
+
+    def _expire_sent_requests(self, now):
+        while self._sent_requests and self._sent_requests[0][0] <= now - 1:
+            self._sent_requests.popleft()
+
+    def _record_sent_request(self, lane, now):
+        override, borrow_idle = _read_context.get()
+        if lane != 'mutation':
+            lane = override or lane
+        self._expire_sent_requests(now)
+        self._sent_requests.append((now, _pipeline_stage(lane, borrow_idle)))
+
+    def pipeline_qps(self):
+        self._expire_sent_requests(monotonic())
+        counts = dict.fromkeys(('discovery', 'checking', 'moving'), 0)
+        for _, stage in self._sent_requests:
+            counts[stage] += 1
+        return counts
 
     def directory_phase(self, path, *, lane='directory'):
         active = self._directory_requests.get((path, lane))
@@ -357,7 +420,9 @@ class CD2:
             async with self.request_slot(lane, regulated):
                 if before_send is not None:
                     before_send()
-                return await self.method(name, reply)(request, metadata=self.metadata, timeout=timeout)
+                call = self.method(name, reply)(request, metadata=self.metadata, timeout=timeout)
+                self._record_sent_request(lane, monotonic())
+                return await call
         except grpc.aio.AioRpcError as error:
             self.observe_rate_limit(error, regulated)
             if name == 'FindFileByPath' and error.code() == grpc.StatusCode.NOT_FOUND:
@@ -399,11 +464,13 @@ class CD2:
         try:
             active[token] = DirectoryPhase.QUEUED if regulated else DirectoryPhase.RESPONSE
             async with self.request_slot('directory', regulated):
+                response_stream = reader(request, metadata=self.metadata, timeout=30)
                 response_at = monotonic()
+                self._record_sent_request('directory', response_at)
                 self._directory_metrics.directory_requests += 1
                 active[token] = DirectoryPhase.RESPONSE
                 result = []
-                async for response in reader(request, metadata=self.metadata, timeout=30):
+                async for response in response_stream:
                     self.directory_bytes += response.ByteSize()
                     for row in response.subFiles:
                         entry = self.entry(row, path + '/' + path_segment(row.name))

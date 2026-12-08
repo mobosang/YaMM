@@ -14,10 +14,10 @@ import grpc
 import httpx
 
 from app import cd2_pb2 as wire
-from app.cd2 import CD2, DirectoryPhase, DriveError, Entry, GuangyaRequestQueue, cd2_read_lane
+from app.cd2 import CD2, DirectoryPhase, DriveError, Entry, GuangyaRequestQueue, cd2_pipeline_pressure, cd2_read_lane
 from app.cleanup import targets_manifest
 from app.cloud import Cloud
-from app.organizer import Organizer, ScanStopped
+from app.organizer import Organizer, ScanProgress, ScanStopped
 from app.organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB
 from app.organizer_rules import Rules, filename_quality, parse_name
 from app.store import Store
@@ -1926,14 +1926,45 @@ class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 try:
                     await asyncio.wait_for(queued.wait(), 2)
                     check.assert_not_called()
+                    self.assertEqual(drive.pipeline_qps()['moving'], 0)
                     admit.set()
                     with self.assertRaises(ScanStopped):
                         await asyncio.wait_for(move, 2)
                     check.assert_called_once_with()
                     send.assert_not_awaited()
+                    self.assertEqual(drive.pipeline_qps()['moving'], 0)
                 finally:
                     admit.set()
                     await asyncio.gather(move, return_exceptions=True)
+
+    async def test_pipeline_qps_counts_dispatched_requests_in_the_last_second(self):
+        now = 10.0
+        source = '/115/in'
+
+        async def list_files(request, **kwargs):
+            yield wire.SubFilesReply()
+
+        async def operate(request, **kwargs):
+            return wire.FileOperationResult(success=True)
+
+        async with CD2('http://127.0.0.1:19798', 'test') as drive:
+            with (patch('app.cd2.monotonic', side_effect=lambda: now),
+                  patch.object(drive, 'method', side_effect=lambda name, reply, stream=False: list_files if stream else operate)):
+                await drive.children(source)
+                now = 10.25
+                await drive.children(source)
+                with cd2_read_lane('status'):
+                    await drive.children(source, refresh=True)
+                with cd2_read_lane('status', borrow_idle=True):
+                    await drive.children(source, refresh=True)
+                await drive.move(source + '/a.mkv', '/115/archive')
+                with cd2_read_lane('receipt'):
+                    await drive.children('/115/archive', refresh=True)
+                self.assertEqual(drive.pipeline_qps(), {'discovery': 2, 'checking': 1, 'moving': 3})
+                now = 11.0
+                self.assertEqual(drive.pipeline_qps(), {'discovery': 1, 'checking': 1, 'moving': 3})
+                now = 11.25
+                self.assertEqual(drive.pipeline_qps(), {'discovery': 0, 'checking': 0, 'moving': 0})
 
     async def test_same_directory_reads_report_response_until_last_request_finishes(self):
         path = '/115/in'
@@ -2045,8 +2076,100 @@ class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(starts, [
             ('0', 0), ('1', 200_000_000), ('2', 400_000_000),
-            ('receipt', 600_000_000), ('3', 1_000_000_000), ('ordinary', 2_000_000_000),
+            ('receipt', 600_000_000), ('3', 800_000_000), ('ordinary', 1_000_000_000),
         ])
+
+    async def test_idle_discovery_rate_advances_checks_and_writes_then_returns_to_discovery(self):
+        now = 0
+        starts = []
+        queue = GuangyaRequestQueue()
+
+        async def advance_clock(delay):
+            nonlocal now
+            now += round(delay * 1_000_000_000)
+            await asyncio.sleep(0)
+
+        async def send(lane):
+            async with queue.slot(lane):
+                starts.append((lane, now))
+
+        with (patch('app.cd2.monotonic_ns', side_effect=lambda: now),
+              patch.object(queue, 'wait_for_turn', new=advance_clock),
+              patch('app.cd2._next_guangya_request_ns', 0)):
+            for lane in ('status', 'status', 'mutation', 'mutation'):
+                await send(lane)
+            await asyncio.gather(send('directory'), send('receipt'))
+
+        self.assertEqual(starts, [
+            ('status', 0), ('status', 200_000_000),
+            ('mutation', 400_000_000), ('mutation', 1_200_000_000),
+            ('receipt', 1_400_000_000), ('directory', 1_600_000_000),
+        ])
+
+    async def test_preflight_can_use_its_loan_while_a_regular_check_is_first(self):
+        now = 0
+        starts = []
+        queue = GuangyaRequestQueue()
+
+        async def advance_clock(delay):
+            nonlocal now
+            now += round(delay * 1_000_000_000)
+            await asyncio.sleep(0)
+
+        async def send(name, *, preflight=False):
+            async with queue.slot('status', borrow_idle=preflight):
+                starts.append((name, now))
+
+        with (patch('app.cd2.monotonic_ns', side_effect=lambda: now),
+              patch.object(queue, 'wait_for_turn', new=advance_clock),
+              patch('app.cd2._next_guangya_request_ns', 0)):
+            await send('initial')
+            await asyncio.gather(send('ordinary'), send('preflight', preflight=True))
+
+        self.assertEqual(starts, [('initial', 0), ('preflight', 200_000_000), ('ordinary', 400_000_000)])
+
+    async def test_full_pipeline_queues_get_extra_sends_until_they_drain(self):
+        now = 0
+        starts = []
+        requests = GuangyaRequestQueue()
+        checks, moves = asyncio.Queue(2), asyncio.Queue(2)
+        checks.put_nowait('check queued')
+        moves.put_nowait('move queued')
+        progress = ScanProgress(queues=(checks, moves), checking_file='active check', moving_file='active move')
+
+        async def advance_clock(delay):
+            nonlocal now
+            now += round(delay * 1_000_000_000)
+            await asyncio.sleep(0)
+
+        async def send(lane):
+            async with CD2.request_slot(lane, regulated=True):
+                starts.append((lane, now))
+
+        lanes = ('directory', 'status', 'mutation')
+        with (patch('app.cd2.monotonic_ns', side_effect=lambda: now),
+              patch('app.cd2.guangya_request_queue', return_value=requests),
+              patch.object(requests, 'wait_for_turn', new=advance_clock),
+              patch('app.cd2._next_guangya_request_ns', 0),
+              cd2_pipeline_pressure(progress.queue_at_capacity)):
+            for lane in lanes:
+                await send(lane)
+            await asyncio.gather(*(send(lane) for lane in lanes))
+            self.assertEqual(starts, [
+                ('directory', 0), ('status', 200_000_000), ('mutation', 400_000_000),
+                ('mutation', 600_000_000), ('status', 800_000_000), ('directory', 1_000_000_000),
+            ])
+
+            progress.checking_file = progress.moving_file = ''
+            now = 2_000_000_000
+            starts.clear()
+            for lane in lanes:
+                await send(lane)
+            await asyncio.gather(*(send(lane) for lane in lanes))
+            self.assertEqual(starts, [
+                ('directory', 2_000_000_000), ('status', 2_200_000_000), ('mutation', 2_400_000_000),
+                ('directory', 3_000_000_000), ('status', 3_200_000_000), ('mutation', 3_400_000_000),
+            ])
 
     async def test_discovery_borrows_idle_rate_only_while_other_lanes_are_empty(self):
         now = 0

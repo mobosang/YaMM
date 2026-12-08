@@ -17,7 +17,10 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import BaseModel, Field
 
-from .cd2 import CD2, DirectoryMetrics, DirectoryPhase, DriveError, Entry, cd2_address, cd2_read_lane, drive_path, guangya_request_queue
+from .cd2 import (
+    CD2, DirectoryMetrics, DirectoryPhase, DriveError, Entry, cd2_address, cd2_pipeline_pressure, cd2_read_lane,
+    drive_path, guangya_request_queue,
+)
 from .cleanup import cleanup_file_paths
 from .organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB
 from .organizer_retirement import next_retirement_cleanup, retirement_status
@@ -173,6 +176,14 @@ class ScanProgress:
     rechecking_stability: bool = False
     moving_file: str = ''
 
+    def queue_at_capacity(self, stage):
+        if self.queues is None:
+            return False
+        checks, moves = self.queues
+        queue, active = (checks, self.checking_file) if stage == 'checking' else (moves, self.moving_file)
+        # Dequeuing one item shouldn't remove pressure while that item still needs requests.
+        return queue.qsize() + bool(active) >= queue.maxsize
+
     def status(self, cd2: CD2 | None):
         phase, current_action, current_file = self.phase, self.current_action, self.current_file
         pipeline = None
@@ -190,8 +201,11 @@ class ScanProgress:
             pipeline = {
                 'directory_action': directory_action or ('本轮目录读取结束' if self.discovery_done else '准备读取目录'),
                 'checking_file': self.checking_file, 'checking_action': checking_action, 'moving_file': self.moving_file,
-                'waiting_check': checks.qsize(), 'check_capacity': checks.maxsize, 'waiting_move': moves.qsize(),
+                'waiting_check': checks.qsize(), 'check_capacity': checks.maxsize,
+                'waiting_move': moves.qsize(), 'move_capacity': moves.maxsize,
             }
+            if cd2:
+                pipeline['qps'] = cd2.pipeline_qps()
             if not self.moving_file:
                 current_file = self.checking_file
                 if checking_action:
@@ -223,6 +237,8 @@ class ScanRun:
     scan_identity: list | None = None
     cursor: ScanCursor | None = None
     pending_entries: dict[str, Entry] = field(default_factory=dict)
+    backlog_after: str = ''
+    backlog_queued: int = 0
     touched_folders: set = field(default_factory=set)
     ai_timeouts: list = field(default_factory=list)
     history_skipped: int = 0
@@ -245,6 +261,7 @@ class ScanRun:
             'scanned': self.scanned, 'processed': self.processed, 'results': self.results,
             'stability_due': self.stability_due,
             'pending_entries': [asdict(entry) for entry in self.pending_entries.values()],
+            'backlog_after': self.backlog_after, 'backlog_queued': self.backlog_queued,
             'touched_folders': sorted(self.touched_folders),
             'ai_timeouts': [(record_id, asdict(entry)) for record_id, entry in self.ai_timeouts],
             'elapsed': max(0, time.time() - self.started), 'recent': self.recent,
@@ -263,6 +280,8 @@ class ScanRun:
         for path in data.get('recheck_paths') or []:
             self.stability_due.setdefault(path, data.get('settle_until', 0))
         self.pending_entries = {item['path']: checkpoint_entry(item) for item in data.get('pending_entries', [])}
+        self.backlog_after = data.get('backlog_after', '')
+        self.backlog_queued = data.get('backlog_queued', 0)
         self.touched_folders = set(data['touched_folders'])
         self.ai_timeouts = [(record_id, checkpoint_entry(entry)) for record_id, entry in data['ai_timeouts']]
         self.recent = data['recent']
@@ -310,6 +329,7 @@ class ScanRun:
             **self.progress.status(cd2),
             'started': self.started, 'elapsed': max(0, int(time.time() - self.started)),
             'scanned': self.scanned, 'processed': self.processed, 'pausing': self.pausing,
+            'backlog_queued': self.backlog_queued,
             'history_skipped': self.history_skipped, 'history_seconds': round(self.history_seconds, 1),
             'directory_requests': metrics.directory_requests,
             'directory_throttle_seconds': round(metrics.directory_throttle_seconds, 1),
@@ -1512,6 +1532,8 @@ class Organizer:
         moves = asyncio.Queue(MOVE_QUEUE_SIZE)
         progress.queues = (checks, moves)
         progress.discovery_done = False
+        rate_queue = (guangya_request_queue()
+                      if isinstance(read_drive, CD2) and read_drive.uses_guangya(source.path, config['archive']) else None)
         pending = state.pending_entries
         failures = []
         replay = list(pending.values())
@@ -1527,32 +1549,31 @@ class Organizer:
         saved_entries = state.cursor.entries[state.cursor.offset:] if state.cursor else []
         saved_directory = dirname(saved_entries[0].path) if saved_entries else None
 
-        async def put_check(item):
-            progress.discovery_blocked = checks.full()
+        async def put_check(item, *, walking=False):
+            if walking:
+                progress.discovery_blocked = checks.full()
             try:
                 await state.wait_interruptible(checks.put(item))
+                if rate_queue is not None and progress.queue_at_capacity('checking'):
+                    rate_queue.wake()
             finally:
-                progress.discovery_blocked = False
+                if walking:
+                    progress.discovery_blocked = False
 
-        async def enqueue(entry, *, fresh=False):
+        async def enqueue(entry, *, fresh=False, backlog=False):
             state.check()
-            if not only_paths and not state.cursor.counted:
+            if not backlog and not only_paths and not state.cursor.counted:
                 state.scanned += 1
                 state.cursor.counted = True
             if entry.path not in pending:
                 self.discover(scope, entry, profile_id)
                 pending[entry.path] = entry
-                await put_check((entry, fresh, dirname(entry.path) == saved_directory))
+                if backlog:
+                    state.backlog_queued += 1
+                await put_check((entry, fresh, dirname(entry.path) == saved_directory), walking=not backlog)
 
         async def discover_files():
             try:
-                if run and not only_paths and not state.resumed and not state.cursor:
-                    known = self.store.rows("""SELECT source FROM organizer_files
-                        WHERE scope=? AND state='waiting' AND created<=?
-                        GROUP BY source ORDER BY MAX(id) DESC LIMIT 64""",
-                                            (scope, time.time() - config['stable_seconds']))
-                    for row in known:
-                        state.stability_due.setdefault(row['source'], 0)
                 for entry in replay:
                     await put_check((entry, False, True))
                 walker = (self.walk_targeted(read_drive, source, only_paths, state, failures=directory_failures)
@@ -1567,6 +1588,38 @@ class Organizer:
             finally:
                 progress.current_directory = ''
                 progress.discovery_done = True
+
+        async def discover_backlog():
+            if not run or only_paths:
+                return
+            try:
+                by_parent = {}
+                for row in self.store.rows("""SELECT source, MAX(id) AS id FROM organizer_files
+                    WHERE scope=? AND state='waiting' GROUP BY source""", (scope,)):
+                    path = row['source']
+                    parent = dirname(path)
+                    if parent > state.backlog_after and path.startswith(source.path + '/'):
+                        by_parent.setdefault(parent, []).append((path, row['id']))
+                for directory in sorted(by_parent):
+                    state.check()
+                    paths = [path for path, record_id in by_parent.pop(directory)
+                             if path not in pending and record_id not in state.results]
+                    if paths:
+                        errors = []
+                        walker = self.walk_targeted(read_drive, source, paths, state, failures=errors, report_directory=False)
+                        async with aclosing(walker):
+                            async for entry in walker:
+                                await enqueue(entry, fresh=True, backlog=True)
+                        self.remember_recheck_failures(errors, scope, state, run, retry_delay=None)
+                    state.backlog_after = directory
+            except ScanStopped:
+                return
+            except Exception as error:
+                failures.append(error)
+                state.stop.set()
+
+        async def produce_checks():
+            await asyncio.gather(discover_files(), discover_backlog())
             try:
                 await state.wait_interruptible(checks.put(None))
             except ScanStopped:
@@ -1611,6 +1664,8 @@ class Organizer:
                 if moves.full():
                     progress.checking_action = '等待移动队列腾出位置'
                 await state.wait_interruptible(moves.put(ReadyMove(entry, record, identified, series, completed)))
+                if rate_queue is not None and progress.queue_at_capacity('moving'):
+                    rate_queue.wake()
             except (Review, ValueError) as error:
                 if record is None:
                     record = self.discover(scope, entry, profile_id)
@@ -1747,9 +1802,10 @@ class Organizer:
                 state.stop.set()
 
         directory_failures = []
-        producer = asyncio.create_task(discover_files())
-        checker = asyncio.create_task(check_files())
-        writer = asyncio.create_task(move_files())
+        with cd2_pipeline_pressure(progress.queue_at_capacity):
+            producer = asyncio.create_task(produce_checks())
+            checker = asyncio.create_task(check_files())
+            writer = asyncio.create_task(move_files())
         try:
             await asyncio.gather(producer, checker, writer, return_exceptions=True)
         finally:
@@ -1778,7 +1834,8 @@ class Organizer:
     def remember_recheck_failures(self, failures, scope, state, run, *, retry_delay=0):
         for directory, paths, reason in failures:
             now = time.time()
-            state.stability_due.update(dict.fromkeys(paths, now + retry_delay))
+            if retry_delay is not None:
+                state.stability_due.update(dict.fromkeys(paths, now + retry_delay))
             with self.store.db:
                 self.store.db.executemany("""UPDATE organizer_files SET message=?,updated=?
                     WHERE scope=? AND source=? AND state='waiting'""", ((reason, now, scope, path) for path in paths))
