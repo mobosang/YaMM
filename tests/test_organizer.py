@@ -1,3 +1,4 @@
+import hashlib
 import json
 import tempfile
 import time
@@ -1783,6 +1784,109 @@ tv:
         self.assertNotIn(SOURCE, [call.args[0] for call in lists.await_args_list])
         self.assertEqual(self.drive.writes, [('move', folder, f'{RETIRED}/{basename(folder)}') for folder in reversed(folders)])
 
+    async def test_full_move_queue_pauses_new_directory_prefetch(self):
+        self.scan.save({'mode': 'mp_wash', 'wash': False, 'stable_seconds': 0, 'scan_concurrency': 1})
+        known = f'{SOURCE}/已登记'
+        later = f'{SOURCE}/尚未预读'
+        video = f'{known}/流浪地球 (2019) [tmdbid-535167].mkv'
+        for folder in (known, later):
+            self.drive.add_folder(folder)
+        self.drive.add(video, 'waiting-video')
+        config, root = self.scan.config(), self.drive.entries[SOURCE]
+        identity = [config['cd2_url'], root.path, root.id, root.account]
+        scope = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+        self.scan.discover(scope, self.drive.entries[video])
+        self.scan.start(1)
+        allow_root, moving, finish_move, listed = (asyncio.Event() for _ in range(4))
+        list_children, move_file = self.drive.children, self.drive.move
+
+        async def watch_listing(path, refresh=False):
+            if path == SOURCE:
+                await allow_root.wait()
+            elif path in (known, later) and not refresh:
+                listed.set()
+            return await list_children(path, refresh=refresh)
+
+        async def hold_move(path, destination, *, before_send=None):
+            if path == video:
+                moving.set()
+                await finish_move.wait()
+            return await move_file(path, destination, before_send=before_send)
+
+        async def reached_child_directory():
+            while self.scan.active_run.progress.current_directory not in (known, later):
+                await asyncio.sleep(.001)
+
+        with (patch('app.organizer.MOVE_QUEUE_SIZE', 1),
+              patch.object(self.drive, 'children', side_effect=watch_listing),
+              patch.object(self.drive, 'move', side_effect=hold_move)):
+            task = asyncio.create_task(self.scan.execute_run(self.scan.ready_run()))
+            try:
+                await asyncio.wait_for(moving.wait(), 3)
+                allow_root.set()
+                await asyncio.wait_for(reached_child_directory(), 3)
+                self.assertFalse(listed.is_set())
+            finally:
+                allow_root.set()
+                finish_move.set()
+                await asyncio.wait_for(task, 3)
+        self.assertTrue(listed.is_set())
+
+    async def test_empty_folder_waits_while_videos_are_queued_to_move(self):
+        self.scan.save({'mode': 'mp_wash', 'wash': False, 'stable_seconds': 0, 'scan_concurrency': 1})
+        media = f'{SOURCE}/影片'
+        empty = f'{SOURCE}/旧空目录'
+        first = f'{media}/流浪地球 (2019) [tmdbid-535167].mkv'
+        second = f'{media}/流浪地球2 (2023) [tmdbid-842675].mkv'
+        for folder in (media, empty):
+            self.drive.add_folder(folder)
+        self.drive.add(first, 'first-video')
+        self.drive.add(second, 'second-video')
+        target_read, finish_target, first_move, finish_first = (asyncio.Event() for _ in range(4))
+        list_children, move_file, empty_directory = self.drive.children, self.drive.move, self.drive.empty_directory
+        operations = []
+
+        async def hold_recycle_listing(path, refresh=False):
+            if path == RETIRED:
+                target_read.set()
+                await finish_target.wait()
+            if path == media:
+                await target_read.wait()
+            return await list_children(path, refresh=refresh)
+
+        async def watch_move(path, destination, *, before_send=None):
+            if path in (first, second):
+                operations.append(path)
+            if path == first:
+                first_move.set()
+                await finish_first.wait()
+            return await move_file(path, destination, before_send=before_send)
+
+        async def watch_empty(path):
+            if path == empty:
+                operations.append(path)
+            return await empty_directory(path)
+
+        async def second_is_queued():
+            while self.scan.active_run.progress.queues[1].empty():
+                await asyncio.sleep(.001)
+
+        self.scan.start(1)
+        with (patch.object(self.drive, 'children', side_effect=hold_recycle_listing),
+              patch.object(self.drive, 'move', side_effect=watch_move),
+              patch.object(self.drive, 'empty_directory', side_effect=watch_empty)):
+            task = asyncio.create_task(self.scan.execute_run(self.scan.ready_run()))
+            try:
+                await asyncio.wait_for(first_move.wait(), 3)
+                await asyncio.wait_for(second_is_queued(), 3)
+                finish_target.set()
+                await asyncio.sleep(.01)
+            finally:
+                finish_target.set()
+                finish_first.set()
+                await asyncio.wait_for(task, 3)
+        self.assertEqual(operations, [first, second, empty])
+
     async def test_empty_folder_recycling_falls_back_to_point_lookup_when_target_listing_fails(self):
         self.scan.save({'mode': 'mp_wash'})
         folder = f'{SOURCE}/空片名'
@@ -2628,6 +2732,26 @@ class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
                         await send(drive, 'directory')
                         self.assertGreaterEqual(starts[-1] - last_before_edit, 1_000_000_000)
                         self.assertEqual(peaks[-1], 1)
+
+    async def test_configured_organizer_prioritizes_moves_then_checks_then_discovery(self):
+        clock = CD2TestClock()
+        starts = []
+        queue = GuangyaRequestQueue()
+
+        async def send(name, lane, *, preflight=False):
+            async with queue.slot(lane, borrow_idle=preflight):
+                starts.append((name, clock.now_ns))
+
+        with (clock.patched(), patch.object(queue, 'wait_for_turn', new=clock.advance),
+              cd2_request_rate(CD2RequestRate(4))):
+            await asyncio.gather(send('discovery', 'directory'), send('check', 'status'),
+                                 send('preflight', 'status', preflight=True), send('move', 'mutation'),
+                                 send('receipt', 'receipt'))
+        names = [name for name, _ in starts]
+        self.assertEqual(names[0], 'receipt')
+        self.assertCountEqual(names[1:3], ['preflight', 'move'])
+        self.assertEqual(names[3:], ['check', 'discovery'])
+        self.assertEqual([at for _, at in starts], [n * 250_000_000 for n in range(5)])
 
     async def test_high_qps_organizer_keeps_strm_gap_and_shared_backoff(self):
         clock = CD2TestClock()

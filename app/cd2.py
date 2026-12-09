@@ -27,6 +27,7 @@ GUANGYA_LANE_INTERVAL_NS = SECOND_NS
 GUANGYA_IDLE_DIRECTORY_INTERVAL_NS = GUANGYA_LANE_INTERVAL_NS // 4
 GUANGYA_ORDINARY_LANES = ('directory', 'status', 'mutation')
 GUANGYA_LANES = (*GUANGYA_ORDINARY_LANES, 'receipt')
+ORGANIZER_STAGE_PRIORITY = {'moving': 0, 'checking': 1, 'discovery': 2}
 _guangya_clock_lock = Lock()
 _guangya_queues = WeakKeyDictionary()
 _read_context = ContextVar('cd2_read_context', default=(None, False))
@@ -167,6 +168,10 @@ class _DispatchChoice:
     waiter: _RequestWaiter
     quota: str | None = None  # Without a lane quota, only the shared send clocks apply.
 
+    @property
+    def stage_priority(self):
+        return ORGANIZER_STAGE_PRIORITY[_pipeline_stage(self.lane, self.waiter.borrow_idle)]
+
 
 class GuangyaRequestQueue:
     """FIFO base quotas, priority receipts, and one shared send clock."""
@@ -236,8 +241,14 @@ class GuangyaRequestQueue:
         # Configured runs can use their remaining shared rate when a lane's base budget is busy.
         choices.extend(_DispatchChoice(lane, ready[lane])
                        for lane in ordinary if lane in ready and ready[lane].rate is not None)
+        if 'status' in ready:
+            preflight = next((item for item in self.pending['status']
+                              if item.rate is not None and item.borrow_idle and not item.turn.done()), None)
+            if preflight is not None and preflight is not ready['status']:
+                choices.append(_DispatchChoice('status', preflight))
 
         earliest = None
+        selected = None
         for choice in choices:
             quota = choice.quota
             due = now if quota is None else self.next_send[quota]
@@ -249,10 +260,16 @@ class GuangyaRequestQueue:
             if choice.waiter.rate is not None:
                 due = max(due, choice.waiter.rate.available_at(now))
             if due <= now:
-                return choice, due
-            if earliest is None or due < earliest:
+                if choice.lane == 'receipt':
+                    return choice, due
+                # Preserve the shared scheduler's turn across callers. Within the selected
+                # organizer run, let a ready downstream request take that turn first.
+                if selected is None or (choice.waiter.rate is not None and choice.waiter.rate is selected.waiter.rate
+                                        and choice.stage_priority < selected.stage_priority):
+                    selected = choice
+            elif earliest is None or due < earliest:
                 earliest = due
-        return None, earliest
+        return (selected, now) if selected is not None else (None, earliest)
 
     async def wait_for_turn(self, delay):
         self.changed.clear()

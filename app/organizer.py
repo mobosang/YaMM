@@ -207,7 +207,9 @@ class ScanProgress:
                 directory_action = f'等待光鸭目录请求名额：{self.current_directory}'
             elif directory_phase is DirectoryPhase.RESPONSE:
                 directory_action = f'等待 CD2 返回目录列表：{self.current_directory}'
-            if self.discovery_blocked:
+            if not self.discovery_done and self.queue_at_capacity('moving'):
+                directory_action = '待移动队列已满，暂停预读目录'
+            elif self.discovery_blocked or (not self.discovery_done and self.queue_at_capacity('checking')):
                 directory_action = '等待核对队列腾出位置'
             checks, moves = self.queues
             checking_action = self.checking_action or ('正在复查文件稳定性' if self.rechecking_stability else '')
@@ -1610,11 +1612,23 @@ class Organizer:
         recovery_counts = Counter(row['source'] for row in recovery)
         recovering = {path: asyncio.Event() for path in recovery_counts}
         recovery_done = asyncio.Event()
+        video_moves_idle = asyncio.Event()
         writer_progress = asyncio.Event()
+        discovery_capacity_changed = asyncio.Event()
         series_moves = {}
         moving_paths = set()
         saved_entries = state.cursor.entries[state.cursor.offset:] if state.cursor else []
         saved_directory = dirname(saved_entries[0].path) if saved_entries else None
+
+        async def wait_for_discovery_capacity():
+            while progress.queue_at_capacity('checking') or progress.queue_at_capacity('moving'):
+                discovery_capacity_changed.clear()
+                await discovery_capacity_changed.wait()
+
+        async def wait_for_video_moves():
+            while not video_moves_idle.is_set():
+                await state.wait_interruptible(video_moves_idle.wait())
+            state.check()
 
         async def put_check(item, *, walking=False):
             if walking:
@@ -1655,6 +1669,7 @@ class Organizer:
                         empty_ready.clear()
                         await state.wait_interruptible(empty_ready.wait())
                         continue
+                    await wait_for_video_moves()
                     folder = next(iter(empty_folders))
                     progress.recycling_folder = folder
                     with cd2_read_lane('status', borrow_idle=True):
@@ -1669,6 +1684,7 @@ class Organizer:
                                 # Per-folder lookup can still handle an unavailable listing or a missing recycle folder.
                                 target_names = None
                             remaining = EMPTY_FOLDER_BATCH_SIZE
+                        await wait_for_video_moves()
                         moved = await self.move_residual_folders(
                             drive, scope, config, (folder,), run, discovered_ids=empty_folders, target_names=target_names)
                     state.touched_folders.difference_update(moved)
@@ -1689,6 +1705,7 @@ class Organizer:
                     await put_check((entry, False, True))
                 walker = (self.walk_targeted(read_drive, source, only_paths, state, failures=directory_failures)
                           if only_paths else self.walk(read_drive, source, state, concurrency=config['scan_concurrency'],
+                                                       before_listing=wait_for_discovery_capacity,
                                                        on_empty=enqueue_empty_folder if config['retired'] else None))
                 async with aclosing(walker):
                     async for entry in walker:
@@ -1773,6 +1790,7 @@ class Organizer:
                 if lookup and series.count('/') >= 3 and identified.clues.kind == 'tv':
                     series_moves[series] = completed
                 moving_paths.add(entry.path)
+                video_moves_idle.clear()
                 # From here the writer owns completion and the checkpoint retains the source entry.
                 if moves.full():
                     progress.checking_action = '等待移动队列腾出位置'
@@ -1799,6 +1817,7 @@ class Organizer:
             finally:
                 progress.checking_file = ''
                 progress.checking_action = ''
+                discovery_capacity_changed.set()
                 if finished:
                     pending.pop(entry.path, None)
 
@@ -1835,6 +1854,7 @@ class Organizer:
                         item = await state.wait_interruptible(asyncio.wait_for(checks.get(), timeout=1))
                     except TimeoutError:
                         continue
+                    discovery_capacity_changed.set()
                     if item is None:
                         break
                     await check_one(*item)
@@ -1888,6 +1908,8 @@ class Organizer:
                         recovering[record['source']].set()
                 progress.moving_file = ''
                 recovery_done.set()
+                if not moving_paths:
+                    video_moves_idle.set()
                 writer_progress.set()
                 while True:
                     move = await state.wait_interruptible(moves.get())
@@ -1902,17 +1924,23 @@ class Organizer:
                     finally:
                         progress.moving_file = ''
                         moving_paths.discard(move.entry.path)
+                        if not moving_paths:
+                            video_moves_idle.set()
                         move.completed.set()
                         if series_moves.get(move.series) is move.completed:
                             series_moves.pop(move.series)
                         moves.task_done()
                         writer_progress.set()
+                        discovery_capacity_changed.set()
             except ScanStopped:
                 state.stop.set()
                 return
             except Exception as error:
                 failures.append(error)
                 state.stop.set()
+            finally:
+                video_moves_idle.set()
+                discovery_capacity_changed.set()
 
         directory_failures = []
         with cd2_pipeline_pressure(progress.queue_at_capacity):
@@ -2202,7 +2230,7 @@ class Organizer:
             raise DriveError(f'CD2 将目录标记为只读 {path}')
         return folder
 
-    async def walk(self, drive, root, run=None, concurrency=1, *, on_empty=None):
+    async def walk(self, drive, root, run=None, concurrency=1, *, before_listing=None, on_empty=None):
         limit = max(1, int(concurrency or 1))
         cursor = run.cursor if run and run.cursor else ScanCursor([root.path], {root.id})
         if run:
@@ -2215,6 +2243,8 @@ class Organizer:
         current_task = None
 
         async def _fetch_dir(directory):
+            if before_listing is not None:
+                await before_listing()
             with cd2_read_lane('directory', borrow_idle=True):
                 return await drive.children(directory, refresh=(directory == root.path))
 
