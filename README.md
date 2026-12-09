@@ -27,9 +27,9 @@
 
 ## Unraid 部署
 
-将本项目源代码放到 Unraid 的一个目录，例如 `/mnt/user/appdata/sbtg2cloud-src`。源码目录和运行数据目录请分开。以下在 **Unraid 终端**执行。
+将本项目的 `compose.yaml` 和 `.env.example` 放到 Unraid 的一个目录，例如 `/mnt/user/appdata/sbtg2cloud-src`。部署配置和运行数据请分开。以下在 **Unraid 终端**执行。
 
-WebUI 左侧显示提交日期、版本号和 7 位 Git 提交号，例如 `2026-12-08-v1.1-081cf38`。日期按北京时间计算。构建时可从 Git 工作区传入提交信息，`git archive HEAD` 导出的源码也已包含这项信息。
+WebUI 左侧显示提交日期、版本号和 7 位 Git 提交号，例如 `2026-12-08-v1.1-081cf38`。日期按北京时间计算，发布镜像已包含构建所用的提交信息。
 
 ### 方式一：Docker Compose
 
@@ -44,7 +44,8 @@ cp .env.example .env
 
 ```sh
 install -d -m 700 -o 99 -g 100 /mnt/user/appdata/sbtg2cloud
-YAMM_BUILD_REF="$(git show -s --format='%H %cI' HEAD 2>/dev/null)" docker compose up -d --build
+docker compose pull
+docker compose up -d
 docker compose logs --tail=100
 ```
 
@@ -53,11 +54,8 @@ docker compose logs --tail=100
 ### 方式二：Unraid 自带 Docker，无需 Compose
 
 ```sh
-cd /mnt/user/appdata/sbtg2cloud-src
 install -d -m 700 -o 99 -g 100 /mnt/user/appdata/sbtg2cloud
-docker build --platform linux/amd64 \
-  --build-arg YAMM_BUILD_REF="$(git show -s --format='%H %cI' HEAD 2>/dev/null)" \
-  -t sbtg2cloud:local .
+docker pull jjjjmo/sbtg2cloud:latest
 ```
 
 在 Unraid Docker 页面“添加容器”，填写：
@@ -65,7 +63,7 @@ docker build --platform linux/amd64 \
 | 项目 | 值 |
 | --- | --- |
 | 名称 | `sbtg2cloud` |
-| Repository | `sbtg2cloud:local` |
+| Repository | `jjjjmo/sbtg2cloud:latest` |
 | Network Type | `bridge` |
 | WebUI | `http://[IP]:[PORT:8080]` |
 | 端口 | 容器 `8080` → 主机 `8080`，TCP |
@@ -83,7 +81,7 @@ docker build --platform linux/amd64 \
 - 「同步订阅」读取 MediaTidy 的识别、命名、评分和 TMDB 覆盖规则。导入 `effective-rules.yaml` 后，同类型的本地规则优先，其余类型沿用订阅。分类模板单独填写 MediaTidy 的 `movie` / `tv` 分类 YAML，从上到下匹配。留空时用 `电影` 和 `电视剧` 两个目录。
 - 启用后按方案间隔扫描。目录发现、稳定性核对与识别、归档写入分队列推进。核对优先处理已登记且到期的候选，目录遍历可以同时查漏。新发现的文件默认观察 5 秒，可在方案配置设为 0–300 秒。归档写入串行处理，每部影片移动前会按当前归档状态确认同名冲突和洗版条件。
 - 「暂停整理」会保存剩余目录、待复查文件和队列里尚未移动的文件，已提交的移动先核对回执。暂停后可选择「继续整理」或「全新整理」。「入库进度」显示当前目录、核对和移动队列，以及 CD2 目录排队、响应和待稳定文件。
-- 单实例内发往 CD2 光鸭挂载的文件请求共用每秒 5 次的发起上限。目录发现、状态复查和提交写入各有每秒 1 次的基础额度。只有整理的目录发现需要发请求时，最多每秒 4 次。移动回执优先，空闲时写入前核对可借用回执和机动额度。目录预读并发数限制完整扫描和预览的预读任务数，光鸭列目录最多同时等待 2 个响应。其他 CD2 客户端与光鸭直连接口各自调度。
+- 自动整理方案的「CD2 请求并发数」限制发往光鸭的每秒请求总数，发现文件、核对与识别、移动与回执共用。默认 2 QPS，安全范围为 1–5，超过 5 会提示限流风险并允许保存。运行中的方案保存后会采用新上限。进度页显示三个阶段各自的请求速率及合计，移动回执优先。应用内 CD2 请求仍共用调度器，默认总上限为 5 QPS，主动设置更高值的整理方案可按该值调度。光鸭列目录最多同时等待 2 个响应。光鸭直连接口独立调度。
 - 光鸭待整理目录的任务排队后，该目录的新转存暂缓提交。在途任务收齐回执后开始整理，本轮结束后自动恢复提交。其他目录的转存照常处理。自动清理核对目标快照时，如发现启用方案的待整理目录内仍有视频，会延后复核，连同包含这些视频的文件夹一起保留。
 - 首次入库按识别和分类结果归档。归档目录已有同一电影或同季同集的版本时，已启用的洗版才会应用选定的 MediaTidy 评分规则。同一版本槽位内比较新旧文件。归档与淘汰均通过 CD2 移动。新版本确认归档后再移动旧版本。明确未通过洗版规则的候选也移入淘汰目录，整理日志保留规则、原因和结果。淘汰文件保留当前名称，直接移入配置的淘汰目录根目录。同名时保留冲突文件及原件，记录冲突原因。移动回执不确定时留下待核对记录，后续扫描只核实原操作。
 - 在方案内可开启「淘汰计划清理」，设定北京时间和保留天数。使用光鸭原有回收站队列，逐项核实本方案确认移入指定淘汰目录的文件，回执成功后才计入清理完成。新增及复制的方案初始暂停计划清理。
@@ -110,7 +108,7 @@ docker build --platform linux/amd64 \
 ```yaml
 services:
   sbtg2cloud:
-    image: sbtg2cloud:local
+    image: jjjjmo/sbtg2cloud:latest
     container_name: sbtg2cloud
     restart: unless-stopped
     user: "99:100"
@@ -176,10 +174,11 @@ TELEGRAM_PROXY_URL=http://proxy.example:8080
 
 Compose 只从 `.env` 读取 Telegram 代理地址，代理设置仅作用于 **sbtg2cloud 这一个容器**，不更改宿主机或其他容器。不要把真实代理地址写入源码或 Dockerfile。在 Unraid Docker 模板部署时，添加 `TELEGRAM_PROXY_URL`，将通用代理变量（含小写及 `ALL_PROXY`）清空，并设置 `NO_PROXY=*`、`no_proxy=*`，效果相同。
 
-升级代码/依赖后执行：
+更新镜像时执行以下命令。
 
 ```sh
-YAMM_BUILD_REF="$(git show -s --format='%H %cI' HEAD 2>/dev/null)" docker compose up -d --build --force-recreate sbtg2cloud
+docker compose pull sbtg2cloud
+docker compose up -d sbtg2cloud
 ```
 
 只修改代理环境变量时也必须重建容器，单纯 `docker restart` 不会加载新环境。原 `/data` 挂载保持不变；不要删除会话、重置数据库或同时启动第二个实例。

@@ -18,8 +18,8 @@ import httpx
 from pydantic import BaseModel, Field
 
 from .cd2 import (
-    CD2, DirectoryMetrics, DirectoryPhase, DriveError, Entry, cd2_address, cd2_pipeline_pressure, cd2_read_lane,
-    drive_path, guangya_request_queue,
+    CD2, CD2RequestRate, DirectoryMetrics, DirectoryPhase, DriveError, Entry, cd2_address, cd2_pipeline_pressure,
+    cd2_read_lane, cd2_request_rate, drive_path, guangya_request_queue, update_cd2_request_qps, validate_cd2_request_qps,
 )
 from .cleanup import cleanup_file_paths
 from .organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB, TMDBRequestPool
@@ -95,6 +95,7 @@ class OrganizerSettings(OrganizerRecognition):
     minutes: int = Field(default=5, ge=1, le=1440, strict=True)
     stable_seconds: int = Field(default=STABLE_SECONDS, ge=0, le=300, strict=True)
     scan_concurrency: int = Field(default=4, ge=1, le=16, strict=True)
+    cd2_request_qps: int = Field(default=2, ge=1, strict=True)
     naming: str = Field(default='standard', max_length=200)
     quality: str = Field(default='balanced', max_length=200)
     rename: bool = Field(default=False, strict=True)
@@ -191,7 +192,7 @@ class ScanProgress:
         # Dequeuing one item shouldn't remove pressure while that item still needs requests.
         return queue.qsize() + bool(active) >= queue.maxsize
 
-    def status(self, cd2: CD2 | None):
+    def status(self, cd2: CD2 | None, qps_limit: int | None = None):
         phase, current_action, current_file = self.phase, self.current_action, self.current_file
         pipeline = None
         if self.queues:
@@ -213,6 +214,8 @@ class ScanProgress:
             }
             if cd2:
                 pipeline['qps'] = cd2.pipeline_qps()
+            if qps_limit is not None:
+                pipeline['qps_limit'] = qps_limit
             if not self.moving_file:
                 current_file = self.checking_file
                 if checking_action:
@@ -252,6 +255,7 @@ class ScanRun:
     history_seconds: float = 0
     directory_metrics: DirectoryMetrics = field(default_factory=DirectoryMetrics)
     drive: CD2 | None = field(default=None, repr=False)
+    request_rate: CD2RequestRate | None = field(default=None, repr=False)
 
     @property
     def unstable(self):
@@ -328,12 +332,13 @@ class ScanRun:
         metrics = self.directory_metrics + cd2.directory_metrics() if cd2 else self.directory_metrics
         source, archive = profile.get('source') or '', profile.get('archive') or ''
         cd2_queue = guangya_request_queue().status() if cd2 and cd2.uses_guangya(source, archive) else None
+        qps_limit = self.request_rate.qps if cd2_queue is not None and self.request_rate else None
         return {
             'run_id': self.id, 'profile_id': self.profile_id,
             'profile_name': profile.get('name', f'方案 #{self.profile_id}'),
             'source': source, 'archive': archive,
             'state': 'stopping' if self.stop.is_set() else 'running',
-            **self.progress.status(cd2),
+            **self.progress.status(cd2, qps_limit),
             'started': self.started, 'elapsed': max(0, int(time.time() - self.started)),
             'scanned': self.scanned, 'processed': self.processed, 'pausing': self.pausing,
             'backlog_queued': self.backlog_queued,
@@ -965,6 +970,7 @@ class Organizer:
         return self.public_recognition(config, version)
 
     def validate(self, config):
+        validate_cd2_request_qps(config['cd2_request_qps'])
         for key in ('source', 'archive', 'retired', 'processed_dir'):
             if config[key].strip():
                 config[key] = drive_path(config[key])
@@ -1077,7 +1083,7 @@ class Organizer:
             recognition = {k: config[k] for k in RECOGNITION_KEYS}
             recognition_changed = updates_recognition and recognition != current_recognition
             profile_changed = any(config[k] != current[k] for k in config
-                                  if k not in RECOGNITION_KEYS and k != 'stable_seconds')
+                                  if k not in RECOGNITION_KEYS and k not in ('stable_seconds', 'cd2_request_qps'))
             self.store.db.execute('UPDATE organizer_profiles SET name=?,settings=?,next_scan=? WHERE id=?',
                                   (profile['name'] if name is None else self.profile_name(name),
                                    self.profile_json(config), due, profile_id))
@@ -1092,6 +1098,8 @@ class Organizer:
             self.stop(self.active_run.profile_id)
         if not config['enabled'] or ((profile_changed or recognition_changed) and self.active_run and self.active_run.profile_id == profile_id):
             self.stop(profile_id)
+        elif self.active_run and self.active_run.profile_id == profile_id and self.active_run.request_rate:
+            update_cd2_request_qps(self.active_run.request_rate, config['cd2_request_qps'])
         self.wake.set()
 
     def profiles(self):
@@ -1405,18 +1413,22 @@ class Organizer:
     async def scan_drive(self, config, run):
         async with self.drive(config['cd2_url'], config['cd2_token']) as raw_drive:
             before = getattr(raw_drive, 'directory_bytes', 0)
+            rate = CD2RequestRate(config['cd2_request_qps'])
             if run:
                 run.drive = raw_drive
-            try:
-                yield raw_drive
-            finally:
-                if run:
-                    if isinstance(raw_drive, CD2):
-                        run.directory_metrics += raw_drive.directory_metrics()
-                    run.drive = None
-                    received = getattr(raw_drive, 'directory_bytes', 0) - before
-                    self.store.execute('''UPDATE organizer_runs SET cd2_metadata_bytes=COALESCE(cd2_metadata_bytes,0)+?
-                        WHERE id=?''', (received, run.id))
+                run.request_rate = rate
+            with cd2_request_rate(rate):
+                try:
+                    yield raw_drive
+                finally:
+                    if run:
+                        if isinstance(raw_drive, CD2):
+                            run.directory_metrics += raw_drive.directory_metrics()
+                        run.drive = None
+                        run.request_rate = None
+                        received = getattr(raw_drive, 'directory_bytes', 0) - before
+                        self.store.execute('''UPDATE organizer_runs SET cd2_metadata_bytes=COALESCE(cd2_metadata_bytes,0)+?
+                            WHERE id=?''', (received, run.id))
 
     async def scan(self, preview=False, profile_id=1, run=None, only_paths=None, *, finish_stability=False):
         if self.lock.locked():

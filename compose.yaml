@@ -1,10 +1,6 @@
 services:
   sbtg2cloud:
-    build:
-      context: .
-      args:
-        YAMM_BUILD_REF: ${YAMM_BUILD_REF:-}
-    image: sbtg2cloud:local
+    image: jjjjmo/sbtg2cloud:latest
     platform: linux/amd64
     container_name: sbtg2cloud
     restart: unless-stopped

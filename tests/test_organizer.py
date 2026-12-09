@@ -2,7 +2,7 @@ import json
 import tempfile
 import time
 import unittest
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from posixpath import basename, dirname, splitext
@@ -14,10 +14,13 @@ import grpc
 import httpx
 
 from app import cd2_pb2 as wire
-from app.cd2 import CD2, DirectoryPhase, DriveError, Entry, GuangyaRequestQueue, cd2_pipeline_pressure, cd2_read_lane
+from app.cd2 import (
+    CD2, CD2RequestRate, DirectoryPhase, DriveError, Entry, GuangyaRequestQueue, _GuangyaSendClock,
+    cd2_pipeline_pressure, cd2_read_lane, cd2_request_rate, update_cd2_request_qps,
+)
 from app.cleanup import targets_manifest
 from app.cloud import Cloud
-from app.organizer import Organizer, ScanProgress, ScanStopped
+from app.organizer import Organizer, ScanProgress, ScanRun, ScanStopped
 from app.organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB, TMDBRequestPool
 from app.organizer_rules import Review, Rules, filename_quality, parse_name
 from app.store import Store
@@ -886,6 +889,30 @@ tv:
         self.store.update_job(job, cleanup_next=0)
         await worker.cleanup_due()
         worker.cloud.delete_cleanup_targets.assert_awaited_once_with(['source', 'other'])
+
+    async def test_save_cd2_qps_updates_active_run_and_keeps_legacy_prefetch(self):
+        self.scan.save({'scan_concurrency': 6})
+        config = self.scan.config(1)
+        self.assertEqual(config['cd2_request_qps'], 2)
+        run = ScanRun(1, 1)
+        run.progress.queues = asyncio.Queue(1), asyncio.Queue(1)
+        self.scan.drive = lambda address, token: CD2(address, token, guangya_mount='/115open')
+        self.scan.active_run = run
+        try:
+            async with self.scan.scan_drive(config, run):
+                self.assertEqual(run.status(config)['pipeline']['qps_limit'], 2)
+                self.scan.save({'cd2_request_qps': 7})
+                self.assertEqual(run.status(config)['pipeline']['qps_limit'], 7)
+                self.assertFalse(run.stop.is_set())
+                self.assertEqual(self.scan.config(1)['scan_concurrency'], 6)
+                with patch('app.cd2.get_running_loop', side_effect=RuntimeError('no running event loop')):
+                    self.scan.save({'cd2_request_qps': 3})
+                self.assertEqual(run.status(config)['pipeline']['qps_limit'], 3)
+                with self.assertRaisesRegex(ValueError, 'CD2 请求并发数'):
+                    self.scan.save({'cd2_request_qps': 0})
+                self.assertEqual(self.scan.config(1)['cd2_request_qps'], 3)
+        finally:
+            self.scan.active_run = None
 
     async def test_manual_start_rechecks_new_files_and_records_run_details(self):
         candidate = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
@@ -2257,6 +2284,21 @@ tv:
         self.assertIn('谷月风滑', aliases)
 
 
+class CD2TestClock:
+    def __init__(self, now_ns=0):
+        self.now_ns = now_ns
+
+    async def advance(self, delay):
+        self.now_ns += round(delay * 1_000_000_000)
+        await asyncio.sleep(0)
+
+    @contextmanager
+    def patched(self):
+        with (patch('app.cd2.monotonic_ns', new=lambda: self.now_ns),
+              patch('app.cd2._guangya_send_clock', new_callable=_GuangyaSendClock)):
+            yield
+
+
 class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
     async def test_directory_empty_checks_all_raw_cd2_entries(self):
         responses = [wire.SubFilesReply()]
@@ -2325,6 +2367,7 @@ class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
 
         async with CD2('http://127.0.0.1:19798', 'test') as drive:
             with (patch('app.cd2.monotonic', side_effect=lambda: now),
+                  patch('app.cd2.monotonic_ns', side_effect=lambda: round(now * 1_000_000_000)),
                   patch.object(drive, 'method', side_effect=lambda name, reply, stream=False: list_files if stream else operate)):
                 await drive.children(source)
                 now = 10.25
@@ -2341,6 +2384,144 @@ class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(drive.pipeline_qps(), {'discovery': 1, 'checking': 1, 'moving': 3})
                 now = 11.25
                 self.assertEqual(drive.pipeline_qps(), {'discovery': 0, 'checking': 0, 'moving': 0})
+
+    def test_request_rate_rejects_invalid_initial_values_and_updates(self):
+        rate = CD2RequestRate(2)
+        rate.record(0)
+        for value in (0, -1, True, 1.0, '2'):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    CD2RequestRate(value)
+                with self.assertRaises(ValueError):
+                    rate.update_qps(value)
+                self.assertEqual(rate.qps, 2)
+                self.assertEqual(rate.available_at(1), 500_000_000)
+
+    async def test_raising_qps_wakes_a_request_waiting_for_quota(self):
+        rate = CD2RequestRate(1)
+        rate.record(0)
+        clock = CD2TestClock(now_ns=500_000_000)
+        queue = GuangyaRequestQueue()
+        waiting = asyncio.Event()
+        wait_for_turn = queue.wait_for_turn
+
+        async def wait_past_test_timeout(_delay):
+            waiting.set()
+            await wait_for_turn(30)
+
+        async def use_slot():
+            async with queue.slot('directory'):
+                self.assertEqual(rate.qps, 2)
+
+        with (clock.patched(),
+              patch('app.cd2.guangya_request_queue', return_value=queue),
+              patch.object(queue, 'wait_for_turn', new=wait_past_test_timeout),
+              cd2_request_rate(rate)):
+            request = asyncio.create_task(use_slot())
+            try:
+                await asyncio.wait_for(waiting.wait(), 2)
+                self.assertFalse(request.done())
+                update_cd2_request_qps(rate, 2)
+                await asyncio.wait_for(request, 2)
+            finally:
+                if not request.done():
+                    request.cancel()
+                    await asyncio.gather(request, return_exceptions=True)
+
+    async def test_configured_qps_is_shared_between_all_pipeline_stages(self):
+        source = '/光鸭云盘/in'
+        for limit in (1, 2, 5, 7):
+            with self.subTest(limit=limit):
+                clock = CD2TestClock()
+                starts = []
+                peaks = []
+                queue = GuangyaRequestQueue()
+                rate = CD2RequestRate(limit)
+
+                async def list_files(request, **kwargs):
+                    starts.append(clock.now_ns)
+                    yield wire.SubFilesReply()
+
+                async def find_path(request, **kwargs):
+                    starts.append(clock.now_ns)
+                    return wire.CloudDriveFile()
+
+                async def move_file(request, **kwargs):
+                    starts.append(clock.now_ns)
+                    return wire.FileOperationResult(success=True)
+
+                def method(name, reply, stream=False):
+                    if stream:
+                        return list_files
+                    return move_file if name == 'MoveFile' else find_path
+
+                async def send(drive, lane):
+                    with cd2_read_lane(lane, borrow_idle=lane == 'directory'):
+                        if lane == 'directory':
+                            await drive.children(source)
+                        elif lane == 'mutation':
+                            await drive.move(source + '/a.mkv', '/光鸭云盘/archive')
+                        else:
+                            await drive.stat(source + '/a.mkv')
+                    qps = drive.pipeline_qps()
+                    peaks.append(sum(qps.values()))
+
+                async with CD2('http://127.0.0.1:19798', 'test') as drive:
+                    with (clock.patched(),
+                          patch('app.cd2.guangya_request_queue', return_value=queue),
+                          patch.object(queue, 'wait_for_turn', new=clock.advance),
+                          patch.object(drive, 'method', side_effect=method),
+                          cd2_request_rate(rate)):
+                        lanes = ('directory', 'status', 'mutation', 'receipt') * 4
+                        await asyncio.gather(*(send(drive, lane) for lane in lanes))
+                        self.assertEqual(len(starts), len(lanes))
+                        self.assertEqual(max(peaks), limit)
+                        self.assertEqual(max(sum(t - 1_000_000_000 < start <= t for start in starts) for t in starts), limit)
+
+                        starts.clear()
+                        peaks.clear()
+                        clock.now_ns += 1_000_000_000
+                        await asyncio.gather(*(send(drive, 'directory') for _ in range(limit + 2)))
+                        self.assertEqual(max(peaks), limit)
+
+                        # Lowering the active limit must also honor requests sent before the edit.
+                        update_cd2_request_qps(rate, 1)
+                        last_before_edit = starts[-1]
+                        await send(drive, 'directory')
+                        self.assertGreaterEqual(starts[-1] - last_before_edit, 1_000_000_000)
+                        self.assertEqual(peaks[-1], 1)
+
+    async def test_high_qps_organizer_keeps_strm_gap_and_shared_backoff(self):
+        clock = CD2TestClock()
+        starts = []
+        queue = GuangyaRequestQueue()
+        rate = CD2RequestRate(7)
+
+        async def send(name, lane, request_rate=None):
+            with cd2_request_rate(request_rate):
+                async with queue.slot(lane):
+                    starts.append((name, clock.now_ns))
+
+        with clock.patched(), patch.object(queue, 'wait_for_turn', new=clock.advance):
+            await send('receipt', 'receipt', rate)
+            await asyncio.gather(
+                send('strm', 'directory'),
+                *(send('organizer', lane, rate) for lane in ('directory', 'status') * 6),
+            )
+            before_backoff = clock.now_ns
+            CD2.observe_rate_limit(Mock(code=lambda: grpc.StatusCode.RESOURCE_EXHAUSTED), regulated=True)
+            await asyncio.gather(send('strm', 'directory'), send('receipt', 'receipt', rate))
+            if queue.pump is not None:
+                await queue.pump
+
+        self.assertEqual(starts[:2], [('receipt', 0), ('strm', 200_000_000)])
+        organizer_starts = [at for name, at in starts if name == 'organizer']
+        self.assertEqual(len(organizer_starts), 12)
+        self.assertEqual(min(b - a for a, b in zip(organizer_starts, organizer_starts[1:])), rate.interval_ns)
+        self.assertEqual(starts[-2:], [
+            ('receipt', before_backoff + 5_000_000_000),
+            ('strm', before_backoff + 5_200_000_000),
+        ])
 
     async def test_same_directory_reads_report_response_until_last_request_finishes(self):
         path = '/115/in'
@@ -2372,27 +2553,20 @@ class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(drive.directory_metrics().directory_requests, 2)
 
     async def test_shared_budget_keeps_a_slot_for_receipts_and_preserves_fifo(self):
-        now = 0
+        clock = CD2TestClock()
         requests = []
         queue = GuangyaRequestQueue()
         release = asyncio.Event()
         all_admitted = asyncio.Event()
 
-        async def advance_clock(delay):
-            nonlocal now
-            now += round(delay * 1_000_000_000)
-            await asyncio.sleep(0)
-
         async def request(lane, name):
             async with queue.slot(lane):
-                requests.append((lane, name, now))
+                requests.append((lane, name, clock.now_ns))
                 if len(requests) == 5:
                     all_admitted.set()
                 await release.wait()
 
-        with (patch('app.cd2.monotonic_ns', side_effect=lambda: now),
-              patch.object(queue, 'wait_for_turn', new=advance_clock),
-              patch('app.cd2._next_guangya_request_ns', 0)):
+        with clock.patched(), patch.object(queue, 'wait_for_turn', new=clock.advance):
             tasks = [
                 asyncio.create_task(request(lane, name)) for lane, name in (
                     ('directory', 'first'), ('directory', 'second'), ('directory', 'cancelled'),
@@ -2414,28 +2588,24 @@ class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sum(state['active'] + state['queued'] for state in queue.status().values()), 0)
 
     async def test_move_preflight_borrows_idle_rate_without_delaying_the_next_receipt(self):
-        now = 0
+        clock = CD2TestClock()
         starts = []
         queue = GuangyaRequestQueue()
         preflights_sent = asyncio.Event()
         receipt_queued = asyncio.Event()
 
-        async def advance_clock(delay):
-            nonlocal now
+        async def wait_for_turn(delay):
             if len(starts) == 3 and not receipt_queued.is_set():
                 preflights_sent.set()
                 await receipt_queued.wait()
                 return
-            now += round(delay * 1_000_000_000)
-            await asyncio.sleep(0)
+            await clock.advance(delay)
 
         async def request(lane, name, *, borrow_idle=False):
             async with queue.slot(lane, borrow_idle=borrow_idle):
-                starts.append((name, now))
+                starts.append((name, clock.now_ns))
 
-        with (patch('app.cd2.monotonic_ns', side_effect=lambda: now),
-              patch.object(queue, 'wait_for_turn', new=advance_clock),
-              patch('app.cd2._next_guangya_request_ns', 0)):
+        with clock.patched(), patch.object(queue, 'wait_for_turn', new=wait_for_turn):
             tasks = [asyncio.create_task(request('status', str(index), borrow_idle=True)) for index in range(4)]
             try:
                 await asyncio.wait_for(preflights_sent.wait(), timeout=2)
@@ -2456,22 +2626,15 @@ class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
         ])
 
     async def test_idle_discovery_rate_advances_checks_and_writes_then_returns_to_discovery(self):
-        now = 0
+        clock = CD2TestClock()
         starts = []
         queue = GuangyaRequestQueue()
 
-        async def advance_clock(delay):
-            nonlocal now
-            now += round(delay * 1_000_000_000)
-            await asyncio.sleep(0)
-
         async def send(lane):
             async with queue.slot(lane):
-                starts.append((lane, now))
+                starts.append((lane, clock.now_ns))
 
-        with (patch('app.cd2.monotonic_ns', side_effect=lambda: now),
-              patch.object(queue, 'wait_for_turn', new=advance_clock),
-              patch('app.cd2._next_guangya_request_ns', 0)):
+        with clock.patched(), patch.object(queue, 'wait_for_turn', new=clock.advance):
             for lane in ('status', 'status', 'mutation', 'mutation'):
                 await send(lane)
             await asyncio.gather(send('directory'), send('receipt'))
@@ -2483,29 +2646,22 @@ class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
         ])
 
     async def test_preflight_can_use_its_loan_while_a_regular_check_is_first(self):
-        now = 0
+        clock = CD2TestClock()
         starts = []
         queue = GuangyaRequestQueue()
 
-        async def advance_clock(delay):
-            nonlocal now
-            now += round(delay * 1_000_000_000)
-            await asyncio.sleep(0)
-
         async def send(name, *, preflight=False):
             async with queue.slot('status', borrow_idle=preflight):
-                starts.append((name, now))
+                starts.append((name, clock.now_ns))
 
-        with (patch('app.cd2.monotonic_ns', side_effect=lambda: now),
-              patch.object(queue, 'wait_for_turn', new=advance_clock),
-              patch('app.cd2._next_guangya_request_ns', 0)):
+        with clock.patched(), patch.object(queue, 'wait_for_turn', new=clock.advance):
             await send('initial')
             await asyncio.gather(send('ordinary'), send('preflight', preflight=True))
 
         self.assertEqual(starts, [('initial', 0), ('preflight', 200_000_000), ('ordinary', 400_000_000)])
 
     async def test_full_pipeline_queues_get_extra_sends_until_they_drain(self):
-        now = 0
+        clock = CD2TestClock()
         starts = []
         requests = GuangyaRequestQueue()
         checks, moves = asyncio.Queue(2), asyncio.Queue(2)
@@ -2513,20 +2669,14 @@ class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
         moves.put_nowait('move queued')
         progress = ScanProgress(queues=(checks, moves), checking_file='active check', moving_file='active move')
 
-        async def advance_clock(delay):
-            nonlocal now
-            now += round(delay * 1_000_000_000)
-            await asyncio.sleep(0)
-
         async def send(lane):
             async with CD2.request_slot(lane, regulated=True):
-                starts.append((lane, now))
+                starts.append((lane, clock.now_ns))
 
         lanes = ('directory', 'status', 'mutation')
-        with (patch('app.cd2.monotonic_ns', side_effect=lambda: now),
+        with (clock.patched(),
               patch('app.cd2.guangya_request_queue', return_value=requests),
-              patch.object(requests, 'wait_for_turn', new=advance_clock),
-              patch('app.cd2._next_guangya_request_ns', 0),
+              patch.object(requests, 'wait_for_turn', new=clock.advance),
               cd2_pipeline_pressure(progress.queue_at_capacity)):
             for lane in lanes:
                 await send(lane)
@@ -2537,7 +2687,7 @@ class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
             ])
 
             progress.checking_file = progress.moving_file = ''
-            now = 2_000_000_000
+            clock.now_ns = 2_000_000_000
             starts.clear()
             for lane in lanes:
                 await send(lane)
@@ -2548,36 +2698,33 @@ class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
             ])
 
     async def test_discovery_borrows_idle_rate_only_while_other_lanes_are_empty(self):
-        now = 0
+        clock = CD2TestClock()
         starts = []
         queue = GuangyaRequestQueue()
         directories_sent = asyncio.Event()
         status_queued = asyncio.Event()
         release_status = asyncio.Event()
 
-        async def advance_clock(delay):
-            nonlocal now
+        async def wait_for_turn(delay):
             if len(starts) == 4 and not status_queued.is_set():
                 directories_sent.set()
                 await status_queued.wait()
                 return
-            now += round(delay * 1_000_000_000)
-            await asyncio.sleep(0)
+            await clock.advance(delay)
 
         async def directory(index):
             with cd2_read_lane('directory', borrow_idle=True):
                 async with CD2.request_slot('directory', regulated=True):
-                    starts.append((index, now))
+                    starts.append((index, clock.now_ns))
 
         async def status():
             async with queue.slot('status'):
-                starts.append(('status', now))
+                starts.append(('status', clock.now_ns))
                 await release_status.wait()
 
-        with (patch('app.cd2.monotonic_ns', side_effect=lambda: now),
+        with (clock.patched(),
               patch('app.cd2.guangya_request_queue', return_value=queue),
-              patch.object(queue, 'wait_for_turn', new=advance_clock),
-              patch('app.cd2._next_guangya_request_ns', 0)):
+              patch.object(queue, 'wait_for_turn', new=wait_for_turn)):
             reads = [asyncio.create_task(directory(index)) for index in range(6)]
             status_task = None
             try:
@@ -2601,16 +2748,14 @@ class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
         ])
 
     async def test_guangya_directory_rate_is_shared_across_clients_and_mounts(self):
-        now = 0
+        clock = CD2TestClock()
         sent = []
 
-        async def advance_clock(queue, delay):
-            nonlocal now
-            now += round(delay * 1_000_000_000)
-            await asyncio.sleep(0)
+        async def wait_for_turn(queue, delay):
+            await clock.advance(delay)
 
         async def list_files(request, **kwargs):
-            sent.append((request.path, now))
+            sent.append((request.path, clock.now_ns))
             yield wire.SubFilesReply()
 
         async with (
@@ -2619,9 +2764,8 @@ class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
         ):
             with (patch.object(organizer, 'method', return_value=list_files),
                   patch.object(strm, 'method', return_value=list_files),
-                  patch('app.cd2.monotonic_ns', side_effect=lambda: now),
-                  patch('app.cd2.GuangyaRequestQueue.wait_for_turn', new=advance_clock),
-                  patch('app.cd2._next_guangya_request_ns', 0)):
+                  clock.patched(),
+                  patch.object(GuangyaRequestQueue, 'wait_for_turn', new=wait_for_turn)):
                 paths = ['/光鸭云盘'] + [f'/光鸭云盘/整理/{i}' for i in range(3)]
                 alias_paths = [f'/挂载/光鸭/STRM/{i}' for i in range(3)]
                 await asyncio.gather(*(organizer.children(path) for path in paths),
@@ -2630,10 +2774,10 @@ class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 times = [started for _, started in sent]
                 self.assertTrue(all(later - earlier >= 1_000_000_000 for earlier, later in zip(times, times[1:])))
 
-                before = now
+                before = clock.now_ns
                 await organizer.children('/光鸭云盘2/其他网盘')
                 await strm.children('/115/Media')
-                self.assertEqual(now, before)
+                self.assertEqual(clock.now_ns, before)
 
     async def test_uses_native_rpc_and_skip_on_conflict(self):
         received = []

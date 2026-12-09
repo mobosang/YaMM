@@ -65,6 +65,7 @@ interface OrganizerLive {
       waiting_move: number
       move_capacity?: number
       qps?: { discovery: number; checking: number; moving: number }
+      qps_limit?: number
     } | null
     recent: { at: number; message: string }[]
   } | null
@@ -119,7 +120,7 @@ export function OrganizerPage() {
     retired_cleanup: false,
     retired_cleanup_time: "03:00",
     retired_keep_days: 7,
-    scan_concurrency: 4,
+    cd2_request_qps: 2,
     stable_seconds: 5,
     minutes: 5,
   })
@@ -177,7 +178,7 @@ export function OrganizerPage() {
             retired_cleanup: Boolean(s.retired_cleanup),
             retired_cleanup_time: s.retired_cleanup_time ?? "03:00",
             retired_keep_days: s.retired_keep_days ?? 7,
-            scan_concurrency: s.scan_concurrency ?? 4,
+            cd2_request_qps: s.cd2_request_qps ?? 2,
             stable_seconds: s.stable_seconds ?? 5,
             minutes: s.minutes ?? 5,
           })
@@ -220,6 +221,10 @@ export function OrganizerPage() {
     load(profileId)
   }, [load, profileId])
 
+  const requestQps = Number(form.cd2_request_qps)
+  const isRequestQpsValid = Number.isSafeInteger(requestQps) && requestQps >= 1
+  const showQpsWarning = isRequestQpsValid && requestQps > 5
+
   const saveSettings = async () => {
     if (cfgSavingRef.current) return
     if (loadedProfileId !== profileId) {
@@ -235,6 +240,10 @@ export function OrganizerPage() {
       toast.error("文件稳定观察期需要填写 0 到 300 之间的整数")
       return
     }
+    if (!isRequestQpsValid) {
+      toast.error("CD2 请求并发数需要填写大于等于 1 的整数")
+      return
+    }
     cfgSavingRef.current = true
     setCfgSaving(true)
     try {
@@ -247,7 +256,7 @@ export function OrganizerPage() {
         retired_cleanup: form.retired_cleanup,
         ...(form.retired_cleanup_time && { retired_cleanup_time: form.retired_cleanup_time }),
         ...(form.retired_keep_days !== "" && { retired_keep_days: Number(form.retired_keep_days) }),
-        scan_concurrency: Number(form.scan_concurrency),
+        cd2_request_qps: requestQps,
         stable_seconds: stableSeconds,
         minutes: Number(form.minutes),
       }
@@ -344,6 +353,9 @@ export function OrganizerPage() {
   const live: OrganizerLive = progress.data ?? data.live
   const liveRunning = live?.running
   const pipeline = liveRunning?.pipeline
+  const totalQps = pipeline?.qps && !progress.failed
+    ? pipeline.qps.discovery + pipeline.qps.checking + pipeline.qps.moving
+    : undefined
   const liveQueued = live?.queued ?? []
   const selectedRun = liveRunning?.profile_id === profileId ? liveRunning : null
   const queuePosition = liveQueued.findIndex((run) => run.profile_id === profileId) + 1
@@ -496,11 +508,14 @@ export function OrganizerPage() {
               </CardDescription>
             )}
           </div>
-          {progress.updatedAt !== null && (
-            <span className="shrink-0 text-xs text-muted-foreground">
-              刷新于 {new Date(progress.updatedAt).toLocaleTimeString("zh-CN", { hour12: false })}
-            </span>
-          )}
+          <div className="flex shrink-0 flex-col items-end gap-1 text-xs text-muted-foreground">
+            {totalQps !== undefined && pipeline?.qps_limit !== undefined && (
+              <span className="tabular-nums">CD2 合计 {totalQps} / {pipeline.qps_limit} QPS</span>
+            )}
+            {progress.updatedAt !== null && (
+              <span>刷新于 {new Date(progress.updatedAt).toLocaleTimeString("zh-CN", { hour12: false })}</span>
+            )}
+          </div>
         </CardHeader>
         {progress.failed && <p role="status" className="text-xs text-muted-foreground">进度刷新失败，稍后自动重试。</p>}
         {liveRunning && (
@@ -786,19 +801,24 @@ export function OrganizerPage() {
           </div>
           <div className="grid grid-cols-2 gap-2.5">
             <div className="flex flex-col gap-1">
-              <label htmlFor="organizer-scan-concurrency" className="text-xs font-medium">目录预读并发数</label>
+              <label htmlFor="organizer-cd2-request-qps" className="text-xs font-medium">CD2 请求并发数</label>
               <Input
-                id="organizer-scan-concurrency"
-                aria-describedby="organizer-scan-concurrency-help"
+                id="organizer-cd2-request-qps"
+                aria-describedby={showQpsWarning ? "organizer-cd2-qps-help organizer-cd2-qps-warning" : "organizer-cd2-qps-help"}
                 type="number"
                 min={1}
-                max={16}
-                value={form.scan_concurrency}
-                onChange={(e) => setForm((f: any) => ({ ...f, scan_concurrency: e.target.value }))}
+                step={1}
+                value={form.cd2_request_qps}
+                onChange={(e) => setForm((f: any) => ({ ...f, cd2_request_qps: e.target.value }))}
               />
-              <p id="organizer-scan-concurrency-help" className="text-xs text-muted-foreground">
-                完整扫描和预览的预读上限。光鸭列目录平时每秒 1 次，独占时最高每秒 4 次，最多同时等待 2 个响应。
+              <p id="organizer-cd2-qps-help" className="text-xs text-muted-foreground">
+                本方案发往光鸭的 CD2 请求每秒总上限。发现文件、核对与识别、移动与回执共用。默认 2，安全范围 1–5。
               </p>
+              {showQpsWarning && (
+                <p id="organizer-cd2-qps-warning" role="status" className="text-xs text-amber-600 dark:text-amber-400">
+                  超过 5 QPS 可能触发光鸭限流。可继续保存。
+                </p>
+              )}
             </div>
             <div className="flex flex-col gap-1">
               <label className="text-xs font-medium">轮询间隔（分钟）</label>

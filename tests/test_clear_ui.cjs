@@ -97,6 +97,22 @@ test('OrganizerPage reads settings, live.running object, minutes, and exposes sh
   assert.match(src, /logRes\.events/);
 });
 
+test('OrganizerPage saves the shared CD2 request rate and displays a non-blocking warning above five', () => {
+  const src = readSrc('pages/OrganizerPage.tsx');
+  const save = src.slice(src.indexOf('const saveSettings'), src.indexOf('const saveTmdbOnly'));
+  assert.match(src, /CD2 请求并发数/);
+  assert.match(src, /cd2_request_qps:\s*s\.cd2_request_qps\s*\?\?\s*2/);
+  assert.match(src, /requestQps\s*=\s*Number\(form\.cd2_request_qps\)/);
+  assert.match(src, /isRequestQpsValid\s*=\s*Number\.isSafeInteger\(requestQps\)\s*&&\s*requestQps\s*>=\s*1/);
+  assert.match(src, /showQpsWarning\s*=\s*isRequestQpsValid\s*&&\s*requestQps\s*>\s*5/);
+  assert.match(save, /if \(!isRequestQpsValid\)/);
+  assert.match(save, /cd2_request_qps:\s*requestQps/);
+  assert.match(src, /CD2 合计 \{totalQps\} \/ \{pipeline\.qps_limit\} QPS/);
+  const input = src.match(/id="organizer-cd2-request-qps"[\s\S]*?\/>/);
+  assert.ok(input);
+  assert.doesNotMatch(input[0], /\bmax=/);
+});
+
 test('StrmPage reads mounts, guards unloaded mount save, and guards stale plan editor fetches', () => {
   const src = readSrc('pages/StrmPage.tsx');
   assert.match(src, /res\.mounts/);
