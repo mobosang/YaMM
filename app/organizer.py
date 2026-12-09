@@ -1807,9 +1807,9 @@ class Organizer:
                     progress.moving_file = basename(record['source'])
                     state.set_stage('resuming', f'续跑未完成移动：{progress.moving_file}', progress.moving_file)
                     with cd2_read_lane('status', borrow_idle=True):
-                        await self.apply(drive, record, config, run, lookup=lookup)
+                        may_be_empty = await self.apply(drive, record, config, run, lookup=lookup)
                     self.log_result(run, record['id'])
-                    self.note_touched_folder(state, source.path, record['source'])
+                    self.note_touched_folder(state, config, record['source'], may_be_empty)
                     recovery_counts[record['source']] -= 1
                     if not recovery_counts[record['source']]:
                         recovering[record['source']].set()
@@ -1862,8 +1862,7 @@ class Organizer:
             if run:
                 run.set_stage('backfill', f'正在对 {len(state.ai_timeouts)} 条 AI 超时记录同批补核')
             with cd2_read_lane('status', borrow_idle=True):
-                await self.backfill_ai_timeouts(drive, lookup, rules, config, scope,
-                                                state.ai_timeouts, state.touched_folders, run)
+                await self.backfill_ai_timeouts(context)
             state.ai_timeouts.clear()
         if config.get('processed_dir') and state.touched_folders:
             if run:
@@ -1882,10 +1881,15 @@ class Organizer:
             if run:
                 self.note(run, f'定向复查目录刷新失败：{directory} · {reason}', 'warning')
 
-    def note_touched_folder(self, state, source, path):
-        top = self._source_top_folder(source, path)
+    def note_touched_folder(self, state, config, path, may_be_empty):
+        if not config['processed_dir']:
+            return
+        folder = dirname(path)
+        top = self._source_top_folder(config['source'], folder)
         if top:
             state.touched_folders.add(top)
+            if may_be_empty:
+                state.touched_folders.add(folder)
 
     async def move_candidate(self, context: ScanContext, move: ReadyMove):
         drive, lookup, rules = context.write_drive, context.lookup, context.rules
@@ -1929,8 +1933,8 @@ class Organizer:
         try:
             state.set_stage('applying', f'正在核对归档目标：{entry.name}', entry.name)
             with cd2_read_lane('status', borrow_idle=True):
-                await self.apply(drive, record, config, run, lookup=lookup, prepare=prepare)
-            self.note_touched_folder(state, config['source'], entry.path)
+                may_be_empty = await self.apply(drive, record, config, run, lookup=lookup, prepare=prepare)
+            self.note_touched_folder(state, config, entry.path, may_be_empty)
         except (Review, ValueError) as error:
             self.update(jid, state='review', message=str(error))
         except (DriveError, LookupError) as error:
@@ -1942,9 +1946,11 @@ class Organizer:
         state.processed += 1
         self.log_result(run, jid)
 
-    async def backfill_ai_timeouts(self, drive, lookup, rules, config, scope, entries, touched_folders, run=None):
+    async def backfill_ai_timeouts(self, context: ScanContext):
         """Targeted one-shot recheck for AI-timeout items when later sibling episodes confirmed the show's TMDB ID."""
-        for record_id, entry in entries:
+        drive, lookup, rules = context.write_drive, context.lookup, context.rules
+        config, scope, run = context.config, context.scope, context.run
+        for record_id, entry in context.state.ai_timeouts:
             if run:
                 run.check()
             rows = self.store.rows(
@@ -1969,11 +1975,11 @@ class Organizer:
                     self.note(run, f'本轮定向补核：复用同批已确认记录 {refs} 的 TMDB {ev["tmdb"]} 核对 S{ev["season"]:02d}{eps} · {entry.path}')
                 self.update(record_id, state='planned', message=plan['message'],
                             destination=plan['destination'], plan=json.dumps(plan, ensure_ascii=False))
-                await self.apply(drive, {**record, 'state': 'planned', 'plan': json.dumps(plan)}, config, run, lookup=lookup)
+                may_be_empty = await self.apply(
+                    drive, {**record, 'state': 'planned', 'plan': json.dumps(plan)}, config, run, lookup=lookup,
+                )
                 self.log_result(run, record_id)
-                top = self._source_top_folder(config['source'], entry.path)
-                if top:
-                    touched_folders.add(top)
+                self.note_touched_folder(context.state, config, entry.path, may_be_empty)
             except (Review, ValueError) as error:
                 self.update(record_id, state='review', message=str(error))
                 self.log_result(run, record_id)
@@ -1982,14 +1988,11 @@ class Organizer:
                 self.log_result(run, record_id)
 
     @staticmethod
-    def _source_top_folder(source_root, file_path):
+    def _source_top_folder(source_root, folder):
         prefix = source_root.rstrip('/') + '/'
-        if not file_path.startswith(prefix):
+        if not folder.startswith(prefix) or folder == prefix:
             return None
-        rest = file_path[len(prefix):]
-        if '/' not in rest:
-            return None
-        return prefix + rest.split('/', 1)[0]
+        return prefix + folder[len(prefix):].split('/', 1)[0]
 
     async def _folder_has_video(self, drive, folder_path, run=None):
         entry = await drive.stat(folder_path)
@@ -2012,10 +2015,16 @@ class Organizer:
     async def move_residual_folders(self, drive, scope, config, folders, run=None):
         target_dir = config['processed_dir']
         mount = '/' + target_dir.split('/')[1]
+        moved_tops = set()
         for folder in folders:
             if run:
                 run.check()
             prefix = folder + '/'
+            top = self._source_top_folder(config['source'], folder)
+            if not top or top in moved_tops:
+                continue
+            nested = folder != top
+            label = '整理后空目录' if nested else '整理后残留父目录'
             unfinished = self.store.rows(
                 """SELECT 1 FROM organizer_files WHERE scope=?
                    AND state IN ('waiting','planned','moving','uncertain','review')
@@ -2024,12 +2033,11 @@ class Organizer:
             )
             if unfinished:
                 continue
-            if self.active_deletion(folder + '/_'):
-                continue
             try:
                 async with self.operation_lock:
-                    has_video = await self._folder_has_video(drive, folder, run)
-                    if has_video is not False:
+                    if self.active_deletion(prefix + '_'):
+                        continue
+                    if not nested and await self._folder_has_video(drive, folder, run) is not False:
                         continue
                     await self.require_folder(drive, mount, False)
                     await self.folder(drive, mount, target_dir, create=True, run=run)
@@ -2037,17 +2045,28 @@ class Organizer:
                     existing = find_exact(await drive.children(target_dir, refresh=True), name)
                     if existing is not None:
                         if run:
-                            self.note(run, f'残留父目录目标已存在同名文件夹，跳过移动：{folder}', 'warning')
+                            self.note(run, f'{label}目标已存在同名项目，跳过移动：{folder}', 'warning')
                         continue
-                    moved = await drive.move(folder, target_dir)
+                    source_directory = None
+                    if nested:
+                        source_directory = await drive.empty_directory(folder)
+                        if source_directory is None:
+                            continue
+                    moved = await drive.move(folder, target_dir, before_send=run.check if run else None)
+                    if moved and source_directory is not None:
+                        with cd2_read_lane('receipt'):
+                            relocated = await drive.stat(f'{target_dir}/{name}')
+                        moved = bool(relocated and relocated.directory and relocated.id == source_directory.id)
+                    if moved and not nested:
+                        moved_tops.add(top)
                     if run:
                         if moved:
-                            self.note(run, f'已移走整理后残留父目录 {folder} → {target_dir}/{name}')
+                            self.note(run, f'已移走{label} {folder} → {target_dir}/{name}')
                         else:
-                            self.note(run, f'残留父目录移动未确认，已保留：{folder}', 'warning')
+                            self.note(run, f'{label}移动未确认：{folder}', 'warning')
             except (DriveError, Review) as error:
                 if run:
-                    self.note(run, f'移动残留父目录失败 {folder} · {error}', 'warning')
+                    self.note(run, f'{label}处理未确认 {folder} · {error}', 'warning')
 
     @staticmethod
     async def require_folder(drive, path, preview):
@@ -2722,6 +2741,8 @@ class Organizer:
                 await self.archive_companion_subtitles(
                     drive, record['source'], plan['destination'], plan, run=run, src_entries=latest_src_entries,
                 )
+            # A completed move with an empty receipt or only companion subtitles may leave an empty folder.
+            return latest_src_entries is None or all(is_subtitle(item) for item in latest_src_entries)
         except Review as error:
             self.update(jid, state='review', message=str(error))
         except DriveError as error:

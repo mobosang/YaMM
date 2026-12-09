@@ -452,6 +452,18 @@ class CD2:
                      row.readOnly or row.CloudAPI.readOnly, row.CloudAPI.userName, optical_hash)
 
     async def children(self, path, refresh=False):
+        entries, _ = await self._list_children(path, refresh)
+        return entries
+
+    async def empty_directory(self, path):
+        directory = await self.stat(path)
+        if not directory or not directory.directory or directory.read_only:
+            return None
+        # Unavailable entries are excluded from children() but still occupy the directory.
+        _, has_entries = await self._list_children(path, refresh=True)
+        return None if has_entries else directory
+
+    async def _list_children(self, path, refresh):
         request = wire.ListSubFileRequest(path=path, forceRefresh=refresh, checkExpires=True)
         reader = self.method('GetSubFiles', wire.SubFilesReply, stream=True)
         regulated = self.uses_guangya(path)
@@ -470,13 +482,15 @@ class CD2:
                 self._directory_metrics.directory_requests += 1
                 active[token] = DirectoryPhase.RESPONSE
                 result = []
+                has_entries = False
                 async for response in response_stream:
                     self.directory_bytes += response.ByteSize()
+                    has_entries = has_entries or bool(response.subFiles)
                     for row in response.subFiles:
                         entry = self.entry(row, path + '/' + path_segment(row.name))
                         if entry is not None:
                             result.append(entry)
-                return result
+                return result, has_entries
         except grpc.aio.AioRpcError as error:
             self.observe_rate_limit(error, regulated)
             raise self.rpc_error(error, operation='GetSubFiles') from None

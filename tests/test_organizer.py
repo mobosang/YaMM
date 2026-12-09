@@ -89,6 +89,12 @@ class FakeDrive:
             raise DriveError('不存在的目录')
         return [item for p, item in self.entries.items() if dirname(p) == path]
 
+    async def empty_directory(self, path):
+        directory = await self.stat(path)
+        if directory and directory.directory and not directory.read_only and not await self.children(path, refresh=True):
+            return directory
+        return None
+
     async def mkdir(self, parent, name):
         path = parent + '/' + name
         self.writes.append(('mkdir', path))
@@ -1570,6 +1576,45 @@ tv:
         self.assertIn(f'{SOURCE}/电影', self.drive.entries)
         self.assertNotIn(f'{processed}/电影', self.drive.entries)
 
+    async def test_moves_only_confirmed_empty_nested_folders_when_sibling_needs_review(self):
+        self.scan.save({'mode': 'mp_wash', 'wash': False, 'processed_dir': RETIRED})
+        category = f'{SOURCE}/电影'
+        parent = f'{category}/地区'
+        folders = {
+            'empty': f'{parent}/流浪地球 (2019) [tmdbid-535167]',
+            'residue': f'{parent}/哥斯拉 (1989) [tmdbid-123]',
+            'new_arrival': f'{parent}/沙丘 (2021) [tmdbid-438631]',
+            'conflict': f'{parent}/信条 (2020) [tmdbid-577922]',
+        }
+        for folder in (category, parent, *folders.values()):
+            self.drive.add_folder(folder)
+        for name, folder in folders.items():
+            self.drive.add(f'{folder}/影片.mkv', name)
+        self.drive.add(f'{parent}/无编号视频.mkv', 'review')
+        self.drive.add(f'{folders["residue"]}/readme.txt', 'untouched')
+        self.drive.add_folder(f'{RETIRED}/{basename(folders["conflict"])}')
+
+        await self.scan.scan()
+        self.store.execute('UPDATE organizer_files SET created=created-60')
+        check_empty = self.drive.empty_directory
+
+        async def check_with_arrival(path):
+            if path == folders['new_arrival']:
+                self.drive.add(f'{path}/刚转存.mkv', 'new')
+            return await check_empty(path)
+
+        with patch.object(self.drive, 'empty_directory', side_effect=check_with_arrival) as check:
+            await self.scan.scan()
+
+        self.assertCountEqual([call.args[0] for call in check.await_args_list], [folders['empty'], folders['new_arrival']])
+        target = f'{RETIRED}/{basename(folders["empty"])}'
+        self.assertIn(('move', folders['empty'], target), self.drive.writes)
+        self.assertNotIn(folders['empty'], self.drive.entries)
+        for folder in (category, folders['residue'], folders['new_arrival'], folders['conflict']):
+            self.assertIn(folder, self.drive.entries)
+        self.assertIn(f'{folders["new_arrival"]}/刚转存.mkv', self.drive.entries)
+        self.assertEqual({item['state'] for item in self.scan.status()['items']}, {'done', 'review'})
+
     async def test_retirement_suffix_increments_on_double_conflict_and_case_collision(self):
         self.scan.save({'wash': True})
         self.old_movie()
@@ -2163,6 +2208,31 @@ tv:
 
 
 class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_directory_empty_checks_all_raw_cd2_entries(self):
+        responses = [wire.SubFilesReply()]
+        stat = wire.CloudDriveFile(id='folder', isDirectory=True)
+
+        async def list_files(request, **kwargs):
+            self.assertTrue(request.forceRefresh)
+            for response in responses:
+                yield response
+
+        async def find_path(request, **kwargs):
+            return stat
+
+        async with CD2('http://127.0.0.1:19798', 'test') as drive:
+            with patch.object(drive, 'method', side_effect=lambda name, reply, stream=False: list_files if stream else find_path):
+                self.assertEqual((await drive.empty_directory('/115/in')).id, 'folder')
+                responses.append(wire.SubFilesReply(subFiles=[wire.CloudDriveFile(
+                    id='hidden', name='unavailable.mkv', isForbidden=True,
+                )]))
+                self.assertEqual(await drive.children('/115/in', refresh=True), [])
+                self.assertIsNone(await drive.empty_directory('/115/in'))
+                responses.clear()
+                stat.isDirectory = False
+                stat.fileType = wire.CloudDriveFile.File
+                self.assertIsNone(await drive.empty_directory('/115/in'))
+
     async def test_pause_after_enqueue_blocks_the_native_move_before_it_is_sent(self):
         queued, admit = asyncio.Event(), asyncio.Event()
         send = AsyncMock(return_value=wire.FileOperationResult(success=True))
