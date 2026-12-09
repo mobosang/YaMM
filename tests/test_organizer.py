@@ -1615,6 +1615,56 @@ tv:
         self.assertIn(f'{folders["new_arrival"]}/刚转存.mkv', self.drive.entries)
         self.assertEqual({item['state'] for item in self.scan.status()['items']}, {'done', 'review'})
 
+    async def test_full_scan_recycles_discovered_empty_folders_before_continuing(self):
+        processed = '/115open/整理后残留'
+        self.scan.save({'mode': 'mp_wash', 'wash': False, 'scan_concurrency': 1, 'processed_dir': processed})
+        later = f'{SOURCE}/稍后扫描'
+        parent = f'{SOURCE}/电影'
+        empty = f'{parent}/旧空片名'
+        stale = f'{parent}/有新内容'
+        conflict = f'{parent}/同名'
+        transfer_target = f'{parent}/接收转存'
+        self.store.set('guangya_mount', '/115open')
+        self.store.set('target', {'id': 'inbox', 'name': transfer_target.removeprefix('/115open')})
+        for folder in (later, parent, transfer_target, conflict, stale, empty, f'{RETIRED}/同名', processed):
+            self.drive.add_folder(folder)
+        self.drive.add(f'{later}/说明.txt', 'notes')
+        self.drive.add(f'{stale}/新到字幕.srt', 'new')
+
+        await self.scan.scan(preview=True)
+        self.assertEqual(self.drive.writes, [])
+        children = self.drive.children
+        dest = f'{RETIRED}/旧空片名'
+
+        async def list_with_stale_empty(path, refresh=False):
+            if path == later:
+                self.assertIn(('move', empty, dest), self.drive.writes)
+            if path == stale and not refresh:
+                return []
+            return await children(path, refresh=refresh)
+
+        with patch.object(self.drive, 'children', side_effect=list_with_stale_empty):
+            await self.scan.scan()
+        moves = [write[1:] for write in self.drive.writes if write[0] == 'move']
+        self.assertEqual(moves[0], (empty, dest))
+        self.assertEqual(len(moves), 2)
+        duplicate_source, duplicate_target = moves[1]
+        self.assertEqual(duplicate_source, conflict)
+        self.assertTrue(duplicate_target.startswith(f'{RETIRED}/同名空目录-'))
+        self.assertTrue(duplicate_target.endswith('/同名'))
+        self.assertIn(duplicate_target, self.drive.entries)
+        self.assertNotIn(empty, self.drive.entries)
+        self.assertNotIn(f'{processed}/旧空片名', self.drive.entries)
+        self.assertIn(stale + '/新到字幕.srt', self.drive.entries)
+        self.assertIn(transfer_target, self.drive.entries)
+        self.assertNotIn(conflict, self.drive.entries)
+        self.assertEqual(self.drive.entries[f'{RETIRED}/同名'].id, f'{RETIRED}/同名-folder')
+        self.assertIn(SOURCE, self.drive.entries)
+
+        with patch.object(self.drive, 'children', wraps=children) as listing:
+            await self.scan.scan()
+        self.assertNotIn(empty, [call.args[0] for call in listing.await_args_list])
+
     async def test_retirement_suffix_increments_on_double_conflict_and_case_collision(self):
         self.scan.save({'wash': True})
         self.old_movie()

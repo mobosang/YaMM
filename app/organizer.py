@@ -1612,12 +1612,17 @@ class Organizer:
                     state.backlog_queued += 1
                 await put_check((entry, fresh, dirname(entry.path) == saved_directory), walking=not backlog)
 
+        async def recycle_empty(folder):
+            moved = await self.move_residual_folders(drive, scope, config, (folder,), run, discovered=True)
+            state.touched_folders.difference_update(moved)
+
         async def discover_files():
             try:
                 for entry in replay:
                     await put_check((entry, False, True))
                 walker = (self.walk_targeted(read_drive, source, only_paths, state, failures=directory_failures)
-                          if only_paths else self.walk(read_drive, source, state, concurrency=config['scan_concurrency']))
+                          if only_paths else self.walk(read_drive, source, state, concurrency=config['scan_concurrency'],
+                                                       on_empty=recycle_empty if config['retired'] else None))
                 async with aclosing(walker):
                     async for entry in walker:
                         await enqueue(entry, fresh=bool(only_paths))
@@ -2012,19 +2017,34 @@ class Organizer:
                     return True
         return False
 
-    async def move_residual_folders(self, drive, scope, config, folders, run=None):
-        target_dir = config['processed_dir']
+    def is_transfer_destination(self, folder):
+        mount = self.guangya_mount()
+        if not folder.startswith(mount + '/'):
+            return False
+        relative = folder[len(mount):]
+        prefix = relative + '/'
+        default = (self.store.get('target') or {}).get('name') or ''
+        if default.rstrip('/') == relative or default.startswith(prefix):
+            return True
+        return bool(self.store.rows("""SELECT 1 FROM (
+                SELECT target_name FROM sources WHERE enabled=1
+                UNION ALL SELECT target_name FROM jobs WHERE status='queued'
+            ) WHERE rtrim(target_name, '/')=? OR instr(target_name, ?)=1 LIMIT 1""", (relative, prefix)))
+
+    async def move_residual_folders(self, drive, scope, config, folders, run=None, *, discovered=False):
+        target_dir = config['retired' if discovered else 'processed_dir']
         mount = '/' + target_dir.split('/')[1]
-        moved_tops = set()
+        moved_folders = set()
         for folder in folders:
             if run:
                 run.check()
             prefix = folder + '/'
             top = self._source_top_folder(config['source'], folder)
-            if not top or top in moved_tops:
+            if not top or top in moved_folders:
                 continue
             nested = folder != top
-            label = '整理后空目录' if nested else '整理后残留父目录'
+            empty_only = discovered or nested
+            label = '扫描发现的空目录' if discovered else ('整理后空目录' if nested else '整理后残留父目录')
             unfinished = self.store.rows(
                 """SELECT 1 FROM organizer_files WHERE scope=?
                    AND state IN ('waiting','planned','moving','uncertain','review')
@@ -2035,38 +2055,63 @@ class Organizer:
                 continue
             try:
                 async with self.operation_lock:
+                    if run:
+                        run.check()
                     if self.active_deletion(prefix + '_'):
                         continue
-                    if not nested and await self._folder_has_video(drive, folder, run) is not False:
+                    if discovered and self.is_transfer_destination(folder):
+                        continue
+                    if not empty_only and await self._folder_has_video(drive, folder, run) is not False:
                         continue
                     await self.require_folder(drive, mount, False)
                     await self.folder(drive, mount, target_dir, create=True, run=run)
                     name = basename(folder)
-                    existing = find_exact(await drive.children(target_dir, refresh=True), name)
+                    move_target = target_dir
+                    destination = f'{move_target}/{name}'
+                    # A point lookup avoids refreshing the entire recycle directory for every empty folder.
+                    existing = (await drive.stat(destination) if discovered
+                                else find_exact(await drive.children(target_dir, refresh=True), name))
+                    checked_empty = None
+                    if existing is not None and discovered:
+                        checked_empty = await drive.empty_directory(folder)
+                        if checked_empty is None:
+                            continue
+                        suffix = hashlib.sha256(f'{folder}\0{checked_empty.id}'.encode()).hexdigest()[:16]
+                        bucket = f'同名空目录-{suffix}'
+                        move_target = f'{target_dir}/{bucket}'
+                        if await drive.stat(move_target) is None:
+                            if run:
+                                run.check()
+                            await drive.mkdir(target_dir, bucket)
+                        await self.require_folder(drive, move_target, False)
+                        destination = f'{move_target}/{name}'
+                        existing = await drive.stat(destination)
                     if existing is not None:
                         if run:
                             self.note(run, f'{label}目标已存在同名项目，跳过移动：{folder}', 'warning')
                         continue
                     source_directory = None
-                    if nested:
+                    if empty_only:
                         source_directory = await drive.empty_directory(folder)
-                        if source_directory is None:
+                        if (source_directory is None
+                                or (checked_empty is not None and source_directory.id != checked_empty.id)):
                             continue
-                    moved = await drive.move(folder, target_dir, before_send=run.check if run else None)
+                    moved = await drive.move(folder, move_target, before_send=run.check if run else None)
                     if moved and source_directory is not None:
                         with cd2_read_lane('receipt'):
-                            relocated = await drive.stat(f'{target_dir}/{name}')
+                            relocated = await drive.stat(destination)
                         moved = bool(relocated and relocated.directory and relocated.id == source_directory.id)
-                    if moved and not nested:
-                        moved_tops.add(top)
+                    if moved:
+                        moved_folders.add(folder)
                     if run:
                         if moved:
-                            self.note(run, f'已移走{label} {folder} → {target_dir}/{name}')
+                            self.note(run, f'已移走{label} {folder} → {destination}')
                         else:
                             self.note(run, f'{label}移动未确认：{folder}', 'warning')
             except (DriveError, Review) as error:
                 if run:
                     self.note(run, f'{label}处理未确认 {folder} · {error}', 'warning')
+        return moved_folders
 
     @staticmethod
     async def require_folder(drive, path, preview):
@@ -2077,7 +2122,7 @@ class Organizer:
             raise DriveError(f'CD2 将目录标记为只读 {path}')
         return folder
 
-    async def walk(self, drive, root, run=None, concurrency=1):
+    async def walk(self, drive, root, run=None, concurrency=1, *, on_empty=None):
         limit = max(1, int(concurrency or 1))
         cursor = run.cursor if run and run.cursor else ScanCursor([root.path], {root.id})
         if run:
@@ -2120,8 +2165,11 @@ class Organizer:
                         done, _ = await asyncio.wait({current_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
                         if stop_task in done:
                             raise ScanStopped
-                    cursor.entries = await current_task
+                    entries = await current_task
                     current_task = None
+                    if not entries and on_empty is not None and directory != root.path:
+                        await on_empty(directory)
+                    cursor.entries = entries
                     cursor.pending.pop()
                     cursor.offset = 0
                     cursor.counted = False
