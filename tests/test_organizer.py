@@ -7,7 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 from posixpath import basename, dirname, splitext
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import asyncio
 import grpc
@@ -980,6 +980,24 @@ tv:
                          [('timeout', None), ('timeout', None), ('success', 200)])
         self.assertNotIn('token in exception body', str(calls))
 
+    async def test_tmdb_season_not_found_is_reused_within_one_scan(self):
+        path = '/tv/241/season/3'
+        filenames = ('样本剧 - S03E01.mkv', '样本剧 - S03E02.mkv')
+        responses = iter((httpx.Response(404), httpx.Response(200, json={'episodes': [{'episode_number': 1}]})))
+        config = self.scan.config()
+        rules = self.scan.rules(config)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: next(responses))) as client:
+            lookup = TMDB(client, config, rules, store=self.store, run_id=1)
+            for filename in filenames:
+                self.assertIsNone(await lookup.request(path, filename))
+            next_scan = TMDB(client, config, rules, store=self.store, run_id=2)
+            self.assertEqual(await next_scan.request(path, filenames[0]), {'episodes': [{'episode_number': 1}]})
+
+        calls = self.store.organizer_calls('tmdb', 1, None, 1)['items']
+        self.assertEqual([(row['run_id'], row['state'], row['http_status']) for row in calls],
+                         [(2, 'success', 200), (1, 'no_result', 404)])
+
     async def test_ai_timeout_records_review_and_finishes_the_rest_of_the_run(self):
         self.scan.save({'stable_seconds': 0})
         self.scan.save_recognition({'ai_url': 'https://model.example/v1/chat/completions', 'ai_model': 'mock'})
@@ -1642,47 +1660,78 @@ tv:
         self.assertIn(f'{folders["new_arrival"]}/刚转存.mkv', self.drive.entries)
         self.assertEqual({item['state'] for item in self.scan.status()['items']}, {'done', 'review'})
 
-    async def test_full_scan_recycles_discovered_empty_folders_before_continuing(self):
+    async def test_full_scan_recycles_empty_folders_in_parallel_with_video_discovery(self):
         processed = '/115open/整理后残留'
-        self.scan.save({'mode': 'mp_wash', 'wash': False, 'scan_concurrency': 1, 'processed_dir': processed})
+        self.scan.save({'mode': 'mp_wash', 'wash': False, 'scan_concurrency': 1, 'processed_dir': processed,
+                        'stable_seconds': 0})
         later = f'{SOURCE}/稍后扫描'
+        video = f'{later}/流浪地球 (2019) [tmdbid-535167].mkv'
         parent = f'{SOURCE}/电影'
         empty = f'{parent}/旧空片名'
+        another = f'{parent}/另一个空片名'
         stale = f'{parent}/有新内容'
+        replaced = f'{parent}/同路径已替换'
         conflict = f'{parent}/同名'
         transfer_target = f'{parent}/接收转存'
         self.store.set('guangya_mount', '/115open')
         self.store.set('target', {'id': 'inbox', 'name': transfer_target.removeprefix('/115open')})
-        for folder in (later, parent, transfer_target, conflict, stale, empty, f'{RETIRED}/同名', processed):
+        for folder in (later, parent, transfer_target, conflict, stale, replaced, empty, another,
+                       f'{RETIRED}/同名', processed):
             self.drive.add_folder(folder)
-        self.drive.add(f'{later}/说明.txt', 'notes')
+        self.drive.add(video, 'new-video')
         self.drive.add(f'{stale}/新到字幕.srt', 'new')
 
         await self.scan.scan(preview=True)
         self.assertEqual(self.drive.writes, [])
         children = self.drive.children
+        move_file = self.drive.move
         dest = f'{RETIRED}/旧空片名'
+        other_dest = f'{RETIRED}/另一个空片名'
+        reading_retired, release_retired, video_submitted = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
         async def list_with_stale_empty(path, refresh=False):
-            if path == later:
-                self.assertIn(('move', empty, dest), self.drive.writes)
+            if path == RETIRED and refresh:
+                reading_retired.set()
+                await release_retired.wait()
+                self.drive.entries[replaced] = replace(self.drive.entries[replaced], id='replacement-folder')
             if path == stale and not refresh:
                 return []
             return await children(path, refresh=refresh)
 
-        with patch.object(self.drive, 'children', side_effect=list_with_stale_empty):
-            await self.scan.scan()
-        moves = [write[1:] for write in self.drive.writes if write[0] == 'move']
-        self.assertEqual(moves[0], (empty, dest))
-        self.assertEqual(len(moves), 2)
-        duplicate_source, duplicate_target = moves[1]
+        async def watch_move(source, destination, *, before_send=None):
+            result = await move_file(source, destination, before_send=before_send)
+            if source == video:
+                video_submitted.set()
+            return result
+
+        with (patch.object(self.drive, 'children', side_effect=list_with_stale_empty) as lists,
+              patch.object(self.drive, 'stat', wraps=self.drive.stat) as stats,
+              patch.object(self.drive, 'move', side_effect=watch_move)):
+            task = asyncio.create_task(self.scan.scan())
+            try:
+                await asyncio.wait_for(reading_retired.wait(), 3)
+                await asyncio.wait_for(video_submitted.wait(), 3)
+                self.assertIn(empty, self.drive.entries)
+            finally:
+                release_retired.set()
+                await asyncio.wait_for(task, 3)
+        self.assertEqual(lists.await_args_list.count(call(RETIRED, refresh=True)), 1)
+        # A move to the common recycle directory only does a point lookup to verify its receipt.
+        for destination in (dest, other_dest):
+            self.assertEqual(stats.await_args_list.count(call(destination)), 1)
+        moves = [write[1:] for write in self.drive.writes if write[0] == 'move' and write[1] in (another, empty, conflict)]
+        self.assertEqual(moves[:2], [(another, other_dest), (empty, dest)])
+        self.assertEqual(len(moves), 3)
+        duplicate_source, duplicate_target = moves[2]
         self.assertEqual(duplicate_source, conflict)
         self.assertTrue(duplicate_target.startswith(f'{RETIRED}/同名空目录-'))
         self.assertTrue(duplicate_target.endswith('/同名'))
         self.assertIn(duplicate_target, self.drive.entries)
         self.assertNotIn(empty, self.drive.entries)
+        self.assertNotIn(another, self.drive.entries)
         self.assertNotIn(f'{processed}/旧空片名', self.drive.entries)
         self.assertIn(stale + '/新到字幕.srt', self.drive.entries)
+        self.assertEqual(self.drive.entries[replaced].id, 'replacement-folder')
         self.assertIn(transfer_target, self.drive.entries)
         self.assertNotIn(conflict, self.drive.entries)
         self.assertEqual(self.drive.entries[f'{RETIRED}/同名'].id, f'{RETIRED}/同名-folder')
@@ -1691,6 +1740,95 @@ tv:
         with patch.object(self.drive, 'children', wraps=children) as listing:
             await self.scan.scan()
         self.assertNotIn(empty, [call.args[0] for call in listing.await_args_list])
+
+    async def test_pause_keeps_queued_empty_folders_for_resume(self):
+        self.scan.save({'mode': 'mp_wash', 'stable_seconds': 0})
+        folders = (f'{SOURCE}/第一处空目录', f'{SOURCE}/第二处空目录')
+        for folder in folders:
+            self.drive.add_folder(folder)
+        listing = self.drive.children
+        retired_started, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_retired_listing(path, refresh=False):
+            if path == RETIRED:
+                retired_started.set()
+                await release.wait()
+            return await listing(path, refresh=refresh)
+
+        run_id = self.scan.start(1)
+        with patch.object(self.drive, 'children', side_effect=slow_retired_listing):
+            task = asyncio.create_task(self.scan.execute_run(self.scan.ready_run()))
+            try:
+                await asyncio.wait_for(retired_started.wait(), 3)
+
+                async def discovery_finished():
+                    while not self.scan.active_run.progress.discovery_done:
+                        await asyncio.sleep(.01)
+
+                await asyncio.wait_for(discovery_finished(), 3)
+                self.scan.stop(1, pause=True)
+                await asyncio.wait_for(task, 3)
+            finally:
+                release.set()
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(self.drive.writes, [])
+        payload = self.store.rows('SELECT payload FROM organizer_scan_checkpoints WHERE run_id=?', (run_id,))[0]['payload']
+        self.assertEqual(list(json.loads(payload)['pending_empty_folders'].items()),
+                         [(folder, self.drive.entries[folder].id) for folder in reversed(folders)])
+        self.assertEqual(self.scan.start(1), run_id)
+        with patch.object(self.drive, 'children', wraps=listing) as lists:
+            await self.scan.execute_run(self.scan.ready_run())
+        self.assertNotIn(SOURCE, [call.args[0] for call in lists.await_args_list])
+        self.assertEqual(self.drive.writes, [('move', folder, f'{RETIRED}/{basename(folder)}') for folder in reversed(folders)])
+
+    async def test_empty_folder_recycling_falls_back_to_point_lookup_when_target_listing_fails(self):
+        self.scan.save({'mode': 'mp_wash'})
+        folder = f'{SOURCE}/空片名'
+        existing = f'{RETIRED}/空片名'
+        self.drive.add_folder(folder)
+        self.drive.add_folder(existing)
+        listing = self.drive.children
+
+        async def list_without_retired(path, refresh=False):
+            if path == RETIRED and refresh:
+                raise DriveError('淘汰目录本次列表不可用')
+            return await listing(path, refresh=refresh)
+
+        with patch.object(self.drive, 'children', side_effect=list_without_retired) as lists:
+            await self.scan.scan()
+        self.assertEqual(lists.await_args_list.count(call(RETIRED, refresh=True)), 1)
+        moves = [entry for entry in self.drive.writes if entry[0] == 'move']
+        self.assertEqual(len(moves), 1)
+        self.assertTrue(moves[0][2].startswith(f'{RETIRED}/同名空目录-'))
+        self.assertIn(moves[0][2], self.drive.entries)
+        self.assertIn(existing, self.drive.entries)
+
+    async def test_empty_folder_keeps_source_when_destination_appears_after_batch_lookup(self):
+        self.scan.save({'mode': 'mp_wash'})
+        folder = f'{SOURCE}/空片名'
+        destination = f'{RETIRED}/空片名'
+        self.drive.add_folder(folder)
+        empty_directory, move_file = self.drive.empty_directory, self.drive.move
+
+        async def verify_and_add_conflict(path):
+            result = await empty_directory(path)
+            if path == folder:
+                self.drive.add_folder(destination)
+            return result
+
+        async def skip_existing(source, parent, *, before_send=None):
+            if f'{parent}/{basename(source)}' in self.drive.entries:
+                return False
+            return await move_file(source, parent, before_send=before_send)
+
+        with (patch.object(self.drive, 'empty_directory', side_effect=verify_and_add_conflict),
+              patch.object(self.drive, 'move', side_effect=skip_existing) as moves):
+            await self.scan.scan()
+        moves.assert_awaited_once()
+        self.assertIn(folder, self.drive.entries)
+        self.assertEqual(self.drive.entries[destination].id, destination + '-folder')
 
     async def test_retirement_suffix_increments_on_double_conflict_and_case_collision(self):
         self.scan.save({'wash': True})
@@ -2430,7 +2568,7 @@ class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_configured_qps_is_shared_between_all_pipeline_stages(self):
         source = '/光鸭云盘/in'
-        for limit in (1, 2, 5, 7):
+        for limit in (1, 2, 4, 5, 7):
             with self.subTest(limit=limit):
                 clock = CD2TestClock()
                 starts = []

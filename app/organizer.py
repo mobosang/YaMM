@@ -42,6 +42,7 @@ SYNC_INTERVAL = 6 * 3600
 STABLE_SECONDS = 5
 DISCOVERY_QUEUE_SIZE = 64
 MOVE_QUEUE_SIZE = 16
+EMPTY_FOLDER_BATCH_SIZE = 32
 SECRET_KEYS = ('cd2_token', 'tmdb_token', 'ai_token')
 RECOGNITION_KEYS = ('tmdb_token', 'tmdb_credentials', 'ai_url', 'ai_model', 'ai_token', 'ai_providers', 'ai_timeout')
 PLAN_SETTINGS = ('cd2_url', 'source', 'archive', 'retired', 'wash', 'mode')
@@ -127,15 +128,18 @@ class ScanCursor:
     entries: list = field(default_factory=list)
     offset: int = 0
     counted: bool = False
+    pending_directory_ids: dict[str, str] = field(default_factory=dict)
 
     def snapshot(self):
         return {'pending': self.pending, 'visited': sorted(self.visited),
-                'entries': [asdict(entry) for entry in self.entries[self.offset:]], 'counted': self.counted}
+                'entries': [asdict(entry) for entry in self.entries[self.offset:]], 'counted': self.counted,
+                'pending_directory_ids': self.pending_directory_ids}
 
     @classmethod
     def restore(cls, data):
         return cls(data['pending'], set(data['visited']),
-                   [checkpoint_entry(entry) for entry in data['entries']], counted=data['counted'])
+                   [checkpoint_entry(entry) for entry in data['entries']], counted=data['counted'],
+                   pending_directory_ids=data.get('pending_directory_ids', {}))
 
 
 @dataclass(frozen=True)
@@ -183,6 +187,7 @@ class ScanProgress:
     checking_action: str = ''
     rechecking_stability: bool = False
     moving_file: str = ''
+    recycling_folder: str = ''
 
     def queue_at_capacity(self, stage):
         if self.queues is None:
@@ -206,9 +211,11 @@ class ScanProgress:
                 directory_action = '等待核对队列腾出位置'
             checks, moves = self.queues
             checking_action = self.checking_action or ('正在复查文件稳定性' if self.rechecking_stability else '')
+            recycling_file = f'清理空目录 · {basename(self.recycling_folder)}' if self.recycling_folder else ''
             pipeline = {
                 'directory_action': directory_action or ('本轮目录读取结束' if self.discovery_done else '准备读取目录'),
-                'checking_file': self.checking_file, 'checking_action': checking_action, 'moving_file': self.moving_file,
+                'checking_file': self.checking_file, 'checking_action': checking_action,
+                'moving_file': self.moving_file or recycling_file,
                 'waiting_check': checks.qsize(), 'check_capacity': checks.maxsize,
                 'waiting_move': moves.qsize(), 'move_capacity': moves.maxsize,
             }
@@ -221,6 +228,9 @@ class ScanProgress:
                 if checking_action:
                     phase = 'planning'
                     current_action = f'{checking_action}：{current_file}' if current_file else checking_action
+                elif self.discovery_done and self.recycling_folder and phase != 'waiting_stable':
+                    phase, current_file = 'cleanup', basename(self.recycling_folder)
+                    current_action = f'正在清理旧空目录：{self.recycling_folder}'
                 elif phase != 'waiting_stable':
                     phase, current_action = 'scanning', directory_action or '正在处理已发现的文件'
         return {
@@ -247,6 +257,7 @@ class ScanRun:
     scan_identity: list | None = None
     cursor: ScanCursor | None = None
     pending_entries: dict[str, Entry] = field(default_factory=dict)
+    pending_empty_folders: dict[str, str | None] = field(default_factory=dict)
     backlog_after: str = ''
     backlog_queued: int = 0
     touched_folders: set = field(default_factory=set)
@@ -272,6 +283,7 @@ class ScanRun:
             'scanned': self.scanned, 'processed': self.processed, 'results': self.results,
             'stability_due': self.stability_due,
             'pending_entries': [asdict(entry) for entry in self.pending_entries.values()],
+            'pending_empty_folders': self.pending_empty_folders,
             'backlog_after': self.backlog_after, 'backlog_queued': self.backlog_queued,
             'touched_folders': sorted(self.touched_folders),
             'ai_timeouts': [(record_id, asdict(entry)) for record_id, entry in self.ai_timeouts],
@@ -291,6 +303,7 @@ class ScanRun:
         for path in data.get('recheck_paths') or []:
             self.stability_due.setdefault(path, data.get('settle_until', 0))
         self.pending_entries = {item['path']: checkpoint_entry(item) for item in data.get('pending_entries', [])}
+        self.pending_empty_folders = data.get('pending_empty_folders', {})
         self.backlog_after = data.get('backlog_after', '')
         self.backlog_queued = data.get('backlog_queued', 0)
         self.touched_folders = set(data['touched_folders'])
@@ -1587,6 +1600,8 @@ class Organizer:
         rate_queue = (guangya_request_queue()
                       if isinstance(read_drive, CD2) and read_drive.uses_guangya(source.path, config['archive']) else None)
         pending = state.pending_entries
+        empty_folders = state.pending_empty_folders
+        empty_ready = asyncio.Event()
         failures = []
         replay = list(pending.values())
         refreshed = {}
@@ -1624,9 +1639,49 @@ class Organizer:
                     state.backlog_queued += 1
                 await put_check((entry, fresh, dirname(entry.path) == saved_directory), walking=not backlog)
 
-        async def recycle_empty(folder):
-            moved = await self.move_residual_folders(drive, scope, config, (folder,), run, discovered=True)
-            state.touched_folders.difference_update(moved)
+        def enqueue_empty_folder(folder, folder_id):
+            empty_folders[folder] = folder_id
+            empty_ready.set()
+
+        async def recycle_empty_folders():
+            target_names = None
+            remaining = 0
+            try:
+                while True:
+                    state.check()
+                    if not empty_folders:
+                        if progress.discovery_done:
+                            return
+                        empty_ready.clear()
+                        await state.wait_interruptible(empty_ready.wait())
+                        continue
+                    folder = next(iter(empty_folders))
+                    progress.recycling_folder = folder
+                    with cd2_read_lane('status', borrow_idle=True):
+                        if remaining == 0:
+                            # The raw read can overlap video work without populating the writer's directory cache.
+                            try:
+                                target_names = {
+                                    entry.name.casefold() for entry in await state.wait_interruptible(
+                                        read_drive.children(config['retired'], refresh=True))
+                                }
+                            except DriveError:
+                                # Per-folder lookup can still handle an unavailable listing or a missing recycle folder.
+                                target_names = None
+                            remaining = EMPTY_FOLDER_BATCH_SIZE
+                        moved = await self.move_residual_folders(
+                            drive, scope, config, (folder,), run, discovered_ids=empty_folders, target_names=target_names)
+                    state.touched_folders.difference_update(moved)
+                    empty_folders.pop(folder)
+                    remaining -= 1
+                    progress.recycling_folder = ''
+            except ScanStopped:
+                return
+            except Exception as error:
+                failures.append(error)
+                state.stop.set()
+            finally:
+                progress.recycling_folder = ''
 
         async def discover_files():
             try:
@@ -1634,7 +1689,7 @@ class Organizer:
                     await put_check((entry, False, True))
                 walker = (self.walk_targeted(read_drive, source, only_paths, state, failures=directory_failures)
                           if only_paths else self.walk(read_drive, source, state, concurrency=config['scan_concurrency'],
-                                                       on_empty=recycle_empty if config['retired'] else None))
+                                                       on_empty=enqueue_empty_folder if config['retired'] else None))
                 async with aclosing(walker):
                     async for entry in walker:
                         await enqueue(entry, fresh=bool(only_paths))
@@ -1645,6 +1700,7 @@ class Organizer:
             finally:
                 progress.current_directory = ''
                 progress.discovery_done = True
+                empty_ready.set()
 
         async def discover_backlog():
             if not run or only_paths:
@@ -1863,8 +1919,11 @@ class Organizer:
             producer = asyncio.create_task(produce_checks())
             checker = asyncio.create_task(check_files())
             writer = asyncio.create_task(move_files())
+        tasks = [producer, checker, writer]
+        if config['retired'] and (not only_paths or empty_folders):
+            tasks.append(asyncio.create_task(recycle_empty_folders()))
         try:
-            await asyncio.gather(producer, checker, writer, return_exceptions=True)
+            await asyncio.gather(*tasks, return_exceptions=True)
         finally:
             progress.queues = None
             progress.checking_file = progress.moving_file = progress.current_directory = ''
@@ -2043,7 +2102,10 @@ class Organizer:
                 UNION ALL SELECT target_name FROM jobs WHERE status='queued'
             ) WHERE rtrim(target_name, '/')=? OR instr(target_name, ?)=1 LIMIT 1""", (relative, prefix)))
 
-    async def move_residual_folders(self, drive, scope, config, folders, run=None, *, discovered=False):
+    async def move_residual_folders(self, drive, scope, config, folders, run=None, *,
+                                    discovered_ids: dict[str, str | None] | None = None,
+                                    target_names: set[str] | None = None):
+        discovered = discovered_ids is not None
         target_dir = config['retired' if discovered else 'processed_dir']
         mount = '/' + target_dir.split('/')[1]
         moved_folders = set()
@@ -2065,6 +2127,7 @@ class Organizer:
             )
             if unfinished:
                 continue
+            expected_id = discovered_ids.get(folder) if discovered else None
             try:
                 async with self.operation_lock:
                     if run:
@@ -2080,14 +2143,17 @@ class Organizer:
                     name = basename(folder)
                     move_target = target_dir
                     destination = f'{move_target}/{name}'
-                    # A point lookup avoids refreshing the entire recycle directory for every empty folder.
-                    existing = (await drive.stat(destination) if discovered
-                                else find_exact(await drive.children(target_dir, refresh=True), name))
-                    checked_empty = None
-                    if existing is not None and discovered:
+                    if discovered and target_names is not None:
+                        exists = name.casefold() in target_names
+                    elif discovered:
+                        exists = await drive.stat(destination) is not None
+                    else:
+                        exists = find_exact(await drive.children(target_dir, refresh=True), name) is not None
+                    if exists and discovered:
                         checked_empty = await drive.empty_directory(folder)
-                        if checked_empty is None:
+                        if checked_empty is None or (expected_id is not None and checked_empty.id != expected_id):
                             continue
+                        expected_id = checked_empty.id
                         suffix = hashlib.sha256(f'{folder}\0{checked_empty.id}'.encode()).hexdigest()[:16]
                         bucket = f'同名空目录-{suffix}'
                         move_target = f'{target_dir}/{bucket}'
@@ -2097,17 +2163,19 @@ class Organizer:
                             await drive.mkdir(target_dir, bucket)
                         await self.require_folder(drive, move_target, False)
                         destination = f'{move_target}/{name}'
-                        existing = await drive.stat(destination)
-                    if existing is not None:
+                        exists = await drive.stat(destination) is not None
+                    if exists:
                         if run:
                             self.note(run, f'{label}目标已存在同名项目，跳过移动：{folder}', 'warning')
                         continue
                     source_directory = None
                     if empty_only:
                         source_directory = await drive.empty_directory(folder)
-                        if (source_directory is None
-                                or (checked_empty is not None and source_directory.id != checked_empty.id)):
+                        if source_directory is None or (expected_id is not None and source_directory.id != expected_id):
                             continue
+                    if target_names is not None and move_target == target_dir:
+                        # Reserve attempted names too, since an unconfirmed move may already occupy the destination.
+                        target_names.add(name.casefold())
                     moved = await drive.move(folder, move_target, before_send=run.check if run else None)
                     if moved and source_directory is not None:
                         with cd2_read_lane('receipt'):
@@ -2180,9 +2248,10 @@ class Organizer:
                     entries = await current_task
                     current_task = None
                     if not entries and on_empty is not None and directory != root.path:
-                        await on_empty(directory)
+                        on_empty(directory, cursor.pending_directory_ids.get(directory))
                     cursor.entries = entries
                     cursor.pending.pop()
+                    cursor.pending_directory_ids.pop(directory, None)
                     cursor.offset = 0
                     cursor.counted = False
                     if not cursor.entries:
@@ -2191,6 +2260,7 @@ class Organizer:
                 if entry.directory and entry.id not in cursor.visited and not entry.name.startswith('.'):
                     cursor.visited.add(entry.id)
                     cursor.pending.append(entry.path)
+                    cursor.pending_directory_ids[entry.path] = entry.id
                 elif video(entry):
                     yield entry
                 cursor.offset += 1

@@ -197,6 +197,7 @@ class TMDB:
                     result.http_status = response.status_code
                     if response.status_code == 404:
                         result.state, result.response_detail = 'no_result', 'HTTP 404 Not Found'
+                        self.cache[key] = None
                         return None
                     if response.status_code == 429:
                         result.state, result.response_detail = 'rate_limited', 'HTTP 429 Too Many Requests'
