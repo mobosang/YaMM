@@ -243,6 +243,13 @@ test('STRM and Organizer pages poll live progress without reloading settings', (
   assert.match(polling, /requestRef\.current\?\.abort\(\)/);
 });
 
+test('STRM has a stop action for the current plan and run', () => {
+  const strm = readSrc('pages/StrmPage.tsx');
+  assert.match(strm, /\/api\/strm\/stop\?plan_id=\$\{planId\}&run_id=\$\{runId\}.*method: "POST"/);
+  assert.match(strm, /disabled=\{runId === undefined \|\| stopping\}[\s\S]*stopRun\(p\.id, runId\)[\s\S]*<Square \/> 停止/);
+  assert.match(strm, /stopped: "已停止"/);
+});
+
 test('Organizer and STRM request logs show the mask returned by their own history endpoint', () => {
   const organizer = readSrc('pages/OrganizerPage.tsx');
   const strm = readSrc('pages/StrmPage.tsx');

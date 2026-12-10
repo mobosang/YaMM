@@ -49,6 +49,8 @@ class StrmProgress:
     phase_started: float = field(default_factory=time.monotonic)
     counts: Counter = field(default_factory=Counter)
     drive: CD2 | None = None
+    run_id: int | None = None
+    stop_requested: bool = False
 
     def set_stage(self, phase, *, directory=None, resource=''):
         self.phase, self.resource = phase, resource
@@ -419,7 +421,7 @@ class Strm:
             return None
         if plan_id not in self.next_full:
             last = self.store.rows("""SELECT finished FROM strm_runs WHERE plan_id=?
-                AND trigger IN ('manual','poll') AND state IN ('done','failed') AND finished IS NOT NULL
+                AND trigger IN ('manual','poll') AND state IN ('done','failed','stopped') AND finished IS NOT NULL
                 ORDER BY id DESC LIMIT 1""", (plan_id,))
             if last:
                 self.next_full[plan_id] = last[0]['finished'] + interval
@@ -512,6 +514,8 @@ class Strm:
             FROM strm_runs WHERE plan_id=? ORDER BY id DESC LIMIT 1''', (plan_id,))
         run = runs[0] if runs else None
         if run and run['state'] == 'running' and self.plan_running == plan_id and self.scan_progress is not None:
+            if self.scan_progress.stop_requested:
+                run['state'] = 'stopping'
             for key in ('generated', 'unchanged', 'removed', 'issues'):
                 run[key] = self.scan_progress.counts[key]
         return {'run': run, 'events': events[:25], 'before': before,
@@ -523,6 +527,7 @@ class Strm:
         else:
             status = {'plan_id': self.plan_running, 'resource': self.current_resource}
             if self.scan_progress is not None:
+                status.update(run_id=self.scan_progress.run_id, stopping=self.scan_progress.stop_requested)
                 status['step'] = self.scan_progress.status()
         if preview_id is not None:
             progress = self.preview_progress.get(preview_id)
@@ -703,9 +708,20 @@ class Strm:
         run_id = self.store.execute("INSERT INTO strm_runs(plan_id,trigger,state,started) VALUES (?,?,'running',?)",
                                     (plan_id, trigger, time.time())).lastrowid
         self.plan_running = plan_id
-        self.scan_progress = StrmProgress(config['source'], phase='checking_output')
+        self.scan_progress = StrmProgress(config['source'], phase='checking_output', run_id=run_id)
         self.running = asyncio.create_task(self.scan(plan_id, config, run_id, paths))
         return run_id
+
+    def stop(self, plan_id, run_id):
+        progress = self.scan_progress
+        if self.plan_running != plan_id or progress is None or progress.run_id != run_id:
+            return False
+        if not progress.stop_requested:
+            progress.stop_requested = True
+            # Finish an in-flight resource, including subtitle writes delegated to Go.
+            if progress.phase in ('checking_source', 'listing', 'pruning'):
+                self.running.cancel()
+        return True
 
     def insert_generation_event(self, plan_id, run_id, created, state, source='', output='', message=''):
         self.store.db.execute('''INSERT INTO strm_events(plan_id,run_id,created,state,source,output,message)
@@ -995,12 +1011,14 @@ class Strm:
             counts['removed'] += int(removed_pointer)
 
     async def scan(self, plan_id, config, run_id, paths):
-        metadata = StrmMetadata(self.http, self.organizer.recognition_config(), self.store, config['profile_id'],
-                                pool=self.organizer.tmdb_pool, plan_id=plan_id)
         progress = self.scan_progress or StrmProgress(config['source'])
         counts = progress.counts
-        state, message, directory_bytes = 'done', '', 0
+        state, message = 'done', ''
         try:
+            if progress.stop_requested:
+                return
+            metadata = StrmMetadata(self.http, self.organizer.recognition_config(), self.store, config['profile_id'],
+                                    pool=self.organizer.tmdb_pool, plan_id=plan_id)
             base, directory = self.local_output(config['output'])
             Exports(base).mkdir(directory)
             if not os.access(directory, os.W_OK | os.X_OK):
@@ -1029,12 +1047,14 @@ class Strm:
                             seen.add(entry.path)
                             progress.set_stage('checking_video', directory=str(PurePosixPath(entry.path).parent), resource=entry.name)
                             await self.generate(plan_id, config, drive, metadata, exports, entry, counts, run_id, dir_cache=dir_cache)
+                            if progress.stop_requested:
+                                return
                     progress.set_stage('pruning', directory=scope)
                     await self.prune(plan_id, config, drive, exports, root, scope, seen, counts)
-                directory_bytes = drive.directory_bytes
         except asyncio.CancelledError:
             state = 'interrupted'
-            raise
+            if not progress.stop_requested:
+                raise
         except (DriveError, Review, ValueError, OSError) as error:
             state = 'failed'
             message = '本地输出目录不可访问' if isinstance(error, OSError) else _sanitize_error_urls(error)
@@ -1042,6 +1062,9 @@ class Strm:
             log.exception('STRM plan %d failed', plan_id)
             state, message = 'failed', '运行发生错误，请查看服务日志'
         finally:
+            if progress.stop_requested and state in ('done', 'interrupted'):
+                state = 'stopped'
+            directory_bytes = progress.drive.directory_bytes if progress.drive is not None else 0
             self.plan_running = None
             self.scan_progress = None
             finished = time.time()

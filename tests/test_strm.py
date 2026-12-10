@@ -189,6 +189,86 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((self.out / STREAM).exists())
         self.assertEqual(self.strm.live_status(), {'plan_id': None, 'resource': ''})
 
+    async def test_stop_targets_only_the_requested_run_even_before_it_starts(self):
+        run_id = self.strm.start(self.plan)
+        self.assertFalse(self.strm.stop(self.plan + 1, run_id))
+        self.assertTrue(self.strm.stop(self.plan, run_id))
+        self.assertTrue(self.strm.stop(self.plan, run_id))
+        await asyncio.wait_for(self.strm.running, 2)
+        self.assertEqual(self.strm.logs(self.plan)['run']['state'], 'stopped')
+        self.assertFalse((self.out / STREAM).exists())
+
+        next_id = self.strm.start(self.plan)
+        self.assertNotEqual(run_id, next_id)
+        self.assertFalse(self.strm.stop(self.plan, run_id))
+        await asyncio.wait_for(self.strm.running, 2)
+        self.assertEqual(self.strm.logs(self.plan)['run']['state'], 'done')
+        self.assertTrue((self.out / STREAM).is_file())
+
+    async def test_stop_endpoint_cancels_directory_requests_without_pruning(self):
+        from app.main import app
+
+        self.strm.save(self.settings.model_copy(update={'mode': 'poll', 'poll_minutes': 7}), self.plan)
+        await self.scan()
+        self.drive.records.pop(SOURCE + '/' + FILE)
+        listing = asyncio.Event()
+        hold = asyncio.Event()
+
+        async def children(path):
+            listing.set()
+            await hold.wait()
+            return []
+
+        self.drive.children = children
+        run_id = self.strm.start(self.plan, trigger='poll')
+        try:
+            await asyncio.wait_for(listing.wait(), 2)
+            self.assertEqual(self.strm.live_status()['run_id'], run_id)
+            with patch.object(app.state, 'strm', self.strm, create=True):
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://local',
+                                             headers={'X-Sbtg-Client': 'web'}) as client:
+                    response = await client.post('/api/strm/stop', params={'plan_id': self.plan, 'run_id': run_id})
+            self.assertEqual((response.status_code, response.json()), (200, {'stopping': True}))
+            await asyncio.wait_for(self.strm.running, 2)
+        finally:
+            hold.set()
+            await self.strm.running
+
+        run = self.strm.logs(self.plan)['run']
+        self.assertEqual((run['state'], run['removed']), ('stopped', 0))
+        self.assertTrue((self.out / STREAM).is_file())
+        self.strm.next_full.clear()
+        self.assertEqual(self.strm.next_full_scan(self.plan, self.strm.plan(self.plan)), run['finished'] + 420)
+
+    async def test_stop_finishes_current_resource_before_leaving_generation(self):
+        second = SOURCE + '/' + MOVIE + '/作品.2160p.mkv'
+        self.drive.records[second] = Entry(second, 'second', size=100_000, modified='1')
+        writing = asyncio.Event()
+        completed = asyncio.Event()
+        sync_subtitles = self.strm.sync_subtitles
+
+        async def wait_for_subtitles(*args):
+            writing.set()
+            await completed.wait()
+            return await sync_subtitles(*args)
+
+        with patch.object(self.strm, 'sync_subtitles', wait_for_subtitles):
+            run_id = self.strm.start(self.plan, trigger='push', paths=(SOURCE + '/' + MOVIE,))
+            try:
+                await asyncio.wait_for(writing.wait(), 2)
+                self.assertTrue(self.strm.stop(self.plan, run_id))
+                self.assertTrue(self.strm.live_status()['stopping'])
+                self.assertEqual(self.strm.logs(self.plan)['run']['state'], 'stopping')
+                self.assertFalse(self.strm.running.done())
+            finally:
+                completed.set()
+                await asyncio.wait_for(self.strm.running, 2)
+
+        run = self.strm.logs(self.plan)['run']
+        self.assertEqual((run['state'], run['generated']), ('stopped', 1))
+        self.assertTrue((self.out / STREAM).is_file())
+        self.assertFalse((self.out / MOVIE / '作品.2160p.strm').exists())
+
     async def test_preview_exposes_directory_progress_for_the_requested_id(self):
         entered, release = asyncio.Event(), asyncio.Event()
         folder = SOURCE + '/电影'

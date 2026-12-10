@@ -474,6 +474,11 @@ async def strm_run(plan_id: int = Query(..., ge=1)):
     return {'id': app.state.strm.start(plan_id)}
 
 
+@app.post('/api/strm/stop')
+async def strm_stop(plan_id: int = Query(..., ge=1), run_id: int = Query(..., ge=1)):
+    return {'stopping': app.state.strm.stop(plan_id, run_id)}
+
+
 @app.delete('/api/strm/plans/{plan_id}')
 async def strm_delete(plan_id: int):
     app.state.strm.delete(plan_id)

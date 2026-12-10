@@ -1,5 +1,5 @@
 import * as React from "react"
-import { Plus, FolderCog, Play, Eye, Trash2, RefreshCw, LoaderCircle, ScrollText } from "lucide-react"
+import { Plus, FolderCog, Play, Square, Eye, Trash2, RefreshCw, LoaderCircle, ScrollText } from "lucide-react"
 import { toast } from "@/components/ui/toaster"
 import { TmdbRequestLog } from "@/components/TmdbRequestLog"
 import { api, fmtTime } from "@/lib/api"
@@ -40,10 +40,17 @@ type StrmStep = {
   elapsed: number
   step_elapsed: number
 }
-type StrmLive = { plan_id: number | null; resource: string; step?: StrmStep; preview?: (StrmStep & { id: string }) | null }
+type StrmLive = {
+  plan_id: number | null
+  run_id?: number
+  stopping?: boolean
+  resource: string
+  step?: StrmStep
+  preview?: (StrmStep & { id: string }) | null
+}
 
 const logLabels = { generated: "已生成", updated: "已更新", review: "待核对", failed: "任务失败" }
-const runLabels = { running: "生成中", done: "已完成", failed: "失败", interrupted: "已中断" }
+const runLabels = { running: "生成中", stopping: "正在停止", stopped: "已停止", done: "已完成", failed: "失败", interrupted: "已中断" }
 type GenerationLog = {
   before: number | null
   next_before: number | null
@@ -110,6 +117,7 @@ export function StrmPage() {
   const [preview, setPreview] = React.useState<Preview | null>(null)
   const [logPlan, setLogPlan] = React.useState<PreviewPlan | null>(null)
   const [logTab, setLogTab] = React.useState<"generation" | "tmdb">("generation")
+  const [stopPendingRunId, setStopPendingRunId] = React.useState<number | null>(null)
   const previewId = preview?.status === "loading" ? preview.requestId : null
   const progress = useLiveStatus<StrmLive>(previewId ? `/api/strm/live?preview_id=${previewId}` : "/api/strm/live")
   const previewStep = progress.data?.preview?.id === previewId ? progress.data.preview : null
@@ -150,6 +158,20 @@ export function StrmPage() {
       toast.error(e.message || "加载 STRM 数据失败")
     }
   }, [])
+
+  const stopRun = async (planId: number, runId: number) => {
+    setStopPendingRunId(runId)
+    try {
+      const result = await api<{ stopping: boolean }>(`/api/strm/stop?plan_id=${planId}&run_id=${runId}`, { method: "POST" })
+      progress.updateData((previous) => (
+        previous.run_id === runId && result.stopping ? { ...previous, stopping: true } : previous
+      ))
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "停止 STRM 失败")
+    } finally {
+      setStopPendingRunId(null)
+    }
+  }
 
   const cancelPreviewRequest = React.useCallback(() => {
     const request = previewRequestRef.current
@@ -385,6 +407,8 @@ export function StrmPage() {
               ) : (
                 data.plans.map((p: any) => {
                   const running = progress.data ? progress.data.plan_id === p.id : Boolean(p.running)
+                  const runId = running ? progress.data?.run_id : undefined
+                  const stopping = running && (progress.data?.stopping || stopPendingRunId === runId)
                   const resource = running ? progress.data?.resource : undefined
                   const step = running ? progress.data?.step : undefined
                   const currentPath = step?.resource || resource || step?.directory || ""
@@ -397,8 +421,8 @@ export function StrmPage() {
                     </td>
                     <td className="py-2.5 px-3">
                       <div className="flex flex-wrap items-center gap-2">
-                        <Badge variant={running ? "success" : "outline"} dot>
-                          {running ? "运行中" : p.mode === "push" ? "推送监听" : p.mode === "poll" ? "定时轮询" : "手动模式"}
+                        <Badge variant={running && !stopping ? "success" : "outline"} dot>
+                          {stopping ? "正在停止" : running ? "运行中" : p.mode === "push" ? "推送监听" : p.mode === "poll" ? "定时轮询" : "手动模式"}
                         </Badge>
                         {running && progress.failed && <span className="text-xs text-muted-foreground">进度刷新失败</span>}
                         {running && !progress.failed && (
@@ -426,12 +450,14 @@ export function StrmPage() {
                         <Button
                           variant="outline"
                           size="sm"
+                          disabled={running}
                           onClick={async () => {
                             try {
                               await api(`/api/strm/run?plan_id=${encodeURIComponent(p.id)}`, {
                                 method: "POST",
                               })
                               toast.success("已触发 STRM 扫描")
+                              progress.updateData((previous) => previous)
                               load()
                             } catch (e: any) {
                               toast.error(e.message)
@@ -439,6 +465,14 @@ export function StrmPage() {
                           }}
                         >
                           <Play /> 扫描
+                        </Button>
+                        <Button
+                          variant={running ? "destructive" : "outline"}
+                          size="sm"
+                          disabled={runId === undefined || stopping}
+                          onClick={() => runId !== undefined && stopRun(p.id, runId)}
+                        >
+                          <Square /> 停止
                         </Button>
                         <Button variant="outline" size="sm" onClick={() => {
                           setLogTab("generation")
