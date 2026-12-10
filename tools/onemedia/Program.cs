@@ -3,6 +3,9 @@ using System.Net.Http.Headers;
 using System.Text.Json;
 using RecursiveAI.OneMedia;
 using RecursiveAI.OneMedia.Codecs;
+using RecursiveAI.OneMedia.IsoBmff;
+using RecursiveAI.OneMedia.Matroska;
+using RecursiveAI.OneMedia.Metadata;
 
 using var client = new HttpClient(new SocketsHttpHandler {
     UseProxy = false,
@@ -54,21 +57,61 @@ static async Task<string> ProbeOneAsync(HttpClient client, Input input)
 
     try
     {
+        var source = new RangedMediaSource(input.Size, ReadRange);
         await using var media = await Media.OpenAsync(input.Size, ReadRange, cancellationToken: deadline.Token);
         if (budgetExceeded)
             throw new IOException();
+        HashSet<long> chapterTrackIds = [];
+        IReadOnlyList<Chapter> chapterList = [];
+        Dictionary<long, MatroskaProbeMetadata.VideoColour> containerColours = [];
+        try
+        {
+            if (media.AsyncDemuxer is MatroskaAsyncDemuxer matroska)
+            {
+                containerColours = await MatroskaProbeMetadata.ReadVideoColoursAsync(
+                    source, matroska.Entries, input.Budget, deadline.Token);
+                chapterList = await MatroskaProbeMetadata.ReadChaptersAsync(source, input.Budget, deadline.Token);
+            }
+            else
+            {
+                var iso = media.AsyncDemuxer as IsoBmffAsyncDemuxer;
+                if (iso is not null)
+                    chapterTrackIds = await IsoChapterTracks.FindIdsAsync(source, iso.Movie, deadline.Token);
+
+                // Retain native chapter names and times when the library provides them.
+                chapterList = (await media.ReadMetadataAsync(deadline.Token)).Chapters;
+                if (iso is not null && chapterList.Count == 0 && chapterTrackIds.Count != 0)
+                    chapterList = await IsoChapterTracks.ReadChaptersAsync(iso, chapterTrackIds, deadline.Token);
+            }
+        }
+        catch (Exception)
+        {
+            // Track metadata is already available if optional metadata is
+            // malformed or uses the rest of the byte or time budget.
+        }
+        var chapters = chapterList.Where(ch => ch.Start.IsKnown)
+            .Select(ch => new {
+                startTicks = ch.Start.ToTicks(TimeSpan.TicksPerSecond, MediaRounding.NearestEven),
+                title = ch.Title,
+            }).ToArray();
+
         var tracks = media.Tracks.Select(track => {
             var codec = track.DescribeCodec();
+            var containerColour = containerColours.GetValueOrDefault(track.Id);
             var color = codec?.Color is { IsSignalled: true } c
                 ? new {
-                    primaries = c.Primaries,
-                    transfer = c.Transfer,
-                    matrix = c.Matrix,
-                    fullRange = c.FullRange,
+                    primaries = (int?)c.Primaries,
+                    transfer = (int?)c.Transfer,
+                    matrix = (int?)c.Matrix,
+                    fullRange = (bool?)c.FullRange,
                 }
-                : null;
+                : containerColour is { } stored
+                    ? new { primaries = stored.Primaries, transfer = stored.Transfer,
+                            matrix = stored.Matrix, fullRange = stored.FullRange }
+                    : null;
             return new {
                 type = track.Kind.ToString(),
+                isChapterTrack = track.Kind == TrackKind.Subtitle && chapterTrackIds.Contains(track.Id),
                 codec = track.Codec.ToString(),
                 codecTag = string.IsNullOrWhiteSpace(track.CodecTag) ? null : track.CodecTag,
                 title = string.IsNullOrWhiteSpace(track.Name) ? null : track.Name,
@@ -80,7 +123,7 @@ static async Task<string> ProbeOneAsync(HttpClient client, Input input)
                 language = track.Language,
                 profile = codec?.ProfileName,
                 level = codec is { Level: >= 0 } ? (int?)codec.Level : null,
-                bitDepth = codec?.BitDepth,
+                bitDepth = codec is { BitDepth: > 0 } ? codec.BitDepth : containerColour?.BitDepth,
                 chroma = codec is not null && codec.Chroma != ChromaFormat.Unknown ? codec.Chroma.ToString() : null,
                 isInterlaced = codec?.IsInterlaced,
                 sarWidth = codec is { SarWidth: > 0 } ? (int?)codec.SarWidth : null,
@@ -92,26 +135,6 @@ static async Task<string> ProbeOneAsync(HttpClient client, Input input)
                 isHearingImpaired = track.Disposition.HasFlag(TrackDisposition.HearingImpaired),
             };
         }).ToArray();
-
-        object[] chapters = [];
-        try
-        {
-            var metadata = await media.ReadMetadataAsync(deadline.Token);
-            if (metadata?.Chapters is { Count: > 0 } chapterList)
-            {
-                chapters = chapterList
-                    .Where(ch => ch.Start.IsKnown)
-                    .Select(ch => new {
-                        startTicks = ch.Start.ToTicks(TimeSpan.TicksPerSecond, MediaRounding.NearestEven),
-                        title = ch.Title ?? "",
-                    })
-                    .ToArray<object>();
-            }
-        }
-        catch (Exception) when (!deadline.IsCancellationRequested)
-        {
-            // Best-effort: chapters/metadata are optional; keep track probe result even if metadata hits budget or is unsupported.
-        }
 
         return JsonSerializer.Serialize(new {
             state = "ok",

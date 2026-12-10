@@ -225,6 +225,8 @@ def mediainfo(result, size):
     streams = []
     explicit_default = set()
     for index, row in enumerate(result.get('tracks') or []):
+        if row.get('isChapterTrack') is True:
+            continue
         kind = row.get('type')
         codec_tag = row.get('codecTag')
         codec = _resolve_codec(row.get('codec'), codec_tag)

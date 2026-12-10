@@ -678,6 +678,25 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hlg_video['VideoRangeType'], 'HLG')
         self.assertEqual(hlg_video['DisplayTitle'], '1080p HEVC HLG 10bit')
 
+    def test_mediainfo_filters_referenced_chapter_track_without_renumbering_subtitles(self):
+        result = mediainfo({
+            'container': 'mp4', 'ticks': 20_000_000,
+            'tracks': [
+                {'type': 'Video', 'codec': 'h264', 'width': 320, 'height': 180},
+                {'type': 'Subtitle', 'codec': 'Tx3g', 'codecTag': 'text', 'isChapterTrack': True},
+                {'type': 'Subtitle', 'codec': 'Tx3g', 'codecTag': 'text', 'title': 'Dialogue', 'isForced': True},
+                {'type': 'Audio', 'codec': 'aac', 'isDefault': True},
+            ],
+            'chapters': [{'startTicks': 0, 'title': 'Opening'}],
+        }, 100_000)
+        entry, = json.loads(result)
+        streams = entry['MediaSourceInfo']['MediaStreams']
+        self.assertEqual([stream['Index'] for stream in streams], [0, 2, 3])
+        self.assertEqual(streams[1]['Codec'], 'tx3g')
+        self.assertEqual(streams[1]['Title'], 'Dialogue')
+        self.assertTrue(streams[1]['IsForced'])
+        self.assertEqual(entry['Chapters'], [{'StartPositionTicks': 0, 'Name': 'Opening'}])
+
     async def test_downloads_multi_format_subtitles_and_syncs_updates_and_prune(self):
         sub_dir = SOURCE + '/' + MOVIE
         sub_contents = {
