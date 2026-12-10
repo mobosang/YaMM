@@ -492,8 +492,14 @@ class TMDB:
         memory_hit = None
         used_ai = False
         verified_season = False
+        if self.store is not None and not clues.tmdb:
+            aliases = [raw_title_key, folder_alias_key] if folder_driven_file else [raw_title_key]
+            memory_hit = self.store.recall_name_memory(aliases, kind_hint='tv' if clues.episodes else clues.kind,
+                                                       year_hint=clues.year, manual_only=True)
         cached_series = self.series_cache.get(series_folder) if (can_cache_series and clues.episodes and not clues.tmdb) else None
-        if cached_series and (not raw_title_key or raw_title_key in cached_series['names']):
+        if memory_hit is not None:
+            kind, fid = memory_hit['media_type'], memory_hit['tmdb_id']
+        elif cached_series and (not raw_title_key or raw_title_key in cached_series['names']):
             kind, fid = 'tv', cached_series['tmdb']
             ev = self.sibling_series_evidence(series_folder, source)
             if ev and ev['tmdb'] == fid:
@@ -528,7 +534,8 @@ class TMDB:
                 # 2. Persistent RAG / alias memory recall (cross-scan, cross-folder, survives restarts).
                 if reused_evidence is None and self.store is not None:
                     kind_hint = 'tv' if clues.episodes else clues.kind
-                    recalled = self.store.recall_name_memory([raw_title_key, folder_alias_key], kind_hint=kind_hint)
+                    recalled = self.store.recall_name_memory([raw_title_key, folder_alias_key], kind_hint=kind_hint,
+                                                             year_hint=clues.year)
                     if recalled is not None:
                         if recalled['media_type'] == 'tv' and clues.episodes:
                             candidate = replace(
@@ -542,13 +549,9 @@ class TMDB:
                                 kind, fid = 'tv', remapped.tmdb
                                 verified_season = True
                                 memory_hit = recalled
-                                if not self.preview:
-                                    self.store.touch_name_memory(recalled['id'])
                         elif recalled['media_type'] == 'movie' and not clues.episodes:
                             kind, fid = 'movie', recalled['tmdb_id']
                             memory_hit = recalled
-                            if not self.preview:
-                                self.store.touch_name_memory(recalled['id'])
                 # 3. Same-scan folder-level AI decode cache (prevents 01..05.mkv in same folder from repeating AI).
                 if reused_evidence is None and memory_hit is None:
                     if not self.has_ai():
@@ -608,15 +611,20 @@ class TMDB:
             media['memory_hit'] = {
                 'id': memory_hit['id'], 'raw_alias': memory_hit['raw_alias'],
                 'title': memory_hit['title'], 'tmdb': memory_hit['tmdb_id'], 'mode': memory_hit['match_mode'],
+                'version': memory_hit['version'],
             }
+            if not self.preview:
+                self.store.touch_name_memory(memory_hit['id'], memory_hit['version'])
         if self.store is not None and not self.preview:
             canonical_key = name_key(title)
             en_title = getattr(clues, 'en_title', '') or ''
             source_tag = 'ai' if used_ai else 'verified'
             if raw_title_key and raw_title_key != canonical_key and (used_ai or reused_evidence is not None):
-                self.store.remember_name(raw_title_key, raw_title, kind, fid, title, en_title, year, source_tag)
+                self.store.remember_name(raw_title_key, raw_title, kind, fid, title, en_title, year, source_tag,
+                                         original_title=detail.get(original_key))
             if folder_alias_key and folder_alias_key != canonical_key and (used_ai or reused_evidence is not None):
-                self.store.remember_name(folder_alias_key, folder_alias_raw, kind, fid, title, en_title, year, source_tag)
+                self.store.remember_name(folder_alias_key, folder_alias_raw, kind, fid, title, en_title, year, source_tag,
+                                         original_title=detail.get(original_key))
         if kind == 'tv' and can_cache_series:
             known_names = self.names(detail, 'tv') | {name_key(title), name_key(clues.title), raw_title_key}
             if getattr(clues, 'en_title', ''):
@@ -630,22 +638,30 @@ class TMDB:
         if not providers:
             raise Review('尚未配置可用的 AI 识别服务')
         prompt = (
-            '你是专业的影视与国漫媒体库命名识别助手。请根据给定的文件名、父目录和上层目录，还原并提取准确的影视作品信息。\n'
-            '规则：\n'
-            '1. 忽略字幕组/发布组前缀、分辨率(4K/2160p/1080p)、编码、HDR/杜比、音轨、双语/中字、流媒体平台等技术噪声。\n'
-            '2. 主动破解中文网盘常见的防和谐混淆写法，绝对不要把乱码、偏旁、符号或 Emoji 原样留在 title 里：\n'
-            '   - 去掉开头的单个大写拼音首字母分类前缀（可能带空格也可能紧贴片名，如 "B 不为..."、"C倉..."、"DDA..." 开头首字母）；\n'
-            '   - 破解偏旁拆字、繁简同音字、拼音夹杂、符号/Emoji 谐音表意替换，并结合集数规模（如 EP98、S02E50 多为长篇国漫/热播剧）推断真实正式片名：\n'
-            '     * 示例1："B 不为亻知的🥁🔟（2026）" + "10 4K.mkv" → title="不为人知的故事", year=2026, media_type="tv", season=1, episodes=[10]\n'
-            '     * 示例2："C倉○🤮" + "EP98.4K.mp4"（倉→沧, ○圆→元, 🤮吐→图）→ title="沧元图", media_type="tv", season=1, episodes=[98]\n'
-            '     * 示例3："DDA🐷崽" + "S02E50.4K.mp4"（D前缀, DA→大, 🐷猪→主, 崽→宰）→ title="大主宰", media_type="tv", season=2, episodes=[50]\n'
-            '     * 示例4："D鬥锣DA🦌2"（D前缀, 鬥锣→斗罗, DA→大, 🦌鹿→陆）→ title="斗罗大陆2 绝世唐门", media_type="tv"\n'
-            '   - 去掉更新集数 Emoji 标记（如 🔟、1️⃣0️⃣、更至10、全24集），不要把它们当成片名的一部分；\n'
-            '   - 将缩写、俗称或港台译名还原为 TMDB 官方简体中文正式片名填入 title，英文/原语言片名填入 en_title（无则留空字符串）。\n'
-            '3. 区分电影续集（如“流浪地球2”是 movie）与剧集分季（如“第二季”是 tv 且 season=2）；SP/OVA/OAD 归入 season=0。\n'
-            '4. 若文件位于作品目录下且文件名仅为纯数字集号（如 "10 4K.mkv"、"01.mkv"）或仅有集号（如 "EP98.4K.mp4"），判定为 media_type="tv"，未明确标注季号时默认 season=1。\n'
-            '5. 若输入包含 memory_hints（历史已通过 TMDB 核实的还原参考），仅当当前文件名或目录明显是其中某条的变体或同一作品时直接采用其正式片名，否则忽略并独立判断。\n'
-            '6. 仅返回严格 JSON，不要包含 Markdown 代码块或任何解释文字。字段固定为：'
+            '根据原始文件名、父目录和上层目录识别影视作品。先区分作品名、季集、年份、发布状态和技术标签。\n'
+            '1. 跳过发布组、编码、画质、音轨等技术标签。断开的句点、等号、括号可能是片名拆分符。'
+            '开头的字母可能是分类标记，也可能代替片名第一字的拼音。若后接不完整拼音，先尝试拼合，例如 【Y】ǒu→yǒu→有、【L】íng→líng→灵。'
+            '如果后面已有完整字音，例如 Q庆余年，则 Q 是分类标记。保留真实外语标题及片名中的分数。\n'
+            '2. 拆字与字形。按相邻字形重组汉字，如 氵每→海、亻青→倩、言兑→说、白勺→的、忄亘→恒。'
+            '也可能以偏旁代字，如 亻→人、亻爾→你，字形混写中 β 坴可能指 阝坴→陸→陆。'
+            '可以按上下文恢复形似的拉丁、希腊和西里尔字母。正常词组保留原字，避免一律合并相邻汉字。\n'
+            '3. 拼音、同音和 Emoji 可以在同一片名内交替出现。恢复带声调、缺首字母或分开的拼音片段。'
+            '先拼出连续可读的部分，如 日 Luò 日寺 Fēn→日落时分、L íng 止戈→灵武、哥欠→歌，再补全整体片名。'
+            '把 Emoji 先读成中文词，如 🐷→猪→主、🦌→鹿→陆、🤮→吐→图，再用相邻词判断。'
+            '置于末尾的更新数字和装饰表情通常属于发布状态。\n'
+            '4. 示例。C倉○🤮 与 EP98 指向沧元图。DDA🐷崽 与 S02E50 指向大主宰第 2 季第 50 集。'
+            'D鬥锣DA🦌2 指向斗罗大陆Ⅱ绝世唐门。口筮、日寺、忄亘 分别可合为噬、时、恒。'
+            '季标记中的混写数字也可恢复，如 第F○ця季 表示第4季。\n'
+            '5. 动画、综艺和剧集用 tv，剧场版电影用 movie。S02E05、第二季、第2期 等按它在原文中的位置区分季和集。'
+            'title 中去掉独立的季集后缀，作品名中的续集数字、1/2 等保留。完结季只表示进度，单独出现时 season 留 null。'
+            'SP/OVA/OAD 归入 season=0。作品目录中仅有明确的集号文件，目录无其它季标记时可以使用第 1 季。'
+            '如目录写「某剧 第3季（2026）」，只提取 season=3，year 留 null，因为 2026 是季年份线索。'
+            'year 仅填能确认的作品首播或上映年。\n'
+            '6. memory_hints 是此前通过 TMDB 核对的候选，结合当前片名、类型和季集判断是否适用。'
+            'title 填最符合连续词组和上下文的简体中文候选，系统会再核对 TMDB。'
+            '少量无法逐字解释的符号可由完整片名补全。英文或其他原语言标题可填 en_title。'
+            '只有合集描述、编号残片或缺少可搜索片名时，title 留空。\n'
+            '7. 仅返回严格 JSON。字段固定为 '
             'title（字符串）、en_title（字符串）、year（4位年份整数或 null）、media_type（movie 或 tv）、'
             'season（季号整数或 null）、episodes（连续集号整数列表，电影为空列表 []）。禁止猜测 TMDB 编号。'
         )

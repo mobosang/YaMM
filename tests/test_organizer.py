@@ -21,9 +21,9 @@ from app.cd2 import (
 )
 from app.cleanup import targets_manifest
 from app.cloud import Cloud
-from app.organizer import Organizer, ScanProgress, ScanRun, ScanStopped
+from app.organizer import Organizer, ScanProgress, ScanRun, ScanStopped, organizer_scope
 from app.organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB, TMDBRequestPool
-from app.organizer_rules import Review, Rules, filename_quality, parse_name
+from app.organizer_rules import Review, Rules, filename_quality, name_key, parse_name
 from app.store import Store
 from app.strm_metadata import StrmMetadata
 from app.worker import Worker
@@ -163,6 +163,162 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan.scan()
         self.store.execute("UPDATE organizer_files SET created=0 WHERE state='waiting'")
         await self.scan.scan()
+
+    async def test_name_memory_api_verifies_edit_and_keeps_multiple_aliases(self):
+        from app.main import app
+
+        alias = '異名片源'
+        self.store.remember_name(name_key(alias), alias, 'movie', 100, '误识别的片名')
+        initial = self.store.list_name_memory()['items'][0]
+        transport = httpx.ASGITransport(app=app)
+        with patch.object(app.state, 'store', self.store, create=True), patch.object(app.state, 'organizer', self.scan, create=True):
+            async with httpx.AsyncClient(transport=transport, base_url='http://test', headers={'X-Sbtg-Client': 'web'}) as client:
+                work = {'media_type': 'movie', 'tmdb_id': 18289}
+                verified = await client.get('/api/organizer/memory/tmdb', params=work)
+                self.assertEqual(verified.json()['title'], '哥斯拉对碧奥兰蒂')
+                edit = {'raw_alias': alias, 'expected_version': initial['version'], **work}
+                route = f'/api/organizer/memory/{initial["id"]}'
+                saved = await client.put(route, json=edit)
+                self.assertEqual(saved.status_code, 200, saved.text)
+                self.assertEqual(saved.json()['source_kind'], 'manual')
+                self.assertEqual((await client.put(route, json=edit)).status_code, 400)
+                new_alias = {'raw_alias': '另一种片名', **work}
+                self.assertEqual((await client.post('/api/organizer/memory', json=new_alias)).status_code, 200)
+                self.assertEqual((await client.post('/api/organizer/memory', json=new_alias)).status_code, 400)
+                invalid = await client.post('/api/organizer/memory', json={**new_alias, 'tmdb_id': 999999})
+                self.assertEqual(invalid.status_code, 400)
+                self.assertEqual((await client.get('/api/organizer/memory', params={'q': '18289'})).json()['total'], 2)
+
+        self.store.remember_name(name_key(alias), alias, 'movie', 100, '误识别的片名')
+        self.assertEqual(self.store.name_memory(initial['id'])['tmdb_id'], 18289)
+        self.assertIsNone(self.store.recall_name_memory([name_key(alias)], kind_hint='movie', year_hint=2024))
+        revisions = self.store.rows('SELECT action,before_value,after_value FROM organizer_name_memory_revisions ORDER BY id')
+        self.assertEqual([row['action'] for row in revisions], ['learned', 'corrected', 'added'])
+        self.assertEqual(json.loads(revisions[1]['before_value'])['tmdb_id'], 100)
+        self.assertEqual({row['raw_alias'] for row in self.store.rows('SELECT * FROM organizer_name_memory_training')},
+                         {alias, new_alias['raw_alias']})
+
+        lookup = TMDB(self.tmdb, self.scan.config(), self.scan.rules(self.scan.config()), store=self.store)
+        self.tmdb_calls.clear()
+        clues, media = await lookup.recognize(Entry(f'{SOURCE}/{alias}.mkv', 'aliased', size=9000))
+        self.assertEqual((clues.tmdb, media['memory_hit']['id']), (18289, initial['id']))
+        self.assertEqual([httpx.URL(url).path for url in self.tmdb_calls], ['/3/movie/18289'])
+
+    async def test_review_reprocess_bypasses_completed_history_and_archives_selected_file(self):
+        from app.main import app
+
+        self.scan.save({'stable_seconds': 0})
+        path = f'{SOURCE}/重新核对 {{tmdb-18289}}.mkv'
+        self.drive.add(path, 'reprocess-me')
+        scope = organizer_scope(self.scan.config(), self.drive.entries[SOURCE], 1)
+        old = self.scan.discover(scope, self.drive.entries[path])
+        self.scan.update(old['id'], state='done', destination=f'{ARCHIVE}/历史记录.mkv')
+        self.drive.add(f'{ARCHIVE}/历史记录.mkv', 'reprocess-me')
+        review = self.scan.discover('prior-scope', self.drive.entries[path])
+        self.scan.update(review['id'], state='review', message='请手动核对')
+        with patch.object(app.state, 'organizer', self.scan, create=True):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test',
+                                         headers={'X-Sbtg-Client': 'web'}) as client:
+                listing = (await client.get('/api/organizer/review')).json()
+                row = listing['items'][0]
+                self.assertEqual((row['id'], row['actionable']), (review['id'], True))
+                body = {'action': 'reprocess', 'expected_updated': row['updated']}
+                route = f'/api/organizer/review/{review["id"]}'
+                result = await client.post(route, json=body)
+                self.assertEqual(result.status_code, 200, result.text)
+                self.assertEqual(result.json()['state'], 'waiting')
+                self.assertEqual((await client.post(route, json=body)).status_code, 400)
+
+        self.scan.start(1)
+        await self.scan.execute_run(self.scan.ready_run())
+        rows = {row['id']: row for row in self.store.rows('SELECT * FROM organizer_files')}
+        self.assertEqual((rows[review['id']]['state'], rows[review['id']]['review_action']), ('done', 'reprocess'))
+        self.assertEqual(rows[old['id']]['state'], 'done')
+        self.assertNotEqual(rows[old['id']]['scope'], scope)
+        self.assertNotIn(path, self.drive.entries)
+        self.assertIn(rows[review['id']]['destination'], self.drive.entries)
+        self.assertIn(f'{ARCHIVE}/历史记录.mkv', self.drive.entries)
+
+    async def test_review_remove_rechecks_lost_receipt_without_resending_move(self):
+        path = f'{SOURCE}/选中视频.mkv'
+        other = f'{SOURCE}/其他视频.mkv'
+        self.drive.add(path, 'selected')
+        self.drive.add(other, 'other')
+        scope = organizer_scope(self.scan.config(), self.drive.entries[SOURCE], 1)
+        job = self.scan.discover(scope, self.drive.entries[path])
+        self.scan.update(job['id'], state='review')
+        record = self.scan.review_records(1, 1, '')['items'][0]
+        queued = await self.scan.queue_review_action(job['id'], 1, 'remove', record['updated'])
+        self.assertEqual(queued['state'], 'planned')
+        self.assertFalse(self.drive.writes)
+
+        def current():
+            return self.store.rows('SELECT * FROM organizer_files WHERE id=?', (job['id'],))[0]
+
+        self.drive.fail_after = path
+        await self.scan.apply(self.drive, current(), self.scan.config())
+        self.assertEqual(current()['state'], 'uncertain')
+        with self.assertRaisesRegex(ValueError, '回执待核对'):
+            await self.scan.queue_review_action(job['id'], 1, 'reprocess', current()['updated'])
+        await self.scan.apply(self.drive, current(), self.scan.config())
+        retired = f'{RETIRED}/选中视频.mkv'
+        self.assertEqual((current()['state'], current()['destination']), ('retired', retired))
+        self.assertEqual([write for write in self.drive.writes if write[0] == 'move'], [('move', path, retired)])
+        self.assertIn(other, self.drive.entries)
+
+    async def test_review_rejects_replaced_source_and_preserves_paused_profile(self):
+        path = f'{SOURCE}/后来替换.mkv'
+        self.drive.add(path, 'old')
+        scope = organizer_scope(self.scan.config(), self.drive.entries[SOURCE], 1)
+        row = self.scan.discover(scope, self.drive.entries[path])
+        self.scan.update(row['id'], state='review')
+        snapshot = self.scan.review_records(1, 1, '')['items'][0]
+        self.drive.add(path, 'new')
+        with self.assertRaisesRegex(ValueError, '源文件已移动、变化'):
+            await self.scan.queue_review_action(row['id'], 1, 'remove', snapshot['updated'])
+        self.assertFalse(self.drive.writes)
+        self.assertTrue(self.scan.review_records(1, 1, '')['items'][0]['actionable'])
+        self.drive.add(path, 'old')
+        self.store.execute('UPDATE organizer_profiles SET next_scan=NULL WHERE id=1')
+        receipt = await self.scan.queue_review_action(row['id'], 1, 'remove', snapshot['updated'])
+        self.assertIn('继续整理后执行', receipt['message'])
+        self.assertIsNone(self.scan.profile(1)['next_scan'])
+
+    async def test_mixed_title_rules_preserve_raw_input_and_verify_tmdb_episode(self):
+        requests = []
+        folder = '【Y】ǒu 伱 白勺 Liàn 哥欠 第3季'
+        filename = 'S03E05.1080p.mkv'
+
+        def respond(request):
+            requests.append(request.url.path)
+            if request.url.host == 'ai.local':
+                messages = json.loads(request.content)['messages']
+                self.assertEqual(json.loads(messages[1]['content']), {
+                    'filename': filename, 'directory': folder, 'parent': '待整理',
+                })
+                for clue in ('白勺→的', '缺首字母', '🐷→猪→主', '完结季只表示进度'):
+                    self.assertIn(clue, messages[0]['content'])
+                return httpx.Response(200, json={'choices': [{'message': {'content': json.dumps({
+                    'title': '有你的恋歌', 'en_title': '', 'media_type': 'tv', 'year': None, 'season': 3, 'episodes': [5],
+                })}}]})
+            if request.url.path == '/3/search/tv':
+                if request.url.params.get('query') == '有你的恋歌':
+                    return httpx.Response(200, json={'results': [{'id': 42, 'name': '有你的恋歌', 'first_air_date': '2025-01-01'}]})
+                return httpx.Response(200, json={'results': []})
+            if request.url.path == '/3/tv/42':
+                return httpx.Response(200, json={'id': 42, 'name': '有你的恋歌', 'first_air_date': '2025-01-01'})
+            if request.url.path == '/3/tv/42/season/3':
+                return httpx.Response(200, json={'episodes': [{'episode_number': 5}]})
+            return httpx.Response(404)
+
+        self.scan.save_recognition({'ai_providers': [{'url': 'http://ai.local/v1/chat/completions', 'model': 'test'}]})
+        config = self.scan.config()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            lookup = TMDB(http, config, self.scan.rules(config), store=self.store, preview=True)
+            entry = Entry(f'{SOURCE}/{folder}/{filename}', 'mixed', size=9000)
+            clues, _ = await lookup.recognize(entry)
+        self.assertEqual((clues.tmdb, clues.season, clues.episodes), (42, 3, (5,)))
+        self.assertIn('/3/tv/42/season/3', requests)
 
     async def test_tmdb_credentials_rotate_across_clients_and_cache_ignores_credentials(self):
         key = 'abcd' + '1' * 24 + 'fed0'

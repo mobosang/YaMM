@@ -1,9 +1,10 @@
 import * as React from "react"
-import { Play, Pause, Square, Eye, Save, RefreshCw, Plus, RotateCcw, KeyRound, Trash2, ScrollText } from "lucide-react"
+import { Play, Pause, Square, Eye, Save, RefreshCw, Plus, RotateCcw, KeyRound, Trash2, ScrollText, BookOpen, ClipboardList } from "lucide-react"
 import { toast } from "@/components/ui/toaster"
 import { api, fmtTime } from "@/lib/api"
 import { useLiveStatus } from "@/lib/use-live-status"
 import { OrganizerTrafficCard } from "@/components/OrganizerTrafficCard"
+import { OrganizerNameMemory, OrganizerReviewRecords } from "@/components/OrganizerRecords"
 import { TmdbRequestLog } from "@/components/TmdbRequestLog"
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
@@ -101,6 +102,7 @@ export function OrganizerPage() {
   const cfgSavingRef = React.useRef(false)
   const [recSheetOpen, setRecSheetOpen] = React.useState(false)
   const [tmdbLogOpen, setTmdbLogOpen] = React.useState(false)
+  const [recordsOpen, setRecordsOpen] = React.useState<"memory" | "review" | null>(null)
   const recognitionEditorRef = React.useRef({ open: false })
   const loadSeqRef = React.useRef(0)
 
@@ -421,6 +423,12 @@ export function OrganizerPage() {
           </Button>
           <Button variant="outline" disabled={loadedProfileId !== profileId} onClick={() => setTmdbLogOpen(true)}>
             <ScrollText /> TMDB 请求记录
+          </Button>
+          <Button variant="outline" onClick={() => setRecordsOpen("memory")}>
+            <BookOpen /> 片名记忆
+          </Button>
+          <Button variant="outline" disabled={loadedProfileId !== profileId} onClick={() => setRecordsOpen("review")}>
+            <ClipboardList /> 待确认资源
           </Button>
           <Button
             variant="outline"
@@ -744,6 +752,13 @@ export function OrganizerPage() {
       )}
 
       {/* Config Sheet */}
+      <Sheet open={recordsOpen !== null} onOpenChange={open => { if (!open) setRecordsOpen(null) }}
+        title={recordsOpen === "review" ? `待确认资源 · ${data.profile?.name || `方案 #${profileId}`}` : "片名记忆库"}
+        className="w-[min(860px,calc(100vw-16px))]">
+        {recordsOpen === "memory" && <OrganizerNameMemory />}
+        {recordsOpen === "review" && <OrganizerReviewRecords key={profileId} profileId={profileId} onQueued={() => { void load(profileId) }} />}
+      </Sheet>
+
       <Sheet
         open={cfgSheetOpen}
         onOpenChange={setCfgSheetOpen}

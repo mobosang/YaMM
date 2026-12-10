@@ -32,8 +32,9 @@ from .dataplane_client import GoDataplaneClient
 from .nova_cd2_service import NovaCD2CompatService, NovaCD2CompatSettings
 from .nova_play_router import NovaPlayRouterService, NovaPlayRouterSettings
 from .organizer import Organizer, OrganizerRecognition, OrganizerSettings
+from .organizer_lookup import LookupError
 from .organizer_retirement import OrganizerRetirement
-from .organizer_rules import RULE_SIZE
+from .organizer_rules import RULE_SIZE, name_key
 from .organizer_traffic import OrganizerTraffic, TrafficSettings
 from .strm import Strm, StrmSettings
 from .version import display_version
@@ -399,6 +400,21 @@ class OrganizerRuleFile(BaseModel):
     text: str = Field(max_length=RULE_SIZE)
 
 
+class OrganizerMemoryForm(BaseModel):
+    raw_alias: str = Field(min_length=2, max_length=300)
+    media_type: Literal['movie', 'tv']
+    tmdb_id: int = Field(strict=True, ge=1, le=9_007_199_254_740_991)
+
+
+class OrganizerMemoryEdit(OrganizerMemoryForm):
+    expected_version: str = Field(max_length=32)
+
+
+class OrganizerReviewAction(BaseModel):
+    action: Literal['reprocess', 'remove']
+    expected_updated: float = Field(ge=0, allow_inf_nan=False)
+
+
 class OrganizerProfileForm(OrganizerSettings):
     name: str | None = Field(default=None, max_length=100)
     copy_from: int | None = Field(default=None, ge=1)
@@ -565,9 +581,39 @@ async def organizer_memory(page: int = Query(1, ge=1, le=1_000_000), q: str = Qu
     return app.state.store.list_name_memory(page, q)
 
 
+@app.get('/api/organizer/memory/tmdb')
+async def organizer_memory_work(media_type: Literal['movie', 'tv'], tmdb_id: int = Query(ge=1, le=9_007_199_254_740_991)):
+    try:
+        return await app.state.organizer.name_memory_work(media_type, tmdb_id)
+    except LookupError as error:
+        raise HTTPException(502, str(error)) from None
+
+
+async def save_organizer_memory(value, *, memory_id=None, expected_version=None):
+    alias = value.raw_alias.strip()
+    alias_key = name_key(alias)
+    if len(alias_key) < 2 or any(ord(char) < 32 or ord(char) == 127 for char in alias):
+        raise ValueError('原始片名至少需要两个有效字符')
+    work = await organizer_memory_work(value.media_type, value.tmdb_id)
+    async with app.state.organizer.operation_lock:
+        return app.state.store.save_name_memory(alias_key, alias, work,
+                                                memory_id=memory_id, expected_version=expected_version)
+
+
+@app.post('/api/organizer/memory')
+async def organizer_memory_add(value: OrganizerMemoryForm):
+    return await save_organizer_memory(value)
+
+
+@app.put('/api/organizer/memory/{memory_id}')
+async def organizer_memory_edit(memory_id: int, value: OrganizerMemoryEdit):
+    return await save_organizer_memory(value, memory_id=memory_id, expected_version=value.expected_version)
+
+
 @app.delete('/api/organizer/memory/{memory_id}')
 async def organizer_memory_delete(memory_id: int):
-    app.state.store.delete_name_memory(memory_id)
+    async with app.state.organizer.operation_lock:
+        app.state.store.delete_name_memory(memory_id)
     return {'ok': True}
 
 
@@ -585,6 +631,17 @@ async def organizer_traffic_settings(value: TrafficSettings):
 @app.get('/api/organizer/traffic/resources')
 async def organizer_traffic_resources(page: int = Query(1, ge=1), q: str = Query('', max_length=200)):
     return app.state.organizer_traffic.resource_audit(app.state.link_cache, page=page, query=q)
+
+
+@app.get('/api/organizer/review')
+async def organizer_review(profile_id: int = Query(1, ge=1), page: int = Query(1, ge=1, le=1_000_000),
+                           q: str = Query('', max_length=200)):
+    return app.state.organizer.review_records(profile_id, page, q)
+
+
+@app.post('/api/organizer/review/{job_id}')
+async def organizer_review_action(job_id: int, value: OrganizerReviewAction, profile_id: int = Query(1, ge=1)):
+    return await app.state.organizer.queue_review_action(job_id, profile_id, value.action, value.expected_updated)
 
 
 @app.post('/api/organizer/{job_id}/retry')

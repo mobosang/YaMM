@@ -34,6 +34,7 @@ class Store:
           file_id TEXT NOT NULL, size INTEGER NOT NULL, modified TEXT NOT NULL,
           state TEXT NOT NULL DEFAULT 'waiting', destination TEXT NOT NULL DEFAULT '',
           plan TEXT NOT NULL DEFAULT '', cursor INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '',
+          review_action TEXT NOT NULL DEFAULT '',
           created REAL NOT NULL, updated REAL NOT NULL, UNIQUE(scope,source,file_id,size,modified));
         CREATE INDEX IF NOT EXISTS organizer_in_progress ON organizer_files(scope,state,id);
         CREATE INDEX IF NOT EXISTS organizer_history ON organizer_files(updated DESC,id DESC);
@@ -66,8 +67,12 @@ class Store:
           media_type TEXT NOT NULL, tmdb_id INTEGER NOT NULL, title TEXT NOT NULL,
           en_title TEXT NOT NULL DEFAULT '', year INTEGER, source_kind TEXT NOT NULL DEFAULT 'ai',
           hits INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL, updated REAL NOT NULL,
+          original_title TEXT NOT NULL DEFAULT '', confirmed_at REAL, version TEXT NOT NULL DEFAULT '',
           UNIQUE(alias_key, media_type));
         CREATE INDEX IF NOT EXISTS organizer_memory_tmdb ON organizer_name_memory(media_type, tmdb_id);
+        CREATE TABLE IF NOT EXISTS organizer_name_memory_revisions (
+          id INTEGER PRIMARY KEY, memory_id INTEGER NOT NULL, action TEXT NOT NULL,
+          before_value TEXT, after_value TEXT, created REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS strm_plans (
           id INTEGER PRIMARY KEY, settings TEXT NOT NULL, source_identity TEXT NOT NULL DEFAULT '');
         CREATE TABLE IF NOT EXISTS strm_runs (
@@ -128,6 +133,17 @@ class Store:
         ''')
         if 'profile_id' not in {row[1] for row in self.db.execute('PRAGMA table_info(organizer_files)')}:
             self.db.execute('ALTER TABLE organizer_files ADD COLUMN profile_id INTEGER NOT NULL DEFAULT 1')
+        if 'review_action' not in {row[1] for row in self.db.execute('PRAGMA table_info(organizer_files)')}:
+            self.db.execute("ALTER TABLE organizer_files ADD COLUMN review_action TEXT NOT NULL DEFAULT ''")
+        memory_columns = {row[1] for row in self.db.execute('PRAGMA table_info(organizer_name_memory)')}
+        for column, definition in {'original_title': "TEXT NOT NULL DEFAULT ''", 'confirmed_at': 'REAL',
+                                   'version': "TEXT NOT NULL DEFAULT ''"}.items():
+            if column not in memory_columns:
+                self.db.execute(f'ALTER TABLE organizer_name_memory ADD COLUMN {column} {definition}')
+        self.db.execute('''CREATE VIEW IF NOT EXISTS organizer_name_memory_training AS
+            SELECT id AS memory_id, version, raw_alias, alias_key, media_type, tmdb_id,
+                   title, original_title, year, confirmed_at
+            FROM organizer_name_memory WHERE source_kind='manual' AND confirmed_at IS NOT NULL''')
         if 'cd2_metadata_bytes' not in {row[1] for row in self.db.execute('PRAGMA table_info(organizer_runs)')}:
             self.db.execute('ALTER TABLE organizer_runs ADD COLUMN cd2_metadata_bytes INTEGER')
         strm_run_columns = {row[1] for row in self.db.execute('PRAGMA table_info(strm_runs)')}
@@ -324,26 +340,91 @@ class Store:
             raise ValueError('调用记录不存在')
         return rows[0]
 
-    def remember_name(self, alias_key, raw_alias, media_type, tmdb_id, title, en_title='', year=None, source_kind='ai'):
+    def remember_name(self, alias_key, raw_alias, media_type, tmdb_id, title, en_title='', year=None, source_kind='ai',
+                      *, original_title=''):
         if not alias_key or len(alias_key) < 2 or media_type not in ('movie', 'tv') or not tmdb_id or not title:
             return
         now = time.time()
         with self.db:
-            self.db.execute(
+            before = self.rows('SELECT * FROM organizer_name_memory WHERE alias_key=? AND media_type=?',
+                               (alias_key, media_type))
+            changed = self.db.execute(
                 '''INSERT INTO organizer_name_memory
-                   (alias_key, raw_alias, media_type, tmdb_id, title, en_title, year, source_kind, hits, created, updated)
-                   VALUES (?,?,?,?,?,?,?,?,0,?,?)
+                   (alias_key, raw_alias, media_type, tmdb_id, title, en_title, year, source_kind, hits, created, updated,
+                    version, original_title)
+                   VALUES (?,?,?,?,?,?,?,?,0,?,?,?,?)
                    ON CONFLICT(alias_key, media_type) DO UPDATE SET
                      raw_alias=excluded.raw_alias, tmdb_id=excluded.tmdb_id, title=excluded.title,
-                     en_title=CASE WHEN excluded.en_title!='' THEN excluded.en_title ELSE organizer_name_memory.en_title END,
-                     year=COALESCE(excluded.year, organizer_name_memory.year),
-                     source_kind=excluded.source_kind, updated=excluded.updated''',
-                (alias_key, raw_alias, media_type, tmdb_id, title, en_title or '', year, source_kind, now, now),
-            )
+                     en_title=CASE WHEN excluded.en_title!='' OR organizer_name_memory.tmdb_id!=excluded.tmdb_id
+                                   THEN excluded.en_title ELSE organizer_name_memory.en_title END,
+                     original_title=CASE WHEN excluded.original_title!='' OR organizer_name_memory.tmdb_id!=excluded.tmdb_id
+                                         THEN excluded.original_title ELSE organizer_name_memory.original_title END,
+                     year=CASE WHEN organizer_name_memory.tmdb_id!=excluded.tmdb_id THEN excluded.year
+                               ELSE COALESCE(excluded.year, organizer_name_memory.year) END,
+                     hits=CASE WHEN organizer_name_memory.tmdb_id!=excluded.tmdb_id THEN 0
+                               ELSE organizer_name_memory.hits END,
+                     source_kind=excluded.source_kind, updated=excluded.updated,
+                     version=CASE WHEN organizer_name_memory.tmdb_id!=excluded.tmdb_id THEN excluded.version
+                                  ELSE organizer_name_memory.version END
+                   WHERE organizer_name_memory.source_kind!='manual' RETURNING *''',
+                (alias_key, raw_alias, media_type, tmdb_id, title, en_title or '', year, source_kind, now, now,
+                 secrets.token_hex(16), original_title or ''),
+            ).fetchone()
+            if changed and (not before or before[0]['tmdb_id'] != tmdb_id):
+                self.record_name_memory_revision(changed['id'], 'learned', before[0] if before else None,
+                                                 dict(changed), now)
 
-    def touch_name_memory(self, memory_id):
+    def save_name_memory(self, alias_key, raw_alias, work, *, memory_id=None, expected_version=None):
+        now = time.time()
+        version = secrets.token_hex(16)
+        fields = (alias_key, raw_alias, work['media_type'], work['tmdb_id'], work['title'],
+                  work['original_title'], work['year'])
+        try:
+            with self.db:
+                before = None
+                if memory_id is None:
+                    memory_id = self.db.execute('''INSERT INTO organizer_name_memory
+                        (alias_key, raw_alias, media_type, tmdb_id, title, original_title, year,
+                         source_kind, created, updated, confirmed_at, version)
+                        VALUES (?,?,?,?,?,?,?,'manual',?,?,?,?)''', (*fields, now, now, now, version)).lastrowid
+                    action = 'added'
+                else:
+                    before = self.name_memory(memory_id)
+                    if before['version'] != expected_version:
+                        raise ValueError('这条记忆已更新，请刷新列表后重新编辑')
+                    same_work = (before['media_type'], before['tmdb_id']) == (work['media_type'], work['tmdb_id'])
+                    same_mapping = same_work and before['alias_key'] == alias_key
+                    changed = self.db.execute('''UPDATE organizer_name_memory SET
+                        alias_key=?, raw_alias=?, media_type=?, tmdb_id=?, title=?, original_title=?, year=?,
+                        en_title=?, hits=?, source_kind='manual', updated=?, confirmed_at=?, version=?
+                        WHERE id=? AND version=?''', (*fields, before['en_title'] if same_work else '',
+                                                     before['hits'] if same_mapping else 0, now, now, version,
+                                                     memory_id, expected_version)).rowcount
+                    if not changed:
+                        raise ValueError('这条记忆已更新，请刷新列表后重新编辑')
+                    action = 'confirmed' if same_mapping else 'corrected'
+                after = self.name_memory(memory_id)
+                self.record_name_memory_revision(memory_id, action, before, after, now)
+        except sqlite3.IntegrityError:
+            raise ValueError('该原始片名已有同类型记忆，请编辑已有条目') from None
+        return after
+
+    def name_memory(self, memory_id):
+        entries = self.rows('SELECT * FROM organizer_name_memory WHERE id=?', (memory_id,))
+        if not entries:
+            raise ValueError('记忆条目不存在')
+        return entries[0]
+
+    def record_name_memory_revision(self, memory_id, action, before, after, now):
+        self.db.execute('''INSERT INTO organizer_name_memory_revisions
+            (memory_id,action,before_value,after_value,created) VALUES (?,?,?,?,?)''',
+                        (memory_id, action, json.dumps(before, ensure_ascii=False) if before else None,
+                         json.dumps(after, ensure_ascii=False) if after else None, now))
+
+    def touch_name_memory(self, memory_id, version):
         with self.db:
-            self.db.execute('UPDATE organizer_name_memory SET hits=hits+1, updated=? WHERE id=?', (time.time(), memory_id))
+            self.db.execute('UPDATE organizer_name_memory SET hits=hits+1, updated=? WHERE id=? AND version=?',
+                            (time.time(), memory_id, version))
 
     @staticmethod
     def _bigram_similarity(a, b):
@@ -361,31 +442,35 @@ class Store:
         gb = {b[i:i + 2] for i in range(len(b) - 1)}
         return (2.0 * len(ga & gb)) / (len(ga) + len(gb))
 
-    def recall_name_memory(self, alias_keys, kind_hint=None):
+    def recall_name_memory(self, alias_keys, kind_hint=None, *, year_hint=None, manual_only=False):
         keys = [k for k in dict.fromkeys(alias_keys) if k and len(k) >= 2]
         if not keys:
             return None
         placeholders = ','.join('?' for _ in keys)
+        filters, params = [], []
         if kind_hint in ('movie', 'tv'):
-            exact = self.rows(
-                f'SELECT * FROM organizer_name_memory WHERE alias_key IN ({placeholders}) AND media_type=?',
-                (*keys, kind_hint),
-            )
-        else:
-            exact = self.rows(f'SELECT * FROM organizer_name_memory WHERE alias_key IN ({placeholders})', keys)
+            filters.append('media_type=?')
+            params.append(kind_hint)
+        if manual_only:
+            filters.append("source_kind='manual'")
+        if year_hint:
+            filters.append("(media_type!='movie' OR year IS NULL OR year=?)")
+            params.append(year_hint)
+        query = 'SELECT * FROM organizer_name_memory'
+        exact = self.rows(query + ' WHERE ' + ' AND '.join([f'alias_key IN ({placeholders})', *filters]),
+                          (*keys, *params))
         if exact:
             targets = {(r['media_type'], r['tmdb_id']) for r in exact}
             if len(targets) == 1:
                 return {**exact[0], 'match_mode': 'exact'}
             return None
+        if manual_only:
+            return None
         # Fuzzy RAG recall for slight obfuscation / suffix variations (only for keys >= 3 chars)
         long_keys = [k for k in keys if len(k) >= 3]
         if not long_keys:
             return None
-        if kind_hint in ('movie', 'tv'):
-            candidates = self.rows('SELECT * FROM organizer_name_memory WHERE media_type=?', (kind_hint,))
-        else:
-            candidates = self.rows('SELECT * FROM organizer_name_memory')
+        candidates = self.rows(query + (' WHERE ' + ' AND '.join(filters) if filters else ''), params)
         scored = []
         for row in candidates:
             best = max(self._bigram_similarity(k, row['alias_key']) for k in long_keys)
@@ -448,8 +533,9 @@ class Store:
         q = (query or '').strip().lower()
         where, params = '', []
         if q:
-            where = ' WHERE instr(lower(raw_alias), ?)>0 OR instr(lower(title), ?)>0 OR CAST(tmdb_id AS TEXT)=?'
-            params = [q, q, q]
+            where = ''' WHERE instr(lower(raw_alias), ?)>0 OR instr(lower(title), ?)>0
+                OR instr(lower(original_title), ?)>0 OR CAST(tmdb_id AS TEXT)=?'''
+            params = [q, q, q, q]
         total = self.rows('SELECT COUNT(*) AS n FROM organizer_name_memory' + where, params)[0]['n']
         page = min(page, max(1, (total + 19) // 20))
         items = self.rows(
@@ -460,9 +546,9 @@ class Store:
 
     def delete_name_memory(self, memory_id):
         with self.db:
-            deleted = self.db.execute('DELETE FROM organizer_name_memory WHERE id=?', (memory_id,)).rowcount
-        if not deleted:
-            raise ValueError('记忆条目不存在')
+            before = self.name_memory(memory_id)
+            self.db.execute('DELETE FROM organizer_name_memory WHERE id=?', (memory_id,))
+            self.record_name_memory_revision(memory_id, 'deleted', before, None, time.time())
 
     def update_job(self, job_id, **fields):
         allowed = {'status', 'attempts', 'next_at', 'remote_task', 'error', 'code', 'resource_name',
