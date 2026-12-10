@@ -586,6 +586,98 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(audio_stream['ChannelLayout'], '5.1')
         self.assertTrue(audio_stream['IsDefault'])
 
+    def test_mediainfo_maps_hdr_codec_tags_disposition_and_chapters(self):
+        raw = mediainfo({
+            'container': 'matroska',
+            'ticks': 72_000_000_000,
+            'tracks': [
+                {
+                    'type': 'Video', 'codec': 'Hevc', 'codecTag': 'V_MPEGH/ISO/HEVC',
+                    'title': 'Main Video', 'width': 3840, 'height': 2160, 'fps': 23.976,
+                    'profile': 'Main 10', 'level': 153, 'bitDepth': 10, 'chroma': 'Yuv420',
+                    'isInterlaced': False, 'sarWidth': 1, 'sarHeight': 1, 'bitRate': 18_500_000,
+                    'color': {'primaries': 9, 'transfer': 16, 'matrix': 9, 'fullRange': False},
+                    'isDefault': True, 'isForced': False, 'isHearingImpaired': False,
+                },
+                {
+                    'type': 'Audio', 'codec': 'Unknown', 'codecTag': 'A_TRUEHD',
+                    'title': 'Atmos 7.1', 'channels': 8, 'sampleRate': 48000, 'language': 'eng',
+                    'isDefault': False, 'isForced': False, 'isHearingImpaired': False,
+                },
+                {
+                    'type': 'Audio', 'codec': 'Unknown', 'codecTag': 'A_DTS',
+                    'title': '国语配音', 'channels': 6, 'sampleRate': 48000, 'language': 'chi',
+                    'isDefault': True, 'isForced': False, 'isHearingImpaired': False,
+                },
+                {
+                    'type': 'Subtitle', 'codec': 'Unknown', 'codecTag': 'S_HDMV/PGS',
+                    'title': '简体特效', 'language': 'chi',
+                    'isDefault': False, 'isForced': True, 'isHearingImpaired': True,
+                },
+                {
+                    'type': 'Subtitle', 'codec': 'Unknown', 'codecTag': 'S_TEXT/ASS',
+                    'language': 'jpn',
+                },
+            ],
+            'chapters': [
+                {'startTicks': 0, 'title': 'Opening'},
+                {'startTicks': 1_200_000_000, 'title': ''},
+            ],
+        }, 12_000_000_000)
+        self.assertIsNotNone(raw)
+        entry, = json.loads(raw)
+        streams = entry['MediaSourceInfo']['MediaStreams']
+        self.assertEqual(len(streams), 5)
+
+        video = streams[0]
+        self.assertEqual(video['Title'], 'Main Video')
+        self.assertEqual(video['CodecTag'], 'V_MPEGH/ISO/HEVC')
+        self.assertEqual(video['Level'], 153)
+        self.assertEqual(video['PixelFormat'], 'yuv420p10le')
+        self.assertFalse(video['IsInterlaced'])
+        self.assertEqual(video['BitRate'], 18_500_000)
+        self.assertEqual(video['ColorPrimaries'], 'bt2020')
+        self.assertEqual(video['ColorTransfer'], 'smpte2084')
+        self.assertEqual(video['ColorSpace'], 'bt2020nc')
+        self.assertEqual(video['ColorRange'], 'tv')
+        self.assertEqual(video['VideoRange'], 'HDR')
+        self.assertEqual(video['VideoRangeType'], 'HDR10')
+        self.assertEqual(video['DisplayTitle'], '2160p HEVC HDR10 10bit')
+
+        truehd, dts, pgs, ass = streams[1], streams[2], streams[3], streams[4]
+        self.assertEqual(truehd['Codec'], 'truehd')
+        self.assertEqual(truehd['ChannelLayout'], '7.1')
+        self.assertNotIn('IsDefault', truehd)
+        self.assertEqual(dts['Codec'], 'dts')
+        self.assertEqual(dts['Title'], '国语配音')
+        self.assertTrue(dts['IsDefault'])
+        self.assertEqual(pgs['Codec'], 'pgssub')
+        self.assertTrue(pgs['IsForced'])
+        self.assertTrue(pgs['IsHearingImpaired'])
+        self.assertEqual(ass['Codec'], 'ass')
+
+        self.assertEqual(entry['Chapters'], [
+            {'StartPositionTicks': 0, 'Name': 'Opening'},
+            {'StartPositionTicks': 1_200_000_000, 'Name': 'Chapter 2'},
+        ])
+
+        # HLG + non-square SAR check
+        hlg_raw = mediainfo({
+            'container': 'mp4', 'ticks': 10_000_000,
+            'tracks': [{
+                'type': 'Video', 'codec': 'Hevc', 'width': 1440, 'height': 1080,
+                'sarWidth': 4, 'sarHeight': 3, 'bitDepth': 10, 'chroma': 'Yuv422',
+                'color': {'primaries': 9, 'transfer': 18, 'matrix': 9, 'fullRange': True},
+            }],
+        }, 10_000_000)
+        hlg_video = json.loads(hlg_raw)[0]['MediaSourceInfo']['MediaStreams'][0]
+        self.assertEqual(hlg_video['AspectRatio'], '16:9')
+        self.assertEqual(hlg_video['PixelFormat'], 'yuv422p10le')
+        self.assertEqual(hlg_video['ColorRange'], 'pc')
+        self.assertEqual(hlg_video['VideoRange'], 'HDR')
+        self.assertEqual(hlg_video['VideoRangeType'], 'HLG')
+        self.assertEqual(hlg_video['DisplayTitle'], '1080p HEVC HLG 10bit')
+
     async def test_downloads_multi_format_subtitles_and_syncs_updates_and_prune(self):
         sub_dir = SOURCE + '/' + MOVIE
         sub_contents = {

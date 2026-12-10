@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
 using RecursiveAI.OneMedia;
+using RecursiveAI.OneMedia.Codecs;
 
 using var client = new HttpClient(new SocketsHttpHandler {
     UseProxy = false,
@@ -58,9 +59,19 @@ static async Task<string> ProbeOneAsync(HttpClient client, Input input)
             throw new IOException();
         var tracks = media.Tracks.Select(track => {
             var codec = track.DescribeCodec();
+            var color = codec?.Color is { IsSignalled: true } c
+                ? new {
+                    primaries = c.Primaries,
+                    transfer = c.Transfer,
+                    matrix = c.Matrix,
+                    fullRange = c.FullRange,
+                }
+                : null;
             return new {
                 type = track.Kind.ToString(),
                 codec = track.Codec.ToString(),
+                codecTag = string.IsNullOrWhiteSpace(track.CodecTag) ? null : track.CodecTag,
+                title = string.IsNullOrWhiteSpace(track.Name) ? null : track.Name,
                 width = track.Width,
                 height = track.Height,
                 fps = track.FrameRate,
@@ -68,15 +79,47 @@ static async Task<string> ProbeOneAsync(HttpClient client, Input input)
                 sampleRate = track.SampleRate,
                 language = track.Language,
                 profile = codec?.ProfileName,
+                level = codec is { Level: >= 0 } ? (int?)codec.Level : null,
                 bitDepth = codec?.BitDepth,
+                chroma = codec is not null && codec.Chroma != ChromaFormat.Unknown ? codec.Chroma.ToString() : null,
+                isInterlaced = codec?.IsInterlaced,
+                sarWidth = codec is { SarWidth: > 0 } ? (int?)codec.SarWidth : null,
+                sarHeight = codec is { SarHeight: > 0 } ? (int?)codec.SarHeight : null,
+                bitRate = codec is { BitRate: > 0 } ? (long?)codec.BitRate : null,
+                color,
+                isDefault = track.Disposition.HasFlag(TrackDisposition.Default),
+                isForced = track.Disposition.HasFlag(TrackDisposition.Forced),
+                isHearingImpaired = track.Disposition.HasFlag(TrackDisposition.HearingImpaired),
             };
         }).ToArray();
+
+        object[] chapters = [];
+        try
+        {
+            var metadata = await media.ReadMetadataAsync(deadline.Token);
+            if (metadata?.Chapters is { Count: > 0 } chapterList)
+            {
+                chapters = chapterList
+                    .Where(ch => ch.Start.IsKnown)
+                    .Select(ch => new {
+                        startTicks = ch.Start.ToTicks(TimeSpan.TicksPerSecond, MediaRounding.NearestEven),
+                        title = ch.Title ?? "",
+                    })
+                    .ToArray<object>();
+            }
+        }
+        catch (Exception) when (!deadline.IsCancellationRequested)
+        {
+            // Best-effort: chapters/metadata are optional; keep track probe result even if metadata hits budget or is unsupported.
+        }
+
         return JsonSerializer.Serialize(new {
             state = "ok",
             bytes,
             container = media.Format,
             ticks = media.Duration?.Ticks,
             tracks,
+            chapters,
         });
     }
     catch (Exception error)

@@ -110,10 +110,83 @@ class Probe:
 
 CHANNEL_LAYOUTS = {1: 'mono', 2: 'stereo', 3: '2.1', 6: '5.1', 7: '6.1', 8: '7.1'}
 
+CODEC_TAG_MAP = {
+    'a_truehd': 'truehd', 'mlpa': 'truehd',
+    'a_mlp': 'mlp',
+    'a_dts': 'dts', 'dtsc': 'dts', 'dtsh': 'dts', 'dtsl': 'dts', 'dtse': 'dts', 'dtsx': 'dts',
+    'a_ac3': 'ac3', 'ac-3': 'ac3',
+    'a_eac3': 'eac3', 'ec-3': 'eac3',
+    'a_flac': 'flac', 'flac': 'flac',
+    'a_opus': 'opus', 'opus': 'opus',
+    'a_aac': 'aac', 'mp4a': 'aac',
+    'a_vorbis': 'vorbis',
+    'a_alac': 'alac', 'alac': 'alac',
+    'a_mpeg/l3': 'mp3', 'a_mpeg/l2': 'mp2',
+    's_hdmv/pgs': 'pgssub',
+    's_hdmv/textst': 'hdmv_text_subtitle',
+    's_text/ass': 'ass', 's_ass': 'ass',
+    's_text/ssa': 'ssa', 's_ssa': 'ssa',
+    's_text/utf8': 'subrip',
+    's_text/webvtt': 'webvtt',
+    's_vobsub': 'dvdsub',
+    's_dvbsub': 'dvbsub',
+    'tx3g': 'mov_text',
+    'v_mpegh/iso/hevc': 'hevc', 'hvc1': 'hevc', 'hev1': 'hevc',
+    'v_mpeg4/iso/avc': 'h264', 'avc1': 'h264', 'avc3': 'h264',
+    'v_av1': 'av1', 'av01': 'av1',
+    'v_vp9': 'vp9', 'vp09': 'vp9',
+    'v_vp8': 'vp8', 'vp08': 'vp8',
+    'v_mpeg2': 'mpeg2video',
+}
 
-def _aspect_ratio(width, height):
+COLOR_PRIMARIES = {
+    1: 'bt709', 4: 'bt470m', 5: 'bt470bg', 6: 'smpte170m', 7: 'smpte240m',
+    8: 'film', 9: 'bt2020', 10: 'smpte428', 11: 'smpte431', 12: 'smpte432',
+}
+COLOR_TRANSFER = {
+    1: 'bt709', 4: 'gamma22', 5: 'gamma28', 6: 'smpte170m', 7: 'smpte240m', 8: 'linear',
+    13: 'iec61966-2-1', 14: 'bt2020-10', 15: 'bt2020-12', 16: 'smpte2084', 17: 'smpte428', 18: 'arib-std-b67',
+}
+COLOR_MATRIX = {
+    0: 'rgb', 1: 'bt709', 4: 'fcc', 5: 'bt470bg', 6: 'smpte170m', 7: 'smpte240m',
+    8: 'ycgco', 9: 'bt2020nc', 10: 'bt2020c', 11: 'smpte2085', 14: 'ictcp',
+}
+CHROMA_BASE = {'Yuv420': 'yuv420p', 'Yuv422': 'yuv422p', 'Yuv444': 'yuv444p', 'Monochrome': 'gray'}
+
+
+def _resolve_codec(raw_codec, codec_tag):
+    codec = str(raw_codec or '').strip().lower()
+    if codec and codec not in ('unknown', 'none'):
+        return codec
+    tag = str(codec_tag or '').strip().lower()
+    if not tag:
+        return ''
+    if tag in CODEC_TAG_MAP:
+        return CODEC_TAG_MAP[tag]
+    if tag.startswith('a_aac/'):
+        return 'aac'
+    if tag.startswith('a_pcm/'):
+        return 'pcm'
+    if tag.startswith('a_dts/'):
+        return 'dts'
+    return ''
+
+
+def _pixel_format(chroma, bit_depth):
+    base = CHROMA_BASE.get(str(chroma or ''))
+    if not base:
+        return None
+    if isinstance(bit_depth, int) and bit_depth > 8:
+        return f'{base}{bit_depth}le'
+    return base
+
+
+def _aspect_ratio(width, height, sar_w=None, sar_h=None):
     if not (isinstance(width, int) and isinstance(height, int) and width > 0 and height > 0):
         return None
+    if isinstance(sar_w, int) and isinstance(sar_h, int) and sar_w > 0 and sar_h > 0:
+        width *= sar_w
+        height *= sar_h
     divisor = math.gcd(width, height)
     return f'{width // divisor}:{height // divisor}'
 
@@ -124,8 +197,10 @@ def _display_title(stream):
     if kind == 'Video':
         height = stream.get('Height')
         res = f'{height}p' if height else ''
+        vrange = stream.get('VideoRangeType')
+        hdr = vrange if vrange and vrange != 'SDR' else ''
         bits = f"{stream['BitDepth']}bit" if stream.get('BitDepth') else ''
-        return ' '.join(part for part in (res, codec, bits) if part)
+        return ' '.join(part for part in (res, codec, hdr, bits) if part)
     if kind == 'Audio':
         parts = [codec]
         if stream.get('ChannelLayout'):
@@ -148,41 +223,93 @@ def mediainfo(result, size):
         return None
     container = formats.get(raw.lower(), raw.lower())
     streams = []
-    seen_default = set()
+    explicit_default = set()
     for index, row in enumerate(result.get('tracks') or []):
         kind = row.get('type')
-        codec = row.get('codec', '').lower()
-        if kind not in ('Video', 'Audio', 'Subtitle') or not codec or codec in ('unknown', 'none'):
+        codec_tag = row.get('codecTag')
+        codec = _resolve_codec(row.get('codec'), codec_tag)
+        if kind not in ('Video', 'Audio', 'Subtitle') or not codec:
             continue
         stream = {'Index': index, 'Type': kind, 'Codec': codec, 'Protocol': 'File', 'IsExternal': False}
+        if isinstance(codec_tag, str) and codec_tag.strip():
+            stream['CodecTag'] = codec_tag.strip()
+        if isinstance(row.get('title'), str) and row['title'].strip():
+            stream['Title'] = row['title'].strip()
         for dest, source in (('Width', 'width'), ('Height', 'height'), ('Channels', 'channels'),
                              ('SampleRate', 'sampleRate'), ('BitDepth', 'bitDepth'),
-                             ('RealFrameRate', 'fps'), ('AverageFrameRate', 'fps')):
+                             ('BitRate', 'bitRate'), ('RealFrameRate', 'fps'), ('AverageFrameRate', 'fps')):
             v = row.get(source)
             if type(v) in (int, float) and math.isfinite(v) and v > 0:
                 stream[dest] = v
-        if kind == 'Video' and stream.get('Width') and stream.get('Height'):
-            ratio = _aspect_ratio(stream['Width'], stream['Height'])
-            if ratio:
-                stream['AspectRatio'] = ratio
+        level = row.get('level')
+        if type(level) in (int, float) and math.isfinite(level) and level >= 0:
+            stream['Level'] = level
+        if kind == 'Video':
+            if stream.get('Width') and stream.get('Height'):
+                ratio = _aspect_ratio(stream['Width'], stream['Height'], row.get('sarWidth'), row.get('sarHeight'))
+                if ratio:
+                    stream['AspectRatio'] = ratio
+            pix_fmt = _pixel_format(row.get('chroma'), stream.get('BitDepth'))
+            if pix_fmt:
+                stream['PixelFormat'] = pix_fmt
+            if isinstance(row.get('isInterlaced'), bool):
+                stream['IsInterlaced'] = row['isInterlaced']
+            color = row.get('color')
+            if isinstance(color, dict):
+                primaries = COLOR_PRIMARIES.get(color.get('primaries'))
+                transfer = COLOR_TRANSFER.get(color.get('transfer'))
+                matrix = COLOR_MATRIX.get(color.get('matrix'))
+                if primaries:
+                    stream['ColorPrimaries'] = primaries
+                if transfer:
+                    stream['ColorTransfer'] = transfer
+                if matrix:
+                    stream['ColorSpace'] = matrix
+                if isinstance(color.get('fullRange'), bool):
+                    stream['ColorRange'] = 'pc' if color['fullRange'] else 'tv'
+                if transfer == 'smpte2084':
+                    stream['VideoRange'] = 'HDR'
+                    stream['VideoRangeType'] = 'HDR10'
+                elif transfer == 'arib-std-b67':
+                    stream['VideoRange'] = 'HDR'
+                    stream['VideoRangeType'] = 'HLG'
+                elif primaries or transfer or matrix:
+                    stream['VideoRange'] = 'SDR'
+                    stream['VideoRangeType'] = 'SDR'
         if kind == 'Audio' and stream.get('Channels') in CHANNEL_LAYOUTS:
             stream['ChannelLayout'] = CHANNEL_LAYOUTS[stream['Channels']]
         if row.get('language'):
             stream['Language'] = row['language']
         if row.get('profile'):
             stream['Profile'] = row['profile']
-        if kind in ('Video', 'Audio') and kind not in seen_default:
+        if row.get('isDefault') is True:
             stream['IsDefault'] = True
-            seen_default.add(kind)
+            explicit_default.add(kind)
+        if row.get('isForced') is True:
+            stream['IsForced'] = True
+        if row.get('isHearingImpaired') is True:
+            stream['IsHearingImpaired'] = True
         title = _display_title(stream)
         if title:
             stream['DisplayTitle'] = title
         streams.append(stream)
+    for kind in ('Video', 'Audio'):
+        if kind not in explicit_default:
+            for stream in streams:
+                if stream['Type'] == kind:
+                    stream['IsDefault'] = True
+                    break
     if not any(s['Type'] == 'Video' and s.get('Width') and s.get('Height') for s in streams):
         return None
+    chapters = []
+    for idx, ch in enumerate(result.get('chapters') or [], 1):
+        start = ch.get('startTicks') if isinstance(ch, dict) else None
+        if type(start) is int and start >= 0:
+            name = str(ch.get('title') or '').strip() or f'Chapter {idx}'
+            chapters.append({'StartPositionTicks': start, 'Name': name})
     source = {'Protocol': 'File', 'Type': 'Default', 'Container': container, 'Size': size, 'IsRemote': False,
               'RunTimeTicks': ticks, 'MediaStreams': streams, 'Bitrate': min(2_147_483_647, size * 80_000_000 // ticks)}
-    return json.dumps([{'MediaSourceInfo': source, 'Chapters': []}], ensure_ascii=False).encode()
+    return json.dumps([{'MediaSourceInfo': source, 'Chapters': chapters}], ensure_ascii=False).encode()
 
 
 def add_tag(node, tag, value, **attributes):
