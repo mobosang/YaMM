@@ -7,8 +7,10 @@ from unittest.mock import AsyncMock, patch
 import httpx
 from fastapi.testclient import TestClient
 from app.cloud import Cloud
+from app.cd2 import Entry
 from app.store import Store
 from app.directory_clear import DirectoryClear
+from app.organizer import Organizer
 from app.worker import Worker
 
 
@@ -143,6 +145,88 @@ class ClearTests(unittest.IsolatedAsyncioTestCase):
         await worker.cleanup_due()
         worker.cleanup.assert_awaited_once()
 
+
+class OrganizerEmptyClearTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.store = Store(directory.name)
+        self.addCleanup(self.store.db.close)
+        self.store.set('cloud_cache_owner', 'owner')
+        self.cloud = Cloud(self.store)
+        self.addAsyncCleanup(self.cloud.http.aclose)
+        self.organizer = Organizer(self.store, self.cloud.operation_lock)
+        self.addAsyncCleanup(self.organizer.close)
+        self.source = Entry('/光鸭云盘/待整理', 'source-id', directory=True)
+        self.path = self.source.path + '/旧片名'
+        self.config = {'enabled': True, 'mode': 'mp_wash', 'source': self.source.path,
+                       'archive': '/光鸭云盘/归档', 'retired': '/光鸭云盘/淘汰', 'cd2_url': 'http://cd2:19798',
+                       'cd2_token': 'test'}
+        self.organizer.save(self.config)
+        self.run_id = self.organizer.start(1)
+        self.store.execute("UPDATE organizer_runs SET state='done' WHERE id=?", (self.run_id,))
+        self.clear = DirectoryClear(self.store, self.cloud)
+        self.live = {'': [{'id': self.source.id, 'name': self.source.name}],
+                     self.source.id: [{'id': 'folder-id', 'name': '旧片名'}]}
+        self.cloud.folders = AsyncMock(side_effect=lambda parent: self.live[parent])
+        self.cloud.call = AsyncMock(return_value={})
+        self.cloud.delete_cleanup_targets = AsyncMock(return_value='task')
+        self.queue()
+
+    def queue(self):
+        self.clear.queue_organizer_empty(self.run_id, self.path, 'folder-id', self.source, 'scope', self.config['cd2_url'])
+
+    async def test_blocks_replaced_id_without_opening_its_contents(self):
+        self.live[self.source.id][0]['id'] = 'replacement'
+        await self.clear.step_organizer_empty(self.organizer)
+        self.assertEqual(self.store.rows('SELECT state FROM directory_clears'), [{'state': 'blocked'}])
+        self.cloud.call.assert_not_awaited()
+        self.cloud.delete_cleanup_targets.assert_not_awaited()
+
+    async def test_retains_nonempty_and_inconsistent_empty_lists(self):
+        rejected = ({'list': [{'fileName': '新到字幕.srt'}]}, {'list': [], 'total': 1}, {'list': [], 'hasMore': True})
+        for result in rejected:
+            with self.subTest(response=result):
+                self.cloud.call.return_value = result
+                await self.clear.step_organizer_empty(self.organizer)
+                self.assertFalse(self.store.rows("SELECT 1 FROM directory_clears WHERE state!='blocked'"))
+                self.queue()
+        self.cloud.delete_cleanup_targets.assert_not_awaited()
+
+    async def test_pause_during_preflight_leaves_one_job_for_original_run(self):
+        def pause(*args):
+            self.store.execute("UPDATE organizer_runs SET state='paused' WHERE id=?", (self.run_id,))
+            return {}
+
+        self.cloud.call.side_effect = pause
+        await self.clear.step_organizer_empty(self.organizer)
+        await self.clear.step_organizer_empty(self.organizer)
+        self.cloud.call.assert_awaited_once()
+        self.cloud.delete_cleanup_targets.assert_not_awaited()
+        self.store.execute("UPDATE organizer_runs SET state='running' WHERE id=?", (self.run_id,))
+        self.cloud.call.side_effect = None
+        self.queue()
+        await self.clear.step_organizer_empty(self.organizer)
+        self.cloud.delete_cleanup_targets.assert_awaited_once_with(['folder-id'], expected_owner='owner')
+        self.assertEqual(self.store.rows('SELECT state,task FROM directory_clear_parts'), [{'state': 'submitted', 'task': 'task'}])
+
+    async def test_account_change_during_preflight_cannot_submit(self):
+        def switch_account(*args):
+            self.store.set('cloud_cache_owner', 'other')
+            return {}
+
+        self.cloud.call.side_effect = switch_account
+        await self.clear.step_organizer_empty(self.organizer)
+        self.assertEqual(self.store.rows('SELECT state FROM directory_clears'), [{'state': 'blocked'}])
+        self.cloud.delete_cleanup_targets.assert_not_awaited()
+
+    async def test_lost_native_delete_receipt_does_not_resubmit(self):
+        self.cloud.delete_cleanup_targets.side_effect = httpx.ReadTimeout('private')
+        await self.clear.step_organizer_empty(self.organizer)
+        self.queue()
+        await self.clear.step_organizer_empty(self.organizer)
+        self.cloud.delete_cleanup_targets.assert_awaited_once()
+        self.assertEqual(self.store.rows('SELECT state FROM directory_clears'), [{'state': 'uncertain'}])
 
 class ClearWebTests(unittest.TestCase):
     def test_cleanup_interval_validation_and_persistence(self):

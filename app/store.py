@@ -115,7 +115,8 @@ class Store:
         CREATE TABLE IF NOT EXISTS organizer_retirement_schedule (profile_id INTEGER PRIMARY KEY, next_at REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS directory_clears (
           id TEXT PRIMARY KEY,parent_id TEXT NOT NULL,parent_name TEXT NOT NULL,
-          items TEXT NOT NULL,state TEXT NOT NULL,created REAL NOT NULL,error TEXT NOT NULL DEFAULT '',retirement_run_id INTEGER);
+          items TEXT NOT NULL,state TEXT NOT NULL,created REAL NOT NULL,error TEXT NOT NULL DEFAULT '',
+          retirement_run_id INTEGER,organizer_run_id INTEGER);
         CREATE TABLE IF NOT EXISTS directory_clear_parts (
           clear_id TEXT NOT NULL,part INTEGER NOT NULL,ids TEXT NOT NULL,state TEXT NOT NULL,
           task TEXT NOT NULL DEFAULT '',next_at REAL NOT NULL DEFAULT 0,PRIMARY KEY(clear_id,part));
@@ -158,8 +159,10 @@ class Store:
                 self.db.execute(f"ALTER TABLE strm_items ADD COLUMN {name} TEXT NOT NULL DEFAULT {default}")
         if 'media_kind' not in {row[1] for row in self.db.execute('PRAGMA table_info(strm_onemedia_reads)')}:
             self.db.execute("ALTER TABLE strm_onemedia_reads ADD COLUMN media_kind TEXT NOT NULL DEFAULT ''")
-        if 'retirement_run_id' not in {row[1] for row in self.db.execute('PRAGMA table_info(directory_clears)')}:
-            self.db.execute('ALTER TABLE directory_clears ADD COLUMN retirement_run_id INTEGER')
+        clear_columns = {row[1] for row in self.db.execute('PRAGMA table_info(directory_clears)')}
+        for column in ('retirement_run_id', 'organizer_run_id'):
+            if column not in clear_columns:
+                self.db.execute(f'ALTER TABLE directory_clears ADD COLUMN {column} INTEGER')
         call_columns = {row[1] for row in self.db.execute('PRAGMA table_info(organizer_lookup_calls)')}
         for name in ('request_payload', 'response_detail', 'credential_mask'):
             if name not in call_columns:

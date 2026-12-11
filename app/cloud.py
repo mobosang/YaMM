@@ -177,6 +177,15 @@ class Cloud:
         return [{'id': str(x.get('id', x.get('fileId'))), 'name': x.get('name', x.get('fileName', '未命名'))}
                 for x in rows if x.get('resType') == 2 or x.get('isDir') in (True, 1) or x.get('kind') == 'drive#folder']
 
+    async def directory_is_empty(self, folder_id):
+        data = await self.call('/file/get_file_list', {'parentId': folder_id, 'page': 0, 'pageSize': 100})
+        if data == {}:
+            return True
+        if not isinstance(data, dict) or data.get('hasMore') or data.get('total') not in (None, 0, '0'):
+            return False
+        lists = [data[key] for key in ('files', 'list') if key in data]
+        return bool(lists) and all(rows is None or rows == [] for rows in lists)
+
     async def history_files(self, parent):
         # Only previews may use stale listings. Deletion preflight always reads fresh data.
         async with self.history_lock:
@@ -258,12 +267,14 @@ class Cloud:
             raise CloudError('缺少待删除目录 ID')
         return await self.delete_cleanup_targets([folder])
 
-    async def delete_cleanup_targets(self, ids):
+    async def delete_cleanup_targets(self, ids, *, expected_owner=None):
         if not ids or any(not isinstance(x, str) or not x for x in ids):
             raise CloudError('缺少待删除目标 ID')
         # Deliberately do not use call(): no automatic retry of this destructive request,
         # including after HTTP 401. A second delete can permanently erase recycled files.
         token = await self.token()
+        if expected_owner is not None and expected_owner != self.store.get('cloud_cache_owner'):
+            raise CloudError('光鸭账号已切换，未提交删除')
         data = check(await self.raw(API + '/file/delete_file', {'fileIds': ids}, token)).get('data')
         if not isinstance(data, dict) or not data.get('taskId'):
             raise CloudError('删除提交结果不明，请手动核对')

@@ -21,6 +21,7 @@ from app.cd2 import (
 )
 from app.cleanup import targets_manifest
 from app.cloud import Cloud
+from app.directory_clear import DirectoryClear
 from app.organizer import Organizer, ScanProgress, ScanRun, ScanStopped, organizer_scope
 from app.organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB, TMDBRequestPool
 from app.organizer_rules import Review, Rules, filename_quality, name_key, parse_name
@@ -1939,6 +1940,65 @@ tv:
             await self.scan.execute_run(self.scan.ready_run())
         self.assertNotIn(SOURCE, [call.args[0] for call in lists.await_args_list])
         self.assertEqual(self.drive.writes, [('move', folder, f'{RETIRED}/{basename(folder)}') for folder in reversed(folders)])
+
+    async def test_guangya_empty_scan_uses_native_recycle_and_refreshes_only_parent(self):
+        self.store.set('guangya_mount', '/115open')
+        self.store.save_cloud_token({'access_token': 'test', 'expires_at': time.time() + 3600}, new_session=True)
+        self.scan.save({'mode': 'mp_wash', 'stable_seconds': 0})
+        cloud = Cloud(self.store)
+        self.addAsyncCleanup(cloud.http.aclose)
+        cloud.operation_lock = self.scan.operation_lock
+        self.scan.directory_clear = clear = DirectoryClear(self.store, cloud)
+        parent = f'{SOURCE}/影片'
+        empty = f'{parent}/旧空目录'
+        self.drive.add_folder(parent)
+        self.drive.add_folder(empty)
+        folder_id = self.drive.entries[empty].id
+        remote = {
+            '': [self.drive.entries[SOURCE]],
+            self.drive.entries[SOURCE].id: [self.drive.entries[parent]],
+            self.drive.entries[parent].id: [self.drive.entries[empty]],
+            folder_id: [],
+        }
+        receipt = {'status': 1}
+
+        async def native_api(url, payload, token):
+            if url.endswith('/file/get_file_list'):
+                children = remote[payload['parentId']]
+                return {'data': {'list': [{'fileId': entry.id, 'fileName': entry.name, 'resType': 2}
+                                          for entry in children]} if children else {}}
+            if url.endswith('/file/delete_file'):
+                self.assertEqual(payload, {'fileIds': [folder_id]})
+                self.assertEqual(self.store.rows('SELECT state FROM directory_clear_parts')[0]['state'], 'deleting')
+                return {'data': {'taskId': 'native-recycle'}}
+            self.assertTrue(url.endswith('/get_task_status'))
+            self.assertEqual(payload, {'taskId': 'native-recycle'})
+            return {'data': receipt}
+
+        with patch.object(cloud, 'raw', side_effect=native_api) as requests:
+            run_id = self.scan.start(1)
+            await self.scan.execute_run(self.scan.ready_run())
+            self.assertEqual(self.drive.writes, [])
+            requests.assert_not_awaited()
+            self.assertIsNone(clear.latest())
+            self.assertFalse(await clear.step())
+
+            with patch.object(self.drive, 'children', wraps=self.drive.children) as listings:
+                await clear.step_organizer_empty(self.scan)
+                self.store.execute('UPDATE directory_clear_parts SET next_at=0')
+                await clear.step_organizer_empty(self.scan)
+                listings.assert_not_awaited()
+                receipt['status'] = 2
+                del self.drive.entries[empty]
+                self.store.execute('UPDATE directory_clear_parts SET next_at=0')
+                await clear.step_organizer_empty(self.scan)
+                listings.assert_awaited_once_with(parent, refresh=True)
+            self.assertEqual([args.args[0].rsplit('/', 1)[-1] for args in requests.await_args_list],
+                             ['get_file_list'] * 4 + ['delete_file', 'get_task_status', 'get_task_status'])
+        self.assertEqual(self.store.rows('SELECT state FROM directory_clears'), [{'state': 'done'}])
+        self.assertIn('光鸭原生回收站', self.scan.logs(1, 1, run_id, 1)['events'][0]['message'])
+        self.assertIn(SOURCE, self.drive.entries)
+        self.assertIn(RETIRED, self.drive.entries)
 
     async def test_full_move_queue_pauses_new_directory_prefetch(self):
         self.scan.save({'mode': 'mp_wash', 'wash': False, 'stable_seconds': 0, 'scan_concurrency': 1})

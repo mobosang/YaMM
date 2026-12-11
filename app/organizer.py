@@ -705,9 +705,10 @@ def archive_video_key(entries):
 
 
 class Organizer:
-    def __init__(self, store, operation_lock, drive=None, http=None):
+    def __init__(self, store, operation_lock, drive=None, http=None, *, directory_clear=None):
         self.store, self.operation_lock = store, operation_lock
         self.drive = drive if drive is not None else self._connect_cd2
+        self.directory_clear = directory_clear
         self.http = http or httpx.AsyncClient(timeout=15, trust_env=False, follow_redirects=False)
         self.tmdb_pool = TMDBRequestPool()
         self.lock, self.sync_lock, self.wake = asyncio.Lock(), asyncio.Lock(), asyncio.Event()
@@ -1716,6 +1717,7 @@ class Organizer:
                       if isinstance(read_drive, CD2) and read_drive.uses_guangya(source.path, config['archive']) else None)
         pending = state.pending_entries
         empty_folders = state.pending_empty_folders
+        native_empty_folders = self.directory_clear is not None and source.path.startswith(self.guangya_mount() + '/')
         empty_ready = asyncio.Event()
         failures = []
         replay = list(pending.values())
@@ -1773,6 +1775,7 @@ class Organizer:
         async def recycle_empty_folders():
             target_names = None
             remaining = 0
+            login_reported = False
             try:
                 while True:
                     state.check()
@@ -1784,6 +1787,15 @@ class Organizer:
                         continue
                     await wait_for_video_moves()
                     folder = next(iter(empty_folders))
+                    if native_empty_folders:
+                        if run and not self.store.get('cloud_cache_owner') and not login_reported:
+                            self.note(run, '光鸭尚未登录，扫描发现的空目录将保留', 'warning')
+                            login_reported = True
+                        if run and self.directory_clear.queue_organizer_empty(
+                                run.id, folder, empty_folders[folder], source, scope, config['cd2_url']):
+                            state.touched_folders.discard(folder)
+                        empty_folders.pop(folder)
+                        continue
                     progress.recycling_folder = folder
                     with cd2_read_lane('status', borrow_idle=True):
                         if remaining == 0:
@@ -2257,6 +2269,12 @@ class Organizer:
                 UNION ALL SELECT target_name FROM jobs WHERE status='queued'
             ) WHERE rtrim(target_name, '/')=? OR instr(target_name, ?)=1 LIMIT 1""", (relative, prefix)))
 
+    def has_unfinished_files(self, scope, folder):
+        prefix = folder + '/'
+        return bool(self.store.rows("""SELECT 1 FROM organizer_files WHERE scope=?
+            AND state IN ('waiting','planned','moving','uncertain','review')
+            AND substr(source, 1, ?)=? LIMIT 1""", (scope, len(prefix), prefix)))
+
     async def move_residual_folders(self, drive, scope, config, folders, run=None, *,
                                     discovered_ids: dict[str, str | None] | None = None,
                                     target_names: set[str] | None = None):
@@ -2274,13 +2292,7 @@ class Organizer:
             nested = folder != top
             empty_only = discovered or nested
             label = '扫描发现的空目录' if discovered else ('整理后空目录' if nested else '整理后残留父目录')
-            unfinished = self.store.rows(
-                """SELECT 1 FROM organizer_files WHERE scope=?
-                   AND state IN ('waiting','planned','moving','uncertain','review')
-                   AND substr(source, 1, ?)=? LIMIT 1""",
-                (scope, len(prefix), prefix),
-            )
-            if unfinished:
+            if self.has_unfinished_files(scope, folder):
                 continue
             expected_id = discovered_ids.get(folder) if discovered else None
             try:
@@ -2679,7 +2691,8 @@ class Organizer:
             WHERE status IN ('submitting','submitted') OR cleanup_state IN ('deleting','submitted')
             OR (? AND cleanup_state='uncertain')
             UNION SELECT parent_name AS name FROM directory_clears
-            WHERE state IN ('queued','running') OR (? AND state='uncertain')""", (include_uncertain, include_uncertain))
+            WHERE organizer_run_id IS NULL AND (state IN ('queued','running') OR (? AND state='uncertain'))""",
+                               (include_uncertain, include_uncertain))
         return any(overlaps(folder, row['name']) for row in rows)
 
     def active_deletion(self, path):

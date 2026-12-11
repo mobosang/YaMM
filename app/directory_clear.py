@@ -1,10 +1,22 @@
-"""User-confirmed clearing of a destination's children, never the parent itself."""
+"""Persist cloud recycle requests and verify their receipts."""
 import asyncio
 import json
 import time
 import uuid
+from posixpath import basename, dirname
+
+from .cd2 import cd2_read_lane
 from .cloud import TaskFailed
 from .cleanup import file_spec
+
+
+_EMPTY_SCAN_CAN_SUBMIT = """r.state IN ('running','done') AND NOT EXISTS (
+    SELECT 1 FROM organizer_runs held WHERE held.profile_id=r.profile_id AND (
+        held.state='stopping' OR (held.state='paused' AND EXISTS (
+            SELECT 1 FROM organizer_scan_checkpoints c WHERE c.run_id=held.id AND c.paused=1
+        ))
+    )
+)"""
 
 
 def retired_file_spec(row):
@@ -96,17 +108,165 @@ class DirectoryClear:
         with self.store.db:
             self.queue_parts(token, ids)
 
-    def queue_parts(self, token, ids):
+    def queue_parts(self, token, ids, *, state='queued'):
         for index in range(0,len(ids),100):
             self.store.db.execute('INSERT INTO directory_clear_parts(clear_id,part,ids,state) VALUES (?,?,?,?)',
                                   (token,index//100,json.dumps(ids[index:index+100]),'queued'))
-        self.store.db.execute('UPDATE directory_clears SET state=? WHERE id=?',('queued' if ids else 'done',token))
+        self.store.db.execute('UPDATE directory_clears SET state=? WHERE id=?',(state if ids else 'done',token))
 
     def queue_retirement(self, run_id, parent, path, items):
         token = uuid.uuid4().hex
         self.store.db.execute('''INSERT INTO directory_clears(id,parent_id,parent_name,items,state,created,retirement_run_id)
             VALUES (?,?,?,?,'queued',?,?)''', (token, parent, path, json.dumps(items, ensure_ascii=False), time.time(), run_id))
         self.queue_parts(token, [item['id'] for item in items])
+
+    def queue_organizer_empty(self, run_id, path, folder_id, source, scope, cd2_url):
+        owner = self.store.get('cloud_cache_owner')
+        mount = self.store.guangya_mount()
+        if not owner or not folder_id or not path.startswith(source.path + '/') or not source.path.startswith(mount + '/'):
+            return
+        ids = [folder_id]
+        with self.store.db:
+            if self.store.rows('''SELECT 1 FROM directory_clear_claims WHERE file_id=?
+                UNION ALL
+                SELECT 1 FROM directory_clears c JOIN directory_clear_parts p ON p.clear_id=c.id
+                JOIN organizer_runs r ON r.id=c.organizer_run_id
+                WHERE c.state='organizer_empty' AND p.ids=?
+                  AND (c.organizer_run_id=? OR r.state IN ('running','done') OR p.state!='queued') LIMIT 1''',
+                               (folder_id, json.dumps(ids), run_id)):
+                return True
+            token = uuid.uuid4().hex
+            item = {'id': folder_id, 'path': path, 'source': source.path, 'source_id': source.id,
+                    'scope': scope, 'cd2_url': cd2_url, 'owner': owner}
+            # Older workers ignore this state, including after rolling back the container.
+            self.store.db.execute('''INSERT INTO directory_clears
+                (id,parent_id,parent_name,items,state,created,organizer_run_id) VALUES (?,'',?,?,'organizer_empty',?,?)''',
+                                  (token, dirname(path[len(mount):]), json.dumps([item], ensure_ascii=False), time.time(), run_id))
+            self.queue_parts(token, ids, state='organizer_empty')
+        return True
+
+    def organizer_empty_config(self, organizer, job, item):
+        try:
+            config = organizer.config(job['profile_id'])
+        except ValueError:
+            return None
+        source = item['source']
+        mount = self.store.guangya_mount()
+        if (config['enabled'] and config['mode'] != 'external' and config['retired']
+                and config['source'] == source and config['cd2_url'] == item['cd2_url']
+                and source.startswith(mount + '/') and item['path'].startswith(source + '/')
+                and dirname(item['path'][len(mount):]) == job['parent_name']
+                and item['owner'] == self.store.get('cloud_cache_owner')):
+            return config
+        return None
+
+    def finish_organizer_empty(self, organizer, job, item, state, message, level='warning'):
+        self.stop(job['id'], state, message if level == 'warning' else '')
+        run_id = job['organizer_run_id']
+        message = f'{message}：{item["path"]}'
+        run = organizer.active_run
+        if run and run.id == run_id:
+            organizer.note(run, message, level)
+        else:
+            self.store.execute('INSERT INTO organizer_events(run_id,created,level,message) VALUES (?,?,?,?)',
+                               (run_id, time.time(), level, message))
+
+    async def step_organizer_empty(self, organizer):
+        rows = self.store.rows(f'''SELECT c.*,p.part,p.state AS part_state,p.task,r.profile_id
+            FROM directory_clears c JOIN directory_clear_parts p ON p.clear_id=c.id
+            JOIN organizer_runs r ON r.id=c.organizer_run_id
+            WHERE c.state='organizer_empty' AND p.next_at<=?
+              AND (p.state IN ('submitted','done') OR (p.state='queued' AND {_EMPTY_SCAN_CAN_SUBMIT}))
+            ORDER BY p.state='queued',c.created LIMIT 1''', (time.time(),))
+        if not rows:
+            return
+        job = rows[0]
+        item, = json.loads(job['items'])
+        if job['part_state'] in ('submitted', 'done'):
+            await self.organizer_empty_receipt(organizer, job, item)
+            return
+
+        token = job['id']
+        folder_id = item['id']
+        path = item['path']
+        config = self.organizer_empty_config(organizer, job, item)
+        if not config:
+            self.finish_organizer_empty(organizer, job, item, 'blocked', '整理方案或光鸭账号已变化，保留空目录')
+            return
+
+        def occupied():
+            return (organizer.is_transfer_destination(path) or organizer.active_deletion(path + '/_')
+                    or organizer.has_unfinished_files(item['scope'], path)
+                    or self.store.rows('SELECT 1 FROM directory_clear_claims WHERE file_id=?', (folder_id,)))
+
+        if self.cloud.operation_lock.locked():
+            return
+        if occupied():
+            self.stop(token, 'blocked', '原目录仍被待处理任务使用')
+            return
+        folders = {}
+        try:
+            parent = await cloud_folder_at(self.cloud, job['parent_name'], folders)
+        except Exception:
+            parent = None
+        relative_source = config['source'].removeprefix(self.store.guangya_mount())
+        if not parent or folders.get(relative_source) != item['source_id']:
+            self.finish_organizer_empty(organizer, job, item, 'blocked', '无法核对源目录 ID，保留原目录')
+            return
+        async with self.cloud.operation_lock:
+            if occupied():
+                self.stop(token, 'blocked', '原目录仍被待处理任务使用')
+                return
+            try:
+                manifest = await self.cloud.folders(parent)
+                ids = [folder['id'] for folder in manifest if folder['name'] == basename(path)]
+                empty = ids == [folder_id] and await self.cloud.directory_is_empty(folder_id)
+            except Exception:
+                empty = False
+            if not empty:
+                self.finish_organizer_empty(organizer, job, item, 'blocked', '目录已变化或无法核实为空，保留原目录')
+                return
+            if not self.organizer_empty_config(organizer, job, item):
+                self.finish_organizer_empty(organizer, job, item, 'blocked', '整理方案或光鸭账号已变化，保留空目录')
+                return
+            if not self.store.rows(f'SELECT 1 FROM organizer_runs r WHERE id=? AND {_EMPTY_SCAN_CAN_SUBMIT}',
+                                   (job['organizer_run_id'],)):
+                return
+            self.store.execute('UPDATE directory_clears SET parent_id=? WHERE id=?', (parent, token))
+            if not await self.submit_part(job, job['part'], [folder_id], empty_owner=item['owner']):
+                self.finish_organizer_empty(organizer, job, item, 'uncertain', '原生回收提交结果不明，请核对回收站')
+
+    async def organizer_empty_receipt(self, organizer, job, item):
+        token = job['id']
+        if job['part_state'] == 'submitted':
+            if item['owner'] != self.store.get('cloud_cache_owner'):
+                self.finish_organizer_empty(organizer, job, item, 'uncertain', '光鸭账号已切换，原生回收回执需核对')
+                return
+            try:
+                done = await self.cloud.task(job['task'])
+            except TaskFailed:
+                self.finish_organizer_empty(organizer, job, item, 'blocked', '光鸭原生回收失败，保留原任务回执')
+                return
+            except Exception:
+                done = False
+            if not done:
+                self.store.execute('UPDATE directory_clear_parts SET next_at=? WHERE clear_id=?', (time.time()+60, token))
+                return
+            self.store.execute("UPDATE directory_clear_parts SET state='done' WHERE clear_id=?", (token,))
+            self.reconcile_completed()
+            self.cloud.history_cache.clear()
+        config = self.organizer_empty_config(organizer, job, item)
+        if config:
+            run = organizer.active_run
+            rate = run.request_rate if run and run.profile_id == job['profile_id'] else None
+            try:
+                async with organizer.scan_drive(config, None, request_rate=rate) as drive:
+                    with cd2_read_lane('receipt'):
+                        await drive.children(dirname(item['path']), refresh=True)
+            except Exception:
+                self.finish_organizer_empty(organizer, job, item, 'done', '已移入光鸭原生回收站，CD2 父目录刷新失败')
+                return
+        self.finish_organizer_empty(organizer, job, item, 'done', '空目录已移入光鸭原生回收站', 'info')
 
     def retirement_valid(self, job):
         if job['retirement_run_id'] is None:
@@ -130,7 +290,7 @@ class DirectoryClear:
 
     def latest(self):
         rows = self.store.rows("""SELECT id,parent_name,state,error,created FROM directory_clears
-            WHERE state!='draft' AND retirement_run_id IS NULL ORDER BY created DESC LIMIT 1""")
+            WHERE state!='draft' AND retirement_run_id IS NULL AND organizer_run_id IS NULL ORDER BY created DESC LIMIT 1""")
         if not rows:
             return None
         job = rows[0]
@@ -199,9 +359,17 @@ class DirectoryClear:
         if not self.retirement_valid(job):
             self.stop(token,'blocked','淘汰清理设置或光鸭账号已变化，暂停后续删除')
             return True
+        await self.submit_part(job, part['part'], ids)
+        return True
+
+    async def submit_part(self, job, part, ids, *, empty_owner=None):
+        token = job['id']
         # Persist before the destructive call. Suspend overlapping automatic cleanup.
         with self.store.db:
-            if job['retirement_run_id'] is not None:
+            if empty_owner is not None:
+                self.store.db.execute("""UPDATE jobs SET cleanup_state='blocked',cleanup_error='该空目录已进入光鸭原生回收流程'
+                    WHERE cleanup_state='pending' AND id IN (SELECT job_id FROM cleanup_claims WHERE file_id=?)""", (ids[0],))
+            elif job['retirement_run_id'] is not None:
                 marks = ','.join('?' for _ in ids)
                 self.store.db.execute(f"""UPDATE jobs SET cleanup_state='blocked',cleanup_error='淘汰计划清理正在处理此文件'
                     WHERE cleanup_state='pending' AND id IN (SELECT job_id FROM cleanup_claims WHERE file_id IN ({marks}))""", ids)
@@ -209,12 +377,15 @@ class DirectoryClear:
                 self.store.db.execute("UPDATE jobs SET cleanup_state='blocked',cleanup_error='该目录已执行一键清空，请核对资源' WHERE target_id=? AND cleanup_state='pending'",(job['parent_id'],))
             self.store.db.executemany('INSERT INTO directory_clear_claims VALUES (?,?)',[(fid,token) for fid in ids])
             self.store.db.executemany('INSERT OR REPLACE INTO cleanup_claims VALUES (?,-1)',[(fid,) for fid in ids])
-            self.store.db.execute("UPDATE directory_clears SET state='running' WHERE id=?",(token,))
-            self.store.db.execute("UPDATE directory_clear_parts SET state='deleting' WHERE clear_id=? AND part=?",(token,part['part']))
+            if empty_owner is None:
+                self.store.db.execute("UPDATE directory_clears SET state='running' WHERE id=?",(token,))
+            self.store.db.execute("UPDATE directory_clear_parts SET state='deleting' WHERE clear_id=? AND part=?",(token,part))
         try:
-            task = await self.cloud.delete_cleanup_targets(ids)
+            kwargs = {'expected_owner': empty_owner} if empty_owner is not None else {}
+            task = await self.cloud.delete_cleanup_targets(ids, **kwargs)
         except Exception:
             self.stop(token,'uncertain','删除结果不明，请核对回收站；不会重发')
-            return True
-        self.store.execute("UPDATE directory_clear_parts SET state='submitted',task=?,next_at=? WHERE clear_id=? AND part=?",(task,time.time()+60,token,part['part']))
+            return False
+        wait = 2 if empty_owner is not None else 60
+        self.store.execute("UPDATE directory_clear_parts SET state='submitted',task=?,next_at=? WHERE clear_id=? AND part=?",(task,time.time()+wait,token,part))
         return True

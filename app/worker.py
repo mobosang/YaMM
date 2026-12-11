@@ -223,6 +223,8 @@ class Worker:
                                 >= self.store.get('cleanup_interval_seconds', 30)):
                             await self.cleanup_due()
                             last_cleanup_check = time.monotonic()
+                if self.organizer:
+                    await self.directory_clear.step_organizer_empty(self.organizer)
             await asyncio.sleep(1)
 
     def next_jobs(self, preferred_status):

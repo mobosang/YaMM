@@ -65,7 +65,7 @@ async def lifespan(app):
     app.state.cloud_qr = {'state': 'idle'}
     app.state.cloud_qr_lock = asyncio.Lock()
     app.state.cloud_login_task = None
-    app.state.organizer = Organizer(store, cloud.operation_lock)
+    app.state.organizer = Organizer(store, cloud.operation_lock, directory_clear=app.state.directory_clear)
     app.state.worker = Worker(store, cloud, app.state.directory_clear, organizer=app.state.organizer)
     app.state.dataplane = GoDataplaneClient(DATA / 'nova-link-cache' / 'links.sqlite3', state_db_path=DATA / 'state.sqlite3')
     app.state.dataplane.start()
