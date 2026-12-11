@@ -18,6 +18,12 @@ MAX_CALL_DETAIL_CHARS = 16000
 MOVIE_DIRECTORY_NAMES = {'电影', 'movie', 'movies', 'movie电影', 'movies电影', '电影movie', '电影movies'}
 TV_DIRECTORY_NAMES = {'电视剧', '剧集', 'tv', 'tvshow', 'tvshows', 'tvseries', 'tvdrama', 'tvdramas',
                       'tv电视剧', 'tvdrama电视剧', 'tvseries电视剧'}
+ARCHIVE_DETAIL_FIELDS = (
+    'id', 'title', 'name', 'original_title', 'original_name', 'release_date', 'first_air_date',
+    'genres', 'original_language', 'origin_country', 'production_countries', 'production_companies',
+    'networks', 'belongs_to_collection', 'status', 'vote_average',
+)
+ARCHIVE_DETAIL_PARTS = ('keywords', 'credits')
 
 
 def _truncate_detail(value, limit=MAX_CALL_DETAIL_CHARS):
@@ -278,7 +284,7 @@ class TMDB:
             for hint in hints
         )
 
-    async def match(self, clues, filename='', *, source_path=''):
+    async def match(self, clues, filename='', *, source_path='', detail_parts=None):
         preferred_kind, directory_hints = self.directory_type(clues, source_path)
         kinds = [clues.kind] if clues.kind else ['movie', 'tv']
         if preferred_kind == 'tv':
@@ -294,7 +300,7 @@ class TMDB:
         if clues.tmdb:
             results = []
             for kind in kinds:
-                data = await self.detail(kind, clues.tmdb, filename)
+                data = await self.detail(kind, clues.tmdb, filename, parts=detail_parts)
                 if data:
                     if kind == preferred_kind and self.matches_title_and_year(data, kind, directory_hints):
                         return kind, clues.tmdb
@@ -382,18 +388,56 @@ class TMDB:
                 return picked
         raise Review('TMDB 暂无唯一的同名同年匹配' if clues.year else 'TMDB 暂无唯一的同名匹配')
 
-    async def detail(self, kind, fid, filename='', *, language='zh-CN'):
+    async def detail(self, kind, fid, filename='', *, language='zh-CN', parts=None):
         if (kind, fid) in self.rules.blacklist:
             return None
-        fields = {category_field(key) for _, fields in self.rules.categories[kind] for key, _ in fields}
-        extra = []
-        if language == 'zh-CN':
-            if fields & {'include_keywords', 'keyword_ids'}:
-                extra.append('keywords')
-            if fields & {'series_actors', 'series_directors'}:
-                extra.append('credits')
-        parameters = {'append_to_response': ','.join(extra)} if extra else {}
+        if parts is None:
+            fields = {category_field(key) for _, fields in self.rules.categories[kind] for key, _ in fields}
+            parts = []
+            if language == 'zh-CN':
+                if fields & {'include_keywords', 'keyword_ids'}:
+                    parts.append('keywords')
+                if fields & {'series_actors', 'series_directors'}:
+                    parts.append('credits')
+        parameters = {'append_to_response': ','.join(parts)} if parts else {}
         return await self.request(f'/{kind}/{fid}', filename, expected_id=fid, language=language, **parameters)
+
+    def cached_file_clues(self, resource, clues, memory):
+        if resource is None:
+            return None
+        identity = resource['identity']
+        kind, fid = identity['media_type'], identity['tmdb_id']
+        if clues.kind and clues.kind != kind:
+            return None
+        if memory and (memory['media_type'], memory['tmdb_id']) != (kind, fid):
+            return None
+        known = replace(clues, kind=kind, tmdb=fid, season=identity['season'], episodes=tuple(identity['episodes']))
+        if kind == 'movie':
+            return known if clues.tmdb in (None, fid) and clues.season is None and not clues.episodes else None
+        if clues.season is None and not clues.episodes:
+            return known if clues.tmdb in (None, fid) else None
+        described = replace(known, tmdb=clues.tmdb or fid,
+                            season=clues.season if clues.season is not None else known.season,
+                            episodes=clues.episodes or known.episodes)
+        return known if self.rules.remap(described) == known else None
+
+    @staticmethod
+    def archive_snapshot(detail, parts):
+        # Include empty fields when TMDB has already answered for them.
+        return {field: detail.get(field) for field in (*ARCHIVE_DETAIL_FIELDS, *parts)}
+
+    async def cached_archive_detail(self, kind, fid, filename, metadata):
+        if (kind, fid) in self.rules.blacklist:
+            return None
+        if metadata.get('id') != fid:
+            metadata = {}
+        missing_parts = tuple(part for part in ARCHIVE_DETAIL_PARTS if part not in metadata)
+        if not missing_parts and all(field in metadata for field in ARCHIVE_DETAIL_FIELDS):
+            return metadata
+        detail = await self.detail(kind, fid, filename, parts=missing_parts)
+        if detail is None:
+            return None
+        return {**self.archive_snapshot(detail, missing_parts), **metadata}
 
     async def english_title(self, kind, fid, filename=''):
         """Fetch TMDB en-US title for Guangya 166 name-rejection fallback."""
@@ -471,7 +515,7 @@ class TMDB:
             return None
         return {'tmdb': tmdb_ids.pop(), 'records': evidence_ids}
 
-    async def recognize(self, file):
+    async def recognize(self, file, *, cached_resource=None, archive_cache=False):
         source = file.path
         parent_dir = dirname(source)
         parent = basename(parent_dir)
@@ -496,8 +540,14 @@ class TMDB:
             aliases = [raw_title_key, folder_alias_key] if folder_driven_file else [raw_title_key]
             memory_hit = self.store.recall_name_memory(aliases, kind_hint='tv' if clues.episodes else clues.kind,
                                                        year_hint=clues.year, manual_only=True)
+        cached_clues = self.cached_file_clues(cached_resource, clues, memory_hit)
+        detail_parts = ARCHIVE_DETAIL_PARTS if archive_cache else None
         cached_series = self.series_cache.get(series_folder) if (can_cache_series and clues.episodes and not clues.tmdb) else None
-        if memory_hit is not None:
+        if cached_clues is not None:
+            clues = cached_clues
+            kind, fid = clues.kind, clues.tmdb
+            verified_season = True
+        elif memory_hit is not None:
             kind, fid = memory_hit['media_type'], memory_hit['tmdb_id']
         elif cached_series and (not raw_title_key or raw_title_key in cached_series['names']):
             kind, fid = 'tv', cached_series['tmdb']
@@ -508,7 +558,7 @@ class TMDB:
                                    'episodes': list(clues.episodes)}
         else:
             try:
-                kind, fid = await self.match(clues, file.name, source_path=source)
+                kind, fid = await self.match(clues, file.name, source_path=source, detail_parts=detail_parts)
             except Review:
                 if clues.tmdb:
                     raise
@@ -573,7 +623,7 @@ class TMDB:
                                     episodes=clues.episodes or suggested.episodes)
                     if clues.episodes:
                         clues = replace(clues, kind='tv')
-                    kind, fid = await self.match(clues, file.name, source_path=source)
+                    kind, fid = await self.match(clues, file.name, source_path=source, detail_parts=detail_parts)
 
         clues = replace(clues, kind=kind, tmdb=fid)
         if kind == 'tv' and not verified_season:
@@ -591,7 +641,10 @@ class TMDB:
         elif kind != 'tv' and clues.episodes:
             raise Review('文件名包含季集，但识别成了电影')
 
-        detail = await self.detail(kind, fid, file.name)
+        if cached_clues is not None:
+            detail = await self.cached_archive_detail(kind, fid, file.name, cached_resource['archive_metadata'])
+        else:
+            detail = await self.detail(kind, fid, file.name, parts=detail_parts)
         if not detail:
             raise Review('作品在 TMDB 上不可用或命中识别黑名单')
         override = self.rules.overrides.get((kind, fid), {})
@@ -605,6 +658,8 @@ class TMDB:
         media = {**detail, **{k: override[k] for k in allowed if k in override},
                  'title': title, 'original_title': override.get('original_title') or detail.get(original_key) or title,
                  'year': year, 'id': fid}
+        if archive_cache:
+            media['om_archive_metadata'] = self.archive_snapshot(detail, ARCHIVE_DETAIL_PARTS)
         if reused_evidence is not None:
             media['reused_evidence'] = reused_evidence
         if memory_hit is not None:

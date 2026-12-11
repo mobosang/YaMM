@@ -11,6 +11,7 @@ from xml.etree import ElementTree as ET
 import httpx
 
 from .cd2 import DriveError
+from .om_cache import identity_key
 from .organizer_lookup import LookupError, TMDB
 from .organizer_rules import Review, TMDB_TAG, parse_name
 
@@ -365,7 +366,7 @@ class Catalog:
 
     @property
     def key(self):
-        return json.dumps([self.kind, self.tmdb, self.season, self.episodes], separators=(',', ':'))
+        return identity_key(self.kind, self.tmdb, self.season, self.episodes)
 
     def locations(self, rel):
         result = {'nfo': str(rel.with_suffix('.nfo')),

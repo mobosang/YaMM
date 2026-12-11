@@ -72,6 +72,7 @@ async def lifespan(app):
     strm_mounts = tuple(filter(None, os.environ.get('STRM_OUTPUT_MOUNTS', '').split(os.pathsep)))
     app.state.strm = Strm(store, app.state.organizer, os.environ.get('STRM_OUTPUT_ROOT') or DATA / 'strm',
                          strm_mounts, DATA / 'om-cache', dataplane=app.state.dataplane)
+    app.state.om_cache = app.state.organizer.om_cache = app.state.strm.om
     app.state.organizer_traffic = OrganizerTraffic(store, app.state.organizer, dataplane=app.state.dataplane)
     app.state.organizer_retirement = OrganizerRetirement(store, cloud, app.state.organizer, app.state.directory_clear)
     try:
@@ -461,6 +462,16 @@ async def strm_om_cache(page: int = Query(1, ge=1, le=1_000_000),
     if cache is None:
         return {'total': 0, 'hits': 0, 'items': [], 'page': 1, 'pages': 1, 'available': False}
     return cache.page(page, tmdb_id=tmdb_id, sha1=sha1, name=name)
+
+
+@app.get('/api/om-cache/lookup')
+async def om_cache_lookup(hash_type: int = Query(..., ge=2, le=3),
+                          sha1: str = Query(..., pattern=r'^[0-9a-fA-F]{40}$'),
+                          size: int = Query(..., ge=1, le=2**63 - 1)):
+    cache = app.state.om_cache
+    if cache is None:
+        raise HTTPException(503, 'OM 缓存库暂不可用')
+    return {'resource': cache.lookup_resource(hash_type, sha1, size)}
 
 
 @app.post('/api/strm/preview')

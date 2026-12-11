@@ -22,6 +22,7 @@ from .cd2 import (
     cd2_read_lane, cd2_request_rate, drive_path, guangya_request_queue, update_cd2_request_qps, validate_cd2_request_qps,
 )
 from .cleanup import cleanup_file_paths
+from .om_cache import fingerprint_sha1, identity_key
 from .organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB, TMDBRequestPool
 from .organizer_retirement import next_retirement_cleanup, retirement_status
 from .organizer_rules import RULE_SIZE, RULE_URLS, SEASON, TMDB_TAG, Clues, Review, Rules, filename_quality, parse_name
@@ -705,10 +706,11 @@ def archive_video_key(entries):
 
 
 class Organizer:
-    def __init__(self, store, operation_lock, drive=None, http=None, *, directory_clear=None):
+    def __init__(self, store, operation_lock, drive=None, http=None, *, directory_clear=None, om_cache=None):
         self.store, self.operation_lock = store, operation_lock
         self.drive = drive if drive is not None else self._connect_cd2
         self.directory_clear = directory_clear
+        self.om_cache = om_cache
         self.http = http or httpx.AsyncClient(timeout=15, trust_env=False, follow_redirects=False)
         self.tmdb_pool = TMDBRequestPool()
         self.lock, self.sync_lock, self.wake = asyncio.Lock(), asyncio.Lock(), asyncio.Event()
@@ -1923,7 +1925,11 @@ class Organizer:
                 if run:
                     self.note(run, f'核对 {entry.path}')
                 progress.checking_action = '正在识别资源'
-                identified = await state.wait_interruptible(self.identify_candidate(lookup, rules, config, entry))
+                if record.get('review_action') == 'reprocess':
+                    identification = self.identify_candidate(lookup, rules, config, entry, refresh_identity=True)
+                else:
+                    identification = self.identify_candidate(lookup, rules, config, entry)
+                identified = await state.wait_interruptible(identification)
                 completed = asyncio.Event()
                 if lookup and series.count('/') >= 3 and identified.clues.kind == 'tv':
                     series_moves[series] = completed
@@ -2559,13 +2565,23 @@ class Organizer:
             raise Review('已有多个同季目录，请先确认归档位置')
         return seasons[0] if seasons else candidates[0].path + '/' + basename(path)
 
-    async def identify_candidate(self, lookup, rules, config, entry):
+    async def identify_candidate(self, lookup, rules, config, entry, *, refresh_identity=False):
         facts = filename_quality(entry.name, rules)
         facts['file_size'] = entry.size
         if config.get('mode') == 'mp_wash':
             clues, media, relative, final_name, category = mp_handoff_plan(config, entry)
         else:
-            clues, media = await lookup.recognize(entry)
+            fingerprint = _trusted_sha1(entry.optical_hash)
+            if self.om_cache is not None and fingerprint and fingerprint_sha1(*fingerprint, entry.size):
+                resource = None
+                if not refresh_identity:
+                    try:
+                        resource = self.om_cache.lookup_resource(*fingerprint, entry.size)
+                    except (sqlite3.Error, ValueError, TypeError):
+                        logger.warning('Unable to look up OM archive metadata', exc_info=True)
+                clues, media = await lookup.recognize(entry, cached_resource=resource, archive_cache=True)
+            else:
+                clues, media = await lookup.recognize(entry)
             relative, final_name, category = rules.destination(config['naming'], clues.kind, media, clues, entry.name, facts, config['rename'])
         return IdentifiedCandidate(clues, media, relative, final_name, category, facts)
 
@@ -2601,6 +2617,11 @@ class Organizer:
         score_notes = []
         plan = {'title': media['title'], 'tmdb': clues.tmdb, 'kind': clues.kind, 'year': media.get('year'),
                 'incoming': asdict(entry), 'settings': {k: config[k] for k in PLAN_SETTINGS}, 'quality': facts}
+        if 'om_archive_metadata' in media:
+            plan['om_archive'] = {
+                'identity': identity_key(clues.kind, clues.tmdb, clues.season if clues.kind == 'tv' else None, clues.episodes),
+                'metadata': media['om_archive_metadata'],
+            }
         if media.get('reused_evidence'):
             plan['reused_evidence'] = media['reused_evidence']
         if media.get('memory_hit'):
@@ -2729,6 +2750,20 @@ class Organizer:
             return True
         rule_id = config['quality']
         return rejection == wash_rule_key(rule_id, self.rules(config).quality.get(rule_id))
+
+    def record_om_archive(self, plan, archive):
+        if self.om_cache is None or not archive:
+            return
+        incoming = plan['incoming']
+        fingerprint = _trusted_sha1(incoming.get('optical_hash'))
+        if fingerprint:
+            try:
+                self.om_cache.record_archive(
+                    (*fingerprint, incoming['size'], archive['identity']),
+                    basename(plan['destination']), archive['metadata'],
+                )
+            except (OSError, sqlite3.Error, ValueError, TypeError):
+                logger.warning('Unable to save confirmed OM archive metadata', exc_info=True)
 
     async def apply(self, drive, record, config, run=None, lookup=None, refreshed_parents=None, *, prepare=None):
         jid = record['id']
@@ -2927,6 +2962,8 @@ class Organizer:
                             raise Review('淘汰目录已存在同名文件')
                         if not matches(current, identity) or current.read_only or target is not None:
                             raise Review('源文件已经变化或目标名称被占用')
+                        if plan.get('om_archive') and not step['retire'] and same_trusted_sha1(current, identity) is False:
+                            raise Review('核对后源文件 SHA-1 已变化，文件可能已被替换')
                         if source == identity['path'] and current.modified != identity['modified']:
                             sha_check = same_trusted_sha1(current, identity)
                             if cursor == 0 and not step['retire'] and sha_check is True:
@@ -3031,6 +3068,7 @@ class Organizer:
                                 plan=json.dumps(plan, ensure_ascii=False), message=plan['message'])
                     if run and step['retire'] and not incoming_retirement:
                         self.note(run, f'淘汰 {source} → {destination}')
+            om_archive = plan.pop('om_archive', None)
             self.update(jid, state='retired' if incoming_retirement else 'done', destination=plan['destination'],
                         plan=json.dumps(plan, ensure_ascii=False), message=plan['message'])
             if lookup is not None and plan.get('tmdb'):
@@ -3039,6 +3077,7 @@ class Organizer:
                 sfolder = dirname(pdir) if SEASON.fullmatch(TMDB_TAG.sub('', pname).strip()) else pdir
                 lookup.record_confirmed_evidence(sfolder, jid, record['source'], plan.get('kind') or 'movie', plan['tmdb'])
             if not incoming_retirement:
+                self.record_om_archive(plan, om_archive)
                 if config.get('retired') and plan.get('retired'):
                     for retired_item in plan['retired']:
                         old_path = retired_item.get('source', '')

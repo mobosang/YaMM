@@ -22,6 +22,7 @@ from app.cd2 import (
 from app.cleanup import targets_manifest
 from app.cloud import Cloud
 from app.directory_clear import DirectoryClear
+from app.om_cache import OMCache
 from app.organizer import Organizer, ScanProgress, ScanRun, ScanStopped, organizer_scope
 from app.organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB, TMDBRequestPool
 from app.organizer_rules import Review, Rules, filename_quality, name_key, parse_name
@@ -164,6 +165,65 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan.scan()
         self.store.execute("UPDATE organizer_files SET created=0 WHERE state='waiting'")
         await self.scan.scan()
+
+    async def test_legacy_optical_cache_backfills_known_movie_once_and_then_organizes_without_tmdb(self):
+        cache = OMCache(Path(self.directory.name) / 'om-cache')
+        self.addCleanup(cache.close)
+        self.scan.om_cache = cache
+        self.scan.save({'stable_seconds': 0})
+        sha1 = 'a' * 40
+        size = 9000
+        key = (3, sha1, size, '["movie",18289,null,[]]')
+        cache.put(key, 'old.strm', {'nfo': b'<movie><title>Godzilla</title></movie>', 'mediainfo': b'{}'})
+        legacy_assets = cache.lookup(key)
+        first = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) [tmdbid-18289].mkv'
+        self.drive.add(first, 'original-file-id')
+        self.drive.entries[first] = replace(self.drive.entries[first], optical_hash=(3, sha1))
+        await self.scan.scan()
+        self.assertEqual([item['state'] for item in self.scan.status()['items']], ['done'])
+        self.assertEqual(len(self.tmdb_calls), 1)
+        self.assertIn('/movie/18289?', self.tmdb_calls[0])
+        self.assertIn('append_to_response=keywords%2Ccredits', self.tmdb_calls[0])
+        full = cache.lookup_resource(3, sha1, size)
+        self.assertEqual(full['archive_metadata']['title'], '哥斯拉对碧奥兰蒂')
+        self.assertEqual(full['assets'], legacy_assets)
+        result = self.store.rows('SELECT plan FROM organizer_files WHERE source=?', (first,))[0]
+        self.assertNotIn('om_archive', json.loads(result['plan']))
+
+        new_archive = '/115open/再次归档'
+        self.drive.add_folder(new_archive)
+        self.scan.save({'archive': new_archive})
+        second = SOURCE + '/无法从文件名辨认的另一份副本.mkv'
+        self.drive.add(second, 'copied-file-id')
+        self.drive.entries[second] = replace(self.drive.entries[second], optical_hash=(3, sha1))
+        self.tmdb_calls.clear()
+        await self.scan.scan()
+        records = self.store.rows('SELECT state,destination FROM organizer_files WHERE source=?', (second,))
+        self.assertEqual(records[0]['state'], 'done')
+        self.assertTrue(records[0]['destination'].startswith(new_archive + '/'))
+        self.assertEqual(self.tmdb_calls, [])
+
+    async def test_partial_archive_metadata_only_requests_missing_tmdb_detail_parts(self):
+        cache = OMCache(Path(self.directory.name) / 'om-cache')
+        self.addCleanup(cache.close)
+        self.scan.om_cache = cache
+        sha1 = 'b' * 40
+        key = (3, sha1, 9000, '["movie",18289,null,[]]')
+        detail = TMDB.archive_snapshot({'id': 18289, 'title': '哥斯拉对碧奥兰蒂', 'release_date': '1989-01-01'},
+                                       ('keywords',))
+        cache.record_archive(key, 'legacy.strm', detail)
+        entry = Entry(f'{SOURCE}/片名缺失.mkv', 'test-file', size=9000, optical_hash=(3, sha1))
+        config = self.scan.config()
+        rules = self.scan.rules(config)
+        lookup = TMDB(self.tmdb, config, rules, store=self.store)
+        recognized = await self.scan.identify_candidate(lookup, rules, config, entry)
+        self.assertEqual(recognized.clues.tmdb, 18289)
+        self.assertEqual(len(self.tmdb_calls), 1)
+        request = httpx.URL(self.tmdb_calls[0])
+        self.assertEqual(request.path, '/3/movie/18289')
+        self.assertEqual(request.params['append_to_response'], 'credits')
+        self.assertEqual(recognized.media['om_archive_metadata']['keywords'], None)
+        self.assertIn('credits', recognized.media['om_archive_metadata'])
 
     async def test_name_memory_api_verifies_edit_and_keeps_multiple_aliases(self):
         from app.main import app

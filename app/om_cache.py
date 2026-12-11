@@ -29,6 +29,40 @@ def normalize_name(value):
     return unicodedata.normalize('NFKC', value).casefold()
 
 
+def identity_key(kind, tmdb_id, season, episodes):
+    return json.dumps([kind, tmdb_id, season, episodes], separators=(',', ':'))
+
+
+def resource_identity(value):
+    try:
+        kind, tmdb_id, season, episodes = json.loads(value)
+    except (TypeError, ValueError):
+        return None
+    if type(tmdb_id) is not int or not 0 < tmdb_id <= 2_147_483_647 or not isinstance(episodes, list):
+        return None
+    if kind == 'movie' and season is None and not episodes:
+        return kind, tmdb_id, season, episodes
+    if (kind == 'tv' and type(season) is int and season >= 0 and episodes
+            and all(type(ep) is int and ep > 0 for ep in episodes)):
+        return kind, tmdb_id, season, episodes
+    return None
+
+
+def fingerprint_sha1(hash_type, sha1, size):
+    if type(hash_type) is not int or hash_type not in (2, 3) or type(size) is not int or not 0 < size < 2**63 or not isinstance(sha1, str):
+        return None
+    digest = sha1.lower()
+    return digest if SHA1.fullmatch(digest) and digest != '0' * 40 else None
+
+
+def json_object(value):
+    try:
+        data = json.loads(value)
+    except (TypeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def entry_labels(identity, strm_name, nfo):
     try:
         tmdb_id = json.loads(identity)[1]
@@ -71,6 +105,9 @@ class OMCache:
                     self.migrate_sha1_index()
                 self.db.execute('CREATE INDEX IF NOT EXISTS om_entries_recent ON om_entries(created DESC)')
                 self.db.execute('CREATE INDEX IF NOT EXISTS om_entries_tmdb ON om_entries(tmdb_id,created DESC)')
+                self.db.execute('''CREATE TABLE IF NOT EXISTS om_archive_metadata (
+                    kind TEXT NOT NULL, tmdb_id INTEGER NOT NULL, detail TEXT NOT NULL,
+                    PRIMARY KEY(kind,tmdb_id)) WITHOUT ROWID''')
         except Exception:
             self.db.close()
             raise
@@ -103,6 +140,65 @@ class OMCache:
     def close(self):
         self.db.close()
 
+    def lookup_resource(self, hash_type, sha1, size):
+        """Return the portable resource record for a file fingerprint."""
+        sha1 = fingerprint_sha1(hash_type, sha1, size)
+        if sha1 is None:
+            return None
+        row = self.db.execute(
+            'SELECT identity,assets FROM om_entries WHERE sha1=? AND hash_type=? AND size=?',
+            (sha1, hash_type, size),
+        ).fetchone()
+        identity = resource_identity(row['identity']) if row else None
+        if identity is None:
+            return None
+        kind, tmdb_id, season, episodes = identity
+        metadata = self.db.execute(
+            'SELECT detail FROM om_archive_metadata WHERE kind=? AND tmdb_id=?', (kind, tmdb_id)
+        ).fetchone()
+        return {
+            'fingerprint': {'hash_type': hash_type, 'sha1': sha1, 'size': size},
+            'identity': {'media_type': kind, 'tmdb_id': tmdb_id, 'season': season, 'episodes': episodes},
+            'archive_metadata': json_object(metadata['detail']) if metadata else {},
+            'assets': json_object(row['assets']),
+        }
+
+    def record_archive(self, key, strm_name, metadata):
+        """Publish a confirmed identity and its classification data after archive."""
+        hash_type, sha1, size, identity = key
+        sha1 = fingerprint_sha1(hash_type, sha1, size)
+        parsed = resource_identity(identity)
+        if sha1 is None or parsed is None:
+            return False
+        kind, tmdb_id, _, _ = parsed
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            current = self.db.execute('SELECT hash_type,size,identity,assets FROM om_entries WHERE sha1=?', (sha1,)).fetchone()
+            if current and (current['hash_type'], current['size']) != (hash_type, size):
+                return False
+            if not current or current['identity'] != identity:
+                items = json_object(current['assets']) if current else {}
+                # Media streams describe the same bytes even when the assigned title changes.
+                assets = {'mediainfo': items['mediainfo']} if items.get('mediainfo') else {}
+                labels = entry_labels(identity, strm_name, None)
+                self.db.execute('''INSERT INTO om_entries
+                    (sha1,hash_type,size,identity,tmdb_id,media_name,search_name,strm_name,assets,created)
+                    VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(sha1) DO UPDATE SET
+                    identity=excluded.identity,tmdb_id=excluded.tmdb_id,media_name=excluded.media_name,
+                    search_name=excluded.search_name,strm_name=excluded.strm_name,assets=excluded.assets,
+                    created=excluded.created''',
+                                (sha1, hash_type, size, identity, *labels, strm_name, json.dumps(assets), time.time()))
+            existing = self.db.execute(
+                'SELECT detail FROM om_archive_metadata WHERE kind=? AND tmdb_id=?', (kind, tmdb_id)
+            ).fetchone()
+            old = json_object(existing['detail']) if existing else {}
+            merged = {**old, **{field: value for field, value in metadata.items() if value is not None or field not in old}}
+            if merged != old:
+                self.db.execute('''INSERT INTO om_archive_metadata(kind,tmdb_id,detail) VALUES (?,?,?)
+                    ON CONFLICT(kind,tmdb_id) DO UPDATE SET detail=excluded.detail''',
+                                (kind, tmdb_id, json.dumps(merged, ensure_ascii=False, separators=(',', ':'))))
+        return True
+
     def lookup(self, key):
         row = self.db.execute('SELECT assets FROM om_entries WHERE hash_type=? AND sha1=? AND size=? AND identity=?', key).fetchone()
         return json.loads(row['assets']) if row else None
@@ -128,7 +224,7 @@ class OMCache:
         if type(tmdb_id) is not int or tmdb_id <= 0:
             return {}
         row = self.db.execute(
-            'SELECT assets FROM om_entries WHERE tmdb_id=? ORDER BY created DESC LIMIT 1',
+            """SELECT assets FROM om_entries WHERE tmdb_id=? AND instr(assets, '"nfo"')>0 ORDER BY created DESC LIMIT 1""",
             (tmdb_id,),
         ).fetchone()
         if not row:

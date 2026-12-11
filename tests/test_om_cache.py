@@ -3,8 +3,11 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
+from fastapi.testclient import TestClient
 from app.om_cache import OMCache
 
 
@@ -106,6 +109,60 @@ class OMSearchTests(unittest.TestCase):
         shared = cache.lookup_shared(969681)
         self.assertEqual(shared, {'poster': poster})
         self.assertEqual(cache.lookup_shared(999999), {})
+
+    def test_archive_lookup_enriches_legacy_assets_and_shares_work_metadata(self):
+        cache = self.open_cache()
+        key = (3, 'a' * 40, 2048, MOVIE)
+        self.assertTrue(cache.put(key, 'legacy.strm', {'nfo': NFO, 'mediainfo': MEDIA, 'poster': b'poster'}))
+        legacy = cache.lookup_resource(3, key[1].upper(), key[2])
+        self.assertEqual(legacy['archive_metadata'], {})
+        self.assertEqual(legacy['identity'], {'media_type': 'movie', 'tmdb_id': 969681, 'season': None, 'episodes': []})
+        self.assertIsNone(cache.lookup_resource(2, key[1], key[2]))
+        self.assertIsNone(cache.lookup_resource(3, key[1], key[2] + 1))
+
+        cache.record_archive(key, 'archive.strm', {'id': 969681, 'title': '蜘蛛侠', 'keywords': None})
+        cache.record_archive(key, 'archive.strm', {'credits': {'cast': []}})
+        enriched = cache.lookup_resource(*key[:3])
+        self.assertEqual(enriched['assets'], legacy['assets'])
+        self.assertEqual(enriched['archive_metadata'], {
+            'id': 969681, 'title': '蜘蛛侠', 'keywords': None, 'credits': {'cast': []},
+        })
+
+        other_version = (3, 'b' * 40, 4096, MOVIE)
+        cache.record_archive(other_version, 'new.strm', {'id': 969681})
+        self.assertEqual(cache.lookup_resource(*other_version[:3])['archive_metadata'], enriched['archive_metadata'])
+        self.assertEqual(cache.lookup_resource(*other_version[:3])['assets'], {})
+        self.assertEqual(cache.lookup_shared(969681), {'poster': b'poster'})
+
+    def test_recording_corrected_archive_identity_keeps_file_only_media_data(self):
+        cache = self.open_cache()
+        prior = (3, 'a' * 40, 2048, MOVIE)
+        cache.put(prior, 'legacy.strm', {'nfo': NFO, 'mediainfo': MEDIA, 'poster': b'poster'})
+        self.assertFalse(cache.record_archive((2, *prior[1:]), 'mismatch.strm', {'id': 969681}))
+        self.assertIsNotNone(cache.lookup(prior))
+        corrected = (*prior[:3], OTHER)
+        self.assertTrue(cache.record_archive(corrected, 'corrected.strm', {'id': 333}))
+        self.assertIsNone(cache.lookup(prior))
+        row = cache.lookup_resource(*corrected[:3])
+        self.assertEqual(row['identity']['tmdb_id'], 333)
+        self.assertEqual(set(row['assets']), {'mediainfo'})
+        self.assertEqual(cache.lookup_mediainfo(*corrected[:3]), MEDIA)
+
+    def test_fingerprint_lookup_api_exposes_resource_without_paths(self):
+        from app import main
+
+        key = (3, 'c' * 40, 2048, MOVIE)
+        with closing(OMCache(self.root / 'om-cache')) as cache:
+            cache.record_archive(key, 'movie.strm', {'id': 969681, 'title': '蜘蛛侠'})
+            expected = cache.lookup_resource(*key[:3])
+        with patch.object(main, 'DATA', self.root), TestClient(main.app) as client:
+            headers = {'X-Sbtg-Client': 'web'}
+            query = {'hash_type': 3, 'sha1': key[1].upper(), 'size': key[2]}
+            response = client.get('/api/om-cache/lookup', headers=headers, params=query)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), {'resource': expected})
+            self.assertEqual(client.get('/api/om-cache/lookup', headers=headers,
+                                        params={**query, 'size': 9}).json(), {'resource': None})
 
     def test_gc_blobs_and_prune_evict_orphans_and_cold_entries(self):
         cache = self.open_cache()
