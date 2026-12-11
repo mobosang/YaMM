@@ -250,6 +250,24 @@ test('STRM has a stop action for the current plan and run', () => {
   assert.match(strm, /stopped: "已停止"/);
 });
 
+test('STRM exposes OM cache search and pagination in the production bundle', () => {
+  const strm = readSrc('pages/StrmPage.tsx');
+  const cache = readSrc('components/StrmOmCache.tsx');
+  assert.match(strm, /<StrmOmCache\s*\/>/);
+  assert.match(cache, /<summary[^>]*>OM 缓存库<\/summary>/);
+  for (const field of ['name', 'tmdb_id', 'sha1']) {
+    assert.ok(cache.includes(`name="${field}"`));
+  }
+  assert.match(cache, /load\(1, filters\)/);
+  assert.match(cache, /new URLSearchParams\(request\.filters\)/);
+  assert.match(cache, /load\(page - 1\)[^>]*>上一页/);
+  assert.match(cache, /load\(page \+ 1\)[^>]*>下一页/);
+  const html = fs.readFileSync(path.join(STATIC_DIR, 'index.html'), 'utf8');
+  const modulePath = html.match(/src="\/static\/([^"]+\.js)"/)[1];
+  const bundle = fs.readFileSync(path.join(STATIC_DIR, modulePath), 'utf8');
+  assert.ok(bundle.includes('/api/strm/om-cache'));
+});
+
 test('Organizer and STRM request logs show the mask returned by their own history endpoint', () => {
   const organizer = readSrc('pages/OrganizerPage.tsx');
   const strm = readSrc('pages/StrmPage.tsx');

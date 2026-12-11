@@ -1,6 +1,7 @@
 import * as React from "react"
 import { Plus, FolderCog, Play, Square, Eye, Trash2, RefreshCw, LoaderCircle, ScrollText } from "lucide-react"
 import { toast } from "@/components/ui/toaster"
+import { StrmOmCache } from "@/components/StrmOmCache"
 import { TmdbRequestLog } from "@/components/TmdbRequestLog"
 import { api, fmtTime } from "@/lib/api"
 import { useLiveStatus } from "@/lib/use-live-status"
@@ -508,6 +509,8 @@ export function StrmPage() {
           </table>
         </div>
       </Card>
+
+      <StrmOmCache />
 
       <Sheet
         open={logPlan !== null}
