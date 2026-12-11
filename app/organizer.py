@@ -1812,7 +1812,7 @@ class Organizer:
                                 target_names = None
                             remaining = EMPTY_FOLDER_BATCH_SIZE
                         await wait_for_video_moves()
-                        moved = await self.move_residual_folders(
+                        moved = await self.cleanup_residual_folders(
                             drive, scope, config, (folder,), run, discovered_ids=empty_folders, target_names=target_names)
                     state.touched_folders.difference_update(moved)
                     empty_folders.pop(folder)
@@ -2116,7 +2116,10 @@ class Organizer:
         if config.get('processed_dir') and state.touched_folders:
             if run:
                 run.set_stage('cleanup', f'正在检查 {len(state.touched_folders)} 个残留源目录')
-            await self.move_residual_folders(drive, scope, config, sorted(state.touched_folders), run)
+            await self.cleanup_residual_folders(
+                drive, scope, config, sorted(state.touched_folders), run,
+                native_source=source if native_empty_folders else None,
+            )
             state.touched_folders.clear()
 
     def remember_recheck_failures(self, failures, scope, state, run, *, retry_delay=0):
@@ -2243,23 +2246,30 @@ class Organizer:
             return None
         return prefix + folder[len(prefix):].split('/', 1)[0]
 
-    async def _folder_has_video(self, drive, folder_path, run=None):
+    async def _inspect_residual_folder(self, drive, folder_path, run=None):
         entry = await drive.stat(folder_path)
         if not entry or not entry.directory:
-            return None
+            return False, []
         visited = {entry.id}
-        pending = [folder_path]
+        pending = [entry]
+        empty_folders = []
+        has_residue = False
         while pending:
             if run:
                 run.check()
             current = pending.pop()
-            for child in await drive.children(current, refresh=True):
+            entries = await drive.children(current.path, refresh=True)
+            if not entries:
+                empty_folders.append(current)
+            for child in entries:
                 if child.directory and child.id not in visited and not child.name.startswith('.'):
                     visited.add(child.id)
-                    pending.append(child.path)
+                    pending.append(child)
                 elif video(child):
-                    return True
-        return False
+                    return False, []
+                else:
+                    has_residue = True
+        return True, [] if has_residue else empty_folders
 
     def is_transfer_destination(self, folder):
         mount = self.guangya_mount()
@@ -2281,19 +2291,20 @@ class Organizer:
             AND state IN ('waiting','planned','moving','uncertain','review')
             AND substr(source, 1, ?)=? LIMIT 1""", (scope, len(prefix), prefix)))
 
-    async def move_residual_folders(self, drive, scope, config, folders, run=None, *,
-                                    discovered_ids: dict[str, str | None] | None = None,
-                                    target_names: set[str] | None = None):
+    async def cleanup_residual_folders(self, drive, scope, config, folders, run=None, *,
+                                       discovered_ids: dict[str, str | None] | None = None,
+                                       target_names: set[str] | None = None, native_source=None):
         discovered = discovered_ids is not None
         target_dir = config['retired' if discovered else 'processed_dir']
         mount = '/' + target_dir.split('/')[1]
         moved_folders = set()
+        handled_empty_folders = set()
         for folder in folders:
             if run:
                 run.check()
             prefix = folder + '/'
             top = self._source_top_folder(config['source'], folder)
-            if not top or top in moved_folders:
+            if not top or top in moved_folders or folder in handled_empty_folders:
                 continue
             nested = folder != top
             empty_only = discovered or nested
@@ -2309,7 +2320,24 @@ class Organizer:
                         continue
                     if discovered and self.is_transfer_destination(folder):
                         continue
-                    if not empty_only and await self._folder_has_video(drive, folder, run) is not False:
+                    empty_folders = []
+                    if not empty_only:
+                        can_move, empty_folders = await self._inspect_residual_folder(drive, folder, run)
+                        if not can_move:
+                            continue
+                    elif native_source is not None:
+                        empty = await drive.empty_directory(folder)
+                        if empty:
+                            empty_folders.append(empty)
+                    if native_source is not None and (empty_only or empty_folders):
+                        for empty in empty_folders:
+                            handled_empty_folders.add(empty.path)
+                            if run and not empty.read_only and not self.is_transfer_destination(empty.path):
+                                run.check()
+                                if not self.directory_clear.queue_organizer_empty(
+                                        run.id, empty.path, empty.id, native_source, scope, config['cd2_url'],
+                                        after_organizing=True):
+                                    self.note(run, f'无法登记整理后空目录的原生回收任务 · {empty.path}', 'warning')
                         continue
                     await self.require_folder(drive, mount, False)
                     await self.folder(drive, mount, target_dir, create=True, run=run)

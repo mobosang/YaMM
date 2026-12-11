@@ -2060,6 +2060,62 @@ tv:
         self.assertIn(SOURCE, self.drive.entries)
         self.assertIn(RETIRED, self.drive.entries)
 
+    async def test_guangya_recycles_folders_emptied_by_organizing(self):
+        self.store.set('guangya_mount', '/115open')
+        self.store.set('cloud_cache_owner', 'owner')
+        self.scan.save({'mode': 'mp_wash', 'stable_seconds': 0, 'retired': '', 'processed_dir': RETIRED})
+        cloud = Cloud(self.store)
+        self.addAsyncCleanup(cloud.http.aclose)
+        cloud.operation_lock = self.scan.operation_lock
+        self.scan.directory_clear = clear = DirectoryClear(self.store, cloud)
+        top = f'{SOURCE}/电影'
+        series = f'{SOURCE}/剧集'
+        season = f'{series}/Season 05'
+        finished_series = f'{SOURCE}/已入库的剧'
+        finished_season = f'{finished_series}/Season 01'
+        residual = f'{SOURCE}/带说明的电影'
+        for folder in (top, series, season, finished_series, finished_season, residual):
+            self.drive.add_folder(folder)
+        self.drive.add(f'{top}/流浪地球 [tmdbid-535167].mkv', 'movie')
+        self.drive.add(f'{season}/样本剧.S05E01 [tmdbid-241].mkv', 'episode')
+        self.drive.add(f'{series}/待确认.mkv', 'review')
+        self.drive.add(f'{finished_season}/另一部剧.S01E01 [tmdbid-123].mkv', 'last-episode')
+        self.drive.add(f'{residual}/信条 [tmdbid-577922].mkv', 'movie-with-readme')
+        self.drive.add(f'{residual}/说明.txt', 'readme')
+
+        run_id = self.scan.start(1)
+        await self.scan.execute_run(self.scan.ready_run())
+        jobs = self.store.rows('SELECT items FROM directory_clears WHERE organizer_run_id=?', (run_id,))
+        empty_folders = (top, season, finished_season)
+        self.assertCountEqual([json.loads(job['items'])[0]['path'] for job in jobs], empty_folders)
+        self.assertTrue(all(folder in self.drive.entries for folder in (*empty_folders, finished_series)))
+        self.assertIn(('move', residual, f'{RETIRED}/带说明的电影'), self.drive.writes)
+
+        parents = {'': '/115open', **{self.drive.entries[path].id: path for path in (SOURCE, series, finished_series)}}
+
+        async def list_folders(parent):
+            return [{'id': entry.id, 'name': entry.name}
+                    for entry in await self.drive.children(parents[parent]) if entry.directory]
+
+        cloud.folders = AsyncMock(side_effect=list_folders)
+        cloud.directory_is_empty = AsyncMock(return_value=True)
+        cloud.delete_cleanup_targets = AsyncMock(return_value='native-recycle')
+        for _ in empty_folders:
+            await clear.step_organizer_empty(self.scan)
+        self.assertCountEqual(cloud.delete_cleanup_targets.await_args_list,
+                              [call([self.drive.entries[folder].id], expected_owner='owner') for folder in empty_folders])
+
+        cloud.task = AsyncMock(return_value=True)
+        self.store.execute('UPDATE directory_clear_parts SET next_at=0')
+        for folder in empty_folders:
+            del self.drive.entries[folder]
+            await clear.step_organizer_empty(self.scan)
+        self.scan.save({'retired': RETIRED})
+        next_run = self.scan.start(1)
+        await self.scan.execute_run(self.scan.ready_run())
+        jobs = self.store.rows('SELECT items FROM directory_clears WHERE organizer_run_id=?', (next_run,))
+        self.assertEqual([json.loads(job['items'])[0]['path'] for job in jobs], [finished_series])
+
     async def test_full_move_queue_pauses_new_directory_prefetch(self):
         self.scan.save({'mode': 'mp_wash', 'wash': False, 'stable_seconds': 0, 'scan_concurrency': 1})
         known = f'{SOURCE}/已登记'

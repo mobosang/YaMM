@@ -120,7 +120,7 @@ class DirectoryClear:
             VALUES (?,?,?,?,'queued',?,?)''', (token, parent, path, json.dumps(items, ensure_ascii=False), time.time(), run_id))
         self.queue_parts(token, [item['id'] for item in items])
 
-    def queue_organizer_empty(self, run_id, path, folder_id, source, scope, cd2_url):
+    def queue_organizer_empty(self, run_id, path, folder_id, source, scope, cd2_url, *, after_organizing=False):
         owner = self.store.get('cloud_cache_owner')
         mount = self.store.guangya_mount()
         if not owner or not folder_id or not path.startswith(source.path + '/') or not source.path.startswith(mount + '/'):
@@ -137,7 +137,7 @@ class DirectoryClear:
                 return True
             token = uuid.uuid4().hex
             item = {'id': folder_id, 'path': path, 'source': source.path, 'source_id': source.id,
-                    'scope': scope, 'cd2_url': cd2_url, 'owner': owner}
+                    'scope': scope, 'cd2_url': cd2_url, 'owner': owner, 'after_organizing': after_organizing}
             # Older workers ignore this state, including after rolling back the container.
             self.store.db.execute('''INSERT INTO directory_clears
                 (id,parent_id,parent_name,items,state,created,organizer_run_id) VALUES (?,'',?,?,'organizer_empty',?,?)''',
@@ -152,7 +152,8 @@ class DirectoryClear:
             return None
         source = item['source']
         mount = self.store.guangya_mount()
-        if (config['enabled'] and config['mode'] != 'external' and config['retired']
+        cleanup_target = config.get('processed_dir' if item.get('after_organizing') else 'retired')
+        if (config['enabled'] and config['mode'] != 'external' and cleanup_target
                 and config['source'] == source and config['cd2_url'] == item['cd2_url']
                 and source.startswith(mount + '/') and item['path'].startswith(source + '/')
                 and dirname(item['path'][len(mount):]) == job['parent_name']
