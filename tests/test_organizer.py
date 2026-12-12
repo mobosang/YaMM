@@ -465,6 +465,142 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((clues.tmdb, clues.season, clues.episodes), (42, 3, (5,)))
         self.assertIn('/3/tv/42/season/3', requests)
 
+    async def test_tmdb_coalesces_inflight_across_strm_and_organizer(self):
+        started, gate = asyncio.Event(), asyncio.Event()
+        calls = []
+        async def respond(request):
+            calls.append(request.url.path)
+            started.set()
+            await gate.wait()
+            return httpx.Response(200, json={'id': 42})
+
+        pool = TMDBRequestPool()
+        config = {'tmdb_token': 'test'}
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            org = TMDB(client, config, None, pool=pool, store=self.store)
+            strm = StrmMetadata(client, config, self.store, 1, pool=pool).tmdb
+            first = asyncio.create_task(org.request('/movie/42', expected_id=42))
+            await started.wait()
+            second = asyncio.create_task(strm.request('/movie/42', expected_id=42))
+            cancelled = asyncio.create_task(strm.request('/movie/42', expected_id=42))
+            await asyncio.sleep(0)
+            cancelled.cancel()
+            gate.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await cancelled
+            a, b = await asyncio.gather(first, second)
+            self.assertEqual(a, b)
+            self.assertIsNot(a, b)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(self.store.rows('SELECT * FROM organizer_lookup_calls')), 1)
+            self.assertFalse(pool.inflight)
+            await strm.request('/movie/42', expected_id=42, language='en-US')
+            self.assertEqual(len(calls), 2)
+
+    async def test_tmdb_cancelled_leader_does_not_abort_waiters(self):
+        started = asyncio.Event()
+        async def respond(request):
+            if not started.is_set():
+                started.set()
+                await asyncio.Event().wait()
+            return httpx.Response(200, json={'id': 42})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            lookup = TMDB(client, {'tmdb_token': 'test'}, None)
+            leader = asyncio.create_task(lookup.request('/tv/42'))
+            await started.wait()
+            follower = asyncio.create_task(lookup.request('/tv/42'))
+            await asyncio.sleep(0)
+            leader.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await leader
+            self.assertEqual(await asyncio.wait_for(follower, 1), {'id': 42})
+            self.assertFalse(lookup.pool.inflight)
+
+    async def test_tmdb_single_flight_failures_not_cached_and_credentials_isolated(self):
+        calls = []
+        async def respond(request):
+            calls.append(request.headers['authorization'])
+            await asyncio.sleep(0.01)
+            return httpx.Response(503) if request.headers['authorization'] == 'Bearer busy' else httpx.Response(200, json={'id': 42})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            pool = TMDBRequestPool()
+            lookups = [TMDB(client, {'tmdb_token': token}, None, pool=pool) for token in ('busy','busy','other')]
+            results = await asyncio.gather(*(o.request('/movie/42') for o in lookups), return_exceptions=True)
+            self.assertTrue(all(isinstance(error, LookupError) for error in results[:2]))
+            self.assertEqual(results[2], {'id':42})
+            self.assertEqual(len(calls), 2)
+            with self.assertRaises(LookupError):
+                await lookups[0].request('/movie/42')
+            self.assertEqual(len(calls), 3)
+
+    async def test_wash_uses_resident_om_and_does_not_handoff_rejected_video(self):
+        self.scan.save({'wash': True, 'stable_seconds': 0})
+        cache = OMCache(Path(self.directory.name) / 'om-cache')
+        self.addCleanup(cache.close)
+        self.scan.om_cache = cache
+        self.store.execute('INSERT INTO strm_plans(settings) VALUES (?)', (json.dumps(
+            dict(profile_id=1, mode='push', source=ARCHIVE, name='库')),))
+        old = self.old_movie('现存版本.mkv')
+        sha = 'c' * 40
+        self.drive.entries[old] = replace(self.drive.entries[old], optical_hash=(3, sha))
+        info = {'Size': 9000, 'MediaStreams': [{'Type': 'Video', 'Width': 3840, 'Height': 2160}]}
+        cache.put((3, sha, 9000, '["movie",18289,null,[]]'), 'old.strm',
+                  {'nfo': b'<movie/>', 'mediainfo': json.dumps([{'MediaSourceInfo': info}]).encode()})
+        self.drive.add(SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 1080p.mkv', 'new')
+        await self.scan.scan()
+        item = self.scan.recent_items(1)[0]
+        self.assertEqual(item['state'], 'retired', item)
+        self.assertTrue(item['om_scored'])
+        self.assertIn(old, self.drive.entries)
+        self.assertFalse(self.store.rows('SELECT * FROM strm_push_pending'))
+
+    async def test_done_handoff_to_matching_push_only_and_progress_by_identity(self):
+        from app.strm_queue import enqueue_paths
+        for mode, profile, root in [('push', 1, ARCHIVE), ('manual', 1, ARCHIVE),
+                                    ('push', 2, ARCHIVE), ('push', 1, ARCHIVE + '2')]:
+            self.store.execute('INSERT INTO strm_plans(settings) VALUES (?)', (json.dumps(
+                dict(profile_id=profile, mode=mode, source=root, name='库')),))
+        self.scan.save({'stable_seconds': 0})
+        self.drive.add(SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv', 'new')
+        await self.scan.scan()
+        item = self.scan.recent_items(1)[0]
+        self.assertEqual(item['state'], 'done')
+        self.assertEqual(item['strm'][0]['state'], '已排队')
+        dest = item['destination']
+        with self.store.db as db:
+            enqueue_paths(db, 1, ARCHIVE, [dest], time.time() + 16, event=True)
+        self.assertEqual(self.store.rows('SELECT plan_id,path,due FROM strm_push_pending'),
+                         [{'plan_id': 1, 'path': dest, 'due': 0}])
+        self.store.execute('DELETE FROM strm_push_pending')
+        self.store.execute("""INSERT INTO strm_items(plan_id,source,fingerprint,state,updated,om_status,notice_status)
+                           VALUES(1,?,?,'done',?,'hit','已接收')""", (dest,json.dumps(['old',9000,'stamp']),time.time()))
+        self.assertNotIn('notice', self.scan.recent_items(1)[0]['strm'][0])
+        self.store.execute('UPDATE strm_items SET fingerprint=?', (json.dumps(['new',9000,'stamp']),))
+        step = self.scan.recent_items(1)[0]['strm'][0]
+        self.assertEqual((step['state'],step['om'],step['notice']), ('已生成','hit','已接收'))
+
+    async def test_wash_uses_om_when_resolution_missing_and_blocks_conflicts(self):
+        self.scan.save({'wash': True, 'stable_seconds': 0})
+        cache = OMCache(Path(self.directory.name) / 'om-cache')
+        self.addCleanup(cache.close)
+        self.scan.om_cache = cache
+        self.old_movie()
+        for suffix, expected in [('1080p', 'review'), ('WEB-DL', 'done')]:
+            name = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) ' + suffix + '.mkv'
+            sha = ('a' if suffix == '1080p' else 'b') * 40
+            self.drive.add(name, suffix)
+            self.drive.entries[name] = replace(self.drive.entries[name], optical_hash=(3, sha))
+            info = {'Size': 9000, 'MediaStreams': [{'Type':'Video','Width':3840,'Height':1600,'Codec':'hevc'}]}
+            cache.put((3, sha, 9000, '["movie",18289,null,[]]'), 'old.strm',
+                      {'nfo': b'<movie/>', 'mediainfo': json.dumps([{'MediaSourceInfo':info}]).encode()})
+            await self.scan.scan()
+            item = next(row for row in self.scan.recent_items(1) if row['source'] == name)
+            self.assertEqual(item['state'], expected, item)
+            if expected == 'review':
+                self.assertFalse(self.drive.writes)
+            else:
+                self.assertTrue(item['om_scored'])
+
     async def test_tmdb_credentials_rotate_across_clients_and_cache_ignores_credentials(self):
         key = 'abcd' + '1' * 24 + 'fed0'
         bearer = 'eyJh-test-bearer-token-xY98'

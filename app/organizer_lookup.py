@@ -1,4 +1,5 @@
 import asyncio
+from copy import deepcopy
 from contextlib import contextmanager
 import json
 import re
@@ -72,6 +73,7 @@ class LookupResult:
 
 class TMDBRequestPool:
     def __init__(self):
+        self.inflight = {}
         self.next_credential = 0
         self.limited_until = 0.0
         self.rejected_until = {}
@@ -174,7 +176,7 @@ class TMDB:
     async def request(self, path, filename='', *, expected_id=None, language='zh-CN', **parameters):
         parameters.pop('api_key', None)
         parameters['language'] = language
-        key = path, tuple(parameters.items())
+        key = path, tuple(sorted(parameters.items())), expected_id
         if key in self.cache:
             return self.cache[key]
         tokens = tuple(item['token'] for item in self.config.get('tmdb_credentials') or () if item.get('token'))
@@ -182,6 +184,32 @@ class TMDB:
             tokens = (self.config['tmdb_token'],)
         if not tokens:
             raise LookupError('请先配置 TMDB 凭据')
+        # Only overlap identical requests on the same credential pool. The owner
+        # logs the actual HTTP call. A cancelled owner lets a waiter take over.
+        flight = key, tokens
+        while flight in self.pool.inflight:
+            result = await asyncio.shield(self.pool.inflight[flight])
+            if result is None:  # owner cancelled
+                continue
+            data, failure = result
+            if failure is not None:
+                raise LookupError(failure)
+            self.cache[key] = deepcopy(data)
+            return self.cache[key]
+        ready = self.pool.inflight[flight] = asyncio.get_running_loop().create_future()
+        try:
+            data = await self._fetch(path, filename, expected_id, parameters, tokens, key)
+            ready.set_result((data, None))
+            return data
+        except LookupError as error:
+            ready.set_result((None, str(error)))
+            raise
+        finally:
+            self.pool.inflight.pop(flight)
+            if not ready.done():
+                ready.set_result(None)
+
+    async def _fetch(self, path, filename, expected_id, parameters, tokens, key):
         retry = True
         for _ in range(len(tokens) + 1):
             token = await self.pool.acquire(tokens)
@@ -712,6 +740,8 @@ class TMDB:
                     'year': year, 'original_title': detail.get(original_key), 'en_title': clues.en_title,
                     'source_kind': 'om' if cached_clues is not None else 'ai' if used_ai else 'verified',
                 }
+        if cached_clues is not None:
+            media['om_identity'] = True
         if kind == 'tv' and can_cache_series:
             known_names = {memory_key(title), memory_key(clues.title), raw_title_key}
             if getattr(clues, 'en_title', ''):

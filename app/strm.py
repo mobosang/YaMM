@@ -24,6 +24,7 @@ from .organizer import SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS, subtitle_suffix_fo
 from .organizer_lookup import LookupError
 from .organizer_rules import Review
 from .om_cache import MAX_ASSET_BYTES, OMCache
+from .strm_queue import enqueue_paths
 from .strm_metadata import Probe, StrmMetadata, mediainfo
 
 
@@ -1050,9 +1051,11 @@ class Strm:
             self.current_resource = ''
 
     async def prune(self, plan_id, config, drive, exports, root, scope, seen, counts):
+        # BINARY collation: '0' immediately follows '/', so this range covers
+        # descendants without applying substr() to every item in the plan.
         prefix = scope + '/'
         known = self.store.rows("""SELECT source,artifacts,notice_status FROM strm_items WHERE plan_id=? AND state!='removed'
-            AND (source=? OR substr(source,1,?)=?)""", (plan_id, scope, len(prefix), prefix))
+            AND (source=? OR (source>=? AND source<?))""", (plan_id, scope, prefix, scope + '0'))
         if not any(row['source'] not in seen and row['artifacts'] != '{}' for row in known):
             return
         check_root = await drive.stat(config['source'])
@@ -1077,6 +1080,21 @@ class Strm:
                         notice_due=time.time() + config['emby_delay'] if notify else None,
                         notice_status='等待通知' if notify else '', message='本地有手动改过的文件，已保留' if conflict else '')
             counts['removed'] += int(removed_pointer)
+
+    async def scope_node(self, drive, root, scope, plan_id, dir_cache, siblings):
+        if scope == root.path:
+            return root
+        parent = str(PurePosixPath(scope).parent)
+        # Subtitle matching already listed siblings. Only new videos may skip
+        # the initial stat: generate() still verifies each before writing.
+        if parent in dir_cache and PurePosixPath(scope).suffix.lower() in VIDEO_EXTENSIONS:
+            if parent not in siblings:
+                siblings[parent] = {e.path: e for e in dir_cache[parent] if not e.directory}
+            node = siblings[parent].get(scope)
+            if node and not self.store.rows('SELECT 1 FROM strm_items WHERE plan_id=? AND source=?',
+                                            (plan_id, scope)):
+                return node
+        return await drive.stat(scope)
 
     async def scan(self, plan_id, config, run_id, paths):
         progress = self.scan_progress or StrmProgress(config['source'])
@@ -1109,11 +1127,18 @@ class Strm:
                 bound = self.store.rows('SELECT source_identity FROM strm_plans WHERE id=?', (plan_id,))[0]['source_identity']
                 if identity != bound:
                     raise DriveError('CD2 归档目录身份已变化，本地文件保留')
-                dir_cache = {}
+                dir_cache, siblings = {}, {}
                 for scope in paths or [config['source']]:
                     if scope != root.path:
                         progress.set_stage('checking_source', directory=scope)
-                    node = root if scope == root.path else await drive.stat(scope)
+                    node = await self.scope_node(drive, root, scope, plan_id, dir_cache, siblings)
+                    if node is None and scope in claimed and self.store.rows(
+                            """SELECT 1 FROM organizer_files WHERE destination=? AND profile_id=?
+                               AND state='done' AND updated>? LIMIT 1""",
+                            (scope, config['profile_id'], time.time() - 60)):
+                        # Allow CD2 visibility to catch up before pruning any old local copy.
+                        self.finish_paths(plan_id, claimed, scope, retry=True)
+                        continue
                     seen = set()
                     if node:
                         async for entry in self.walk(drive, node, dir_cache=dir_cache, progress=progress):
@@ -1178,19 +1203,10 @@ class Strm:
         for _, path, _ in keys:
             claimed.pop(path)
 
-    def _enqueue_paths(self, plan_id, source, paths, due):
-        db = self.store.db
-        db.executemany("""INSERT INTO strm_push_pending VALUES (?,?,?,random())
-                          ON CONFLICT(plan_id,path) DO UPDATE SET due=excluded.due,revision=excluded.revision""",
-                       [(plan_id, path, due) for path in paths])
-        if db.execute('SELECT COUNT(*) FROM strm_push_pending WHERE plan_id=?', (plan_id,)).fetchone()[0] > 500:
-            db.execute('DELETE FROM strm_push_pending WHERE plan_id=?', (plan_id,))
-            db.execute('INSERT INTO strm_push_pending VALUES (?,?,?,random())', (plan_id, source, due))
-
     def defer_path(self, plan_id, path, delay=60):
         source = self.plan(plan_id)['source']
         with self.store.db:
-            self._enqueue_paths(plan_id, source, [path], time.time() + delay)
+            enqueue_paths(self.store.db, plan_id, source, [path], time.time() + delay)
 
     @staticmethod
     def change_paths(source, change):
@@ -1210,7 +1226,7 @@ class Strm:
 
     def queue(self, plan_id, source, change, delay):
         with self.store.db:
-            self._enqueue_paths(plan_id, source, self.change_paths(source, change), time.time() + delay)
+            enqueue_paths(self.store.db, plan_id, source, self.change_paths(source, change), time.time() + delay, event=True)
 
     def import_push_events(self, plans):
         # Go appends to the same WAL. Only remove the exact rows transferred to the
@@ -1229,7 +1245,7 @@ class Strm:
         with self.store.db as db:
             for pid, paths in grouped.items():
                 config = plans[pid]
-                self._enqueue_paths(pid, config['source'], paths, time.time() + config['push_delay'])
+                enqueue_paths(db, pid, config['source'], paths, time.time() + config['push_delay'], event=True)
             db.executemany('DELETE FROM strm_push_inbox WHERE id=? AND epoch=?',
                            [(row['id'], row['epoch']) for row in rows])
 

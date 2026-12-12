@@ -116,6 +116,27 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
         await self.strm.running
         return self.store.rows('SELECT * FROM strm_runs WHERE id=?', (run_id,))[0]
 
+    async def test_handoff_reuses_one_listing_for_siblings_but_confirms_every_write(self):
+        from app.strm_queue import handoff
+        self.strm.save(self.settings.model_copy(update={'mode': 'push'}), self.plan)
+        paths = [SOURCE + '/' + FILE]
+        for n in range(2, 6):
+            path = SOURCE + '/' + MOVIE + f'/作品.{n}.mkv'
+            self.drive.records[path] = Entry(path, f'vid-{n}', size=100_000, modified='1')
+            paths.append(path)
+        with self.store.db as db:
+            for path in paths:
+                handoff(db, 1, path)
+        self.drive.stat = AsyncMock(wraps=self.drive.stat)
+        self.drive.children = AsyncMock(wraps=self.drive.children)
+        self.assertEqual(set(self.strm.pending[self.plan]), set(paths))
+        run = await self.scan(paths=paths)
+        self.assertEqual(run['generated'], len(paths))
+        self.assertNotIn(self.plan, self.strm.pending)
+        self.drive.children.assert_awaited_once_with(SOURCE + '/' + MOVIE)
+        lookups = [call.args[0] for call in self.drive.stat.await_args_list]
+        self.assertEqual([lookups.count(path) for path in paths], [2, 1, 1, 1, 1])
+
     async def test_preview_generation_and_incremental_scan_without_video_requests(self):
         preview = await self.strm.preview(self.plan)
         self.assertEqual(preview['items'][0]['path'], MOUNT + '/' + FILE)

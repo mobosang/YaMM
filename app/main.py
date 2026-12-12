@@ -503,6 +503,11 @@ async def organizer_status(page: int = Query(1, ge=1, le=1_000_000), profile_id:
     return app.state.organizer.status(page, profile_id)
 
 
+@app.get('/api/organizer/recent')
+async def organizer_recent(profile_id: int = Query(1, ge=1)):
+    return {'items': app.state.organizer.recent_items(profile_id)}
+
+
 @app.get('/api/organizer/live')
 async def organizer_live():
     return app.state.organizer.live_status()

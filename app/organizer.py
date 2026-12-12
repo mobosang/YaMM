@@ -1,4 +1,5 @@
 import asyncio
+from functools import lru_cache
 import hashlib
 import json
 import logging
@@ -26,6 +27,7 @@ from .cloud import TaskFailed
 from .om_cache import fingerprint_sha1, identity_key
 from .organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB, TMDBRequestPool
 from .organizer_retirement import next_retirement_cleanup, retirement_status
+from . import strm_queue
 from .organizer_rules import RULE_SIZE, RULE_URLS, SEASON, TMDB_TAG, Clues, Review, Rules, filename_quality, parse_name
 
 
@@ -489,6 +491,44 @@ def same_video_revision(entry, current):
     return entry.fingerprint == current.fingerprint or (
         entry.id == current.id and entry.size == current.size and same_trusted_sha1(entry, current) is True
     )
+
+
+@lru_cache(maxsize=4096)
+def resident_episodes(filename, folder):
+    # Cache only the pure parse, never membership or file identities.
+    return parse_name(splitext(filename)[0], folder).episodes
+
+
+def measured_quality(raw, size):
+    """Only canonical values supported by the existing MediaTidy scoring rules."""
+    source = json.loads(raw)[0]['MediaSourceInfo']
+    if source.get('Size') != size:
+        return {}
+    streams = source['MediaStreams']
+
+    def primary(kind):
+        tracks = [t for t in streams if t.get('Type') == kind and not t.get('IsExternal')]
+        preferred = [t for t in tracks if t.get('IsDefault')] or tracks
+        return preferred[0] if len(preferred) == 1 else {}
+
+    video, audio = primary('Video'), primary('Audio')
+    width, height = video.get('Width'), video.get('Height')
+    if type(width) is not int or type(height) is not int or min(width, height) <= 0:
+        return {}
+    # A cropped widescreen release can be 1920x800 or 3840x1600.
+    resolution = {7680:'4320p', 3840:'2160p', 4096:'2160p', 1920:'1080p', 1280:'720p'}.get(width)
+    if video.get('IsInterlaced'):
+        resolution = '1080i' if height == 1080 else None
+    codec = {'hevc':'H.265', 'h265':'H.265', 'avc':'H.264', 'h264':'H.264',
+             'av1':'AV1', 'vp9':'VP9', 'mpeg2video':'MPEG-2'}.get(str(video.get('Codec')).lower())
+    sound = {'aac':'AAC', 'ac3':'Dolby Digital', 'eac3':'Dolby Digital Plus', 'truehd':'Dolby TrueHD',
+             'flac':'FLAC', 'opus':'Opus', 'mp3':'MP3', 'dts':'DTS'}.get(str(audio.get('Codec')).lower())
+    hdr = video.get('VideoRangeType')
+    depth = video.get('BitDepth')
+    fields = {'resolution': resolution, 'video_codec': codec, 'audio_codec': sound,
+              'hdr': hdr if hdr in ('HDR10', 'HDR10+', 'HLG', 'SDR', 'Dolby Vision') else None,
+              'color_depth': f'{depth}-bit' if depth in (8, 10, 12) else None}
+    return {key: value for key, value in fields.items() if value}
 
 
 def _trusted_sha1(value):
@@ -1161,6 +1201,24 @@ class Organizer:
             item.update({key: config[key] for key in ('source', 'archive', 'enabled', 'minutes', 'retired_cleanup', 'mode')})
         return profiles
 
+    def recent_items(self, profile_id, page=1):
+        items = self.store.rows("""SELECT id,source,destination,state,message,updated,plan,cursor,file_id,size FROM organizer_files
+            WHERE profile_id=? ORDER BY updated DESC,id DESC LIMIT 20 OFFSET ?""", (profile_id, (page-1)*20))
+        strm_queue.progress(self.store.db, profile_id, items)
+        for item in items:
+            item.pop('file_id')
+            item.pop('size')
+            item['retryable'] = self.can_review_action(item)
+            raw_plan = item.pop('plan') or ''
+            item.pop('cursor')
+            plan = json.loads(raw_plan) if raw_plan else {}
+            item['retired'] = plan.get('retired', [])
+            item['title'] = plan.get('title', '')
+            item['tmdb'] = plan.get('tmdb')
+            item['om_identity'] = bool(plan.get('om_identity'))
+            item['om_scored'] = bool(plan.get('om_residents') or (plan.get('quality') or {}).get('om_fields'))
+        return items
+
     def status(self, page=1, profile_id=1):
         profiles = self.profiles()
         if not profiles:
@@ -1176,16 +1234,7 @@ class Organizer:
         rules = self.rules(config)
         profile = next(item for item in profiles if item['id'] == profile_id)
         count = self.store.rows('SELECT COUNT(*) AS n FROM organizer_files WHERE profile_id=?', (profile_id,))[0]['n']
-        items = self.store.rows("""SELECT id,source,destination,state,message,updated,plan,cursor FROM organizer_files
-            WHERE profile_id=? ORDER BY updated DESC,id DESC LIMIT 20 OFFSET ?""", (profile_id, (page-1)*20))
-        for item in items:
-            item['retryable'] = self.can_review_action(item)
-            raw_plan = item.pop('plan') or ''
-            item.pop('cursor')
-            plan = json.loads(raw_plan) if raw_plan else {}
-            item['retired'] = plan.get('retired', [])
-            item['title'] = plan.get('title', '')
-            item['tmdb'] = plan.get('tmdb')
+        items = self.recent_items(profile_id, page)
         return {'settings': public, 'profile': profile, 'profiles': profiles,
                 'live': self.live_status(profiles),
                 'retirement': retirement_status(self.store, profile_id),
@@ -2688,7 +2737,7 @@ class Organizer:
         old = []
         for resident in filter(video, children):
             if clues.kind == 'tv':
-                old_episodes = parse_name(splitext(resident.name)[0], basename(folder_path)).episodes
+                old_episodes = resident_episodes(resident.name, basename(folder_path))
                 if old_episodes != clues.episodes:
                     if set(old_episodes) & set(clues.episodes):
                         raise Review('已有连集文件与候选部分重叠，需核对')
@@ -2709,12 +2758,14 @@ class Organizer:
             }
         if media.get('reused_evidence'):
             plan['reused_evidence'] = media['reused_evidence']
-        for key in ('memory_hit', 'identity_alias', 'alias_sample'):
+        for key in ('memory_hit', 'identity_alias', 'alias_sample', 'om_identity'):
             if media.get(key):
                 plan[key] = media[key]
         if config['wash']:
             plan['wash_basis'] = {'folder': folder_path, 'videos': archive_video_key(children)}
         if config['wash'] and old:
+            facts = self.wash_facts(entry, facts)
+            plan['quality'] = facts
             quality = rules.quality_rule(config['quality'])
             plan['wash_rule'] = wash_rule_key(config['quality'], quality)
 
@@ -2735,7 +2786,10 @@ class Organizer:
             existing_slots = set()
             for resident in old:
                 resident_facts = self.recorded_quality(scope, resident) or filename_quality(resident.name, rules)
+                resident_facts = self.wash_facts(resident, resident_facts)
                 resident_facts['file_size'] = resident.size
+                if resident_facts.get('om_fields'):
+                    plan.setdefault('om_residents', []).append(resident.name)
                 old_version = rules.version(quality, resident_facts)
                 existing_slots.add(old_version)
                 if version != old_version:
@@ -2786,6 +2840,21 @@ class Organizer:
                 'replacement': landed if occupying is not None else final,
                 'retired': [{'source': old_file.path, 'destination': target} for old_file, target in retired],
                 'message': message}
+
+    def wash_facts(self, entry, facts):
+        sha = _trusted_sha1(entry.optical_hash)
+        if not self.om_cache or not sha or not fingerprint_sha1(*sha, entry.size):
+            return facts
+        try:
+            raw = self.om_cache.lookup_mediainfo(*sha, entry.size)
+            measured = measured_quality(raw, entry.size) if raw else {}
+        except (sqlite3.Error, OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+            return facts
+        for key in ('resolution', 'video_codec'):
+            if measured.get(key) and facts.get(key) and measured[key] != facts[key]:
+                raise Review(f"OM 实测与文件标注冲突，暂停洗版：{entry.name} · {facts[key]} / {measured[key]}")
+        additions = {k: v for k, v in measured.items() if not facts.get(k)}
+        return {**facts, **additions, 'om_fields': sorted(additions)} if additions else facts
 
     def recorded_quality(self, scope, entry):
         rows = self.store.rows("""SELECT plan FROM organizer_files WHERE scope=? AND destination=?
@@ -3287,8 +3356,12 @@ class Organizer:
                     if run and step['retire'] and not incoming_retirement:
                         self.note(run, f'淘汰 {source} → {destination}')
             om_archive = plan.pop('om_archive', None)
-            self.update(jid, state='retired' if incoming_retirement else 'done', destination=plan['destination'],
-                        plan=json.dumps(plan, ensure_ascii=False), message=plan['message'])
+            with self.store.db as db:
+                db.execute("""UPDATE organizer_files SET state=?,destination=?,plan=?,message=?,updated=?
+                              WHERE id=?""", ('retired' if incoming_retirement else 'done', plan['destination'],
+                                              json.dumps(plan, ensure_ascii=False), plan['message'], time.time(), jid))
+                if not incoming_retirement:
+                    strm_queue.handoff(db, profile_id, plan['destination'])
             if not incoming_retirement and lookup is not None and plan.get('tmdb'):
                 pdir = dirname(record['source'])
                 pname = basename(pdir)
@@ -3318,9 +3391,14 @@ class Organizer:
                                 archive_entries=fresh_dirs.pop(dirname(old_path), None),
                                 retired_entries=fresh_dirs.pop(config['retired'], None),
                             )
-                await self.archive_companion_subtitles(
+                subtitles_added = await self.archive_companion_subtitles(
                     drive, record['source'], plan['destination'], plan, run=run, src_entries=latest_src_entries,
+                    dest_entries=fresh_dirs.get(dirname(plan['destination'])) if not plan.get('retired') else None,
                 )
+                if subtitles_added:
+                    # STRM may already have consumed the video while CD2 moved its subtitles.
+                    with self.store.db as db:
+                        strm_queue.handoff(db, profile_id, plan['destination'])
             # A completed move with an empty receipt or only companion subtitles may leave an empty folder.
             return latest_src_entries is None or all(is_subtitle(item) for item in latest_src_entries)
         except Review as error:
@@ -3375,7 +3453,7 @@ class Organizer:
             self.note(run, f'随旧版本淘汰字幕 {len(retired_names)} 个：{", ".join(retired_names[:4])}'
                            + (' 等' if len(retired_names) > 4 else ''))
 
-    async def archive_companion_subtitles(self, drive, source_path, final_dest_path, plan, run=None, src_entries=None):
+    async def archive_companion_subtitles(self, drive, source_path, final_dest_path, plan, run=None, src_entries=None, dest_entries=None):
         """Move and rename companion subtitles alongside an archived video (best-effort, never fails main video)."""
         src_dir = dirname(source_path)
         dest_dir = dirname(final_dest_path)
@@ -3405,7 +3483,8 @@ class Organizer:
         if not pairs:
             return
         try:
-            dest_entries = await drive.children(dest_dir, refresh=True)
+            if dest_entries is None:
+                dest_entries = await drive.children(dest_dir, refresh=True)
         except DriveError:
             return
         existing_lower = {e.name.casefold() for e in dest_entries}
@@ -3444,3 +3523,4 @@ class Organizer:
         if archived_names and run:
             self.note(run, f'随视频归档字幕 {len(archived_names)} 个：{", ".join(archived_names[:4])}'
                            + (f' 等' if len(archived_names) > 4 else ''))
+        return bool(archived_names)

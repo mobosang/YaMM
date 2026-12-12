@@ -81,6 +81,29 @@ function StageQps({ value }: { value?: number }) {
   return <span className="shrink-0 tabular-nums text-muted-foreground" title="最近 1 秒发出的 CD2 请求数">{value} QPS</span>
 }
 
+const cacheLabels: Record<string, string> = {
+  hit: "命中", partial: "部分命中", stored: "已回填", known: "已登记", unavailable: "未写入",
+}
+const probeLabels: Record<string, string> = {
+  ready: "就绪", reading: "读取中", interrupted: "中断", incomplete: "不完整",
+  timeout: "超时", link_error: "链接异常", unavailable: "不可用", failed: "失败",
+}
+
+type SyncStep = { name: string; state: string; om?: string; probe?: string; notice?: string }
+
+function ResourceProgress({ steps }: { steps?: SyncStep[] }) {
+  return steps?.map((step, index) => (
+    <div key={index} className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground">
+      <span className={step.state === "待核对" ? "text-destructive" : "text-foreground"}>
+        {step.name} · STRM {step.state}
+      </span>
+      {step.om && <span>OM {cacheLabels[step.om] || step.om}</span>}
+      {step.probe && <span>媒体信息 {probeLabels[step.probe] || step.probe}</span>}
+      {step.notice && <span className="break-all">{step.notice}</span>}
+    </div>
+  ))
+}
+
 export function OrganizerPage() {
   const [profileId, setProfileId] = React.useState<number>(1)
   const [data, setData] = React.useState<any>({
@@ -363,6 +386,27 @@ export function OrganizerPage() {
   const queuePosition = liveQueued.findIndex((run) => run.profile_id === profileId) + 1
   const checkpoint = live?.resumable?.find((run) => run.profile_id === profileId)
   const isRunning = Boolean(selectedRun || queuePosition)
+  React.useEffect(() => {
+    let cancelled = false
+    let busy = false
+    const timer = window.setInterval(async () => {
+      if (busy || document.hidden) return
+      busy = true
+      const seq = loadSeqRef.current
+      try {
+        const response = await api<{ items: unknown[] }>("/api/organizer/recent?profile_id=" + profileId)
+        if (!cancelled && seq === loadSeqRef.current) {
+          setData((prev: any) => prev.profile?.id === profileId ? { ...prev, items: response.items } : prev)
+        }
+      } catch {
+        // Preserve the last successful snapshot until the next refresh.
+      } finally {
+        busy = false
+      }
+    }, 5000)
+    return () => { cancelled = true; window.clearInterval(timer) }
+  }, [profileId])
+
   const selectedStatus = selectedRun
     ? (selectedRun.state === "stopping" ? (selectedRun.pausing ? "正在暂停" : "正在停止") : "整理中")
     : queuePosition ? "排队中" : checkpoint ? "有可用断点" : "空闲"
@@ -687,6 +731,12 @@ export function OrganizerPage() {
                       {j.destination && (
                         <div className="font-mono text-xs text-muted-foreground truncate">→ {j.destination}</div>
                       )}
+                      {(j.om_identity || j.om_scored) && (
+                        <div className="text-xs text-muted-foreground">
+                          {[j.om_identity && "OM 身份命中", j.om_scored && "洗版采用 OM 实测资料"].filter(Boolean).join(" · ")}
+                        </div>
+                      )}
+                      <ResourceProgress steps={j.strm} />
                       {j.message && <div className="text-xs text-muted-foreground truncate">{j.message}</div>}
                     </td>
                     <td className="py-2 px-3">

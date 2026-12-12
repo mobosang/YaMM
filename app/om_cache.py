@@ -217,7 +217,7 @@ class OMCache:
         manifest = json.loads(row['assets'])
         if not isinstance(manifest, dict):
             return None
-        return self.read_blob(manifest.get('mediainfo'))
+        return self.read_blob(manifest.get('mediainfo'), verify=True)
 
     def lookup_shared(self, kind, tmdb_id):
         """Reuse shared work-level artwork/tvshow.nfo across versions of the same TMDB entry."""

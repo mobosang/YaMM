@@ -305,3 +305,12 @@ test('CleanupPage uses extended timeouts, historyListSeqRef, and duplicate-enque
   assert.match(cleanup, /String\(st\.cleanup_folder\)\s*===\s*String\(chosen\.id\)/);
   assert.match(mainPy, /@app\.get\('\/api\/cleanup\/history\/\{job_id\}'\)/);
 });
+
+test('Organizer page shows STRM, OM and receipt progress for the current profile', () => {
+  const src = readSrc('pages/OrganizerPage.tsx');
+  assert.match(src, /organizer\/recent\?profile_id=/);
+  assert.match(src, /ResourceProgress steps=\{j.strm\}/);
+  assert.match(src, /step\.notice/);
+  assert.match(src, /step\.probe/);
+  assert.match(src, /j\.om_scored/);
+});
