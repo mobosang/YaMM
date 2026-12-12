@@ -34,7 +34,8 @@ from .nova_play_router import NovaPlayRouterService, NovaPlayRouterSettings
 from .organizer import Organizer, OrganizerRecognition, OrganizerSettings
 from .organizer_lookup import LookupError
 from .organizer_retirement import OrganizerRetirement
-from .organizer_rules import RULE_SIZE, name_key
+from .organizer_rules import RULE_SIZE
+from .name_memory import memory_key, usable_alias
 from .organizer_traffic import OrganizerTraffic, TrafficSettings
 from .strm import Strm, StrmSettings
 from .version import display_version
@@ -607,9 +608,11 @@ async def organizer_memory_work(media_type: Literal['movie', 'tv'], tmdb_id: int
 
 async def save_organizer_memory(value, *, memory_id=None, expected_version=None):
     alias = value.raw_alias.strip()
-    alias_key = name_key(alias)
+    alias_key = memory_key(alias)
     if len(alias_key) < 2 or any(ord(char) < 32 or ord(char) == 127 for char in alias):
         raise ValueError('原始片名至少需要两个有效字符')
+    if not usable_alias(alias_key):
+        raise ValueError('分类目录或纯集号不能用作片名记忆')
     work = await organizer_memory_work(value.media_type, value.tmdb_id)
     async with app.state.organizer.operation_lock:
         return app.state.store.save_name_memory(alias_key, alias, work,
@@ -627,9 +630,9 @@ async def organizer_memory_edit(memory_id: int, value: OrganizerMemoryEdit):
 
 
 @app.delete('/api/organizer/memory/{memory_id}')
-async def organizer_memory_delete(memory_id: int):
+async def organizer_memory_delete(memory_id: int, expected_version: str = Query(min_length=1, max_length=32)):
     async with app.state.organizer.operation_lock:
-        app.state.store.delete_name_memory(memory_id)
+        app.state.store.delete_name_memory(memory_id, expected_version)
     return {'ok': True}
 
 

@@ -861,7 +861,8 @@ export function OrganizerPage() {
             <p id="organizer-stable-help" className="text-xs text-muted-foreground">默认 5 秒。填写 0 可跳过观察期，移动前仍会复核源文件。</p>
           </div>
           <div className="flex flex-col gap-1">
-            <label htmlFor="organizer-retired" className="text-xs font-medium">淘汰目录</label>
+            <label htmlFor="organizer-retired" className="text-xs font-medium">淘汰目录（非光鸭及历史清理）</label>
+            <p className="text-xs text-muted-foreground">光鸭淘汰视频、关联字幕及整理后残留目录直接进入光鸭原生回收站，不受下方保留天数限制。</p>
             <Input
               id="organizer-retired"
               className="font-mono"

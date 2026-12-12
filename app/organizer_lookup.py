@@ -10,6 +10,7 @@ from time import monotonic
 
 import httpx
 
+from .name_memory import memory_key, usable_alias
 from .organizer_rules import Clues, Review, SEASON, TMDB_TAG, category_field, name_key, parse_name
 
 
@@ -284,7 +285,7 @@ class TMDB:
             for hint in hints
         )
 
-    async def match(self, clues, filename='', *, source_path='', detail_parts=None):
+    async def match(self, clues, filename='', *, source_path='', detail_parts=None, context=None):
         preferred_kind, directory_hints = self.directory_type(clues, source_path)
         kinds = [clues.kind] if clues.kind else ['movie', 'tv']
         if preferred_kind == 'tv':
@@ -317,7 +318,7 @@ class TMDB:
                 if len(by_year) == 1:
                     return by_year[0]
             if len(results) > 1 and self.has_ai():
-                picked = await self.ai_disambiguate(filename, clues, results)
+                picked = await self.ai_disambiguate(filename, clues, results, context)
                 if picked is not None:
                     return picked
             raise Review('标注的 TMDB 编号无法唯一核实媒体类型')
@@ -374,7 +375,7 @@ class TMDB:
         if not scored:
             if fuzzy_items and self.has_ai():
                 top = [(k, fid, item) for (k, fid), item in list(fuzzy_items.items())[:6]]
-                picked = await self.ai_disambiguate(filename, clues, top)
+                picked = await self.ai_disambiguate(filename, clues, top, context)
                 if picked is not None:
                     return picked
             raise Review('TMDB 暂无唯一的同名同年匹配' if clues.year else 'TMDB 暂无唯一的同名匹配')
@@ -383,7 +384,7 @@ class TMDB:
             return ranked[0][0]
         if self.has_ai():
             top = [(k, fid, candidate_items[(k, fid)]) for (k, fid), _ in ranked[:6]]
-            picked = await self.ai_disambiguate(filename, clues, top)
+            picked = await self.ai_disambiguate(filename, clues, top, context)
             if picked is not None:
                 return picked
         raise Review('TMDB 暂无唯一的同名同年匹配' if clues.year else 'TMDB 暂无唯一的同名匹配')
@@ -471,7 +472,7 @@ class TMDB:
         upper = prefix[:-1] + '0'  # '/' is ASCII 47, '0' is ASCII 48; enables index range scan
         sig_row = self.store.rows(
             """SELECT COALESCE(MAX(id), 0) AS max_id, COUNT(*) AS cnt FROM organizer_files
-               WHERE profile_id=? AND state IN ('done','retired') AND source>=? AND source<?""",
+               WHERE profile_id=? AND state='done' AND source>=? AND source<?""",
             (self.profile_id, prefix, upper),
         )[0]
         sig = (sig_row['max_id'], sig_row['cnt'])
@@ -479,7 +480,7 @@ class TMDB:
         if cached is None or cached[0] != sig:
             rows = self.store.rows(
                 """SELECT id, source, destination, plan FROM organizer_files
-                   WHERE profile_id=? AND state IN ('done','retired') AND plan!=''
+                   WHERE profile_id=? AND state='done' AND plan!=''
                      AND source>=? AND source<?
                    ORDER BY id""",
                 (self.profile_id, prefix, upper),
@@ -524,22 +525,42 @@ class TMDB:
         stem = splitext(file.name)[0]
         clues = self.rules.name_rules(stem, parent, ancestor)
         raw_title = clues.title or ''
-        raw_title_key = name_key(raw_title)
         is_season_folder = bool(SEASON.fullmatch(TMDB_TAG.sub('', parent).strip()))
         series_folder = ancestor_dir if is_season_folder else parent_dir
-        # Only use folder-level series cache for nested show folders (not the top-level inbox).
-        can_cache_series = series_folder.count('/') >= 3
-        folder_alias_raw = TMDB_TAG.sub('', basename(series_folder)).strip() if can_cache_series else ''
-        folder_alias_key = name_key(folder_alias_raw)
-        folder_driven_file = can_cache_series and bool(folder_alias_key) and (raw_title_key == folder_alias_key or not raw_title_key)
+        folder_alias_raw = TMDB_TAG.sub('', basename(series_folder)).strip()
+        folder_key = memory_key(folder_alias_raw)
+        can_cache_series = (series_folder.count('/') >= 3 and series_folder != self.config.get('source')
+                            and usable_alias(folder_key))
+        # A named file owns its title. A directory only supplies an alias for an episode-only file.
+        stem_key = name_key(parse_name(stem).title)
+        from_folder = not stem_key or stem_key.isdigit()
+        if from_folder:
+            raw_title = folder_alias_raw if can_cache_series and (clues.episodes or stem_key.isdigit()) else ''
+        else:
+            prefix = re.match(r'^【([A-Za-z])】', stem)
+            if prefix and not raw_title.startswith(prefix[0]):
+                raw_title = prefix[0] + raw_title
+        raw_title_key = memory_key(raw_title)
+        alias = raw_title_key if usable_alias(raw_title_key) else ''
+        folder_driven_file = can_cache_series and bool(clues.episodes and alias == folder_key)
+        kind_hint = 'tv' if clues.episodes else (clues.kind or self.directory_type(clues, source)[0])
+        year_hint = clues.year
+
+        def context():
+            return self.store.title_context(alias, kind_hint, year_hint) if self.store and alias else {}
+
         reused_evidence = None
         memory_hit = None
         used_ai = False
+        reused_folder = False
         verified_season = False
-        if self.store is not None and not clues.tmdb:
-            aliases = [raw_title_key, folder_alias_key] if folder_driven_file else [raw_title_key]
-            memory_hit = self.store.recall_name_memory(aliases, kind_hint='tv' if clues.episodes else clues.kind,
-                                                       year_hint=clues.year, manual_only=True)
+        if self.store is not None and not clues.tmdb and alias:
+            memory_hit = self.store.recall_name_memory([alias], kind_hint=kind_hint,
+                                                       year_hint=year_hint, manual_only=True)
+        if cached_resource is not None and memory_hit:
+            identity = cached_resource['identity']
+            if (identity['media_type'], identity['tmdb_id']) != (memory_hit['media_type'], memory_hit['tmdb_id']):
+                raise Review('OM 文件身份与人工片名记忆冲突，请核对')
         cached_clues = self.cached_file_clues(cached_resource, clues, memory_hit)
         detail_parts = ARCHIVE_DETAIL_PARTS if archive_cache else None
         cached_series = self.series_cache.get(series_folder) if (can_cache_series and clues.episodes and not clues.tmdb) else None
@@ -549,7 +570,8 @@ class TMDB:
             verified_season = True
         elif memory_hit is not None:
             kind, fid = memory_hit['media_type'], memory_hit['tmdb_id']
-        elif cached_series and (not raw_title_key or raw_title_key in cached_series['names']):
+        elif cached_series and raw_title_key and raw_title_key in cached_series['names']:
+            reused_folder = True
             kind, fid = 'tv', cached_series['tmdb']
             ev = self.sibling_series_evidence(series_folder, source)
             if ev and ev['tmdb'] == fid:
@@ -558,12 +580,12 @@ class TMDB:
                                    'episodes': list(clues.episodes)}
         else:
             try:
-                kind, fid = await self.match(clues, file.name, source_path=source, detail_parts=detail_parts)
+                kind, fid = await self.match(clues, file.name, source_path=source, detail_parts=detail_parts, context=context)
             except Review:
                 if clues.tmdb:
                     raise
                 # 1. Before calling AI, try reusing unanimous confirmed sibling TV TMDB ID in the same show folder.
-                evidence = self.sibling_series_evidence(series_folder, source) if (can_cache_series and clues.episodes) else None
+                evidence = self.sibling_series_evidence(series_folder, source) if folder_driven_file else None
                 if evidence is not None:
                     candidate = replace(
                         clues, kind='tv', tmdb=evidence['tmdb'],
@@ -583,9 +605,7 @@ class TMDB:
                         }
                 # 2. Persistent RAG / alias memory recall (cross-scan, cross-folder, survives restarts).
                 if reused_evidence is None and self.store is not None:
-                    kind_hint = 'tv' if clues.episodes else clues.kind
-                    recalled = self.store.recall_name_memory([raw_title_key, folder_alias_key], kind_hint=kind_hint,
-                                                             year_hint=clues.year)
+                    recalled = self.store.recall_name_memory([alias], kind_hint=kind_hint, year_hint=year_hint)
                     if recalled is not None:
                         if recalled['media_type'] == 'tv' and clues.episodes:
                             candidate = replace(
@@ -608,14 +628,10 @@ class TMDB:
                         raise
                     ai_cache_key = (series_folder, parent, ancestor) if folder_driven_file else None
                     if ai_cache_key is not None and ai_cache_key in self.ai_folder_cache:
+                        reused_folder = True
                         suggested = self.ai_folder_cache[ai_cache_key]
                     else:
-                        rag_hints = self.store.retrieve_name_hints(
-                            [raw_title_key, folder_alias_key],
-                            kind_hint='tv' if clues.episodes else clues.kind,
-                            limit=3,
-                        ) if self.store is not None else []
-                        suggested = await self.ai(file.name, parent, ancestor, '补全片名线索', memory_hints=rag_hints)
+                        suggested = await self.ai(file.name, parent, ancestor, '补全片名线索', context=context())
                         used_ai = True
                         if ai_cache_key is not None:
                             self.ai_folder_cache[ai_cache_key] = suggested
@@ -623,13 +639,13 @@ class TMDB:
                                     episodes=clues.episodes or suggested.episodes)
                     if clues.episodes:
                         clues = replace(clues, kind='tv')
-                    kind, fid = await self.match(clues, file.name, source_path=source, detail_parts=detail_parts)
+                    kind, fid = await self.match(clues, file.name, source_path=source, detail_parts=detail_parts, context=context)
 
         clues = replace(clues, kind=kind, tmdb=fid)
         if kind == 'tv' and not verified_season:
             if not clues.episodes or clues.season is None:
                 if self.has_ai():
-                    proposed = await self.ai(file.name, parent, ancestor, '补全季集线索')
+                    proposed = await self.ai(file.name, parent, ancestor, '补全季集线索', context=context())
                     clues = replace(clues, season=proposed.season, episodes=proposed.episodes)
                 if not clues.episodes or clues.season is None:
                     raise Review('已核实剧名，季集尚未识别')
@@ -641,6 +657,8 @@ class TMDB:
         elif kind != 'tv' and clues.episodes:
             raise Review('文件名包含季集，但识别成了电影')
 
+        if self.store and self.store.rejected(alias, kind, fid):
+            raise Review('此片名与作品的对应关系已被人工否定')
         if cached_clues is not None:
             detail = await self.cached_archive_detail(kind, fid, file.name, cached_resource['archive_metadata'])
         else:
@@ -668,27 +686,24 @@ class TMDB:
                 'title': memory_hit['title'], 'tmdb': memory_hit['tmdb_id'], 'mode': memory_hit['match_mode'],
                 'version': memory_hit['version'],
             }
-            if not self.preview:
-                self.store.touch_name_memory(memory_hit['id'], memory_hit['version'])
-        if self.store is not None and not self.preview:
-            canonical_key = name_key(title)
-            en_title = getattr(clues, 'en_title', '') or ''
-            source_tag = 'ai' if used_ai else 'verified'
-            if raw_title_key and raw_title_key != canonical_key and (used_ai or reused_evidence is not None):
-                self.store.remember_name(raw_title_key, raw_title, kind, fid, title, en_title, year, source_tag,
-                                         original_title=detail.get(original_key))
-            if folder_alias_key and folder_alias_key != canonical_key and (used_ai or reused_evidence is not None):
-                self.store.remember_name(folder_alias_key, folder_alias_raw, kind, fid, title, en_title, year, source_tag,
-                                         original_title=detail.get(original_key))
+        if self.store is not None and not self.preview and alias:
+            media['identity_alias'] = alias
+            if (alias != memory_key(title) and not memory_hit and not reused_evidence
+                    and not reused_folder):
+                media['alias_sample'] = {
+                    'raw_alias': raw_title, 'media_type': kind, 'tmdb_id': fid, 'title': title,
+                    'year': year, 'original_title': detail.get(original_key), 'en_title': clues.en_title,
+                    'source_kind': 'om' if cached_clues is not None else 'ai' if used_ai else 'verified',
+                }
         if kind == 'tv' and can_cache_series:
-            known_names = self.names(detail, 'tv') | {name_key(title), name_key(clues.title), raw_title_key}
+            known_names = {memory_key(title), memory_key(clues.title), raw_title_key}
             if getattr(clues, 'en_title', ''):
-                known_names.add(name_key(clues.en_title))
+                known_names.add(memory_key(clues.en_title))
             known_names.discard('')
             self.series_cache[series_folder] = {'tmdb': fid, 'names': known_names}
         return clues, media
 
-    async def ai(self, filename, parent, ancestor, operation='文件名辅助识别', *, memory_hints=()):
+    async def ai(self, filename, parent, ancestor, operation='文件名辅助识别', *, context=None):
         providers = self.ai_providers()
         if not providers:
             raise Review('尚未配置可用的 AI 识别服务')
@@ -712,7 +727,8 @@ class TMDB:
             'SP/OVA/OAD 归入 season=0。作品目录中仅有明确的集号文件，目录无其它季标记时可以使用第 1 季。'
             '如目录写「某剧 第3季（2026）」，只提取 season=3，year 留 null，因为 2026 是季年份线索。'
             'year 仅填能确认的作品首播或上映年。\n'
-            '6. memory_hints 是此前通过 TMDB 核对的候选，结合当前片名、类型和季集判断是否适用。'
+            '6. memory_hints 仅供参考。L1 人工确认，L2 多次归档，L3 单次或历史记录，L4 相似写法。结合当前文件独立判断，不能照抄。'
+            'restoration_examples 只示范混写还原，不代表同一部作品。排除 rejected_candidates，保留续集数字及罗马数字。'
             'title 填最符合连续词组和上下文的简体中文候选，系统会再核对 TMDB。'
             '少量无法逐字解释的符号可由完整片名补全。英文或其他原语言标题可填 en_title。'
             '只有合集描述、编号残片或缺少可搜索片名时，title 留空。\n'
@@ -721,8 +737,8 @@ class TMDB:
             'season（季号整数或 null）、episodes（连续集号整数列表，电影为空列表 []）。禁止猜测 TMDB 编号。'
         )
         input_payload = {'filename': filename, 'directory': parent, 'parent': ancestor}
-        if memory_hints:
-            input_payload['memory_hints'] = list(memory_hints)
+        if context:
+            input_payload.update(context)
         content = json.dumps(input_payload, ensure_ascii=False)
         last_error = None
         for index, provider in enumerate(providers, 1):
@@ -785,7 +801,7 @@ class TMDB:
             return Clues(title, year, kind, None, season, tuple(episodes), en_title)
         raise last_error or Review('AI 未提供可核实的文件名识别结果')
 
-    async def ai_disambiguate(self, filename, clues, candidates):
+    async def ai_disambiguate(self, filename, clues, candidates, context=None):
         """Ask AI to verify/pick one TMDB candidate; only failover to next AI if previous service is unavailable."""
         providers = self.ai_providers()
         if not providers:
@@ -811,6 +827,9 @@ class TMDB:
                       'year': clues.year, 'kind': clues.kind, 'season': clues.season, 'episodes': list(clues.episodes)},
             'candidates': choices,
         }
+        if context:
+            payload.update(context())
+            prompt += '记忆仅供参考，restoration_examples 只示范写法，排除 rejected_candidates 中的错误映射。'
         user_content = json.dumps(payload, ensure_ascii=False)
         for index, provider in enumerate(providers, 1):
             op_label = 'TMDB 多候选消歧' if len(providers) == 1 else f'TMDB 多候选消歧（第{index}级 {provider["name"]}）'

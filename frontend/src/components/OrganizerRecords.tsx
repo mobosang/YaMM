@@ -10,6 +10,7 @@ interface RecordsPage<T> {
   items: T[]
   page: number
   total: number
+  native_recycle?: boolean
   retired?: string
 }
 
@@ -99,6 +100,9 @@ interface NameMemory extends TmdbWork {
   raw_alias: string
   version: string
   source_kind: string
+  level: string
+  verified_count: number
+  rejected_titles: string[]
   hits: number
 }
 
@@ -128,7 +132,7 @@ function WorkTitle({ work }: { work: TmdbWork }) {
 export function OrganizerNameMemory() {
   const records = useRecords<NameMemory>("/api/organizer/memory")
   const [draft, setDraft] = React.useState<MemoryDraft | null>(null)
-  const [busy, setBusy] = React.useState<"check" | "save" | null>(null)
+  const [busy, setBusy] = React.useState<"check" | "save" | "reject" | null>(null)
   const [editorError, setEditorError] = React.useState("")
   const busyRef = React.useRef(false)
   const editor = React.useRef<HTMLFormElement>(null)
@@ -152,6 +156,23 @@ export function OrganizerNameMemory() {
       editor.current?.querySelector("input")?.focus({ preventScroll: true })
     }
   }, [editorOpen])
+
+  async function reject(row: NameMemory) {
+    if (busyRef.current || !window.confirm(`排除「${row.raw_alias}」→「${row.title}」(TMDB ${row.tmdb_id})？不会删除视频。重新手动添加此对应可恢复。`)) return
+    busyRef.current = true
+    setBusy("reject")
+    try {
+      const params = new URLSearchParams({ expected_version: row.version })
+      await api(`/api/organizer/memory/${row.id}?${params}`, { method: "DELETE" })
+      records.load()
+      toast.success("已排除此对应")
+    } catch (error) {
+      toast.error((error as Error).message)
+    } finally {
+      setBusy(null)
+      busyRef.current = false
+    }
+  }
 
   async function submit(action: "check" | "save") {
     if (!draft || busyRef.current) return
@@ -191,8 +212,8 @@ export function OrganizerNameMemory() {
   return (
     <>
       <div className="flex flex-wrap items-start justify-between gap-2">
-        <p className="text-xs text-muted-foreground">为同一作品添加多个原始片名，或核对并修正已有对应关系。</p>
-        <Button variant="outline" disabled={!!draft} onClick={() => start()}><Plus /> 新增片名</Button>
+        <p className="text-xs text-muted-foreground">L1 人工确认，L2 多次归档核验，L3 仅供 AI 参考。相似片名（L4）不直接决定入库，纠错后排除原对应（L5）。</p>
+        <Button variant="outline" disabled={!!draft || !!busy || records.loading} onClick={() => start()}><Plus /> 新增片名</Button>
       </div>
       <RecordsToolbar records={records} placeholder="搜索原始片名、TMDB 片名或 ID" />
       {draft && (
@@ -241,15 +262,19 @@ export function OrganizerNameMemory() {
               <div className="text-sm">{row.raw_alias}</div>
               <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                 <Badge variant={row.source_kind === "manual" ? "success" : "outline"}>
-                  {row.source_kind === "manual" ? "人工确认" : row.source_kind === "verified" ? "识别记录" : "AI 学习"}
+                  {row.level} · {row.source_kind === "manual" ? "人工确认" : row.source_kind === "om" ? "OM 命中" : row.source_kind === "verified" ? "识别记录" : "AI 学习"}
                 </Badge>
+                {row.verified_count >= 0 && <span>独立归档 {row.verified_count} 份</span>}
                 命中 {row.hits} 次
+                {row.rejected_titles?.length > 0 && <span>已排除 {row.rejected_titles.join("、")}</span>}
               </div>
             </div>
             <WorkTitle work={row} />
             <div className="flex flex-wrap justify-end gap-1">
-              <Button variant="ghost" size="sm" disabled={!!draft} onClick={() => start(row)}><Plus /> 添加别名</Button>
-              <Button variant="outline" size="sm" disabled={!!draft} onClick={() => start(row, true)}><Pencil /> 编辑对应</Button>
+              <Button variant="ghost" size="sm" disabled={!!draft || !!busy || records.loading} onClick={() => start(row)}><Plus /> 添加别名</Button>
+              <Button variant="outline" size="sm" disabled={!!draft || !!busy || records.loading} onClick={() => start(row, true)}><Pencil /> 编辑对应</Button>
+              <Button variant="ghost" size="sm" disabled={!!draft || !!busy || records.loading}
+                onClick={() => void reject(row)}>排除此对应</Button>
             </div>
           </li>
         ))}
@@ -273,7 +298,7 @@ interface ReviewRecord {
 
 const reviewState: Record<string, string> = {
   review: "待确认", uncertain: "回执待核对", moving: "移动中", planned: "待移动",
-  waiting: "待重新识别", done: "已入库", retired: "已移入淘汰目录", skipped: "已跳过",
+  waiting: "待重新识别", done: "已入库", retired: "已淘汰", skipped: "已跳过",
 }
 
 export function OrganizerReviewRecords({ profileId, onQueued }: { profileId: number; onQueued: () => void }) {
@@ -281,9 +306,11 @@ export function OrganizerReviewRecords({ profileId, onQueued }: { profileId: num
   const [pending, setPending] = React.useState<number | null>(null)
   const pendingRef = React.useRef(false)
 
+  const recycleTarget = records.native_recycle ? "光鸭原生回收站" : records.retired
+
   async function queue(row: ReviewRecord, action: ReviewAction) {
     if (pendingRef.current) return
-    if (action === "remove" && !window.confirm(`将此视频移入淘汰目录？\n\n${row.source}\n→ ${records.retired}`)) return
+    if (action === "remove" && !window.confirm(`确认删除此视频？\n\n${row.source}\n→ ${recycleTarget}`)) return
     pendingRef.current = true
     setPending(row.id)
     try {
@@ -305,7 +332,7 @@ export function OrganizerReviewRecords({ profileId, onQueued }: { profileId: num
 
   return (
     <>
-      <p className="text-xs text-muted-foreground">重新入库会再次识别所选视频，并核对归档目标。删除资源会将所选视频移入方案的淘汰目录。</p>
+      <p className="text-xs text-muted-foreground">重新入库会再次识别所选视频，并核对归档目标。删除资源会将所选视频移入{records.native_recycle ? "光鸭原生回收站" : "方案的淘汰目录"}。</p>
       <RecordsToolbar records={records} placeholder="搜索源路径或待确认原因" />
       {!records.loading && !records.error && !records.items.length && <p className="text-sm text-muted-foreground">没有匹配的待确认资源。</p>}
       <ul className="divide-y divide-border rounded-lg border border-border empty:hidden">
@@ -327,8 +354,8 @@ export function OrganizerReviewRecords({ profileId, onQueued }: { profileId: num
                 {pending === row.id && <span className="text-xs text-muted-foreground">正在核对源文件…</span>}
                 <Button variant="outline" size="sm" disabled={pending !== null || records.loading}
                   onClick={() => void queue(row, "reprocess")}><RotateCcw /> 重新入库</Button>
-                <Button variant="destructive" size="sm" disabled={!records.retired || pending !== null || records.loading}
-                  title={records.retired ? "移入淘汰目录" : "请先配置淘汰目录"} onClick={() => void queue(row, "remove")}>
+                <Button variant="destructive" size="sm" disabled={!recycleTarget || pending !== null || records.loading}
+                  title={recycleTarget ? "移入" + recycleTarget : "请先配置淘汰目录"} onClick={() => void queue(row, "remove")}>
                   <Trash2 /> 删除资源
                 </Button>
               </div>

@@ -201,6 +201,8 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         records = self.store.rows('SELECT state,destination FROM organizer_files WHERE source=?', (second,))
         self.assertEqual(records[0]['state'], 'done')
         self.assertTrue(records[0]['destination'].startswith(new_archive + '/'))
+        learned = self.store.list_name_memory(query='无法从文件名辨认')['items'][0]
+        self.assertEqual((learned['source_kind'], learned['level'], learned['verified_count']), ('om', 'L3', 1))
         self.assertEqual(self.tmdb_calls, [])
 
     async def test_partial_archive_metadata_only_requests_missing_tmdb_detail_parts(self):
@@ -264,6 +266,88 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         clues, media = await lookup.recognize(Entry(f'{SOURCE}/{alias}.mkv', 'aliased', size=9000))
         self.assertEqual((clues.tmdb, media['memory_hit']['id']), (18289, initial['id']))
         self.assertEqual([httpx.URL(url).path for url in self.tmdb_calls], ['/3/movie/18289'])
+
+    def test_legacy_alias_migration_preserves_corrections_and_quarantines_collisions(self):
+        work = dict(title='旧片', original_title='Old', media_type='movie', tmdb_id=123, year=1989)
+        row = self.store.save_name_memory('旧别名', '旧别名', work)
+        self.store.save_name_memory('旧别名', '旧别名', {**work, 'tmdb_id': 456, 'title': '新片'},
+                                    memory_id=row['id'], expected_version=row['version'])
+        with self.store.db as db:
+            db.execute('DELETE FROM name_rejections')
+            db.execute('DELETE FROM name_chars')
+            db.execute('DROP VIEW organizer_name_memory_training')
+            db.execute('ALTER TABLE organizer_name_memory DROP COLUMN verified_count')
+            db.executemany("""INSERT INTO organizer_name_memory
+                (alias_key,raw_alias,media_type,tmdb_id,title,hits,created,updated)
+                VALUES (?,?,'movie',?,'片名',500,0,0)""",
+                [('旧记忆', '旧记忆🐷', 123), ('abc', 'ABC', 111), ('ａｂｃ', 'ＡＢＣ', 222)])
+        for _ in range(2):
+            migrated = Store(self.directory.name)
+            try:
+                self.assertTrue(migrated.rejected('旧别名', 'movie', 123))
+                self.assertEqual(migrated.recall_name_memory(['旧别名'])['tmdb_id'], 456)
+                self.assertIsNone(migrated.recall_name_memory(['旧记忆🐷']))
+                self.assertEqual(migrated.title_context('旧记忆🐷')['memory_hints'][0]['level'], 'L3')
+                self.assertFalse(migrated.title_context('abc'))
+                self.assertEqual(migrated.list_name_memory()['total'], 4)
+                self.assertEqual([r['tmdb_id'] for r in migrated.rows('SELECT * FROM organizer_name_memory_training')], [456])
+            finally:
+                migrated.db.close()
+
+    async def test_alias_context_and_independent_evidence(self):
+        from app.name_memory import memory_key, usable_alias
+        for value in ('4K', '华语电影', '美国影片', '日韩动漫', 'L-洛奇系列', '最新电影', '2026年新番'):
+            self.assertFalse(usable_alias(memory_key(value)), value)
+        self.assertTrue(usable_alias(memory_key('F凡人修仙传动漫')))
+        self.assertNotEqual(memory_key('DDA🐷崽'), memory_key('DDA🦌崽'))
+        sample = dict(raw_alias='甲混写', title='甲作品', original_title='Alpha', media_type='movie',
+                      tmdb_id=111, year=2025, source_kind='ai')
+        for _ in range(2):
+            self.store.learn_alias(sample, 'same-file')
+        self.assertIsNone(self.store.recall_name_memory(['甲混写']))
+        self.assertEqual(self.store.title_context('甲混写')['memory_hints'][0]['level'], 'L3')
+        self.assertFalse(self.store.title_context('甲混写', 'tv'))
+        self.assertFalse(self.store.title_context('甲混写', 'movie', 2024))
+        self.store.learn_alias(sample, 'other-file')
+        self.assertEqual(self.store.recall_name_memory(['甲混写'])['verified_count'], 2)
+        self.assertIsNone(self.store.recall_name_memory(['甲混写2']))
+        self.assertFalse(self.store.title_context('甲混写2'))
+        context = self.store.title_context('甲混寫')
+        self.assertEqual(context['memory_hints'][0]['level'], 'L4')
+        self.assertEqual(context['restoration_examples'][0]['restored'], '甲作品')
+        self.store.learn_alias({**sample, 'tmdb_id': 222}, 'third')
+        self.assertIsNone(self.store.recall_name_memory(['甲混写']))
+        self.assertFalse(self.store.title_context('甲混写'))
+
+    async def test_rejected_alias_cannot_return_through_ai_or_stale_delete(self):
+        work = dict(title='旧片', original_title='Old', media_type='movie', tmdb_id=18289, year=1989)
+        row = self.store.save_name_memory('甲混写', '甲混写', work)
+        self.store.delete_name_memory(row['id'], row['version'])
+        other = self.store.save_name_memory('新映射', '新映射', work)
+        with self.assertRaises(ValueError):
+            self.store.delete_name_memory(other['id'], row['version'])
+        self.assertEqual(self.store.name_memory(other['id'])['version'], other['version'])
+        self.store.remember_name('甲混写', '甲混写', 'movie', 18289, '旧片')
+        self.assertIsNone(self.store.recall_name_memory(['甲混写']))
+        self.assertEqual(self.store.title_context('甲混写')['rejected_candidates'][0]['title'], '旧片')
+        lookup = TMDB(self.tmdb, self.scan.config(), self.scan.rules(self.scan.config()), store=self.store)
+        with patch.object(lookup, 'match', return_value=('movie', 18289)):
+            with self.assertRaisesRegex(Review, '人工否定'):
+                await lookup.recognize(Entry(SOURCE + '/甲混写.mkv', 'bad', size=9000))
+
+    async def test_no_learning_before_archive_or_from_classification_folder(self):
+        folder = SOURCE + '/华语电影'
+        self.drive.add_folder(folder)
+        file = folder + '/甲混写 [tmdbid-18289].mkv'
+        self.drive.add(file, 'one')
+        self.drive.rejected = file
+        await self.stabilize()
+        self.assertEqual(self.store.list_name_memory()['total'], 0)
+        self.drive.rejected = ''
+        self.drive.add(folder + '/乙混写 [tmdbid-18289].mkv', 'two')
+        await self.stabilize()
+        aliases = {m['raw_alias'] for m in self.store.list_name_memory()['items']}
+        self.assertEqual(aliases, {'乙混写'})
 
     async def test_review_reprocess_bypasses_completed_history_and_archives_selected_file(self):
         from app.main import app
@@ -492,6 +576,148 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         path = folder + '/' + name
         self.drive.add(path, 'old')
         return path
+
+    def native_cloud(self):
+        self.store.set('guangya_mount', '/115open')
+        self.store.set('cloud_cache_owner', 'owner')
+        cloud = Cloud(self.store)
+        self.addAsyncCleanup(cloud.http.aclose)
+        cloud.operation_lock = self.scan.operation_lock
+        self.scan.directory_clear = DirectoryClear(self.store, cloud)
+        self.scan.save({'wash': True, 'retired': ''})
+
+        async def listing(url, payload):
+            parent = next(e for e in self.drive.entries.values() if e.id == payload['parentId'])
+            return [{'fileId': e.id, 'fileName': e.name, 'fileSize': e.size, 'resType': 2 if e.directory else 1}
+                    for e in await self.drive.children(parent.path)]
+
+        async def recycle(ids, **kwargs):
+            self.assertEqual(kwargs, {'expected_owner': 'owner'})
+            for path, entry in list(self.drive.entries.items()):
+                if entry.id in ids:
+                    del self.drive.entries[path]
+            return 'receipt'
+
+        cloud.pages = AsyncMock(side_effect=listing)
+        cloud.delete_cleanup_targets = AsyncMock(side_effect=recycle)
+        cloud.task = AsyncMock(return_value=True)
+        return cloud
+
+    async def test_native_upgrade_recycles_only_old_and_matched_subtitle(self):
+        cloud = self.native_cloud()
+        old = self.old_movie()
+        self.drive.add(old[:-4] + '.zh.srt', 'subtitle')
+        self.drive.add(MOVIE + '/其他.srt', 'other')
+        self.drive.add(SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv', 'new')
+        await self.stabilize()
+        cloud.delete_cleanup_targets.assert_awaited_once_with(['old', 'subtitle'], expected_owner='owner')
+        self.assertEqual(self.scan.status()['items'][0]['state'], 'done')
+        self.assertIn(MOVIE + '/其他.srt', self.drive.entries)
+        self.assertFalse(any(w[-1].startswith(RETIRED) for w in self.drive.writes))
+
+    async def test_native_rejection_waits_for_receipt_without_resubmitting(self):
+        cloud = self.native_cloud()
+        cloud.task.side_effect = [False, True]
+        self.scan.import_rules('quality:\n  - {id: balanced, exclude: {resolutions: [2160p]}}\n')
+        old = self.old_movie()
+        self.drive.add(SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv', 'new')
+        await self.stabilize()
+        self.assertEqual(self.scan.status()['items'][0]['state'], 'uncertain')
+        await self.scan.scan()
+        self.assertEqual(self.scan.status()['items'][0]['state'], 'retired')
+        cloud.delete_cleanup_targets.assert_awaited_once_with(['new'], expected_owner='owner')
+        self.assertEqual(cloud.task.await_count, 2)
+        self.assertIn(old, self.drive.entries)
+        self.assertFalse(self.drive.writes)
+
+    async def test_native_manual_recycle_success_ignores_stale_listing(self):
+        cloud = self.native_cloud()
+        path = SOURCE + '/selected.mp4'
+        self.drive.add(path, 'selected')
+        entry = self.drive.entries[path]
+        scope = organizer_scope(self.scan.config(), self.drive.entries[SOURCE], 1)
+        job = self.scan.discover(scope, entry)
+        self.scan.update(job['id'], state='review')
+        review = self.scan.review_records(1, 1, '')
+        self.assertTrue(review['native_recycle'])
+        await self.scan.queue_review_action(job['id'], 1, 'remove', review['items'][0]['updated'])
+        await self.scan.apply(self.drive, self.store.rows('SELECT * FROM organizer_files')[0], self.scan.config())
+        row = self.store.rows('SELECT * FROM organizer_files')[0]
+        self.assertEqual(row['state'], 'retired')
+        with patch.object(self.drive, 'stat') as stat:
+            self.assertFalse(await self.scan.returned_to_source(self.drive, entry, row))
+            stat.assert_not_awaited()
+        cloud.delete_cleanup_targets.assert_awaited_once_with(['selected'], expected_owner='owner')
+        self.assertFalse(self.drive.writes)
+
+    async def test_native_manual_remove_missing_receipt_never_resends(self):
+        cloud = self.native_cloud()
+        cloud.delete_cleanup_targets.side_effect = TimeoutError()
+        path = SOURCE + '/selected.mp4'
+        self.drive.add(path, 'selected')
+        scope = organizer_scope(self.scan.config(), self.drive.entries[SOURCE], 1)
+        job = self.scan.discover(scope, self.drive.entries[path])
+        self.scan.update(job['id'], state='review')
+        record = self.scan.review_records(1, 1, '')['items'][0]
+        await self.scan.queue_review_action(job['id'], 1, 'remove', record['updated'])
+        for _ in range(2):
+            row = self.store.rows('SELECT * FROM organizer_files')[0]
+            await self.scan.apply(self.drive, row, self.scan.config())
+        cloud.delete_cleanup_targets.assert_awaited_once_with(['selected'], expected_owner='owner')
+        self.assertEqual(self.scan.status()['items'][0]['state'], 'uncertain')
+        self.assertFalse(self.drive.writes)
+
+    async def test_native_same_name_upgrade_waits_for_confirmed_recycle(self):
+        cloud = self.native_cloud()
+        self.scan.save({'rename': True})
+        old = self.old_movie('哥斯拉vs碧奥兰蒂 (1989).mkv')
+        new = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        self.drive.add(new, 'new')
+        old_facts = filename_quality('old.1080p.mkv', self.scan.rules(self.scan.config()))
+        self.scan.recorded_quality = lambda scope, entry: old_facts
+        cloud.task.side_effect = [False, True]
+        await self.stabilize()
+        self.assertEqual(self.drive.writes, [('move', new, MOVIE + '/' + basename(new))])
+        await self.scan.scan()
+        self.assertEqual(self.drive.entries[old].id, 'new')
+        cloud.delete_cleanup_targets.assert_awaited_once_with(['old'], expected_owner='owner')
+        self.assertEqual(self.scan.status()['items'][0]['state'], 'done')
+
+    async def test_native_account_change_blocks_retirement(self):
+        cloud = self.native_cloud()
+        old = self.old_movie()
+        self.drive.add(SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv', 'new')
+        listing = cloud.pages.side_effect
+
+        async def switch_owner(*args):
+            self.store.set('cloud_cache_owner', 'changed')
+            return await listing(*args)
+
+        cloud.pages.side_effect = switch_owner
+        await self.stabilize()
+        cloud.delete_cleanup_targets.assert_not_awaited()
+        self.assertIn(old, self.drive.entries)
+        self.assertEqual(self.scan.status()['items'][0]['state'], 'review')
+
+    async def test_native_residue_blocks_new_video_before_submit(self):
+        cloud = self.native_cloud()
+        folder = SOURCE + '/片名'
+        self.drive.add_folder(folder)
+        self.drive.add(folder + '/poster.jpg', 'poster')
+        self.drive.add(folder + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv', 'new')
+        self.scan.save({'stable_seconds': 0})
+        self.scan.start(1)
+        await self.scan.execute_run(self.scan.ready_run())
+        fid = self.drive.entries[folder].id
+        cloud.folders = AsyncMock(side_effect=[
+            [{'id': self.drive.entries[SOURCE].id, 'name': basename(SOURCE)}],
+            [{'id': fid, 'name': basename(folder)}]])
+        cloud.cleanup_manifest = AsyncMock(return_value=json.dumps([
+            [fid, 'poster', 1, 'poster.jpg', 9000], [fid, 'added', 1, 'new.mp4', 123]]))
+        await self.scan.directory_clear.step_organizer_empty(self.scan)
+        cloud.cleanup_manifest.assert_awaited_once()
+        cloud.delete_cleanup_targets.assert_not_awaited()
+        self.assertEqual(self.store.rows('SELECT state FROM directory_clears')[0]['state'], 'blocked')
 
     async def test_upgrade_moves_new_then_old_into_configured_directory(self):
         self.scan.save({'wash': True})
@@ -1878,7 +2104,7 @@ tv:
         self.assertIn(f'{folders["new_arrival"]}/刚转存.mkv', self.drive.entries)
         self.assertEqual({item['state'] for item in self.scan.status()['items']}, {'done', 'review'})
 
-    async def test_full_scan_recycles_empty_folders_in_parallel_with_video_discovery(self):
+    async def test_non_guangya_scan_moves_empty_folders_in_parallel_with_video_discovery(self):
         processed = '/115open/整理后残留'
         self.scan.save({'mode': 'mp_wash', 'wash': False, 'scan_concurrency': 1, 'processed_dir': processed,
                         'stable_seconds': 0})
@@ -1891,8 +2117,7 @@ tv:
         replaced = f'{parent}/同路径已替换'
         conflict = f'{parent}/同名'
         transfer_target = f'{parent}/接收转存'
-        self.store.set('guangya_mount', '/115open')
-        self.store.set('target', {'id': 'inbox', 'name': transfer_target.removeprefix('/115open')})
+        self.scan.is_transfer_destination = lambda path: path == transfer_target
         for folder in (later, parent, transfer_target, conflict, stale, replaced, empty, another,
                        f'{RETIRED}/同名', processed):
             self.drive.add_folder(folder)
@@ -2086,10 +2311,12 @@ tv:
         run_id = self.scan.start(1)
         await self.scan.execute_run(self.scan.ready_run())
         jobs = self.store.rows('SELECT items FROM directory_clears WHERE organizer_run_id=?', (run_id,))
-        empty_folders = (top, season, finished_season)
+        empty_folders = (top, season, finished_season, residual)
         self.assertCountEqual([json.loads(job['items'])[0]['path'] for job in jobs], empty_folders)
         self.assertTrue(all(folder in self.drive.entries for folder in (*empty_folders, finished_series)))
-        self.assertIn(('move', residual, f'{RETIRED}/带说明的电影'), self.drive.writes)
+        self.assertFalse(any(w[1] == residual for w in self.drive.writes))
+        cloud.cleanup_manifest = AsyncMock(return_value=json.dumps([
+            [self.drive.entries[residual].id, 'readme', 1, '说明.txt', 9000, None, None, None]]))
 
         parents = {'': '/115open', **{self.drive.entries[path].id: path for path in (SOURCE, series, finished_series)}}
 
@@ -2733,7 +2960,7 @@ tv:
         self.assertIn('分析文件名得出片名', detail['response_detail'])
         self.assertIn('测试片', detail['response_detail'])
 
-    async def test_rag_name_memory_persists_across_scans_and_fuzzy_recalls(self):
+    async def test_rag_name_memory_persists_but_fuzzy_recall_requires_ai(self):
         self.scan.save({'rename': True})
         self.scan.save_recognition({
             'ai_providers': [{'name': '本地AI', 'url': 'http://ai.local/v1/chat/completions', 'model': 'qwen', 'token': 'k'}],
@@ -2772,17 +2999,18 @@ tv:
         mem = self.store.list_name_memory()['items']
         self.assertTrue(any(m['raw_alias'] == '谷月封滑路' and m['tmdb_id'] == 99001 for m in mem))
 
-        # Round 2 (new batch in slightly different folder name "谷月封滑路4K", fresh TMDB instance): 0 AI calls via RAG recall!
+        # A similar title can only provide context, never choose an identity.
         f2 = SOURCE + '/谷月封滑路4K'
         self.drive.add_folder(f2)
         self.drive.add(f2 + '/02.mkv', 'ep2')
         await self.stabilize()
-        self.assertEqual(len(ai_calls), 1)
+        self.assertEqual(len(ai_calls), 2)
         self.assertIn(ARCHIVE + '/电视剧/古月风华录 (2026) [tmdbid-99001]/Season 01/古月风华录 - S01E02.mkv', self.drive.entries)
         mem_after = self.store.list_name_memory()['items']
-        self.assertEqual(mem_after[0]['hits'], 1)
-        self.store.delete_name_memory(mem_after[0]['id'])
-        self.assertEqual(self.store.list_name_memory()['total'], 0)
+        self.assertEqual(len(mem_after), 2)
+        self.assertEqual(mem_after[0]['hits'], 0)
+        self.store.delete_name_memory(mem_after[0]['id'], mem_after[0]['version'])
+        self.assertEqual(self.store.list_name_memory()['total'], 1)
 
     async def test_same_scan_folder_ai_cache_avoids_repeat_inference_on_tmdb_miss(self):
         self.scan.save_recognition({
