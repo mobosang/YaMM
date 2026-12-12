@@ -1,7 +1,8 @@
 import sqlite3
 import time
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
+from threading import Lock
 
 
 LINK_CACHE_SECONDS = 300
@@ -19,6 +20,9 @@ def _clean_ua(value):
 class CD2LinkCache:
     def __init__(self, path):
         self.path = Path(path)
+        self._pool_lock = Lock()
+        self._keep_idle = False
+        self._idle = None
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self.connection() as db:
             db.execute('PRAGMA journal_mode=WAL').fetchone()
@@ -53,11 +57,36 @@ class CD2LinkCache:
                 CREATE INDEX IF NOT EXISTS link_attempts_created ON link_attempts(created);
             ''')
 
+    def enable_reuse(self):
+        """Retain one idle WAL connection for the managed playback lifetime."""
+        with self._pool_lock:
+            self._keep_idle = True
+
+    def close(self):
+        with self._pool_lock:
+            self._keep_idle = False
+            idle, self._idle = self._idle, None
+        if idle is not None:
+            idle.close()
+
     @contextmanager
     def connection(self):
-        with closing(sqlite3.connect(self.path, timeout=2)) as db, db:
+        # Exclusive checkout, never share a transaction between worker threads.
+        # Concurrent requests can open their own connections as before.
+        with self._pool_lock:
+            db, self._idle = self._idle, None
+        if db is None:
+            db = sqlite3.connect(self.path, timeout=2, check_same_thread=False)
             db.row_factory = sqlite3.Row
-            yield db
+        try:
+            with db:
+                yield db
+            with self._pool_lock:
+                if self._keep_idle and self._idle is None:
+                    self._idle, db = db, None
+        finally:
+            if db is not None:
+                db.close()
 
     def lookup(self, key, now):
         with self.connection() as db:

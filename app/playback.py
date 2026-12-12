@@ -26,6 +26,7 @@ EPISODE = re.compile(r'(?<![a-z0-9])S(\d{1,3})E(\d{1,4})(?!\d|E\d|[-~]E?\d)', re
 TRAILER = b'grpc-status: 0\r\n'
 MAX_TTL = 6 * 3600
 PROBE_AFTER = 90
+PREFETCH_RECHECKS = (1, 2, 4)
 DIRECT_HEADERS = {'Content-Type': 'application/grpc-web+proto', 'Grpc-Status': '0'}
 
 
@@ -105,6 +106,26 @@ def duration_seconds(item):
         return 0
 
 
+class _PlaybackHandler(CompatHandler):
+    """Only the local Go bridge uses persistent, length-delimited requests."""
+    protocol_version = 'HTTP/1.1'
+    disable_nagle_algorithm = True
+    timeout = 15
+
+    def do_POST(self):
+        if 'Transfer-Encoding' in self.headers or len(self.headers.get_all('Content-Length', [])) != 1:
+            self.send_error(400)
+            return
+        super().do_POST()
+
+
+class _PlaybackServer(_ReusableThreadingHTTPServer):
+    # Go can open several connections while the first request is still signing.
+    # The default five-slot listen backlog can cost a TCP retry on loopback.
+    request_queue_size = 32
+    playback_only = True
+
+
 class PlaybackLinks:
     def __init__(self, service, cloud):
         self.service, self.cloud = service, cloud
@@ -115,16 +136,19 @@ class PlaybackLinks:
         self.pending = {}
         self.server = None
         self.port = 0
+        self.closed = False
+        if self.cache:
+            self.cache.enable_reuse()
         if service.dataplane and service.dataplane.configured:
             # gRPC-Web stays on Go's listener. This loopback port accepts only
             # scoped GetDownloadUrlPath and uses the same auth as the public request.
-            self.server = _ReusableThreadingHTTPServer(('127.0.0.1', 0), CompatHandler)
-            self.server.playback_only = True
+            self.server = _PlaybackServer(('127.0.0.1', 0), _PlaybackHandler)
             self.server.playback = self
             self.port = self.server.server_port
             Thread(target=self.server.serve_forever, kwargs={'poll_interval': .1}, daemon=True).start()
 
     async def close(self):
+        self.closed = True
         if self.server:
             await asyncio.to_thread(self.server.shutdown)
             self.server.server_close()
@@ -132,6 +156,8 @@ class PlaybackLinks:
         self.cancel_prefetch()
         await asyncio.gather(*pending, return_exceptions=True)
         await self.http.aclose()
+        if self.cache:
+            await asyncio.to_thread(self.cache.close)
 
     def cancel_prefetch(self):
         for task in self.pending.values():
@@ -139,6 +165,8 @@ class PlaybackLinks:
         self.pending.clear()
 
     def from_thread(self, body, headers):
+        if self.closed:
+            return 503, {}, b''
         task = asyncio.run_coroutine_threadsafe(self.resolve(body, headers), self.loop)
         try:
             return task.result(timeout=14)
@@ -182,9 +210,9 @@ class PlaybackLinks:
             raise LinkError('STRM 文件 ID 无效', 404) from None
         return owner, file_id, item['fingerprint']
 
-    async def native_fetch(self, identity):
+    async def native_fetch(self, identity, before_send, prefetch):
         owner, file_id, _ = identity
-        data = await self.cloud.download_link(file_id, owner)
+        data = await self.cloud.download_link(file_id, owner, before_send, prefetch)
         url = data.get('signedURL') or data.get('signedUrl') or data.get('downloadURL') or data.get('downloadUrl')
         if not isinstance(url, str) or not url or len(url.encode()) > MAX_MESSAGE_BYTES - 100:
             raise LinkError('光鸭未返回有效直链')
@@ -231,8 +259,16 @@ class PlaybackLinks:
         except httpx.HTTPError:
             return False
 
-    def native_busy(self):
-        return self.cloud.request_lock.locked() or self.cloud.next_request_at > time.monotonic()
+    async def wait_prefetch_slot(self):
+        # Do not enqueue a speculative request behind real work or wait out a
+        # provider cooldown. Only recheck readiness locally.
+        if self.cloud.next_request_at > time.monotonic() + sum(PREFETCH_RECHECKS):
+            return False
+        for delay in PREFETCH_RECHECKS:
+            if not self.cloud.busy():
+                return True
+            await asyncio.sleep(delay)
+        return not self.cloud.busy()
 
     async def cached_link(self, key, row, path, provider, user_agent, start):
         if await self.stale(row):
@@ -295,12 +331,18 @@ class PlaybackLinks:
                         if version != self.service._config_ver:
                             raise LinkError('配置已变更', 409)
                         if native:
-                            if prefetch and self.native_busy():
+                            if prefetch and (self.cloud.busy() or
+                                             self.store.get('cloud_token')['expires_at'] < time.time() + 60):
                                 result = 'skip'
                                 return 409, {}, b''
                             if self.cloud.next_request_at > time.monotonic() + 13:
                                 raise LinkError('光鸭接口退避中，请稍后重试', 503)
-                            response, ttl = await self.native_fetch(identity)
+
+                            def before_send():
+                                if version != self.service._config_ver or self.native_identity(cfg, path, token) != identity:
+                                    raise LinkError('取链排队期间账号、文件或配置发生变化', 409)
+
+                            response, ttl = await self.native_fetch(identity, before_send, prefetch)
                         else:
                             response, ttl = await self.cd2_fetch(upstream, body, headers)
                         if not ttl:
@@ -363,9 +405,9 @@ class PlaybackLinks:
             if not native and not 0 < duration <= 4 * 3600:
                 return
             await asyncio.sleep(max(3, duration - 180))
-            if version != self.service._config_ver or self.indexed(path) != item:
+            if native and not await self.wait_prefetch_slot():
                 return
-            if native and self.native_busy():
+            if version != self.service._config_ver or self.indexed(path) != item:
                 return
             parent = str(PurePosixPath(path).parent)
             rows = self.store.rows("""SELECT source FROM strm_items WHERE plan_id=?

@@ -51,7 +51,7 @@ class FakeDrive:
     async def stat(self, path):
         return self.records.get(path)
 
-    async def children(self, path):
+    async def children(self, path, refresh=False):
         if self.fail_list:
             raise DriveError('listing failed')
         return [entry for entry in self.records.values() if dirname(entry.path) == path]
@@ -694,6 +694,122 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
         change.path = SOURCE + '/old/video.mp4'
         self.strm.queue(self.plan, SOURCE, change, 16)
         self.assertEqual(set(self.strm.pending[self.plan]), {change.path, change.newPath})
+
+    async def test_burst_drains_exact_paths_in_bounded_batches(self):
+        from app.strm_queue import enqueue_paths, ready_paths
+        self.strm.save(self.settings.model_copy(update={'mode': 'push'}), self.plan)
+        paths = [f'{SOURCE}/剧集{i:05d}/第1集.mkv' for i in range(5000)]
+        db = self.store.db
+        with db:
+            enqueue_paths(db, self.plan, SOURCE, paths[:500], 0)
+            enqueue_paths(db, self.plan, SOURCE, paths[500:501], 0)
+            self.assertEqual(len(self.strm.pending[self.plan]), 501)
+            enqueue_paths(db, self.plan, SOURCE, paths[501:], 0)
+            enqueue_paths(db, self.plan, SOURCE, [paths[0]], time.time()+60, event=True)
+        self.assertEqual(set(self.strm.pending[self.plan]), set(paths))
+        self.assertEqual(self.strm.pending[self.plan][paths[0]], 0)
+        self.drive.children = AsyncMock(side_effect=AssertionError('must not list the library'))
+        self.drive.stat = AsyncMock(wraps=self.drive.stat)
+        for offset in (0, 64):
+            batch = ready_paths(db, self.plan, time.time())
+            self.assertEqual(batch, paths[offset:offset+64])
+            run = self.strm.start(self.plan, 'push', batch)
+            await self.strm.running
+            self.assertEqual(db.execute('SELECT state FROM strm_runs WHERE id=?', (run,)).fetchone()[0], 'done')
+            self.assertEqual([c.args[0] for c in self.drive.stat.await_args_list], [SOURCE, *batch])
+            self.drive.stat.reset_mock()
+        self.assertEqual(set(self.strm.pending[self.plan]), set(paths[128:]))
+
+    async def test_parent_batch_does_not_prune_unclaimed_or_deferred_video(self):
+        from app.strm_queue import enqueue_paths, ready_paths
+        self.strm.save(self.settings.model_copy(update={'mode': 'push'}), self.plan)
+        self.assertEqual((await self.scan())['generated'], 1)
+        parent, path = SOURCE + '/' + MOVIE, SOURCE + '/' + FILE
+        self.drive.records.pop(path)
+        db = self.store.db
+        with db:
+            enqueue_paths(db, self.plan, SOURCE, [parent, path], 0)
+            enqueue_paths(db, self.plan, SOURCE, [f'{parent}/0-{i}.mkv' for i in range(63)], 0)
+        batch = ready_paths(db, self.plan, time.time())
+        self.assertIn(parent, batch)
+        self.assertNotIn(path, batch)
+        self.drive.children = AsyncMock(wraps=self.drive.children)
+        self.strm.start(self.plan, 'push', batch)
+        await self.strm.running
+        self.drive.children.assert_awaited_once_with(parent)
+        self.assertEqual(self.strm.pending[self.plan], {path: 0})
+        self.assertTrue((self.out / STREAM).is_file())
+        self.strm.defer_path(self.plan, path, 60)
+        await self.scan()
+        self.assertTrue((self.out / STREAM).is_file())
+        self.assertEqual(ready_paths(db, self.plan, time.time()), [])
+        self.strm.defer_path(self.plan, path, 0)
+        self.strm.start(self.plan, 'push', [path])
+        await self.strm.running
+        self.assertFalse((self.out / STREAM).exists())
+        self.assertNotIn(self.plan, self.strm.pending)
+
+    async def test_inbox_import_is_bounded_and_keeps_rename_destinations(self):
+        self.strm.save(self.settings.model_copy(update={'mode': 'push'}), self.plan)
+        changes = [(f'{SOURCE}/{i}.mkv', f'{SOURCE}/new/{i}.mkv') for i in range(600)]
+        with self.store.db as db:
+            db.executemany("""INSERT INTO strm_push_inbox(plan_id,epoch,path,new_path,directory)
+                SELECT id,push_epoch,?,?,0 FROM strm_plans WHERE id=?""",
+                [(old, new, self.plan) for old, new in changes])
+        self.strm.import_push_events(self.strm.plans())
+        self.assertEqual(len(self.store.rows('SELECT id FROM strm_push_inbox')), 88)
+        self.strm.import_push_events(self.strm.plans())
+        self.assertFalse(self.store.rows('SELECT id FROM strm_push_inbox'))
+        self.assertEqual(set(self.strm.pending[self.plan]), {p for pair in changes for p in pair})
+
+    async def test_push_runner_rotates_between_plans_and_drains_remaining_batches(self):
+        from app.strm_queue import enqueue_paths
+        plan = self.settings.model_copy(update={'mode': 'push'})
+        self.strm.save(plan, self.plan)
+        other = self.strm.save(plan.model_copy(update={'name': '第二库', 'output': 'second'}))
+        with self.store.db as db:
+            for pid, size in [(self.plan, 130), (other, 2)]:
+                paths = [f'{SOURCE}/目录{i}/视频.mkv' for i in range(size)]
+                enqueue_paths(db, pid, SOURCE, paths, 0)
+
+        self.strm.listen = lambda *_: asyncio.Event().wait()
+        runner = asyncio.create_task(self.strm.run())
+        try:
+            async with asyncio.timeout(5):
+                while self.strm.pending:
+                    if runner.done():
+                        await runner
+                        self.fail('STRM runner stopped with pending paths')
+                    await asyncio.sleep(.01)
+            completed = self.store.rows("SELECT plan_id FROM strm_runs WHERE state='done' ORDER BY id")
+            self.assertEqual([row['plan_id'] for row in completed], [self.plan, other, self.plan, self.plan])
+        finally:
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+
+    async def test_shared_push_listing_only_targets_selected_episodes_and_verifies_writes(self):
+        from app.strm_queue import enqueue_paths
+        self.strm.save(self.settings.model_copy(update={'mode': 'push'}), self.plan)
+        _, paths = self.add_series(range(1, 5))
+        with self.store.db as db:
+            enqueue_paths(db, self.plan, SOURCE, paths, 0)
+        self.drive.stat = AsyncMock(wraps=self.drive.stat)
+        self.drive.children = AsyncMock(wraps=self.drive.children)
+        with patch.object(StrmMetadata, 'describe', AsyncMock(side_effect=self.describe_episode)), \
+                patch.object(StrmMetadata, 'image', AsyncMock(return_value=b'image')):
+            run = self.strm.start(self.plan, 'push', paths[:3])
+            await self.strm.running
+        self.assertEqual(self.store.rows('SELECT generated FROM strm_runs WHERE id=?', (run,)), [{'generated': 3}])
+        self.assertEqual(self.strm.pending[self.plan], {paths[3]: 0})
+        self.drive.children.assert_awaited_once_with(dirname(paths[0]), refresh=True)
+        self.assertEqual([c.args[0] for c in self.drive.stat.await_args_list], [SOURCE, *paths[:3]])
+        # A file omitted from the directory response needs an exact lookup.
+        self.drive.children = AsyncMock(return_value=[self.drive.records[paths[0]]])
+        self.drive.stat.reset_mock()
+        run = self.strm.start(self.plan, 'push', paths[:2])
+        await self.strm.running
+        self.assertEqual([c.args[0] for c in self.drive.stat.await_args_list], [SOURCE, paths[1]])
+        self.assertEqual(self.store.rows('SELECT unchanged FROM strm_runs WHERE id=?', (run,)), [{'unchanged': 2}])
 
     async def test_push_work_survives_restart_refire_and_plan_rebinding(self):
         self.strm.save(self.settings.model_copy(update={'mode': 'push'}), self.plan)

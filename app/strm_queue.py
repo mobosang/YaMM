@@ -2,17 +2,45 @@
 import json
 
 
+PUSH_BATCH_SIZE = 64
+INBOX_BATCH_SIZE = 512
+
+
 def enqueue_paths(db, plan_id, source, paths, due, *, event=False):
     # A CD2 echo must not postpone a ready organizer handoff. A deferred
     # retry, on the other hand, must replace the immediate deadline.
     deadline = 'CASE WHEN due=0 THEN 0 ELSE excluded.due END' if event else 'excluded.due'
     db.executemany(f"""INSERT INTO strm_push_pending VALUES (?,?,?,random())
         ON CONFLICT(plan_id,path) DO UPDATE SET due={deadline},revision=excluded.revision""",
-        [(plan_id, path, due) for path in paths])
-    if db.execute('SELECT COUNT(*) FROM strm_push_pending WHERE plan_id=?', (plan_id,)).fetchone()[0] > 500:
-        earliest = db.execute('SELECT MIN(due) FROM strm_push_pending WHERE plan_id=?', (plan_id,)).fetchone()[0]
-        db.execute('DELETE FROM strm_push_pending WHERE plan_id=?', (plan_id,))
-        db.execute('INSERT INTO strm_push_pending VALUES (?,?,?,random())', (plan_id, source, earliest))
+        ((plan_id, path, due) for path in paths))
+
+
+def ready_paths(db, plan_id, now):
+    # The backlog stays on disk. Only a real directory event can widen a scan.
+    return [r[0] for r in db.execute("""SELECT path FROM strm_push_pending
+        WHERE plan_id=? AND due<=? ORDER BY due,path LIMIT ?""", (plan_id, now, PUSH_BATCH_SIZE))]
+
+
+def ancestors(path):
+    while path and path != '/':
+        yield path
+        path = path.rpartition('/')[0]
+
+
+def scan_scopes(paths):
+    """Coalesce children only when the batch actually contains their parent."""
+    selected = set(paths)
+    return [p for p in paths if selected.isdisjoint(ancestors(p.rpartition('/')[0]))]
+
+
+def pending_for_page(db, plan_id, paths):
+    wanted = list({name for p in paths for name in ancestors(p)})
+    for start in range(0, len(wanted), 500):
+        chunk = wanted[start:start+500]
+        marks = ','.join('?' for _ in chunk)
+        for row in db.execute(f'SELECT path FROM strm_push_pending WHERE plan_id=? AND path IN ({marks})',
+                              (plan_id, *chunk)):
+            yield row[0]
 
 
 def linked_plans(db, profile_id):
@@ -46,14 +74,14 @@ def progress(db, profile_id, items):
             continue
         paths = [r['destination'] for r in rows]
         marks = ','.join('?' for _ in paths)
-        pending = {r[0] for r in db.execute('SELECT path FROM strm_push_pending WHERE plan_id=?', (pid,))}
+        pending = set(pending_for_page(db, pid, paths))
         current = {r[0]: r[1:] for r in db.execute(f"""SELECT source,fingerprint,state,om_status,probe_status,
             notice_status,updated FROM strm_items WHERE plan_id=? AND source IN ({marks})""", (pid, *paths))}
         for row in rows:
             path = row['destination']
             step = {'name': config.get('name') or f'方案 #{pid}', 'state': '待同步' if config['mode'] == 'push' else '尚未生成'}
             row.setdefault('strm', []).append(step)
-            if any(path == p or path.startswith(p + '/') for p in pending):
+            if not pending.isdisjoint(ancestors(path)):
                 step['state'] = '已排队'
             if path not in current:
                 continue

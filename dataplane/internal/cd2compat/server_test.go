@@ -49,7 +49,7 @@ func TestManagedLinkScopedForwarding(t *testing.T) {
 		if r.Header.Get("Authorization") != "Bearer scoped" {
 			t.Fatal("caller token lost")
 		}
-		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/grpc-web+proto"}},
+		return &http.Response{StatusCode: 200, ContentLength: int64(len(r.URL.Host)), Header: http.Header{"Content-Type": {"application/grpc-web+proto"}},
 			Body: io.NopCloser(bytes.NewBufferString(r.URL.Host))}, nil
 	}))
 	err := s.UpdateConfig(Config{UpstreamCD2URL: "http://cd2:19798", SourceRoots: []string{"/gy"},
@@ -70,6 +70,36 @@ func TestManagedLinkScopedForwarding(t *testing.T) {
 		s.Handler().ServeHTTP(w, req)
 		if w.Code != 200 || w.Body.String() != tc.host {
 			t.Fatalf("%s %s: %d %s", tc.method, tc.path, w.Code, w.Body.String())
+		}
+		if tc.host == "127.0.0.1:27111" {
+			if w.Header().Get("Connection") == "close" || w.Header().Get("Content-Length") != fmt.Sprint(len(tc.host)) {
+				t.Fatalf("bounded link should allow reuse: %v", w.Header())
+			}
+		} else if w.Header().Get("Connection") != "close" {
+			t.Fatalf("pass-through framing changed: %v", w.Header())
+		}
+	}
+}
+
+func TestManagedReplyWithErrorOrUnknownSizeClosesConnection(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		size   int64
+	}{{403, 1}, {200, -1}, {200, 0}, {200, MaxMessageBytes + 1}} {
+		s := NewService(nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: tc.status, ContentLength: tc.size, Body: http.NoBody}, nil
+		}))
+		if err := s.UpdateConfig(Config{SourceRoots: []string{"/gy"}, ManagedLinkPort: 27111}); err != nil {
+			t.Fatal(err)
+		}
+		frame := packDataFrame(append(encodeStringField(1, "/gy/test.mkv"), encodeBoolField(4, true)...), nil)
+		req := httptest.NewRequest("POST", rpcPrefix+"GetDownloadUrlPath", bytes.NewReader(frame))
+		req.Header.Set("Authorization", "Bearer scoped")
+		req.Header.Set("Content-Type", "application/grpc-web+proto")
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		if w.Code != tc.status || w.Header().Get("Connection") != "close" {
+			t.Fatalf("status %d, size %d: %d %v", tc.status, tc.size, w.Code, w.Header())
 		}
 	}
 }

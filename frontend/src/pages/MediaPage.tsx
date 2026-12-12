@@ -223,7 +223,7 @@ export function MediaPage() {
               <div>
                 <div className="text-xs font-medium">预取同季下一集</div>
                 <p className="mt-1 text-xs text-muted-foreground">{cd2Form.link_provider === "native"
-                  ? "当前集取链成功 3 秒后预取下一集地址，光鸭接口忙时跳过。"
+                  ? "取链成功 3 秒后尝试预取下一集。光鸭繁忙时最多再等 7 秒，退避期间跳过。"
                   : "按本地时长估算，在片尾前 3 分钟预取。没有时长时跳过。"} 多版本无法区分时跳过。</p>
               </div>
               <Switch aria-label="预取同季下一集" checked={cd2Form.prefetch_next}

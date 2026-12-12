@@ -1,5 +1,5 @@
 import re
-from asyncio import Event, Future, get_running_loop, timeout as async_timeout
+from asyncio import Event, Future, get_running_loop, sleep, timeout as async_timeout
 from collections import deque
 from collections.abc import Callable
 from contextlib import asynccontextmanager, contextmanager, nullcontext
@@ -21,6 +21,10 @@ from .store import DEFAULT_GUANGYA_MOUNT
 
 
 GUANGYA_ERROR_166 = re.compile(r'(?<!\d)166(?!\d)')
+_INVALID_SEGMENT = re.compile(r'[/\\\x00-\x1f]')
+_SHA1 = re.compile(r'[0-9a-f]{40}')
+_SHA1_KINDS = (wire.CloudDriveFile.Sha1, wire.CloudDriveFile.PikPakSha1)
+_DIRECTORY_YIELD_ROWS = 256
 SECOND_NS = 1_000_000_000
 GUANGYA_REQUEST_INTERVAL_NS = SECOND_NS // 5
 GUANGYA_LANE_INTERVAL_NS = SECOND_NS
@@ -401,7 +405,7 @@ class DriveError(Exception):
 
 def path_segment(value):
     if (not isinstance(value, str) or not value or value in ('.', '..')
-            or '/' in value or '\\' in value or any(ord(c) < 32 for c in value)):
+            or _INVALID_SEGMENT.search(value)):
         raise ValueError('CD2 路径包含无效的文件或目录名')
     return value
 
@@ -425,7 +429,7 @@ def cd2_address(value):
     return f'{parsed.scheme}://{host}:{port}'
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Entry:
     path: str
     id: str
@@ -497,7 +501,7 @@ class CD2:
         channel_method = self.channel.unary_stream if stream else self.channel.unary_unary
         return channel_method('/clouddrive.CloudDriveFileSrv/' + name,
                               request_serializer=lambda message: message.SerializeToString(),
-                              response_deserializer=reply.FromString)
+                              response_deserializer=None if reply is bytes else reply.FromString)
 
     @staticmethod
     def rpc_error(error, operation=''):
@@ -564,21 +568,25 @@ class CD2:
 
     @staticmethod
     def entry(row, path):
-        if row.fullPathName and row.fullPathName.rstrip('/') != path:
+        full_path = row.fullPathName
+        if full_path and full_path.rstrip('/') != path:
             raise DriveError('CD2 返回的文件路径与请求不一致')
-        directory = row.isDirectory or row.fileType == wire.CloudDriveFile.Directory
-        if not row.id or row.isForbidden or row.fileType == wire.CloudDriveFile.Other:
+        file_id, file_type = row.id, row.fileType
+        if not file_id or row.isForbidden or file_type == wire.CloudDriveFile.Other:
             return None
+        directory = row.isDirectory or file_type == wire.CloudDriveFile.Directory
+        api = row.CloudAPI
         stamp = row.writeTime.ToJsonString() if row.HasField('writeTime') else ''
         optical_hash = None
-        if not directory and row.CloudAPI.name.strip().casefold() in ('光鸭云盘', 'guangyapan'):
-            for kind in (wire.CloudDriveFile.Sha1, wire.CloudDriveFile.PikPakSha1):
-                digest = row.fileHashes.get(kind, '').strip().lower()
-                if re.fullmatch(r'[0-9a-f]{40}', digest) and digest != '0' * 40:
-                    optical_hash = (kind, digest)
+        if not directory and api.name.strip().casefold() in ('光鸭云盘', 'guangyapan'):
+            hashes = row.fileHashes
+            for hash_type in _SHA1_KINDS:
+                digest = hashes.get(hash_type, '').strip().lower()
+                if _SHA1.fullmatch(digest) and digest != '0' * 40:
+                    optical_hash = (hash_type, digest)
                     break
-        return Entry(path, row.id, directory, row.size, stamp,
-                     row.readOnly or row.CloudAPI.readOnly, row.CloudAPI.userName, optical_hash)
+        return Entry(path, file_id, directory, row.size, stamp,
+                     row.readOnly or api.readOnly, api.userName, optical_hash)
 
     async def children(self, path, refresh=False):
         entries, _ = await self._list_children(path, refresh)
@@ -589,12 +597,13 @@ class CD2:
         if not directory or not directory.directory or directory.read_only:
             return None
         # Unavailable entries are excluded from children() but still occupy the directory.
-        _, has_entries = await self._list_children(path, refresh=True)
+        _, has_entries = await self._list_children(path, refresh=True, occupancy_only=True)
         return None if has_entries else directory
 
-    async def _list_children(self, path, refresh):
+    async def _list_children(self, path, refresh, *, occupancy_only=False):
         request = wire.ListSubFileRequest(path=path, forceRefresh=refresh, checkExpires=True)
-        reader = self.method('GetSubFiles', wire.SubFilesReply, stream=True)
+        # Count original protobuf bytes without re-encoding the entire page with ByteSize().
+        reader = self.method('GetSubFiles', bytes, stream=True)
         regulated = self.uses_guangya(path)
         queued_at = monotonic()
         response_at = None
@@ -612,19 +621,29 @@ class CD2:
                 active[token] = DirectoryPhase.RESPONSE
                 result = []
                 has_entries = False
-                async for response in response_stream:
-                    self.directory_bytes += response.ByteSize()
-                    has_entries = has_entries or bool(response.subFiles)
-                    for row in response.subFiles:
-                        entry = self.entry(row, path + '/' + path_segment(row.name))
+                prefix = path + '/'
+                processed = 0
+                async for packet in response_stream:
+                    self.directory_bytes += len(packet)
+                    rows = wire.SubFilesReply.FromString(packet).subFiles
+                    del packet
+                    has_entries = has_entries or bool(rows)
+                    if occupancy_only:
+                        # Drain the forced refresh, including errors. Any raw row blocks cleanup.
+                        continue
+                    for row in rows:
+                        entry = self.entry(row, prefix + path_segment(row.name))
                         if entry is not None:
                             result.append(entry)
+                        processed += 1
+                        if processed % _DIRECTORY_YIELD_ROWS == 0:
+                            await sleep(0)  # Let pending receipts and other tasks run between batches.
                 return result, has_entries
         except grpc.aio.AioRpcError as error:
             self.observe_rate_limit(error, regulated)
             raise self.rpc_error(error, operation='GetSubFiles') from None
         except DecodeError:
-            raise DriveError('CD2 返回的目录列表无法识别') from None
+            raise DriveError('CD2 返回的目录列表无法识别', operation='GetSubFiles') from None
         finally:
             now = monotonic()
             if regulated:

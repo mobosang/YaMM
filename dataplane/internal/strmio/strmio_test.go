@@ -158,7 +158,7 @@ func TestDecodePushMessage(t *testing.T) {
 	}
 }
 
-func TestWatcherQueueOverflowSchedulesFullSourceRescan(t *testing.T) {
+func TestWatcherBurstPreservesPathsAndRejectsStaleEpoch(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.db")
 	wm, err := NewWatcherManager(path)
 	if err != nil {
@@ -172,7 +172,8 @@ func TestWatcherQueueOverflowSchedulesFullSourceRescan(t *testing.T) {
 		t.Fatal(err)
 	}
 	sp := WatcherSpec{PlanID: 1, Source: "/光鸭云盘/Media", Epoch: "current"}
-	for i := 0; i < maxQueuedEventsPerPlan+3; i++ {
+	const events = 1003
+	for i := 0; i < events; i++ {
 		if err = wm.pushEvent(context.Background(), sp, ChangeEvent{Path: fmt.Sprintf("%s/%d.mkv", sp.Source, i)}); err != nil {
 			t.Fatal(err)
 		}
@@ -183,10 +184,10 @@ func TestWatcherQueueOverflowSchedulesFullSourceRescan(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer other.StopAll()
-	var count, roots int
-	err = other.db.QueryRow("SELECT COUNT(*),SUM(directory=1 AND path=?) FROM strm_push_inbox", sp.Source).Scan(&count, &roots)
-	if err != nil || count != maxQueuedEventsPerPlan+1 || roots != 1 {
-		t.Fatalf("overflow: %d %d %v", count, roots, err)
+	var count, roots, distinct int
+	err = other.db.QueryRow("SELECT COUNT(*),SUM(path=?),COUNT(DISTINCT path) FROM strm_push_inbox", sp.Source).Scan(&count, &roots, &distinct)
+	if err != nil || count != events || distinct != events || roots != 0 {
+		t.Fatalf("unexpected burst: %d rows, %d distinct, %d roots, %v", count, distinct, roots, err)
 	}
 	if _, err = other.db.Exec("DELETE FROM strm_push_inbox; UPDATE strm_plans SET push_epoch='new'"); err != nil {
 		t.Fatal(err)

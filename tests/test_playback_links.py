@@ -79,6 +79,67 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         return httpx.Response(200, headers={'Content-Type': HEADERS['Content-Type']},
                               content=framed(wire.DownloadUrlPathInfo(directUrl=URL, userAgent='agent')))
 
+    async def test_loopback_reuses_connection_but_rechecks_token_and_cache_generation(self):
+        self.cloud.download_link = AsyncMock(side_effect=[{'signedURL': URL}, {'signedURL': URL + '&new=1'}])
+        url = f'http://127.0.0.1:{self.links.port}{RPC}GetDownloadUrlPath'
+        async with httpx.AsyncClient(trust_env=False) as http:
+            first = await http.post(url, headers=HEADERS, content=request())
+            self.assertEqual(direct_url(first.content), URL)
+            self.assertEqual(self.cache.clear(), 1)
+            second = await http.post(url, headers=HEADERS, content=request())
+            self.assertIs(second.extensions['network_stream'], first.extensions['network_stream'])
+            self.assertEqual(direct_url(second.content), URL + '&new=1')
+            denied = await http.post(url, headers={**HEADERS, 'Authorization': 'Bearer other'}, content=request())
+            self.assertIs(denied.extensions['network_stream'], first.extensions['network_stream'])
+            self.assertEqual(denied.status_code, 403)
+            self.assertEqual(denied.content, b'')
+            self.assertEqual(denied.headers['connection'], 'close')
+        self.assertEqual(self.cloud.download_link.await_count, 2)
+        self.assertEqual(self.cache.page(1)['items'][0]['hits'], 0)
+
+    async def test_loopback_closes_ambiguous_request_framing_before_signing(self):
+        for extra in (b'Transfer-Encoding: chunked', b'Content-Length: 1'):
+            reader, writer = await asyncio.open_connection('127.0.0.1', self.links.port)
+            try:
+                body = request()
+                writer.write((f'POST {RPC}GetDownloadUrlPath HTTP/1.1\r\nHost: localhost\r\n'
+                              f'Authorization: Bearer client-one\r\nContent-Type: application/grpc-web+proto\r\n'
+                              f'Content-Length: {len(body)}\r\n').encode() + extra + b'\r\n\r\n' + body)
+                await writer.drain()
+                reply = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 2)
+                self.assertIn(b' 400 ', reply)
+                self.assertIn(b'Connection: close', reply)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+        self.assertFalse(self.calls)
+
+    async def test_cache_handle_reused_exclusively_and_released_after_shutdown(self):
+        def borrow():
+            with self.cache.connection() as db:
+                db.execute('SELECT 1')
+                return db
+
+        first = await asyncio.to_thread(borrow)
+        with self.cache.connection() as db:
+            self.assertIs(db, first)
+            other = await asyncio.to_thread(borrow)
+            self.assertIsNot(other, first)
+            self.cache.close()
+            db.execute('SELECT 1')
+        for handle in (first, other, await asyncio.to_thread(borrow)):
+            with self.assertRaises(sqlite3.ProgrammingError):
+                handle.execute('SELECT 1')
+
+    async def test_cache_failed_transaction_is_rolled_back_and_not_reused(self):
+        with self.assertRaises(sqlite3.IntegrityError):
+            with self.cache.connection() as db:
+                db.execute('UPDATE cache_generation SET value=7')
+                db.execute('INSERT INTO cache_generation VALUES(1,1)')
+        with self.cache.connection() as clean:
+            self.assertIsNot(db, clean)
+            self.assertEqual(clean.execute('SELECT value FROM cache_generation').fetchone()[0], 0)
+
     async def test_loopback_native_same_request_coalesced_and_no_credentials_exposed(self):
         async with httpx.AsyncClient(trust_env=False) as http:
             url = 'http://127.0.0.1:%s%sGetDownloadUrlPath' % (self.links.port, RPC)
@@ -135,6 +196,60 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.cloud.download_link = AsyncMock(side_effect=clear)
         self.assertEqual((await self.links.resolve(request(), HEADERS))[0], 200)
         self.assertEqual(self.cache.page(1)['total'], 0)
+
+    async def test_queued_sign_rechecks_account_file_and_config_before_sending(self):
+        for change in ('config', 'file', 'owner'):
+            with self.subTest(change=change):
+                async with self.cloud.request_lock:
+                    signing = asyncio.create_task(self.links.resolve(request(), HEADERS))
+                    async with asyncio.timeout(2):
+                        while not self.cloud._playback:
+                            await asyncio.sleep(0)
+                    if change == 'config':
+                        self.configure()
+                    elif change == 'file':
+                        self.store.execute('UPDATE strm_items SET fingerprint=? WHERE source=?',
+                                           (json.dumps(['9876', 123, 'other']), EP1))
+                    else:
+                        self.store.set('cloud_cache_owner', 'switched')
+                self.assertEqual((await signing)[0], 403 if change == 'owner' else 409)
+                self.assertEqual(self.cloud.next_request_at, 0)
+                self.assertFalse(self.calls)
+        self.assertEqual(self.cache.page(1)['total'], 0)
+
+    async def test_native_prefetch_waits_for_short_idle_window_and_reuses_link(self):
+        self.configure(prefetch_next=True)
+        self.cloud.download_link = AsyncMock(return_value={'signedURL': URL, 'urlDuration': 21600})
+        waits = []
+
+        async def idle_after_one_second(delay):
+            waits.append(delay)
+            if delay == 3:
+                await self.cloud.request_lock.acquire()
+            if delay == 1:
+                self.cloud.request_lock.release()
+
+        with patch('app.playback.asyncio.sleep', idle_after_one_second):
+            self.assertEqual((await self.links.resolve(request(), HEADERS))[0], 200)
+            await asyncio.gather(*list(self.links.pending.values()))
+        self.assertEqual(waits, [3, 1])
+        self.configure()
+        self.assertEqual((await self.links.resolve(request(EP2), HEADERS))[0], 200)
+        self.assertEqual(self.cache.page(1)['attempts'][0]['result'], 'hit')
+        self.assertEqual([c.args[0] for c in self.cloud.download_link.await_args_list], ['100', '101'])
+
+    async def test_native_prefetch_skips_long_cooldown_or_expiring_login(self):
+        self.configure(prefetch_next=True)
+        self.cloud.next_request_at = time.monotonic() + 60
+        with patch('app.playback.asyncio.sleep', new_callable=AsyncMock) as sleep:
+            await self.links.prefetch(EP1, request(), HEADERS, True, self.service._config_ver, 0)
+            sleep.assert_awaited_once_with(3)
+            self.cloud.next_request_at = 0
+            self.store.set('cloud_token', {'access_token': 'token', 'expires_at': time.time() + 5})
+            with patch.object(self.cloud, 'download_link', new_callable=AsyncMock) as sign:
+                await self.links.prefetch(EP1, request(), HEADERS, True, self.service._config_ver, 0)
+                sign.assert_not_awaited()
+        self.assertFalse(self.calls)
 
     async def test_rate_limited_native_does_not_retry_or_switch_to_cd2(self):
         await self.cloud.http.aclose()

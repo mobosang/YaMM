@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from fastapi.testclient import TestClient
-from app.cloud import Cloud, CloudError, TaskFailed, API
+from app.cloud import Cloud, CloudError, TaskFailed, API, DOWNLOAD_API
 from app.cleanup import history_preview, queue_history, transferred_targets, file_spec
 from app.store import Store
 from app.worker import Worker
@@ -361,6 +361,64 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(self.cloud.raw('url', {}), self.cloud.raw('url', {}))
         sleep.assert_awaited_once_with(2)
         self.assertEqual(self.cloud._raw.await_count, 2)
+
+    async def test_reselect_at_send_time_and_bound_ordinary_wait(self):
+        clock = 100.0
+        sent = []
+        timer, release = asyncio.Event(), asyncio.Event()
+        yield_loop = asyncio.sleep
+
+        async def advance(delay):
+            nonlocal clock
+            timer.set()
+            await release.wait()
+            clock += delay
+
+        async def send(url, label, token):
+            nonlocal clock
+            sent.append((label, clock))
+            clock += .25
+
+        self.cloud._raw = send
+        with patch('app.cloud.time', SimpleNamespace(monotonic=lambda: clock)), patch('app.cloud.asyncio.sleep', advance):
+            await self.cloud.raw('background', 'first')
+            waiting = [asyncio.create_task(self.cloud.raw('background', 'b1'))]
+            await timer.wait()
+            for url, label in [('background', 'b2'), (DOWNLOAD_API, 'p1'), (DOWNLOAD_API, 'p2'),
+                               (DOWNLOAD_API, 'p3'), (API+'/get_task_status', 'r1'), (API+'/get_task_status', 'r2')]:
+                waiting.append(asyncio.create_task(self.cloud.raw(url, label)))
+            await yield_loop(0)
+            release.set()
+            await asyncio.wait_for(asyncio.gather(*waiting), 2)
+        self.assertEqual([k for k, _ in sent], ['first','r1','p1','b1','r2','p2','b2','p3'])
+        self.assertEqual([at for _, at in sent], [100 + 2.25*i for i in range(8)])
+
+    async def test_cancel_pacing_and_queued_playback_release_the_next_turn(self):
+        timed = asyncio.Event()
+        yield_loop = asyncio.sleep
+        sleeps = []
+
+        async def delay(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) == 1:
+                timed.set()
+                await asyncio.Event().wait()
+
+        self.cloud.next_request_at = 160
+        self.cloud._raw = AsyncMock(return_value='ok')
+        with patch('app.cloud.time', SimpleNamespace(monotonic=lambda: 100)), patch('app.cloud.asyncio.sleep', delay):
+            first = asyncio.create_task(self.cloud.raw('background', {}))
+            await timed.wait()
+            signing = asyncio.create_task(self.cloud.raw(DOWNLOAD_API, {}))
+            last = asyncio.create_task(self.cloud.raw('next', {}))
+            await yield_loop(0)
+            signing.cancel()
+            first.cancel()
+            await asyncio.gather(first, signing, return_exceptions=True)
+            self.assertEqual(await asyncio.wait_for(last, 2), 'ok')
+        self.cloud._raw.assert_awaited_once_with('next', {}, '')
+        self.assertEqual(sleeps, [60, 60])
+        self.assertFalse(self.cloud.request_lock.locked())
 
     async def test_rate_limit_starts_global_cooldown_without_retry(self):
         self.cloud.http.post = AsyncMock(return_value=httpx.Response(429, headers={'Retry-After': '120'}))

@@ -205,15 +205,18 @@ class CompatHandler(BaseHTTPRequestHandler):
                 return
             headers = {key: self.headers[key] for key in FORWARD_HEADERS if key in self.headers}
             headers['Accept-Encoding'] = 'identity'
-            path = archive_path(body, self._source_roots()) if method == 'GetDownloadUrlPath' else None
+            private = getattr(self.server, 'playback_only', False)
+            # Private requests are scoped in PlaybackLinks.resolve against the current roots.
+            path = archive_path(body, self._source_roots()) if not private and method == 'GetDownloadUrlPath' else None
             playback = getattr(self.server, 'playback', None)
-            if getattr(self.server, 'playback_only', False) or (path and playback is not None):
+            if private or (path and playback is not None):
                 if method != 'GetDownloadUrlPath':
                     self.send_error(404)
                     return
                 status, reply_headers, reply = playback.from_thread(body, headers)
                 self.send_response(status)
-                self.send_header('Connection', 'close')
+                if not private or status != 200 or self.close_connection:
+                    self.send_header('Connection', 'close')
                 self.send_header('Content-Length', str(len(reply)))
                 for k in REPLY_HEADERS:
                     if k in reply_headers:

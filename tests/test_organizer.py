@@ -147,6 +147,28 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         self.scan.save({'enabled': True, 'cd2_url': 'http://cd2:19798', 'cd2_token': 'private-cd2',
                         'tmdb_token': 'private-tmdb', 'source': SOURCE, 'archive': ARCHIVE, 'retired': RETIRED})
 
+    def test_folder_range_and_archive_quality_are_scope_and_identity_specific(self):
+        folder = '/光鸭云盘/电影/_%📺'
+        video = Entry('/目标/剧.mkv', '42', False, 10, 'v')
+        def add(scope, suffix, state, quality, file_id='42', size=10):
+            self.store.execute("""INSERT INTO organizer_files
+                (scope,source,file_id,size,modified,state,destination,plan,created,updated)
+                VALUES (?,?,?,?,'v',?,?,?,0,0)""",
+                (scope, folder+suffix, file_id, size, state, video.path, json.dumps({'quality': quality})))
+        add('a', '/1.mkv', 'done', 1)
+        add('a', '/2.mkv', 'done', 2)
+        add('a', '/3.mkv', 'done', 3, size=11)
+        add('a', '/4.mkv', 'done', 4, file_id='43')
+        add('b', '/5.mkv', 'done', 5)
+        add('a', '0/6.mkv', 'waiting', 6)
+        add('b', '/7.mkv', 'review', 7)
+        self.assertFalse(self.scan.has_unfinished_files('a', folder))
+        for state in ('waiting', 'planned', 'moving', 'uncertain', 'review'):
+            add('a', '/子目录/'+state, state, 8)
+            self.assertTrue(self.scan.has_unfinished_files('a', folder))
+            self.store.execute("DELETE FROM organizer_files WHERE scope='a' AND state=?", (state,))
+        self.assertEqual(self.scan.recorded_quality('a', video), 2)
+
     def tmdb_route(self, req):
         self.assertEqual(req.headers.get('Authorization'), 'Bearer private-tmdb')
         self.tmdb_calls.append(str(req.url))
@@ -3607,6 +3629,96 @@ class CD2TestClock:
 
 
 class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_streamed_directory_counts_original_wire_bytes_and_keeps_fingerprints(self):
+        page = wire.SubFilesReply()
+        first = page.subFiles.add(id='1', name='片名.mkv', fileType=wire.CloudDriveFile.File,
+                                  fullPathName='/in/片名.mkv', size=42, fileHashes={2: '0'*40, 3: 'A'*40})
+        first.CloudAPI.CopyFrom(wire.CloudAPI(name='GuangyaPan', userName='owner', readOnly=True))
+        first.writeTime.FromJsonString('2025-01-01T07:08:09.123456789Z')
+        page.subFiles.add(id='2', name='季', fullPathName='/in/季/', isDirectory=True)
+        page.subFiles.add(id='3', name='hidden', isForbidden=True)
+        # Explicit default fileType on an ID-less row disappears on reserialization.
+        packets = [b'\x0a\x05\x12\x01x\x28\x00', b'', page.SerializeToString()]
+        requests = []
+
+        async def stream(request, context):
+            requests.append((request.path, request.forceRefresh, request.checkExpires))
+            for packet in packets:
+                yield packet
+
+        server = grpc.aio.server()
+        server.add_generic_rpc_handlers((grpc.method_handlers_generic_handler('clouddrive.CloudDriveFileSrv', {
+            'GetSubFiles': grpc.unary_stream_rpc_method_handler(
+                stream, request_deserializer=wire.ListSubFileRequest.FromString),
+        }),))
+        port = server.add_insecure_port('127.0.0.1:0')
+        await server.start()
+        try:
+            async with CD2(f'http://127.0.0.1:{port}', 'test') as drive:
+                self.assertEqual(await drive.children('/in', refresh=True), [
+                    Entry('/in/片名.mkv', '1', False, 42, '2025-01-01T07:08:09.123456789Z', True,
+                          'owner', (3, 'a'*40)),
+                    Entry('/in/季', '2', True),
+                ])
+                self.assertEqual(requests, [('/in', True, True)])
+                self.assertEqual(drive.directory_bytes, sum(map(len, packets)))
+                self.assertEqual(drive.directory_metrics().directory_requests, 1)
+        finally:
+            await server.stop(0)
+
+    async def test_directory_yields_between_batches_and_cancel_releases_phase(self):
+        page = wire.SubFilesReply()
+        for i in range(600):
+            page.subFiles.add(id=str(i), name=str(i))
+        progress = []
+
+        async def stream(*args, **kwargs):
+            asyncio.get_running_loop().call_soon(lambda: progress.append(convert.call_count))
+            yield page.SerializeToString()
+
+        async with CD2('http://127.0.0.1:19798', 'test') as drive:
+            with (patch.object(drive, 'method', return_value=stream),
+                  patch.object(drive, 'entry', wraps=drive.entry) as convert):
+                entries = await drive.children('/in')
+                self.assertEqual([e.id for e in entries], list(map(str, range(600))))
+                self.assertTrue(0 < progress[0] < 600)
+                task = asyncio.create_task(drive.children('/in'))
+                await asyncio.sleep(0)
+                self.assertEqual(drive.directory_phase('/in'), DirectoryPhase.RESPONSE)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                self.assertIsNone(drive.directory_phase('/in'))
+
+    async def test_directory_rejects_invalid_paths_and_truncated_refresh(self):
+        reply = wire.SubFilesReply()
+        row = reply.subFiles.add(id='id')
+        packets = []
+
+        async def stream(*args, **kwargs):
+            for packet in packets:
+                yield packet
+
+        async with CD2('http://127.0.0.1:19798', 'test') as drive:
+            with patch.object(drive, 'method', return_value=stream):
+                for name in ('', '.', '..', 'dir/name', 'dir\\name', 'a\0b', 'a\x1fb'):
+                    row.name = name
+                    packets[:] = [reply.SerializeToString()]
+                    with self.assertRaises(ValueError):
+                        await drive.children('/in')
+                row.name, row.fullPathName = 'name', '/other/name'
+                packets[:] = [reply.SerializeToString()]
+                with self.assertRaises(DriveError):
+                    await drive.children('/in')
+                with (patch.object(drive, 'stat', return_value=Entry('/in', 'folder', True)),
+                      patch.object(drive, 'entry', side_effect=AssertionError('no projection for occupancy'))):
+                    self.assertIsNone(await drive.empty_directory('/in'))
+                    packets.append(b'\x0a\x02\x01')
+                    with self.assertRaises(DriveError) as caught:
+                        await drive.empty_directory('/in')
+                    self.assertEqual(caught.exception.operation, 'GetSubFiles')
+                    self.assertIsNone(drive.directory_phase('/in'))
+
     async def test_directory_empty_checks_all_raw_cd2_entries(self):
         responses = [wire.SubFilesReply()]
         stat = wire.CloudDriveFile(id='folder', isDirectory=True)
@@ -3614,7 +3726,7 @@ class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
         async def list_files(request, **kwargs):
             self.assertTrue(request.forceRefresh)
             for response in responses:
-                yield response
+                yield response.SerializeToString()
 
         async def find_path(request, **kwargs):
             return stat
@@ -3667,7 +3779,7 @@ class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
         source = '/115/in'
 
         async def list_files(request, **kwargs):
-            yield wire.SubFilesReply()
+            yield wire.SubFilesReply().SerializeToString()
 
         async def operate(request, **kwargs):
             return wire.FileOperationResult(success=True)
@@ -3747,7 +3859,7 @@ class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
 
                 async def list_files(request, **kwargs):
                     starts.append(clock.now_ns)
-                    yield wire.SubFilesReply()
+                    yield wire.SubFilesReply().SerializeToString()
 
                 async def find_path(request, **kwargs):
                     starts.append(clock.now_ns)
@@ -3862,7 +3974,7 @@ class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
             calls += 1
             entered[index].set()
             await release[index].wait()
-            yield wire.SubFilesReply()
+            yield wire.SubFilesReply().SerializeToString()
 
         async with CD2('http://127.0.0.1:19798', 'test') as drive:
             with patch.object(drive, 'method', return_value=list_files):
@@ -4083,7 +4195,7 @@ class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
 
         async def list_files(request, **kwargs):
             sent.append((request.path, clock.now_ns))
-            yield wire.SubFilesReply()
+            yield wire.SubFilesReply().SerializeToString()
 
         async with (
             CD2('http://127.0.0.1:19798', 'organizer') as organizer,

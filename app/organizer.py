@@ -2611,10 +2611,10 @@ class Organizer:
             ) WHERE rtrim(target_name, '/')=? OR instr(target_name, ?)=1 LIMIT 1""", (relative, prefix)))
 
     def has_unfinished_files(self, scope, folder):
-        prefix = folder + '/'
+        # With BINARY ordering the next character after '/' is '0'.
         return bool(self.store.rows("""SELECT 1 FROM organizer_files WHERE scope=?
             AND state IN ('waiting','planned','moving','uncertain','review')
-            AND substr(source, 1, ?)=? LIMIT 1""", (scope, len(prefix), prefix)))
+            AND source>=? AND source<? LIMIT 1""", (scope, folder + '/', folder + '0')))
 
     async def cleanup_residual_folders(self, drive, scope, config, folders, run=None, *,
                                        discovered_ids: dict[str, str | None] | None = None,
@@ -3111,7 +3111,10 @@ class Organizer:
         return {**facts, **additions, 'om_fields': sorted(additions)} if additions else facts
 
     def recorded_quality(self, scope, entry):
-        rows = self.store.rows("""SELECT plan FROM organizer_files WHERE scope=? AND destination=?
+        # A new library has no statistics yet. Seeking the exact destination avoids
+        # walking every completed row in reverse order on a miss.
+        rows = self.store.rows("""SELECT plan FROM organizer_files INDEXED BY organizer_archive_lookup
+            WHERE scope=? AND destination=?
             AND file_id=? AND size=? AND state='done' ORDER BY id DESC LIMIT 1""", (scope, entry.path, entry.id, entry.size))
         return json.loads(rows[0]['plan']).get('quality') if rows else None
 

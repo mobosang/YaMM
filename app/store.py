@@ -99,6 +99,7 @@ class Store(NameMemory):
         CREATE TABLE IF NOT EXISTS strm_push_pending (
           plan_id INTEGER NOT NULL, path TEXT NOT NULL, due REAL NOT NULL, revision INTEGER NOT NULL,
           PRIMARY KEY(plan_id,path)) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS strm_push_ready ON strm_push_pending(plan_id,due,path);
         CREATE TABLE IF NOT EXISTS strm_runs (
           id INTEGER PRIMARY KEY, plan_id INTEGER NOT NULL, trigger TEXT NOT NULL, state TEXT NOT NULL,
           started REAL NOT NULL, finished REAL, message TEXT NOT NULL DEFAULT '',
@@ -204,7 +205,10 @@ class Store(NameMemory):
             WHERE state IN ('moving','uncertain')""")
         self.db.execute("""CREATE INDEX IF NOT EXISTS organizer_open_reviews ON organizer_files(profile_id,updated DESC,id DESC)
             WHERE state IN ('review','uncertain')""")
+        self.db.execute("""CREATE INDEX IF NOT EXISTS organizer_review_history ON organizer_files(profile_id,updated DESC,id DESC)
+            WHERE state IN ('review','uncertain') OR review_action<>''""")
         self.db.execute("CREATE INDEX IF NOT EXISTS organizer_archive_lookup ON organizer_files(destination,profile_id,file_id,size,id DESC) WHERE state='done'")
+        self.db.execute("CREATE INDEX IF NOT EXISTS strm_done_counts ON strm_items(plan_id,updated) WHERE state='done'")
         self.db.execute("CREATE INDEX IF NOT EXISTS strm_audit_recent ON strm_items(updated DESC,source,plan_id) WHERE state!='removed'")
         self.db.execute("CREATE INDEX IF NOT EXISTS strm_read_source ON strm_onemedia_reads(source,run_id)")
         if 'push_epoch' not in {r[1] for r in self.db.execute('PRAGMA table_info(strm_plans)')}:
@@ -274,6 +278,10 @@ class Store(NameMemory):
             self.db.execute("""UPDATE jobs SET transfer_owner=? WHERE transfer_owner=''
                 AND status NOT IN ('success','discarded')""", (self.get('cloud_cache_owner'),))
         self.db.commit()
+        # Refresh planner estimates at startup, outside the request/scan loop.
+        self.db.execute('PRAGMA analysis_limit=1000')
+        self.db.execute('PRAGMA optimize=0x10002')
+        self.db.execute('PRAGMA analysis_limit=0')
 
     def get(self, key, default=None):
         row = self.db.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()

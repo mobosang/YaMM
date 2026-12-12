@@ -2,6 +2,7 @@
 import asyncio
 import json
 import time
+from collections import deque
 import httpx
 from .proxy import validate_http_environment, ProxyConfigError
 
@@ -48,22 +49,69 @@ class Cloud:
             self.http = httpx.AsyncClient(timeout=30, follow_redirects=False, trust_env=False)
         self.lock = asyncio.Lock()
         self.request_lock = asyncio.Lock()
+        self._receipts = deque()
+        self._playback = deque()
+        self._ordinary = deque()
+        self._priority_streak = 0
+        self._last_receipt = False
         self.operation_lock = asyncio.Lock()
         self.next_request_at = 0.0
         self.history_lock = asyncio.Lock()
         self.history_cache = {}
         self.login_error = self.proxy_error
 
-    async def raw(self, url, payload, token=''):
-        # All Guangya traffic in this process shares the same pacing, including UI reads.
-        async with self.request_lock:
-            delay = self.next_request_at - time.monotonic()
-            if delay > 0:
-                await asyncio.sleep(delay)
-            try:
-                return await self._raw(url, payload, token)
-            finally:
-                self.next_request_at = max(self.next_request_at, time.monotonic() + 2)
+    def _next_queue(self):
+        # Never starve ordinary requests. Alternate task confirmations and
+        # playback when both are waiting, preserving FIFO within each queue.
+        if self._ordinary and self._priority_streak >= 2:
+            return self._ordinary
+        if self._receipts and (not self._playback or not self._last_receipt):
+            return self._receipts
+        return self._playback or self._ordinary
+
+    def busy(self):
+        return bool(self._next_queue() or self.request_lock.locked() or self.lock.locked()
+                    or self.next_request_at > time.monotonic())
+
+    async def raw(self, url, payload, token='', *, before_send=None):
+        # One waiter owns the timer. Re-elect at the send slot so a background
+        # task waiting out the two seconds cannot reserve the next request.
+        queue = self._ordinary
+        if url == DOWNLOAD_API:
+            queue = self._playback
+        elif url == API + '/get_task_status':
+            queue = self._receipts
+        turn = asyncio.Event()
+        if not self._next_queue():
+            turn.set()
+        queue.append(turn)
+        try:
+            while True:
+                await turn.wait()
+                async with self.request_lock:
+                    delay = self.next_request_at - time.monotonic()
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    selected = self._next_queue()[0]
+                    if selected is not turn:
+                        turn.clear()
+                        selected.set()
+                        continue
+                    if before_send is not None:
+                        before_send()
+                    self._priority_streak = self._priority_streak + 1 if queue is not self._ordinary and self._ordinary else 0
+                    if queue is not self._ordinary:
+                        self._last_receipt = queue is self._receipts
+                    try:
+                        return await self._raw(url, payload, token)
+                    finally:
+                        self.next_request_at = max(self.next_request_at, time.monotonic() + 2)
+        finally:
+            # Cancellation can happen before the wake-up, during pacing, or in
+            # flight. Only the current timer owner passes on the next turn.
+            queue.remove(turn)
+            if turn.is_set() and (waiting := self._next_queue()):
+                waiting[0].set()
 
     async def _raw(self, url, payload, token=''):
         if self.proxy_error:
@@ -116,27 +164,29 @@ class Cloud:
         owner = self.store.get('cloud_cache_owner') if path == '/restore_share' else None
         return await self._call_url(API + path, payload, owner)
 
-    async def download_link(self, file_id, owner):
+    async def download_link(self, file_id, owner, before_send=None, prefetch=False):
         if not owner or not file_id:
             raise CloudError('缺少光鸭账号或文件 ID')
-        result = await self._call_url(DOWNLOAD_API, {'fileId': str(file_id)}, owner)
+        result = await self._call_url(DOWNLOAD_API, {'fileId': str(file_id)}, owner,
+                                      before_send=before_send, prefetch=prefetch)
         if not isinstance(result, dict) or owner != self.store.get('cloud_cache_owner'):
             raise CloudError('光鸭响应无效或账号已切换')
         return result
 
-    async def _call_url(self, url, payload, owner):
+    async def _call_url(self, url, payload, owner, *, before_send=None, prefetch=False):
         token = await self.token()
         if owner and self.store.get('cloud_cache_owner') != owner:
             raise CloudError('光鸭账号已切换，转存已中止' if url != DOWNLOAD_API else '光鸭账号已切换')
+        options = {'before_send': before_send} if before_send is not None else {}
         try:
-            body = await self.raw(url, payload, token)
+            body = await self.raw(url, payload, token, **options)
         except CloudError as error:
-            if not error.login:
+            if not error.login or prefetch:
                 raise
             token = await self.token(force=True)
             if owner and self.store.get('cloud_cache_owner') != owner:
                 raise CloudError('光鸭账号已切换，不能重发转存' if url != DOWNLOAD_API else '光鸭账号已切换')
-            body = await self.raw(url, payload, token)
+            body = await self.raw(url, payload, token, **options)
         return check(body).get('data')
 
     async def qr(self):

@@ -263,7 +263,8 @@ func (s *Service) handlePOST(w http.ResponseWriter, r *http.Request) {
 	}
 	// The managed service shares the application's OAuth session, rate limiter,
 	// STRM index and link cache. Never satisfy its requests from a second cache.
-	if path != "" && linkPort != 0 {
+	managed := path != "" && linkPort != 0
+	if managed {
 		upstream = "http://127.0.0.1:" + strconv.Itoa(linkPort)
 		path = ""
 	}
@@ -379,7 +380,13 @@ func (s *Service) handlePOST(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Connection", "close")
+	// Reuse the client connection only for complete, bounded managed replies.
+	// Pass-through streams and the legacy adapter keep their existing framing.
+	if managed && upResp.StatusCode == http.StatusOK && upResp.ContentLength > 0 && upResp.ContentLength <= MaxMessageBytes {
+		w.Header().Set("Content-Length", strconv.FormatInt(upResp.ContentLength, 10))
+	} else {
+		w.Header().Set("Connection", "close")
+	}
 	for _, h := range replyHeaders {
 		if v := upResp.Header.Get(h); v != "" {
 			w.Header().Set(h, v)

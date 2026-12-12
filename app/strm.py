@@ -26,7 +26,7 @@ from .organizer import SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS, subtitle_suffix_fo
 from .organizer_lookup import LookupError
 from .organizer_rules import Review
 from .om_cache import MAX_ASSET_BYTES, SHARED_ROLES, BlobRef, OMCache
-from .strm_queue import enqueue_paths
+from .strm_queue import INBOX_BATCH_SIZE, enqueue_paths, ready_paths, scan_scopes
 from .strm_metadata import Probe, StrmMetadata, mediainfo
 
 
@@ -788,13 +788,15 @@ class Strm:
     def start(self, plan_id, trigger='manual', paths=()):
         if self.running and not self.running.done():
             raise ValueError('已有 STRM 方案正在生成')
+        if trigger == 'push' and not paths:
+            raise ValueError('增量同步需要指定路径')
         config = self.plan(plan_id)
         run_id = self.store.execute("INSERT INTO strm_runs(plan_id,trigger,state,started) VALUES (?,?,'running',?)",
                                     (plan_id, trigger, time.time())).lastrowid
         self.plan_running = plan_id
         self.scan_progress = StrmProgress(config['source'], phase='checking_output', run_id=run_id,
                                           manual=trigger == 'manual')
-        self.running = asyncio.create_task(self.scan(plan_id, config, run_id, paths))
+        self.running = asyncio.create_task(self.scan(plan_id, config, run_id, paths, push=trigger == 'push'))
         return run_id
 
     def stop(self, plan_id, run_id):
@@ -1169,7 +1171,7 @@ class Strm:
             if staging is not None:
                 staging.cleanup()
 
-    async def prune(self, plan_id, config, drive, exports, root, scope, seen, counts):
+    async def prune(self, plan_id, config, drive, exports, root, scope, seen, counts, claimed):
         # BINARY collation: '0' immediately follows '/', so this range covers
         # descendants without applying substr() to every item in the plan.
         prefix = scope + '/'
@@ -1184,6 +1186,11 @@ class Strm:
             source = row['source']
             artifacts = json.loads(row['artifacts'])
             if not artifacts or source in seen or await drive.stat(source):
+                continue
+            # A parent scan cannot consume or prune another batch's missing
+            # handoff, including a revision that arrived during the last stat.
+            if self.store.rows("""SELECT 1 FROM strm_push_pending
+                    WHERE plan_id=? AND path=? AND revision IS NOT ?""", (plan_id, source, claimed.get(source))):
                 continue
             pointer = next((name for name in artifacts if name.endswith('.strm')), None)
             removed_pointer = False
@@ -1200,22 +1207,37 @@ class Strm:
                         notice_status='等待通知' if notify else '', message='本地有手动改过的文件，已保留' if conflict else '')
             counts['removed'] += int(removed_pointer)
 
-    async def scope_node(self, drive, root, scope, plan_id, dir_cache, siblings):
+    async def scope_node(self, drive, root, scope, plan_id, dir_cache, siblings, grouped):
         if scope == root.path:
             return root
         parent = str(PurePosixPath(scope).parent)
-        # Subtitle matching already listed siblings. Only new videos may skip
-        # the initial stat: generate() still verifies each before writing.
-        if parent in dir_cache and PurePosixPath(scope).suffix.lower() in VIDEO_EXTENSIONS:
+        if PurePosixPath(scope).suffix.lower() not in VIDEO_EXTENSIONS:
+            return await drive.stat(scope)
+        # Several video changes in one directory can share a fresh listing
+        # with subtitle matching. Only requested paths enter generate().
+        if parent in grouped and parent not in dir_cache:
+            try:
+                entries = await drive.children(parent, refresh=True)
+            except DriveError as error:
+                if error.grpc_code != 'NOT_FOUND':
+                    raise
+                grouped.discard(parent)
+            else:
+                if any(e.path.rpartition('/')[0] != parent for e in entries):
+                    raise DriveError('CD2 目录条目越界')
+                dir_cache[parent] = StrmDirectory(entries)
+        if parent in dir_cache:
             if parent not in siblings:
                 siblings[parent] = {e.path: e for e in dir_cache[parent].entries if not e.directory}
             node = siblings[parent].get(scope)
-            if node and not self.store.rows('SELECT 1 FROM strm_items WHERE plan_id=? AND source=?',
-                                            (plan_id, scope)):
+            # Ordinary cached listings only serve new items. Missing entries
+            # always require a direct lookup, and writes still verify the file.
+            if node and (parent in grouped or not self.store.rows(
+                    'SELECT 1 FROM strm_items WHERE plan_id=? AND source=?', (plan_id, scope))):
                 return node
         return await drive.stat(scope)
 
-    async def scan(self, plan_id, config, run_id, paths):
+    async def scan(self, plan_id, config, run_id, paths, *, push=False):
         progress = self.scan_progress or StrmProgress(config['source'])
         counts = progress.counts
         state, message = 'done', ''
@@ -1224,11 +1246,17 @@ class Strm:
         try:
             # A notification arriving after this snapshot must survive completion of the older scan.
             now = time.time()
-            pending = self.store.rows("""SELECT path,revision,(
+            # A due range combined with IN can make SQLite scan the whole
+            # backlog per batch. Seek the selected keys first, then check due.
+            targets = tuple(paths) if push else (now,)
+            restrict = 'p.path IN (' + ','.join('?' for _ in targets) + ')' if push else 'p.due<=?'
+            pending = self.store.rows("""SELECT path,revision,due,(
                     SELECT MAX(updated) FROM organizer_files WHERE destination=p.path AND profile_id=?
                     AND state='done') AS archived_at
-                FROM strm_push_pending p WHERE plan_id=? AND due<=?""",
-                (config['profile_id'], plan_id, now))
+                FROM strm_push_pending p WHERE plan_id=? AND """ + restrict,
+                (config['profile_id'], plan_id, *targets))
+            if push:
+                pending = [r for r in pending if r['due'] <= now]
             claimed = {r['path']: r['revision'] for r in pending}
             handoffs = {r['path']: r['archived_at'] for r in pending if r['archived_at'] is not None}
             if progress.stop_requested:
@@ -1253,10 +1281,13 @@ class Strm:
                 if identity != bound:
                     raise DriveError('CD2 归档目录身份已变化，本地文件保留')
                 dir_cache, siblings = {}, {}
-                for scope in paths or [config['source']]:
+                scopes = scan_scopes(paths) if paths else [config['source']]
+                parents = Counter(p.rpartition('/')[0] for p in scopes if push and PurePosixPath(p).suffix.lower() in VIDEO_EXTENSIONS)
+                grouped = {parent for parent, n in parents.items() if n > 1 and parent != root.path}
+                for scope in scopes:
                     if scope != root.path:
                         progress.set_stage('checking_source', directory=scope)
-                    node = await self.scope_node(drive, root, scope, plan_id, dir_cache, siblings)
+                    node = await self.scope_node(drive, root, scope, plan_id, dir_cache, siblings, grouped)
                     if node is None and scope in handoffs and handoffs[scope] > now - 60:
                         # Allow CD2 visibility to catch up before pruning any old local copy.
                         self.finish_paths(plan_id, claimed, scope, retry=True)
@@ -1290,7 +1321,7 @@ class Strm:
                     if missing:
                         seen.update(missing)
                         self.finish_paths(plan_id, missing, scope, retry=True)
-                    await self.prune(plan_id, config, drive, exports, root, scope, seen, counts)
+                    await self.prune(plan_id, config, drive, exports, root, scope, seen, counts, claimed)
                     self.finish_paths(plan_id, claimed, scope)
                     scope = None
         except asyncio.CancelledError:
@@ -1374,7 +1405,7 @@ class Strm:
         # Go appends to the same WAL. Only remove the exact rows transferred to the
         # persistent work queue; another writer may append while we read.
         rows = self.store.rows("""SELECT e.* FROM strm_push_inbox e JOIN strm_plans p
-            ON p.id=e.plan_id AND p.push_epoch=e.epoch ORDER BY e.id""")
+            ON p.id=e.plan_id AND p.push_epoch=e.epoch ORDER BY e.id LIMIT ?""", (INBOX_BATCH_SIZE,))
         if not rows:
             return
         grouped = {}
@@ -1703,6 +1734,7 @@ class Strm:
         self._apply_go_watcher_events(live_plans, data, snapshot=plans)
 
     async def run(self):
+        last_started = None
         try:
             while True:
                 plans = self.plans()
@@ -1721,7 +1753,13 @@ class Strm:
                 for stale_pid in list(self.next_full):
                     if stale_pid not in plans:
                         self.next_full.pop(stale_pid, None)
-                for plan_id, config in list(plans.items()):
+                # Give the next plan first choice after each bounded batch.
+                order = list(plans)
+                if last_started in plans:
+                    pivot = order.index(last_started) + 1
+                    order = order[pivot:] + order[:pivot]
+                for plan_id in order:
+                    config = plans[plan_id]
                     if not go_push:
                         watcher, old = self.watchers.get(plan_id, (None, None))
                         if watcher and (watcher.done() or config != old or config['mode'] != 'push'):
@@ -1747,27 +1785,28 @@ class Strm:
                         continue
                     if self.plan_running is not None or live['mode'] == 'manual':
                         continue
-                    paths = {r['path']: r['due'] for r in self.store.rows(
-                        'SELECT path,due FROM strm_push_pending WHERE plan_id=?', (plan_id,))}
                     now = time.time()
                     due = self.next_full_scan(plan_id, live)
                     if due is not None and now >= due:
                         try:
                             self.start(plan_id, 'poll')
+                            last_started = plan_id
                         except ValueError:
                             continue
                     elif live['mode'] == 'push':
-                        ready = sorted((p for p, due in paths.items() if due <= now), key=len)
+                        ready = ready_paths(self.store.db, plan_id, now)
                         if ready:
-                            scopes = []
-                            for path in ready:
-                                if not any(under(path, parent) for parent in scopes):
-                                    scopes.append(path)
                             try:
-                                self.start(plan_id, 'push', scopes)
+                                self.start(plan_id, 'push', ready)
+                                last_started = plan_id
                             except ValueError:
                                 continue
-                await asyncio.sleep(1)
+                if self.running and not self.running.done():
+                    # Wake as soon as the batch exits. Keep servicing notifications
+                    # and watcher changes during a long scan.
+                    await asyncio.wait((self.running,), timeout=1)
+                else:
+                    await asyncio.sleep(1)
         finally:
             tasks = [task for task, _ in self.watchers.values()]
             if self.running:

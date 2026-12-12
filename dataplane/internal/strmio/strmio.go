@@ -477,20 +477,13 @@ func (m *WatcherManager) setConn(planID int, text string) {
 	m.mu.Unlock()
 }
 
-const maxQueuedEventsPerPlan = 500
-
 func (m *WatcherManager) pushEvent(ctx context.Context, sp WatcherSpec, ev ChangeEvent) error {
-	// A single statement serializes overflow checks with the consumer. Once
-	// full, a root event covers subsequent changes until Python takes the batch.
+	// Append each change atomically with the binding check. The consumer
+	// drains bounded batches and coalesces paths in the persistent queue.
 	_, err := m.db.ExecContext(ctx, `
 		INSERT INTO strm_push_inbox(plan_id,epoch,path,new_path,directory)
-		SELECT ?,?,CASE WHEN n=? THEN ? ELSE ? END,
-			CASE WHEN n=? THEN '' ELSE ? END, CASE WHEN n=? THEN 1 ELSE ? END
-		FROM (SELECT COUNT(*) n FROM strm_push_inbox WHERE plan_id=?)
-		WHERE n<=? AND EXISTS (SELECT 1 FROM strm_plans WHERE id=? AND push_epoch=?)`,
-		sp.PlanID, sp.Epoch, maxQueuedEventsPerPlan, sp.Source, ev.Path,
-		maxQueuedEventsPerPlan, ev.NewPath, maxQueuedEventsPerPlan, ev.IsDirectory,
-		sp.PlanID, maxQueuedEventsPerPlan, sp.PlanID, sp.Epoch)
+		SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM strm_plans WHERE id=? AND push_epoch=?)`,
+		sp.PlanID, sp.Epoch, ev.Path, ev.NewPath, ev.IsDirectory, sp.PlanID, sp.Epoch)
 	return err
 }
 
