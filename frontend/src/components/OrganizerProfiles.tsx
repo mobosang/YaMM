@@ -1,5 +1,5 @@
 import * as React from "react"
-import { CalendarClock, ChevronRight, ClipboardList, FolderInput, FolderOpen, Pause, Play, Plus, RefreshCw, RotateCcw, Settings2, Square } from "lucide-react"
+import { CalendarClock, ChevronRight, ClipboardList, FolderInput, FolderOpen, Pause, Play, Plus, RefreshCw, RotateCcw, Settings2, Square, Trash2 } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button, buttonVariants } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
@@ -75,8 +75,19 @@ export function OrganizerRunButtons({ profile, activity, disabled, onChange, det
   )
 }
 
-function ProfileCard({ profile, activity, disabled, onChange }: RunControls) {
+interface ProfileCardProps extends RunControls {
+  lastProfile: boolean
+  onDeleted: (id: number) => void
+}
+
+function ProfileCard({ profile, activity, disabled, onChange, lastProfile, onDeleted }: ProfileCardProps) {
   const { running, queuePosition, checkpoint } = activity
+  const [deleting, setDeleting] = React.useState(false)
+  const deleteBlocked = disabled ? "请等待方案状态刷新"
+    : lastProfile ? "至少保留一个整理方案"
+    : running ? "请先暂停整理，等待断点保存完成"
+    : activity.queued ? "请先取消排队"
+    : ""
   const href = `#organizer/${profile.id}`
   const status = profileStatus(profile, activity)
   const failed = !running && !queuePosition && profile.run_state === "failed"
@@ -86,6 +97,24 @@ function ProfileCard({ profile, activity, disabled, onChange }: RunControls) {
     : checkpoint ? `已保存断点 · 发现 ${checkpoint.scanned} · 处理 ${checkpoint.processed}`
     : profile.run_message || (profile.mode === "external" ? "由 MoviePilot 执行整理" : profile.enabled ? "尚无整理记录" : "启用后可自动整理")
   const local = profile.mode !== "external"
+
+  async function deleteProfile() {
+    if (deleting || deleteBlocked) return
+    if (!window.confirm(
+      `确认删除整理方案「${profile.name}」 (#${profile.id})？\n\n` +
+      "该方案的整理记录、待确认项和断点将一并删除，无法恢复。\n源文件和已归档的媒体文件会保留。"
+    )) return
+    setDeleting(true)
+    try {
+      await api(`/api/organizer/profiles/${profile.id}`, { method: "DELETE" })
+      onDeleted(profile.id)
+      toast.success(`已删除方案「${profile.name}」`)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "删除方案未成功")
+      setDeleting(false)
+      onChange()
+    }
+  }
 
   return (
     <Card className="group relative min-w-0 gap-4 transition-colors hover:border-primary/50 focus-within:border-primary/60">
@@ -131,17 +160,24 @@ function ProfileCard({ profile, activity, disabled, onChange }: RunControls) {
         </div>
       </div>
 
-      <div className="mt-auto flex flex-wrap items-center justify-between gap-2">
-        <a href={`${href}/review`} className={buttonVariants({ variant: "outline", size: "sm", className: "relative" })}>
+      <div className="mt-auto flex flex-wrap items-center justify-between gap-x-1 gap-y-2">
+        <a href={`${href}/review`} className={buttonVariants({ variant: "outline", size: "sm", className: "relative max-sm:px-1.5" })}>
           <ClipboardList /> 待确认
           <span className={profile.pending_count ? "font-semibold text-amber-700 dark:text-amber-400" : "text-muted-foreground"}>{profile.pending_count}</span>
         </a>
-        <div className="relative ml-auto flex items-center gap-2">
+        <div className="relative ml-auto flex items-center sm:gap-1">
+          <span title={deleteBlocked || "删除方案"}>
+            <Button type="button" variant="ghost" size="sm" className="hover:text-destructive max-sm:px-1.5"
+              aria-label={`删除方案「${profile.name}」`} disabled={deleting || !!deleteBlocked}
+              onClick={() => void deleteProfile()}>
+              <Trash2 /> {deleting ? "删除中…" : "删除"}
+            </Button>
+          </span>
           <a href={`${href}/settings`} className={buttonVariants({ variant: "ghost", size: profile.enabled || !local ? "icon" : "default" })}
             aria-label={`配置${profile.name}`} title="方案配置">
             <Settings2 />{!profile.enabled && local && "方案配置"}
           </a>
-          <OrganizerRunButtons profile={profile} activity={activity} disabled={disabled} onChange={onChange} />
+          <OrganizerRunButtons profile={profile} activity={activity} disabled={disabled || deleting} onChange={onChange} />
         </div>
       </div>
     </Card>
@@ -192,10 +228,15 @@ function CreateProfile({ profiles, close }: { profiles: OrganizerProfile[]; clos
 }
 
 export function OrganizerProfiles() {
-  const { data, failed, refresh } = useLiveStatus<ProfilesOverview>("/api/organizer/profiles", 4000)
+  const { data, failed, refresh, updateData } = useLiveStatus<ProfilesOverview>("/api/organizer/profiles", 4000)
   const [creating, setCreating] = React.useState(false)
   const profiles = data?.profiles ?? []
   const total = profiles.reduce((sum, p) => sum + p.pending_count, 0)
+
+  function removeCard(id: number) {
+    updateData(current => ({ ...current, profiles: current.profiles.filter(p => p.id !== id) }))
+  }
+
   return (
     <div className="flex flex-col gap-5">
       <header className="flex flex-wrap items-center justify-between gap-3">
@@ -215,7 +256,7 @@ export function OrganizerProfiles() {
       <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,360px),1fr))] gap-4">
         {data && profiles.map(profile => (
           <ProfileCard key={profile.id} profile={profile} activity={profileActivity(data.live, profile.id)}
-            disabled={failed} onChange={refresh} />
+            disabled={failed} onChange={refresh} lastProfile={profiles.length <= 1} onDeleted={removeCard} />
         ))}
       </div>
       {creating && <CreateProfile profiles={profiles} close={() => setCreating(false)} />}

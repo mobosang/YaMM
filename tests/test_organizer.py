@@ -3124,6 +3124,61 @@ tv:
         status = self.scan.status(1, 1)
         self.assertEqual(status['profile']['id'], p3)
 
+    async def test_delete_profile_from_card_keeps_files_and_rejects_stale_delete(self):
+        from app.main import app
+
+        other = self.scan.create('临时方案', {}, copy_from=1)
+        path = SOURCE + '/保留.mkv'
+        self.drive.add(path, 'original')
+        row = self.scan.discover('temporary', self.drive.entries[path], other)
+        self.scan.update(row['id'], state='review')
+        self.store.execute("INSERT INTO organizer_runs(profile_id,trigger,state,created) VALUES (?,'manual','paused',0)", (other,))
+        self.store.execute("INSERT INTO organizer_scan_checkpoints VALUES (?,1,'{}',1,0,1,0)", (other,))
+        nova = AsyncMock()
+        with patch.object(app.state, 'organizer', self.scan, create=True), patch.object(app.state, 'nova_cd2', nova, create=True):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test',
+                                         headers={'X-Sbtg-Client': 'web'}) as client:
+                url = f'/api/organizer/profiles/{other}'
+                self.assertEqual((await client.delete(url)).json(), {'ok': True})
+                overview = (await client.get('/api/organizer/profiles')).json()
+                self.assertEqual([p['id'] for p in overview['profiles']], [1])
+                self.assertFalse(overview['live']['resumable'])
+                self.assertFalse(self.store.rows('SELECT id FROM organizer_files WHERE profile_id=?', (other,)))
+                self.assertIn(path, self.drive.entries)
+                self.assertEqual((await client.delete('/api/organizer/profiles/1')).status_code, 400)
+                replacement = self.scan.create('新方案', {}, copy_from=1)
+                self.assertEqual((await client.delete(url)).status_code, 400)
+                self.assertEqual(self.scan.profile(replacement)['name'], '新方案')
+                nova.arefresh_runtime.assert_awaited_once()
+
+    async def test_deleted_first_profile_stays_deleted_after_restart(self):
+        from app.organizer_traffic import OrganizerTraffic
+
+        other = self.scan.create('保留方案', {}, copy_from=1)
+        self.scan.delete(1)
+        restarted = Organizer(self.store, asyncio.Lock(), http=self.tmdb)
+        self.assertEqual([p['id'] for p in restarted.profiles()], [other])
+        self.assertEqual(restarted.config(), restarted.config(other))
+        with self.assertRaisesRegex(ValueError, '不存在'):
+            restarted.config(1)
+        traffic = OrganizerTraffic(self.store, restarted)
+        self.assertEqual(traffic.status()['settings']['profile_id'], other)
+        self.assertFalse(traffic.config()['enabled'])
+
+    async def test_delete_profile_respects_active_traffic_binding(self):
+        from app.organizer_traffic import OrganizerTraffic
+
+        other = self.scan.create('采样方案', {}, copy_from=1)
+        traffic = OrganizerTraffic(self.store, self.scan)
+        traffic.save({'enabled': True, 'profile_id': other, 'reset_day': 7})
+        with self.assertRaisesRegex(ValueError, '流量统计'):
+            self.scan.delete(other)
+        self.assertEqual(traffic.config()['profile_id'], other)
+        traffic.save({'enabled': False})
+        self.scan.delete(other)
+        self.assertEqual(traffic.status()['settings']['profile_id'], 1)
+        self.assertEqual(traffic.config()['reset_day'], 7)
+
     async def test_live_status_reports_running_and_queued_progress(self):
         from app.organizer import ScanRun
         idle = self.scan.status()['live']

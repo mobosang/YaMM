@@ -117,6 +117,22 @@ test('Organizer opens the profile grid first and keeps detail and review routes 
   assert.match(cards, /checkpoint \? "继续整理" : "立即整理"/);
 });
 
+test('Organizer card confirms profile deletion and drops the card only on success', () => {
+  const cards = readSrc('components/OrganizerProfiles.tsx');
+  assert.match(cards, /lastProfile=\{profiles\.length <= 1\}/);
+  assert.match(cards, /deleteBlocked = [\s\S]*?lastProfile[\s\S]*?running[\s\S]*?activity\.queued/);
+  assert.match(cards, /disabled=\{deleting \|\| !!deleteBlocked\}[\s\S]*?deleteProfile\(\)/);
+  const action = cards.slice(cards.indexOf('async function deleteProfile()'), cards.indexOf('<Card className='));
+  assert.match(action, /if \(!window\.confirm\([\s\S]*?profile\.name[\s\S]*?断点[\s\S]*?媒体文件会保留[\s\S]*?return/);
+  assert.match(action, /await api\(`\/api\/organizer\/profiles\/\$\{profile\.id\}`, \{ method: "DELETE" \}\)\s*onDeleted\(profile\.id\)/);
+  assert.match(action, /catch[\s\S]*?toast\.error[\s\S]*?setDeleting\(false\)[\s\S]*?onChange\(\)/);
+  const html = fs.readFileSync(path.join(STATIC_DIR, 'index.html'), 'utf8');
+  const modulePath = html.match(/src="\/static\/([^"]+\.js)"/)[1];
+  const bundle = fs.readFileSync(path.join(STATIC_DIR, modulePath), 'utf8');
+  assert.ok(bundle.includes('/api/organizer/profiles/'));
+  assert.ok(bundle.includes('确认删除整理方案'));
+});
+
 test('Review only offers actions to eligible files and confirms the recycle destination', () => {
   const src = readSrc('components/OrganizerRecords.tsx');
   assert.match(src, /view === "pending" && row\.actionable && records\.can_process/);

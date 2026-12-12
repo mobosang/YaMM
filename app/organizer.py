@@ -765,7 +765,8 @@ class Organizer:
         legacy = {**OrganizerSettings().model_dump(), **self.store.get('organizer', {})}
         due = time.time() + legacy['minutes'] * 60 if legacy['enabled'] else None
         with self.store.db:
-            self.store.db.execute('INSERT OR IGNORE INTO organizer_profiles(id,name,settings,next_scan) VALUES (1,?,?,?)',
+            self.store.db.execute('''INSERT INTO organizer_profiles(id,name,settings,next_scan)
+                SELECT 1,?,?,? WHERE NOT EXISTS (SELECT 1 FROM organizer_profiles)''',
                                   ('现有整理配置', self.profile_json(legacy), due))
             self.store.db.execute('INSERT OR IGNORE INTO settings VALUES (?,?)',
                                   ('organizer_recognition', json.dumps({k: legacy[k] for k in RECOGNITION_KEYS})))
@@ -854,7 +855,11 @@ class Organizer:
             ],
         }
 
-    def config(self, profile_id=1):
+    def config(self, profile_id=None):
+        # Shared rules and title lookup use the first remaining profile. Never
+        # redirect a request for an explicitly selected, deleted profile.
+        if profile_id is None:
+            profile_id = self.store.rows('SELECT MIN(id) AS id FROM organizer_profiles')[0]['id']
         return {**self.profile_config(self.profile(profile_id)), **self.recognition_config()}
 
     def guangya_mount(self):
@@ -1107,12 +1112,16 @@ class Organizer:
     def create(self, name, values, copy_from=None):
         base = self.config(copy_from) if copy_from is not None else {**OrganizerSettings().model_dump(), **self.recognition_config()}
         config = self.checked_config(base, {**values, **self.recognition_config(), 'enabled': False, 'retired_cleanup': False})
-        return self.store.execute('INSERT INTO organizer_profiles(name,settings) VALUES (?,?)',
-                                  (self.profile_name(name), self.profile_json(config))).lastrowid
+        # Older databases use INTEGER PRIMARY KEY without AUTOINCREMENT. A stale
+        # card must never address a new profile that reused the deleted row ID.
+        return self.store.execute('''INSERT INTO organizer_profiles(id,name,settings)
+            SELECT max(coalesce(max(id),0),?)+1,?,? FROM organizer_profiles''',
+            (self.store.get('organizer_max_deleted_id', 0), self.profile_name(name), self.profile_json(config))).lastrowid
 
     def delete(self, profile_id):
         self.profile(profile_id)
-        if len(self.store.rows('SELECT id FROM organizer_profiles')) <= 1:
+        remaining = self.store.rows('SELECT id FROM organizer_profiles WHERE id!=? ORDER BY id LIMIT 1', (profile_id,))
+        if not remaining:
             raise ValueError('至少保留一个整理方案')
         if self.store.rows(
             "SELECT 1 FROM organizer_runs WHERE profile_id=? AND state IN ('queued','running','stopping') LIMIT 1",
@@ -1135,7 +1144,18 @@ class Organizer:
         if self.store.rows("""SELECT 1 FROM organizer_files
                 WHERE profile_id=? AND state IN ('moving','uncertain') LIMIT 1""", (profile_id,)):
             raise ValueError('该方案仍有移动或回收回执待核对，不能删除')
+        traffic = self.store.get('organizer_traffic', {})
+        uses_profile = traffic.get('profile_id', 1) == profile_id
+        if uses_profile and traffic.get('enabled'):
+            raise ValueError('流量统计正在使用此方案，请先在方案详情中关闭流量统计再删除')
         with self.store.db:
+            if uses_profile:
+                traffic['profile_id'] = remaining[0]['id']
+                self.store.db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)',
+                                      ('organizer_traffic', json.dumps(traffic)))
+            if profile_id > self.store.get('organizer_max_deleted_id', 0):
+                self.store.db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)',
+                                      ('organizer_max_deleted_id', json.dumps(profile_id)))
             self.store.db.execute("""UPDATE directory_clears SET state='blocked',error='所属整理方案已删除'
                 WHERE organizer_run_id IN (SELECT id FROM organizer_runs WHERE profile_id=?)
                   AND state IN ('organizer_empty','organizer_files')""", (profile_id,))
