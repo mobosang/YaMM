@@ -1,0 +1,224 @@
+import * as React from "react"
+import { CalendarClock, ChevronRight, ClipboardList, FolderInput, FolderOpen, Pause, Play, Plus, RefreshCw, RotateCcw, Settings2, Square } from "lucide-react"
+import { Badge } from "@/components/ui/badge"
+import { Button, buttonVariants } from "@/components/ui/button"
+import { Card } from "@/components/ui/card"
+import { Input } from "@/components/ui/input"
+import { Sheet } from "@/components/ui/sheet"
+import { toast } from "@/components/ui/toaster"
+import { api, fmtTime } from "@/lib/api"
+import { nextScan, profileActivity, profileStatus, type OrganizerLive, type OrganizerProfile, type ProfileActivity } from "@/lib/organizer"
+import { useLiveStatus } from "@/lib/use-live-status"
+
+interface ProfilesOverview {
+  profiles: OrganizerProfile[]
+  live: OrganizerLive
+}
+
+interface RunControls {
+  profile: OrganizerProfile
+  activity: ProfileActivity
+  disabled: boolean
+  onChange: () => void
+  detail?: boolean
+}
+
+export function OrganizerRunButtons({ profile, activity, disabled, onChange, detail }: RunControls) {
+  const { running, queued, checkpoint } = activity
+  const [pending, setPending] = React.useState(false)
+  const busy = React.useRef(false)
+  const locked = disabled || pending
+
+  async function submit(action: "run" | "fresh" | "pause" | "stop") {
+    if (busy.current || locked) return
+    const params = new URLSearchParams({ profile_id: String(profile.id) })
+    if (action === "stop") {
+      if (!queued) return
+      params.set("queued_run_id", String(queued.run_id))
+    }
+    if (action === "fresh") {
+      if (!window.confirm(`放弃「${profile.name}」已保存的断点，从头开始整理？`)) return
+      params.set("fresh", "true")
+    }
+    busy.current = true
+    setPending(true)
+    try {
+      const endpoint = action === "fresh" ? "run" : action
+      await api(`/api/organizer/${endpoint}?${params}`, { method: "POST" })
+      toast.info(action === "pause" ? "正在暂停并保存断点" : action === "stop" ? "已取消排队" : "已提交整理任务")
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "整理操作未成功")
+    } finally {
+      busy.current = false
+      setPending(false)
+      onChange()
+    }
+  }
+
+  if (running) return (
+    <Button variant="outline" disabled={locked || running.state === "stopping"}
+      onClick={() => void submit("pause")} title="先核对已提交的移动，再保存断点">
+      <Pause /> {running.state === "stopping" ? profileStatus(profile, activity) : "暂停整理"}
+    </Button>
+  )
+  if (queued) return (
+    <Button variant="outline" disabled={locked} onClick={() => void submit("stop")}><Square /> 取消排队</Button>
+  )
+  if (!profile.enabled || profile.mode === "external") return null
+  return (
+    <>
+      <Button disabled={locked} onClick={() => void submit("run")}><Play /> {checkpoint ? "继续整理" : "立即整理"}</Button>
+      {detail && checkpoint && (
+        <Button variant="outline" disabled={locked} onClick={() => void submit("fresh")}><RotateCcw /> 全新整理</Button>
+      )}
+    </>
+  )
+}
+
+function ProfileCard({ profile, activity, disabled, onChange }: RunControls) {
+  const { running, queuePosition, checkpoint } = activity
+  const href = `#organizer/${profile.id}`
+  const status = profileStatus(profile, activity)
+  const failed = !running && !queuePosition && profile.run_state === "failed"
+  const summary = running
+    ? `${running.phase_label} · 已发现 ${running.scanned} · 已入库 ${running.counts.done}`
+    : queuePosition ? `排队第 ${queuePosition} 位`
+    : checkpoint ? `已保存断点 · 发现 ${checkpoint.scanned} · 处理 ${checkpoint.processed}`
+    : profile.run_message || (profile.mode === "external" ? "由 MoviePilot 执行整理" : profile.enabled ? "尚无整理记录" : "启用后可自动整理")
+  const local = profile.mode !== "external"
+
+  return (
+    <Card className="group relative min-w-0 gap-4 transition-colors hover:border-primary/50 focus-within:border-primary/60">
+      <div className="flex items-center gap-2">
+        <h2 className="min-w-0 flex-1 truncate text-base font-semibold tracking-tight">
+          <a href={href} className="after:absolute after:inset-0 after:rounded-xl hover:text-primary" title={profile.name}>
+            {profile.name}
+          </a>
+        </h2>
+        <Badge dot variant={running ? "success" : failed ? "destructive" : queuePosition || checkpoint ? "warning" : "outline"}>
+          {status}
+        </Badge>
+        <ChevronRight className="size-4 shrink-0 text-muted-foreground group-hover:text-primary" />
+      </div>
+
+      <div className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-2 text-[13px]">
+        <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><FolderOpen className="size-3.5" />源目录</span>
+        <span className="truncate" title={profile.source}>{profile.source || "未配置"}</span>
+        <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><FolderInput className="size-3.5" />归档至</span>
+        <span className="truncate" title={profile.archive}>{profile.archive || "未配置"}</span>
+      </div>
+
+      <div className="rounded-lg bg-secondary/60 px-3 py-2.5">
+        <dl className="grid grid-cols-2 gap-2">
+          <div>
+            <dt className="text-xs text-muted-foreground">{running ? "本轮开始" : "上次整理"}</dt>
+            <dd className="mt-1 text-[13px] font-medium tabular-nums">{fmtTime(profile.last_scan)}</dd>
+          </div>
+          <div>
+            <dt className="flex items-center gap-1 text-xs text-muted-foreground"><CalendarClock className="size-3.5" />下次整理</dt>
+            <dd className="mt-1 text-[13px] font-medium tabular-nums">{nextScan(profile, activity)}</dd>
+          </div>
+        </dl>
+        <div className="mt-2 flex items-center justify-between gap-2 border-t border-border/70 pt-2 text-xs">
+          <p className={`truncate ${failed ? "text-destructive" : "text-muted-foreground"}`} title={summary}>
+            {summary}
+          </p>
+          {profile.receipt_count > 0 && (
+            <a className="relative shrink-0 text-muted-foreground underline decoration-dotted underline-offset-4 hover:text-primary" href={`${href}/review/receipts`}>
+              回执待核对 {profile.receipt_count}
+            </a>
+          )}
+        </div>
+      </div>
+
+      <div className="mt-auto flex flex-wrap items-center justify-between gap-2">
+        <a href={`${href}/review`} className={buttonVariants({ variant: "outline", size: "sm", className: "relative" })}>
+          <ClipboardList /> 待确认
+          <span className={profile.pending_count ? "font-semibold text-amber-700 dark:text-amber-400" : "text-muted-foreground"}>{profile.pending_count}</span>
+        </a>
+        <div className="relative ml-auto flex items-center gap-2">
+          <a href={`${href}/settings`} className={buttonVariants({ variant: "ghost", size: profile.enabled || !local ? "icon" : "default" })}
+            aria-label={`配置${profile.name}`} title="方案配置">
+            <Settings2 />{!profile.enabled && local && "方案配置"}
+          </a>
+          <OrganizerRunButtons profile={profile} activity={activity} disabled={disabled} onChange={onChange} />
+        </div>
+      </div>
+    </Card>
+  )
+}
+
+function CreateProfile({ profiles, close }: { profiles: OrganizerProfile[]; close: () => void }) {
+  const [name, setName] = React.useState("")
+  const [source, setSource] = React.useState("")
+  const [saving, setSaving] = React.useState(false)
+
+  async function create(event: React.FormEvent) {
+    event.preventDefault()
+    if (!name.trim() || saving) return
+    setSaving(true)
+    try {
+      const result = await api<{ id: number }>("/api/organizer/profiles", {
+        method: "POST",
+        body: JSON.stringify({ name: name.trim(), copy_from: source ? Number(source) : undefined }),
+      })
+      window.location.hash = `organizer/${result.id}/settings`
+    } catch (error) {
+      toast.error((error as Error).message)
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Sheet open onOpenChange={open => { if (!open && !saving) close() }} title="新建整理方案"
+      description="新方案默认停用，确认目录和轮询间隔后再启用。">
+      <form onSubmit={create} className="flex flex-col gap-4 text-sm">
+        <label className="flex flex-col gap-1.5">方案名称
+          <Input autoFocus required maxLength={100} value={name} onChange={event => setName(event.target.value)} />
+        </label>
+        <label className="flex flex-col gap-1.5">初始配置
+          <select className="h-9 rounded-md border border-border bg-background px-2" value={source} onChange={e => setSource(e.target.value)}>
+            <option value="">空白方案</option>
+            {profiles.map(p => <option key={p.id} value={p.id}>复制「{p.name}」的配置</option>)}
+          </select>
+        </label>
+        <div className="flex justify-end gap-2">
+          <Button type="button" variant="outline" disabled={saving} onClick={close}>取消</Button>
+          <Button type="submit" disabled={saving || !name.trim()}>{saving ? "正在创建…" : "创建并配置"}</Button>
+        </div>
+      </form>
+    </Sheet>
+  )
+}
+
+export function OrganizerProfiles() {
+  const { data, failed, refresh } = useLiveStatus<ProfilesOverview>("/api/organizer/profiles", 4000)
+  const [creating, setCreating] = React.useState(false)
+  const profiles = data?.profiles ?? []
+  const total = profiles.reduce((sum, p) => sum + p.pending_count, 0)
+  return (
+    <div className="flex flex-col gap-5">
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight">自动整理</h1>
+          {data && <p className="mt-0.5 text-[13px] text-muted-foreground">
+            {profiles.length} 个方案 · {data.live.running ? 1 : 0} 个整理中 · {data.live.queued.length} 个排队中 · {total} 个待确认
+          </p>}
+        </div>
+        <div className="flex items-center gap-2">
+          <Button variant="ghost" onClick={refresh}><RefreshCw /> 刷新</Button>
+          <Button disabled={!data} onClick={() => setCreating(true)}><Plus /> 新建方案</Button>
+        </div>
+      </header>
+      {failed && <p role="alert" className="text-sm text-destructive">无法更新方案状态，正在重试。</p>}
+      {!data && !failed && <p className="text-sm text-muted-foreground">正在加载整理方案…</p>}
+      <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,360px),1fr))] gap-4">
+        {data && profiles.map(profile => (
+          <ProfileCard key={profile.id} profile={profile} activity={profileActivity(data.live, profile.id)}
+            disabled={failed} onChange={refresh} />
+        ))}
+      </div>
+      {creating && <CreateProfile profiles={profiles} close={() => setCreating(false)} />}
+    </div>
+  )
+}

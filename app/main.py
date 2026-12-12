@@ -515,6 +515,11 @@ async def organizer_live():
     return app.state.organizer.live_status()
 
 
+@app.get('/api/organizer/profiles')
+async def organizer_profiles():
+    return app.state.organizer.profile_overview()
+
+
 @app.post('/api/organizer/profiles')
 async def organizer_create(value: OrganizerProfileForm):
     profile_id = app.state.organizer.create(value.name or '', value.model_dump(exclude_unset=True), value.copy_from)
@@ -573,8 +578,8 @@ async def organizer_pause(profile_id: int = Query(1, ge=1)):
 
 
 @app.post('/api/organizer/stop')
-async def organizer_stop(profile_id: int = Query(1, ge=1)):
-    app.state.organizer.stop(profile_id)
+async def organizer_stop(profile_id: int = Query(1, ge=1), queued_run_id: int | None = Query(None, ge=1)):
+    app.state.organizer.stop(profile_id, queued_run_id=queued_run_id)
     return {'ok': True}
 
 
@@ -661,8 +666,8 @@ async def organizer_traffic_resources(page: int = Query(1, ge=1), q: str = Query
 
 @app.get('/api/organizer/review')
 async def organizer_review(profile_id: int = Query(1, ge=1), page: int = Query(1, ge=1, le=1_000_000),
-                           q: str = Query('', max_length=200)):
-    return app.state.organizer.review_records(profile_id, page, q)
+                           q: str = Query('', max_length=200), view: Literal['all', 'pending', 'receipts', 'history'] = 'all'):
+    return app.state.organizer.review_records(profile_id, page, q, view)
 
 
 @app.post('/api/organizer/review/{job_id}')

@@ -10,11 +10,15 @@ export function useLiveStatus<T>(path: string, intervalMs = 2000) {
   const requestRef = useRef<AbortController | null>(null)
   const [revision, setRevision] = useState(0)
 
-  const updateData = useCallback((update: (data: T) => T) => {
+  const refresh = useCallback(() => {
     requestRef.current?.abort()
-    setStatus((previous) => previous.data === null ? previous : { ...previous, data: update(previous.data) })
     setRevision((previous) => previous + 1)
   }, [])
+
+  const updateData = useCallback((update: (data: T) => T) => {
+    setStatus((previous) => previous.data === null ? previous : { ...previous, data: update(previous.data) })
+    refresh()
+  }, [refresh])
 
   useEffect(() => {
     let active = true
@@ -40,5 +44,5 @@ export function useLiveStatus<T>(path: string, intervalMs = 2000) {
     }
   }, [path, intervalMs, revision])
 
-  return { ...status, updateData }
+  return { ...status, updateData, refresh }
 }

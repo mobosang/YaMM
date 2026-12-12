@@ -27,13 +27,15 @@ const VALID_PAGES = new Set<PageId>([
   "media",
 ])
 
-function readHashPage(): PageId {
-  const h = window.location.hash.replace(/^#/, "") as PageId
+function readHashPage(hash: string): PageId {
+  if (hash.startsWith("#organizer/")) return "organizer"
+  const h = hash.replace(/^#/, "") as PageId
   return VALID_PAGES.has(h) ? h : "overview"
 }
 
 export function App() {
-  const [page, setPage] = React.useState<PageId>(readHashPage)
+  const [route, setRoute] = React.useState(() => window.location.hash)
+  const page = readHashPage(route)
   const [jobFilter, setJobFilter] = React.useState<string>("all")
   const [state, setState] = React.useState<any>(null)
   const stateSeqRef = React.useRef(0)
@@ -109,7 +111,7 @@ export function App() {
   }, [loadState])
 
   React.useEffect(() => {
-    const onHash = () => setPage(readHashPage())
+    const onHash = () => setRoute(window.location.hash)
     window.addEventListener("hashchange", onHash)
     return () => window.removeEventListener("hashchange", onHash)
   }, [])
@@ -117,7 +119,7 @@ export function App() {
   const navigate = (nextPage: PageId, nextJobFilter?: string) => {
     if (nextJobFilter) setJobFilter(nextJobFilter)
     window.location.hash = nextPage
-    setPage(nextPage)
+    setRoute(window.location.hash)
   }
 
   const submitManualShare = async () => {
@@ -161,7 +163,7 @@ export function App() {
         )}
         {page === "jobs" && <JobsPage initialFilter={jobFilter} />}
         {page === "sources" && <SourcesPage state={state} onRefresh={loadState} />}
-        {page === "organizer" && <OrganizerPage />}
+        {page === "organizer" && <OrganizerPage route={route} />}
         {page === "strm" && <StrmPage />}
         {page === "cleanup" && <CleanupPage state={state} onRefresh={loadState} />}
         {page === "telegram" && <TelegramPage state={state} onRefresh={loadState} />}

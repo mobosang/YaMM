@@ -56,6 +56,9 @@ WASH_NO_SLOT = '候选文件未命中洗版版本槽位'
 WASH_SCORE = '未达到 MediaTidy 洗版条件'
 WASH_SLOT_LIMIT = '已经达到评分规则的版本数量上限'
 RETIRE_CONFLICT_ERROR = '淘汰目录已存在同名文件'
+REVIEW_OPEN_SQL = "state IN ('review','uncertain')"
+# Keep the list and card counters aligned with can_review_action, including the pre-move conflict.
+REVIEW_ACTIONABLE_SQL = "(state='review' AND (plan='' OR (cursor=0 AND message=?)))"
 WAITING_CLOUD = '同目录暂停提交新转存，等待在途转存或清理完成后优先整理'
 
 
@@ -1204,6 +1207,23 @@ class Organizer:
             item.update({key: config[key] for key in ('source', 'archive', 'enabled', 'minutes', 'retired_cleanup', 'mode')})
         return profiles
 
+    def review_counts(self, profile_id=None):
+        where = REVIEW_OPEN_SQL
+        params = [RETIRE_CONFLICT_ERROR]
+        if profile_id is not None:
+            where += ' AND profile_id=?'
+            params.append(profile_id)
+        rows = self.store.rows(f'''SELECT profile_id, COUNT(*) AS total, SUM({REVIEW_ACTIONABLE_SQL}) AS pending
+            FROM organizer_files WHERE {where} GROUP BY profile_id''', params)
+        return {r['profile_id']: (r['pending'], r['total'] - r['pending']) for r in rows}
+
+    def profile_overview(self):
+        profiles = self.profiles()
+        counts = self.review_counts()
+        for profile in profiles:
+            profile['pending_count'], profile['receipt_count'] = counts.get(profile['id'], (0, 0))
+        return {'profiles': profiles, 'live': self.live_status(profiles)}
+
     def recent_items(self, profile_id, page=1):
         items = self.store.rows("""SELECT id,source,destination,state,message,updated,plan,cursor,file_id,size FROM organizer_files
             WHERE profile_id=? ORDER BY updated DESC,id DESC LIMIT 20 OFFSET ?""", (profile_id, (page-1)*20))
@@ -1305,10 +1325,18 @@ class Organizer:
         return row['state'] == 'review' and (not row['plan'] or (
             row['cursor'] == 0 and row['message'] == RETIRE_CONFLICT_ERROR))
 
-    def review_records(self, profile_id, page, query):
-        config = self.profile_config(self.profile(profile_id))
-        where = "WHERE profile_id=? AND (state IN ('review','uncertain') OR review_action<>'')"
+    def review_records(self, profile_id, page, query, view='all'):
+        profile = self.profile(profile_id)
+        config = self.profile_config(profile)
+        where = 'WHERE profile_id=? AND '
         params = [profile_id]
+        if view in ('pending', 'receipts'):
+            where += REVIEW_OPEN_SQL + (' AND ' if view == 'pending' else ' AND NOT ') + REVIEW_ACTIONABLE_SQL
+            params.append(RETIRE_CONFLICT_ERROR)
+        elif view == 'history':
+            where += f"review_action<>'' AND NOT ({REVIEW_OPEN_SQL})"
+        else:
+            where += f"({REVIEW_OPEN_SQL} OR review_action<>'')"
         if query := query.strip().lower():
             where += ' AND (instr(lower(source),?)>0 OR instr(lower(message),?)>0)'
             params.extend((query, query))
@@ -1321,7 +1349,13 @@ class Organizer:
             row['actionable'] = self.can_review_action(row)
             row.pop('plan')
             row.pop('cursor')
-        return {'items': rows, 'total': total, 'page': page, 'retired': config['retired'], 'native_recycle': self.native_recycle(config['source'])}
+        result = {'items': rows, 'total': total, 'page': page, 'retired': config['retired'],
+                  'native_recycle': self.native_recycle(config['source'])}
+        if view != 'all':
+            pending, receipts = self.review_counts(profile_id).get(profile_id, (0, 0))
+            result.update(profile_name=profile['name'], pending_count=pending, receipt_count=receipts,
+                          can_process=config['enabled'] and config['mode'] != 'external')
+        return result
 
     def review_file(self, job_id, profile_id, expected_updated):
         rows = self.store.rows('SELECT * FROM organizer_files WHERE id=? AND profile_id=?', (job_id, profile_id))
@@ -1416,7 +1450,7 @@ class Organizer:
         self.wake.set()
         return run_id
 
-    def stop(self, profile_id, *, pause=False):
+    def stop(self, profile_id, *, pause=False, queued_run_id=None):
         config = self.config(profile_id)
         run = self.active_run if self.active_run and self.active_run.profile_id == profile_id else None
         if pause and run is None:
@@ -1427,8 +1461,11 @@ class Organizer:
         with self.store.db:
             checkpoints = self.store.rows('SELECT run_id,paused FROM organizer_scan_checkpoints WHERE profile_id=?', (profile_id,))
             held = bool(pause or (run and run.pausing) or (checkpoints and checkpoints[0]['paused']))
-            self.store.db.execute("""UPDATE organizer_runs SET state='stopped',finished=?,message='排队时已停止'
-                WHERE profile_id=? AND state='queued'""", (now, profile_id))
+            cancelled = self.store.db.execute("""UPDATE organizer_runs SET state='stopped',finished=?,message='排队时已停止'
+                WHERE profile_id=? AND state='queued' AND (? IS NULL OR id=?)""",
+                (now, profile_id, queued_run_id, queued_run_id))
+            if queued_run_id is not None and not cancelled.rowcount:
+                raise ValueError('排队任务已变化，请刷新后查看')
             self.store.db.execute('UPDATE organizer_profiles SET next_scan=? WHERE id=?',
                                   (now + config['minutes'] * 60 if config['enabled'] and
                                    config['mode'] != 'external' and not held else None, profile_id))

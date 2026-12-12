@@ -188,6 +188,8 @@ class Store(NameMemory):
         self.db.execute('CREATE INDEX IF NOT EXISTS organizer_profile_state_source ON organizer_files(profile_id,state,source)')
         self.db.execute("""CREATE INDEX IF NOT EXISTS organizer_open_receipts ON organizer_files(profile_id,id)
             WHERE state IN ('moving','uncertain')""")
+        self.db.execute("""CREATE INDEX IF NOT EXISTS organizer_open_reviews ON organizer_files(profile_id,updated DESC,id DESC)
+            WHERE state IN ('review','uncertain')""")
         self.db.execute("CREATE INDEX IF NOT EXISTS organizer_archive_lookup ON organizer_files(destination,profile_id,file_id,size,id DESC) WHERE state='done'")
         self.db.execute("CREATE INDEX IF NOT EXISTS strm_audit_recent ON strm_items(updated DESC,source,plan_id) WHERE state!='removed'")
         self.db.execute("CREATE INDEX IF NOT EXISTS strm_read_source ON strm_onemedia_reads(source,run_id)")

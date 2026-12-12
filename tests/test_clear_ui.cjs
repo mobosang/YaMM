@@ -90,11 +90,41 @@ test('OrganizerPage reads settings, live.running object, minutes, and exposes sh
   const src = readSrc('pages/OrganizerPage.tsx');
   assert.match(src, /org\.settings/);
   assert.match(src, /loadedProfileId\s*!==\s*profileId/);
-  assert.match(src, /liveRunning\?\.profile_id\s*===\s*profileId/);
+  assert.match(src, /profileActivity\(live, profileId\)/);
+  assert.match(readSrc('lib/organizer.ts'), /liveRunning\?\.profile_id\s*===\s*profileId/);
   assert.match(src, /minutes:\s*Number\(form\.minutes\)/);
   assert.match(src, /\/api\/organizer\/recognition/);
   assert.match(src, /data\.items/);
   assert.match(src, /logRes\.events/);
+});
+
+test('Organizer opens the profile grid first and keeps detail and review routes scoped', () => {
+  const src = readSrc('pages/OrganizerPage.tsx');
+  const cards = readSrc('components/OrganizerProfiles.tsx');
+  assert.match(readSrc('App.tsx'), /<OrganizerPage route=\{route\}/);
+  assert.match(src, /return <OrganizerProfiles \/>/);
+  assert.match(src, /<OrganizerDetail key=\{profileId\}/);
+  assert.match(src, /org\.profile\?\.id !== targetProfileId/);
+  assert.match(src, /<OrganizerReviewRecords key=\{route\} profileId=\{profileId\} view=\{view\}/);
+  assert.doesNotMatch(src, /setProfileId|data\.profiles\.map/);
+  assert.match(cards, /\/api\/organizer\/profiles/);
+  assert.match(cards, /profileActivity\(data\.live, profile\.id\)/);
+  assert.match(cards, /nextScan\(profile, activity\)/);
+  assert.match(cards, /profile\.pending_count/);
+  assert.match(cards, /profile\.receipt_count/);
+  assert.match(cards, /params\.set\("queued_run_id", String\(queued\.run_id\)\)/);
+  assert.match(cards, /submit\("pause"\)/);
+  assert.match(cards, /checkpoint \? "继续整理" : "立即整理"/);
+});
+
+test('Review only offers actions to eligible files and confirms the recycle destination', () => {
+  const src = readSrc('components/OrganizerRecords.tsx');
+  assert.match(src, /view === "pending" && row\.actionable && records\.can_process/);
+  assert.match(src, /action === "remove" && \(!recycleTarget \|\| !window\.confirm/);
+  assert.match(src, /review\/\$\{row\.id\}\?profile_id=\$\{profileId\}/);
+  assert.match(src, /action, expected_updated: row\.updated/);
+  assert.match(src, /queue\(row, "reprocess"\)/);
+  assert.match(src, /queue\(row, "remove"\)/);
 });
 
 test('OrganizerPage saves the shared CD2 request rate and displays a non-blocking warning above five', () => {

@@ -349,6 +349,69 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         aliases = {m['raw_alias'] for m in self.store.list_name_memory()['items']}
         self.assertEqual(aliases, {'乙混写'})
 
+    async def test_profile_cards_match_review_views_and_exclude_other_profiles(self):
+        from app.main import app
+        from app.organizer import RETIRE_CONFLICT_ERROR
+
+        other = self.scan.create('另一方案', {}, copy_from=1)
+        blank = self.scan.create('空白方案', {})
+        for name, profile_id, state, extra in [
+            ('识别失败', 1, 'review', {}),
+            ('同名', 1, 'review', dict(plan='{}', message=RETIRE_CONFLICT_ERROR)),
+            ('已开始移动', 1, 'review', dict(plan='{}', cursor=1, message=RETIRE_CONFLICT_ERROR)),
+            ('回执', 1, 'uncertain', dict(review_action='remove')),
+            ('已提交', 1, 'waiting', dict(review_action='reprocess')),
+            ('已完成', 1, 'done', dict(review_action='reprocess')),
+            ('自动完成', 1, 'done', {}),
+            ('其他方案', other, 'review', {}),
+        ]:
+            path = f'{SOURCE}/{name}.mkv'
+            self.drive.add(path, name)
+            row = self.scan.discover('test', self.drive.entries[path], profile_id)
+            self.scan.update(row['id'], state=state, **extra)
+        run_id = self.scan.start(1)
+        with patch.object(app.state, 'organizer', self.scan, create=True):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test',
+                                         headers={'X-Sbtg-Client': 'web'}) as client:
+                response = await client.get('/api/organizer/profiles')
+                self.assertEqual(response.status_code, 200)
+                self.assertNotIn('private-', response.text)
+                overview = response.json()
+                profiles = {p['id']: p for p in overview['profiles']}
+                self.assertEqual(overview['live']['queued'][0]['run_id'], run_id)
+                self.assertTrue(profiles[1]['next_scan'])
+                self.assertEqual(profiles[1]['pending_count'], 2)
+                self.assertEqual(profiles[1]['receipt_count'], 2)
+                self.assertEqual(profiles[other]['pending_count'], 1)
+                self.assertEqual(profiles[blank]['pending_count'], 0)
+                self.assertEqual(profiles[blank]['receipt_count'], 0)
+                self.assertFalse(profiles[other]['enabled'])
+                for view, names in [('pending', ['识别失败', '同名']), ('receipts', ['回执', '已开始移动']),
+                                    ('history', ['已提交', '已完成'])]:
+                    listing = (await client.get(f'/api/organizer/review?profile_id=1&view={view}')).json()
+                    self.assertEqual(listing['total'], len(names))
+                    self.assertCountEqual([item['source'] for item in listing['items']],
+                                          [f'{SOURCE}/{name}.mkv' for name in names])
+                    self.assertTrue(all(item['actionable'] == (view == 'pending') for item in listing['items']))
+                filtered = (await client.get('/api/organizer/review?profile_id=1&view=pending&q=同名')).json()
+                self.assertEqual(filtered['total'], 1)
+                self.assertEqual(filtered['pending_count'], 2)
+                self.assertEqual((await client.get('/api/organizer/review?profile_id=1')).json()['total'], 6)
+                self.assertEqual((await client.get('/api/organizer/review?view=bogus')).status_code, 422)
+
+    async def test_stale_card_cannot_cancel_a_different_run(self):
+        first = self.scan.start(1)
+        self.scan.stop(1, queued_run_id=first)
+        second = self.scan.start(1)
+        due = self.scan.profile(1)['next_scan']
+        with self.assertRaisesRegex(ValueError, '排队'):
+            self.scan.stop(1, queued_run_id=first)
+        self.assertEqual(self.scan.live_status()['queued'][0]['run_id'], second)
+        self.store.execute("UPDATE organizer_runs SET state='running' WHERE id=?", (second,))
+        with self.assertRaisesRegex(ValueError, '排队'):
+            self.scan.stop(1, queued_run_id=second)
+        self.assertEqual(self.scan.profile(1)['next_scan'], due)
+
     async def test_review_reprocess_bypasses_completed_history_and_archives_selected_file(self):
         from app.main import app
 

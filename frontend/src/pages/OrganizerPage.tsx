@@ -1,13 +1,15 @@
 import * as React from "react"
-import { Play, Pause, Square, Eye, Save, RefreshCw, Plus, RotateCcw, KeyRound, Trash2, ScrollText, BookOpen, ClipboardList } from "lucide-react"
+import { ChevronRight, Eye, Save, RefreshCw, Plus, RotateCcw, KeyRound, Trash2, ScrollText, BookOpen, ClipboardList } from "lucide-react"
 import { toast } from "@/components/ui/toaster"
 import { api, fmtTime } from "@/lib/api"
 import { useLiveStatus } from "@/lib/use-live-status"
 import { OrganizerTrafficCard } from "@/components/OrganizerTrafficCard"
 import { OrganizerNameMemory, OrganizerReviewRecords } from "@/components/OrganizerRecords"
+import { OrganizerProfiles, OrganizerRunButtons } from "@/components/OrganizerProfiles"
+import { profileActivity, profileStatus, type OrganizerLive } from "@/lib/organizer"
 import { TmdbRequestLog } from "@/components/TmdbRequestLog"
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { Button } from "@/components/ui/button"
+import { Button, buttonVariants } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Badge } from "@/components/ui/badge"
@@ -35,43 +37,6 @@ interface RecognitionReceipt {
   tmdb_credentials?: { id: string; name: string }[]
   ai_timeout: number
   ai_providers: { id: string; name: string; url: string; model: string; token_set: boolean }[]
-}
-
-interface OrganizerLive {
-  running: {
-    profile_id: number
-    profile_name: string
-    state: "running" | "stopping"
-    pausing?: boolean
-    phase_label: string
-    elapsed: number
-    scanned: number
-    counts: { done: number; retired: number; review: number; unstable?: number }
-    current_file: string
-    current_action: string
-    directory_requests?: number
-    directory_throttle_seconds?: number
-    directory_rpc_seconds?: number
-    history_seconds?: number
-    history_skipped?: number
-    backlog_queued?: number
-    cd2_queue?: Record<"directory" | "status" | "mutation" | "receipt", { active: number; queued: number }> | null
-    pipeline?: {
-      directory_action: string
-      checking_file: string
-      checking_action?: string
-      moving_file: string
-      waiting_check: number
-      check_capacity?: number
-      waiting_move: number
-      move_capacity?: number
-      qps?: { discovery: number; checking: number; moving: number }
-      qps_limit?: number
-    } | null
-    recent: { at: number; message: string }[]
-  } | null
-  queued: { run_id: number; profile_id: number; profile_name: string }[]
-  resumable?: { profile_id: number; run_id: number; scanned: number; processed: number; message: string }[]
 }
 
 const cd2Lanes = [["directory", "列目录"], ["status", "查状态"], ["mutation", "移动与改名"], ["receipt", "核对回执"]] as const
@@ -104,10 +69,20 @@ function ResourceProgress({ steps }: { steps?: SyncStep[] }) {
   ))
 }
 
-export function OrganizerPage() {
-  const [profileId, setProfileId] = React.useState<number>(1)
+export function OrganizerPage({ route }: { route: string }) {
+  const match = /^#organizer\/(\d+)(?:\/(settings|review)(?:\/(receipts|history))?)?$/.exec(route)
+  const profileId = Number(match?.[1])
+  if (!match || !Number.isSafeInteger(profileId) || profileId < 1) return <OrganizerProfiles />
+  if (match[2] === "review") {
+    const view = match[3] === "receipts" || match[3] === "history" ? match[3] : "pending"
+    return <OrganizerReviewRecords key={route} profileId={profileId} view={view} />
+  }
+  return <OrganizerDetail key={profileId} profileId={profileId} openSettings={match[2] === "settings"} />
+}
+
+function OrganizerDetail({ profileId, openSettings }: { profileId: number; openSettings: boolean }) {
+  const [loadError, setLoadError] = React.useState("")
   const [data, setData] = React.useState<any>({
-    profiles: [],
     profile: null,
     settings: null,
     live: { running: null, queued: [] },
@@ -118,14 +93,16 @@ export function OrganizerPage() {
   const [loadedProfileId, setLoadedProfileId] = React.useState<number | null>(null)
   const [events, setEvents] = React.useState<any[]>([])
   const progress = useLiveStatus<OrganizerLive>("/api/organizer/live", 1000)
-  const [runActionPending, setRunActionPending] = React.useState(false)
-  const runActionRef = React.useRef(false)
   const [cfgSheetOpen, setCfgSheetOpen] = React.useState(false)
+  const changeSettingsSheet = (open: boolean) => {
+    setCfgSheetOpen(open)
+    if (!open && openSettings) window.location.replace(`#organizer/${profileId}`)
+  }
   const [cfgSaving, setCfgSaving] = React.useState(false)
   const cfgSavingRef = React.useRef(false)
   const [recSheetOpen, setRecSheetOpen] = React.useState(false)
   const [tmdbLogOpen, setTmdbLogOpen] = React.useState(false)
-  const [recordsOpen, setRecordsOpen] = React.useState<"memory" | "review" | null>(null)
+  const [memoryOpen, setMemoryOpen] = React.useState(false)
   const recognitionEditorRef = React.useRef({ open: false })
   const loadSeqRef = React.useRef(0)
 
@@ -189,11 +166,18 @@ export function OrganizerPage() {
           })),
         ])
         if (seq !== loadSeqRef.current) return
+        if (org.profile?.id !== targetProfileId) {
+          setLoadedProfileId(null)
+          setLoadError("找不到这个整理方案，可能已被删除。")
+          return
+        }
+        setLoadError("")
         setData(org)
         setEvents(logRes.events || [])
         const s = org.settings
         if (s && loadSettings) {
           setForm({
+            name: org.profile.name,
             enabled: Boolean(s.enabled),
             cd2_url: s.cd2_url || "",
             cd2_token: "",
@@ -235,7 +219,7 @@ export function OrganizerPage() {
         }
       } catch (e: any) {
         if (loadSettings && seq === loadSeqRef.current) {
-          toast.error(e.message || "加载整理配置失败")
+          setLoadError(e.message || "加载整理配置失败")
         }
       }
     },
@@ -256,6 +240,10 @@ export function OrganizerPage() {
       toast.error("方案配置尚未加载完成，请稍后再试")
       return
     }
+    if (!form.name?.trim()) {
+      toast.error("请输入方案名称")
+      return
+    }
     if (form.retired_cleanup && (!form.retired_cleanup_time || form.retired_keep_days === "")) {
       toast.error("请填写淘汰清理时间和保留天数")
       return
@@ -273,6 +261,7 @@ export function OrganizerPage() {
     setCfgSaving(true)
     try {
       const payload: any = {
+        name: form.name.trim(),
         enabled: Boolean(form.enabled),
         cd2_url: form.cd2_url,
         source: form.source,
@@ -291,7 +280,7 @@ export function OrganizerPage() {
         body: JSON.stringify(payload),
       })
       toast.success("整理方案配置已保存")
-      setCfgSheetOpen(false)
+      changeSettingsSheet(false)
       load(profileId)
     } catch (e: any) {
       toast.error(e.message)
@@ -376,16 +365,13 @@ export function OrganizerPage() {
   }
 
   const live: OrganizerLive = progress.data ?? data.live
-  const liveRunning = live?.running
+  const activity = profileActivity(live, profileId)
+  const { running: liveRunning, queuePosition, checkpoint } = activity
   const pipeline = liveRunning?.pipeline
   const totalQps = pipeline?.qps && !progress.failed
     ? pipeline.qps.discovery + pipeline.qps.checking + pipeline.qps.moving
     : undefined
-  const liveQueued = live?.queued ?? []
-  const selectedRun = liveRunning?.profile_id === profileId ? liveRunning : null
-  const queuePosition = liveQueued.findIndex((run) => run.profile_id === profileId) + 1
-  const checkpoint = live?.resumable?.find((run) => run.profile_id === profileId)
-  const isRunning = Boolean(selectedRun || queuePosition)
+  const isRunning = Boolean(liveRunning || queuePosition)
   React.useEffect(() => {
     let cancelled = false
     let busy = false
@@ -407,73 +393,49 @@ export function OrganizerPage() {
     return () => { cancelled = true; window.clearInterval(timer) }
   }, [profileId])
 
-  const selectedStatus = selectedRun
-    ? (selectedRun.state === "stopping" ? (selectedRun.pausing ? "正在暂停" : "正在停止") : "整理中")
-    : queuePosition ? "排队中" : checkpoint ? "有可用断点" : "空闲"
+  if (!data.profile || loadError) return (
+    <div className="flex flex-col items-start gap-4">
+      <a href="#organizer" className="text-sm text-primary">返回自动整理</a>
+      {loadError ? (
+        <>
+          <p role="alert" className="text-sm text-destructive">{loadError}</p>
+          <Button variant="outline" onClick={() => void load(profileId)}>重试</Button>
+        </>
+      ) : <p className="text-sm text-muted-foreground">正在加载整理方案…</p>}
+    </div>
+  )
+  const selectedStatus = profileStatus(data.profile, activity)
   const terminalMessage = data.profile?.id === profileId && ["done", "failed", "stopped", "interrupted"].includes(data.profile.run_state)
     ? data.profile.run_message
     : ""
 
-  const changeRun = async (action: "run" | "fresh" | "pause" | "stop") => {
-    if (runActionRef.current) return
-    runActionRef.current = true
-    setRunActionPending(true)
-    try {
-      const endpoint = action === "fresh" ? "run" : action
-      const params = new URLSearchParams({ profile_id: String(profileId) })
-      if (action === "fresh") params.set("fresh", "true")
-      await api(`/api/organizer/${endpoint}?${params}`, { method: "POST" })
-      const status = await api<OrganizerLive>("/api/organizer/live", { timeoutMs: 5000 }).catch(() => null)
-      progress.updateData((previous) => status ?? previous)
-      toast.info(action === "pause" ? "正在暂停并保存断点" : action === "stop" ? "已取消排队" : "已提交整理任务")
-      void load(profileId, false)
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "整理操作未成功")
-    } finally {
-      runActionRef.current = false
-      setRunActionPending(false)
-    }
-  }
-
   return (
     <div className="flex flex-col gap-5">
+      <nav aria-label="当前位置" className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+        <a href="#organizer" className="shrink-0 hover:text-primary">自动整理</a>
+        <ChevronRight className="size-3.5" />方案详情
+      </nav>
       <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight">自动整理</h1>
+        <div className="min-w-0">
+          <h1 className="break-all text-xl font-semibold tracking-tight">{data.profile.name}</h1>
           <p className="text-[13px] text-muted-foreground mt-0.5">
-            扫描 CD2 源目录并按影视识别规则归档。发往光鸭挂载的文件请求共用每秒 5 次的发起上限。
+            {data.profile.mode === "external" ? "由 MoviePilot 执行整理" :
+              `发现文件、核对与识别、移动与回执共用 ${data.settings?.cd2_request_qps ?? 2} QPS。`}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {Array.isArray(data.profiles) && data.profiles.length > 0 && (
-            <select
-              value={profileId}
-              disabled={runActionPending}
-              onChange={(e) => {
-                setLoadedProfileId(null)
-                setProfileId(Number(e.target.value))
-              }}
-              className="h-8 rounded-md border border-border bg-background px-2.5 text-xs"
-            >
-              {data.profiles.map((p: any) => (
-                <option key={p.id} value={p.id}>
-                  {p.name || `方案 #${p.id}`}
-                </option>
-              ))}
-            </select>
-          )}
           <Button variant="outline" disabled={loadedProfileId !== profileId} onClick={() => changeRecognitionSheet(true)}>
             <KeyRound /> 共享 TMDB / AI 凭据
           </Button>
           <Button variant="outline" disabled={loadedProfileId !== profileId} onClick={() => setTmdbLogOpen(true)}>
             <ScrollText /> TMDB 请求记录
           </Button>
-          <Button variant="outline" onClick={() => setRecordsOpen("memory")}>
+          <Button variant="outline" onClick={() => setMemoryOpen(true)}>
             <BookOpen /> 片名记忆
           </Button>
-          <Button variant="outline" disabled={loadedProfileId !== profileId} onClick={() => setRecordsOpen("review")}>
+          <a href={`#organizer/${profileId}/review`} className={buttonVariants({ variant: "outline" })}>
             <ClipboardList /> 待确认资源
-          </Button>
+          </a>
           <Button
             variant="outline"
             disabled={loadedProfileId !== profileId}
@@ -495,24 +457,9 @@ export function OrganizerPage() {
           >
             <Eye /> 预览
           </Button>
-          {selectedRun ? (
-            <Button
-              variant="destructive"
-              disabled={runActionPending || selectedRun.state === "stopping"}
-              onClick={() => void changeRun("pause")}
-            >
-              <Pause /> {selectedRun.state === "stopping" ? selectedStatus : "暂停整理"}
-            </Button>
-          ) : queuePosition ? (
-            <Button variant="outline" disabled={runActionPending} onClick={() => void changeRun("stop")}><Square /> 取消排队</Button>
-          ) : checkpoint ? (
-            <>
-              <Button disabled={runActionPending} onClick={() => void changeRun("run")}><Play /> 继续整理</Button>
-              <Button variant="outline" disabled={runActionPending} onClick={() => void changeRun("fresh")}><RotateCcw /> 全新整理</Button>
-            </>
-          ) : (
-            <Button disabled={runActionPending || loadedProfileId !== profileId} onClick={() => void changeRun("run")}><Play /> 立即整理</Button>
-          )}
+          <OrganizerRunButtons profile={data.profile} activity={activity} detail
+            disabled={loadedProfileId !== profileId || progress.failed}
+            onChange={() => { progress.refresh(); void load(profileId, false) }} />
         </div>
       </div>
 
@@ -526,7 +473,7 @@ export function OrganizerPage() {
             </Badge>
           </CardHeader>
           <div className="text-sm font-medium truncate">
-            {selectedRun?.current_action || selectedRun?.phase_label ||
+            {liveRunning?.current_action || liveRunning?.phase_label ||
               (queuePosition ? `排队第 ${queuePosition} 位` : checkpoint?.message || terminalMessage || "等待下一次调度或手动触发")}
           </div>
           <div className="text-xs text-muted-foreground font-mono truncate">
@@ -660,13 +607,13 @@ export function OrganizerPage() {
             )}
           </>
         )}
-        {liveQueued.length > 0 && (
-          <p className="break-all text-xs text-muted-foreground">排队中：{liveQueued.map((run) => run.profile_name).join("、")}</p>
+        {queuePosition > 0 && (
+          <p className="text-xs text-muted-foreground">等待整理，当前排队第 {queuePosition} 位</p>
         )}
         {checkpoint && !isRunning && (
           <p className="text-sm">已保存扫描断点 · 已发现 {checkpoint.scanned} 个视频 · 已处理 {checkpoint.processed} 个。</p>
         )}
-        {!liveRunning && liveQueued.length === 0 && !checkpoint && !progress.failed && (
+        {!isRunning && !checkpoint && !progress.failed && (
           <p className="text-sm text-muted-foreground">{progress.data ? "暂无正在入库的任务" : "正在读取入库状态…"}</p>
         )}
       </Card>
@@ -679,27 +626,6 @@ export function OrganizerPage() {
             <CardDescription>展示最近整理的媒体文件及归档路径（共 {data.total || 0} 条）</CardDescription>
           </div>
           <div className="flex items-center gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={async () => {
-                const name = window.prompt("输入新整理方案名称：")
-                if (!name?.trim()) return
-                try {
-                  const res = await api<{ id: number }>("/api/organizer/profiles", {
-                    method: "POST",
-                    body: JSON.stringify({ name: name.trim(), copy_from: profileId }),
-                  })
-                  toast.success(`已创建方案：${name.trim()}`)
-                  setLoadedProfileId(null)
-                  setProfileId(res.id)
-                } catch (e: any) {
-                  toast.error(e.message)
-                }
-              }}
-            >
-              <Plus /> 新建方案
-            </Button>
             <Button variant="ghost" size="sm" onClick={() => load(profileId)}>
               <RefreshCw /> 刷新
             </Button>
@@ -802,21 +728,19 @@ export function OrganizerPage() {
       )}
 
       {/* Config Sheet */}
-      <Sheet open={recordsOpen !== null} onOpenChange={open => { if (!open) setRecordsOpen(null) }}
-        title={recordsOpen === "review" ? `待确认资源 · ${data.profile?.name || `方案 #${profileId}`}` : "片名记忆库"}
+      <Sheet open={memoryOpen} onOpenChange={setMemoryOpen} title="片名记忆库"
         className="w-[min(860px,calc(100vw-16px))]">
-        {recordsOpen === "memory" && <OrganizerNameMemory />}
-        {recordsOpen === "review" && <OrganizerReviewRecords key={profileId} profileId={profileId} onQueued={() => { void load(profileId) }} />}
+        {memoryOpen && <OrganizerNameMemory />}
       </Sheet>
 
       <Sheet
-        open={cfgSheetOpen}
-        onOpenChange={setCfgSheetOpen}
+        open={cfgSheetOpen || openSettings}
+        onOpenChange={changeSettingsSheet}
         title="自动整理方案配置"
         description="管理 CD2 连接、整理目录和淘汰清理"
         footer={
           <>
-            <Button variant="outline" onClick={() => setCfgSheetOpen(false)}>
+            <Button variant="outline" onClick={() => changeSettingsSheet(false)}>
               取消
             </Button>
             <Button disabled={cfgSaving || loadedProfileId !== profileId} onClick={saveSettings}>
@@ -826,6 +750,9 @@ export function OrganizerPage() {
         }
       >
         <fieldset disabled={cfgSaving} className="flex min-w-0 flex-col gap-3">
+          <label className="flex flex-col gap-1 text-xs font-medium">方案名称
+            <Input maxLength={100} value={form.name ?? ""} onChange={e => setForm((f: any) => ({ ...f, name: e.target.value }))} />
+          </label>
           <div className="flex items-center justify-between py-1 text-xs">
             <span className="font-medium">启用定时自动整理</span>
             <Switch checked={form.enabled} onCheckedChange={(v) => setForm((f: any) => ({ ...f, enabled: v }))} />

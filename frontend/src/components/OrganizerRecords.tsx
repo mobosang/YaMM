@@ -1,7 +1,8 @@
 import * as React from "react"
-import { Pencil, Plus, RefreshCw, RotateCcw, Search, Trash2 } from "lucide-react"
+import { ChevronRight, Pencil, Plus, RefreshCw, RotateCcw, Search, Trash2 } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { toast } from "@/components/ui/toaster"
 import { api, fmtTime } from "@/lib/api"
@@ -12,6 +13,10 @@ interface RecordsPage<T> {
   total: number
   native_recycle?: boolean
   retired?: string
+  profile_name?: string
+  pending_count?: number
+  receipt_count?: number
+  can_process?: boolean
 }
 
 function useRecords<T>(endpoint: string) {
@@ -301,16 +306,23 @@ const reviewState: Record<string, string> = {
   waiting: "待重新识别", done: "已入库", retired: "已淘汰", skipped: "已跳过",
 }
 
-export function OrganizerReviewRecords({ profileId, onQueued }: { profileId: number; onQueued: () => void }) {
-  const records = useRecords<ReviewRecord>(`/api/organizer/review?profile_id=${profileId}`)
+export type ReviewView = "pending" | "receipts" | "history"
+
+export function OrganizerReviewRecords({ profileId, view }: { profileId: number; view: ReviewView }) {
+  const href = `#organizer/${profileId}`
+  const records = useRecords<ReviewRecord>(`/api/organizer/review?profile_id=${profileId}&view=${view}`)
   const [pending, setPending] = React.useState<number | null>(null)
   const pendingRef = React.useRef(false)
-
   const recycleTarget = records.native_recycle ? "光鸭原生回收站" : records.retired
+  const views = [
+    ["pending", "待确认", records.pending_count],
+    ["receipts", "回执待核对", records.receipt_count],
+    ["history", "处理记录", undefined],
+  ] as const
 
   async function queue(row: ReviewRecord, action: ReviewAction) {
-    if (pendingRef.current) return
-    if (action === "remove" && !window.confirm(`确认删除此视频？\n\n${row.source}\n→ ${recycleTarget}`)) return
+    if (pendingRef.current || !records.can_process || !row.actionable || records.error || records.loading) return
+    if (action === "remove" && (!recycleTarget || !window.confirm(`确认丢弃此视频并移入${recycleTarget}？\n\n${row.source}`))) return
     pendingRef.current = true
     setPending(row.id)
     try {
@@ -320,7 +332,6 @@ export function OrganizerReviewRecords({ profileId, onQueued }: { profileId: num
         timeoutMs: 45000,
       })
       toast.success(receipt.message)
-      onQueued()
     } catch (error) {
       toast.error((error as Error).message)
     } finally {
@@ -331,39 +342,69 @@ export function OrganizerReviewRecords({ profileId, onQueued }: { profileId: num
   }
 
   return (
-    <>
-      <p className="text-xs text-muted-foreground">重新入库会再次识别所选视频，并核对归档目标。删除资源会将所选视频移入{records.native_recycle ? "光鸭原生回收站" : "方案的淘汰目录"}。</p>
-      <RecordsToolbar records={records} placeholder="搜索源路径或待确认原因" />
-      {!records.loading && !records.error && !records.items.length && <p className="text-sm text-muted-foreground">没有匹配的待确认资源。</p>}
-      <ul className="divide-y divide-border rounded-lg border border-border empty:hidden">
-        {records.items.map(row => (
-          <li key={row.id} className="flex flex-col gap-2 px-3 py-2.5">
-            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-              <Badge variant={row.state === "review" || row.state === "uncertain" ? "warning" : row.state === "done" || row.state === "retired" ? "success" : "outline"}>
-                {reviewState[row.state] ?? row.state}
-              </Badge>
-              <span>#{row.id}</span>
-              <span>{fmtTime(row.updated)}</span>
-            </div>
-            <div className="break-all text-sm font-medium">{row.source.split("/").pop()}</div>
-            <div className="break-all text-xs text-muted-foreground">{row.source}</div>
-            {row.destination && <div className="break-all text-xs text-muted-foreground">目标 {row.destination}</div>}
-            {row.message && <p className="break-words text-xs">{row.message}</p>}
-            {row.actionable && (
-              <div className="flex flex-wrap items-center justify-end gap-2">
-                {pending === row.id && <span className="text-xs text-muted-foreground">正在核对源文件…</span>}
-                <Button variant="outline" size="sm" disabled={pending !== null || records.loading}
-                  onClick={() => void queue(row, "reprocess")}><RotateCcw /> 重新入库</Button>
-                <Button variant="destructive" size="sm" disabled={!recycleTarget || pending !== null || records.loading}
-                  title={recycleTarget ? "移入" + recycleTarget : "请先配置淘汰目录"} onClick={() => void queue(row, "remove")}>
-                  <Trash2 /> 删除资源
-                </Button>
+    <div className="flex min-w-0 flex-col gap-4">
+      <nav aria-label="当前位置" className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+        <a href="#organizer" className="shrink-0 hover:text-primary">自动整理</a>
+        <ChevronRight className="size-3.5 shrink-0" />
+        <a href={href} className="truncate hover:text-primary">{records.profile_name || `方案 #${profileId}`}</a>
+      </nav>
+      <h1 className="break-all text-xl font-semibold tracking-tight">待确认资源{records.profile_name && ` · ${records.profile_name}`}</h1>
+      <Card>
+        <nav aria-label="资源状态" className="flex flex-wrap gap-x-5 gap-y-1 border-b border-border">
+          {views.map(([id, label, count]) => (
+            <a key={id} href={id === "pending" ? `${href}/review` : `${href}/review/${id}`}
+              aria-current={view === id ? "page" : undefined}
+              className={`-mb-px flex items-center gap-1.5 border-b-2 pb-2.5 text-[13px] font-medium ${view === id ? "border-primary text-primary" : "border-transparent text-muted-foreground hover:text-foreground"}`}>
+              {label} {count !== undefined && <span className="tabular-nums">{count}</span>}
+            </a>
+          ))}
+        </nav>
+        {view === "pending" && records.can_process !== undefined && (
+          records.can_process ? (
+            <p className="break-all text-xs text-muted-foreground">
+              重新整理会重新识别源文件并核对归档目标。{recycleTarget ? `丢弃会将视频移入${recycleTarget}。` : "配置淘汰目录后可丢弃资源。"}
+            </p>
+          ) : (
+            <p className="text-xs text-muted-foreground">当前方案仅可查看。请在<a href={`${href}/settings`} className="text-primary underline">方案配置</a>中启用本机整理后再处理。</p>
+          )
+        )}
+        {view === "receipts" && <p className="text-xs text-muted-foreground">这些文件的移动或回收结果还未确认。为避免重复操作，暂时不能重新整理或丢弃。</p>}
+        {view === "history" && <p className="text-xs text-muted-foreground">查看已提交的重新整理和丢弃请求，以及各文件的最新状态。</p>}
+        <RecordsToolbar records={records} placeholder="搜索源路径或待确认原因" />
+        {!records.loading && !records.error && !records.items.length && <p className="py-6 text-center text-sm text-muted-foreground">暂无匹配的记录</p>}
+        <ul className="divide-y divide-border rounded-lg border border-border empty:hidden">
+          {records.items.map(row => (
+            <li key={row.id} className="flex flex-col gap-3 px-3 py-3 md:flex-row md:items-center md:justify-between">
+              <div className="flex min-w-0 flex-col gap-1.5">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                  <Badge variant={row.state === "review" || row.state === "uncertain" ? "warning" : row.state === "done" || row.state === "retired" ? "success" : "outline"}>
+                    {view === "receipts" ? "回执待核对" : reviewState[row.state] ?? row.state}
+                  </Badge>
+                  {view === "history" && <span>{row.review_action === "remove" ? "丢弃" : "重新整理"}</span>}
+                  <span>#{row.id}</span>
+                  <span>{fmtTime(row.updated)}</span>
+                </div>
+                <div className="break-all text-sm font-medium">{row.source.split("/").pop()}</div>
+                <div className="break-all text-xs text-muted-foreground">{row.source}</div>
+                {row.destination && <div className="break-all text-xs text-muted-foreground">目标 {row.destination}</div>}
+                {row.message && <p className="break-all text-xs">{row.message}</p>}
               </div>
-            )}
-          </li>
-        ))}
-      </ul>
-      <RecordsPagination records={records} />
-    </>
+              {view === "pending" && row.actionable && records.can_process && !records.error && (
+                <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
+                  {pending === row.id && <span className="text-xs text-muted-foreground">正在核对源文件…</span>}
+                  <Button variant="outline" size="sm" disabled={pending !== null || records.loading}
+                    onClick={() => void queue(row, "reprocess")}><RotateCcw /> 重新整理</Button>
+                  <Button variant="destructive" size="sm" disabled={!recycleTarget || pending !== null || records.loading}
+                    title={recycleTarget ? "移入" + recycleTarget : "请先配置淘汰目录"} onClick={() => void queue(row, "remove")}>
+                    <Trash2 /> 丢弃
+                  </Button>
+                </div>
+              )}
+            </li>
+          ))}
+        </ul>
+        <RecordsPagination records={records} />
+      </Card>
+    </div>
   )
 }
