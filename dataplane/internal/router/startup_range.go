@@ -87,6 +87,11 @@ func (c *startupCache) block(ctx context.Context, file [32]byte, location string
 	}
 	if lane == "" {
 		// A cold open must never queue behind speculative I/O.
+		if c.loading[k] != nil {
+			spanFrom(ctx).result("loading")
+		} else {
+			spanFrom(ctx).result("cold")
+		}
 		c.mu.Unlock()
 		return nil, false
 	}
@@ -123,7 +128,7 @@ func (c *startupCache) block(ctx context.Context, file [32]byte, location string
 
 // Use a separate transport with no cookies, no Emby headers and no redirects.
 // Validate the exact requested span before exposing bytes or replacing a 302.
-func (c *startupCache) open(ctx context.Context, location string, start, end, total int64, etag, lane string) (*http.Response, int64) {
+func (c *startupCache) open(ctx context.Context, location string, start, end, total int64, etag, lane string, trace *traceSpan) (*http.Response, int64) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, location, nil)
 	if err != nil {
 		return nil, 0
@@ -133,13 +138,28 @@ func (c *startupCache) open(ctx context.Context, location string, start, end, to
 	if etag != "" {
 		req.Header.Set("If-Match", etag)
 	}
-	if !c.admit(ctx, lane) || ctx.Err() != nil {
+	admitted := c.admit(ctx, lane)
+	if trace != nil {
+		trace.GateMS = time.Since(trace.start).Milliseconds()
+	}
+	if !admitted || ctx.Err() != nil {
+		trace.result("gate_denied")
 		return nil, 0
 	}
 	c.reads.Add(1)
+	if trace != nil {
+		trace.sent = time.Now()
+	}
 	resp, err := c.cdn.RoundTrip(req)
+	if trace != nil {
+		trace.UpstreamMS = time.Since(trace.sent).Milliseconds()
+	}
 	if err != nil {
+		trace.result("upstream_error")
 		return nil, 0
+	}
+	if trace != nil {
+		trace.Status = resp.StatusCode
 	}
 	span := resp.Header.Get("Content-Range")
 	rawSize, ok := strings.CutPrefix(span, fmt.Sprintf("bytes %d-%d/", start, end))
@@ -149,6 +169,7 @@ func (c *startupCache) open(ctx context.Context, location string, start, end, to
 		(resp.ContentLength >= 0 && resp.ContentLength != end-start+1) ||
 		(resp.Header.Get("Content-Encoding") != "" && resp.Header.Get("Content-Encoding") != "identity") ||
 		(etag != "" && resp.Header.Get("ETag") != etag) {
+		trace.result("invalid_range")
 		resp.Body.Close()
 		return nil, 0
 	}
@@ -156,13 +177,22 @@ func (c *startupCache) open(ctx context.Context, location string, start, end, to
 }
 
 func (c *startupCache) fetchBlock(ctx context.Context, location string, start, length int64, lane string) *mediaBlock {
-	resp, total := c.open(ctx, location, start, start+length-1, 0, "", lane)
+	kind := "cdn_head"
+	if lane == "stream" {
+		kind = "cdn_subtitle"
+	} else if start > 0 {
+		kind = "cdn_index"
+	}
+	trace := cdnTrace(ctx, kind, start, start+length-1)
+	defer trace.finish()
+	resp, total := c.open(ctx, location, start, start+length-1, 0, "", lane, trace)
 	if resp == nil {
 		return nil
 	}
 	defer resp.Body.Close()
 	data := make([]byte, length)
-	if _, err := io.ReadFull(resp.Body, data); err != nil {
+	trace.result("read_error")
+	if _, err := io.ReadFull(firstRead{resp.Body, trace}, data); err != nil {
 		return nil
 	}
 	var extra [1]byte
@@ -176,12 +206,15 @@ func (c *startupCache) fetchBlock(ctx context.Context, location string, start, l
 	if start == 0 {
 		b.index = tailIndex(data, total)
 	}
+	trace.result("block_read")
 	return b
 }
 
 func (c *startupCache) serveRange(ctx context.Context, resp *http.Response, key [32]byte, location string, start, end int64) bool {
 	// If the player beats the warmup, keep the original redirect. Never
 	// serialise a cold open behind a second network read of the header.
+	trace := spanFrom(ctx)
+	trace.result("passthrough")
 	head, hit := c.block(ctx, key, location, 0, startupHead, "")
 	if head == nil || start >= head.total || c.ctx.Err() != nil {
 		return false
@@ -190,12 +223,15 @@ func (c *startupCache) serveRange(ctx context.Context, resp *http.Response, key 
 		end = head.total - 1
 	}
 	b, base := head, int64(0)
+	result := "head_hit"
 	switch {
 	case start < startupHead:
 		if head.index == 0 && end >= startupHead {
+			trace.result("no_index")
 			return false
 		}
 	case head.index > 0 && start >= head.index && head.total-head.index <= startupIndex:
+		result = "index_hit"
 		base = head.index
 		b, hit = c.block(ctx, key, location, base, head.total-base, "")
 	case head.index > 0 && head.total-head.index > startupIndex && start < head.index &&
@@ -205,6 +241,11 @@ func (c *startupCache) serveRange(ctx context.Context, resp *http.Response, key 
 		lookup, cancel := context.WithTimeout(ctx, 350*time.Millisecond)
 		defer cancel()
 		b, hit = c.block(lookup, key, location, base, min(startupBlock, head.total-base), "stream")
+		if hit {
+			result = "subtitle_hit"
+		} else {
+			result = "subtitle_read"
+		}
 	default:
 		return false
 	}
@@ -246,6 +287,7 @@ func (c *startupCache) serveRange(ctx context.Context, resp *http.Response, key 
 	if hit {
 		c.hits.Add(1)
 	}
+	trace.result(result)
 	return true
 }
 
@@ -261,19 +303,34 @@ type continuation struct {
 }
 
 func (r *continuation) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	var trace *traceSpan
 	if r.body == nil {
 		select {
 		case <-r.ctx.Done():
 			return 0, r.ctx.Err()
 		case <-time.After(100 * time.Millisecond):
 		}
-		resp, _ := r.cache.open(r.ctx, r.location, r.next, r.end, r.total, r.etag, "stream")
+		trace = cdnTrace(r.ctx, "cdn_continue", r.next, r.end)
+		resp, _ := r.cache.open(r.ctx, r.location, r.next, r.end, r.total, r.etag, "stream", trace)
 		if resp == nil {
+			trace.finish()
 			return 0, io.ErrUnexpectedEOF
 		}
 		r.body = resp.Body
 	}
 	n, err := r.body.Read(p[:min(int64(len(p)), r.end-r.next+1)])
+	if trace != nil {
+		trace.observe(n)
+		if n > 0 {
+			trace.result("first_data")
+		} else {
+			trace.result("read_error")
+		}
+		trace.finish()
+	}
 	r.next += int64(n)
 	if r.next > r.end {
 		return n, io.EOF

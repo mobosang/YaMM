@@ -103,6 +103,27 @@ class FakeGoDataplane:
 
 
 class GoDataplaneBridgeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_playback_trace_is_on_demand_and_management_only(self):
+        from unittest.mock import Mock, patch
+        from app import main
+
+        dp = Mock(active=True)
+        dp.get.return_value = {'events': [{'kind': 'playing', 'item_id': '42'}]}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url='http://localhost') as client:
+            url = '/api/nova/play-router/trace'
+            headers = {'X-Sbtg-Client': 'web'}
+            with patch.dict(main.app.state._state, dataplane=dp):
+                self.assertEqual((await client.get(url)).status_code, 403)
+                dp.get.assert_not_called()
+                res = await client.get(url, headers=headers)
+                self.assertEqual(res.json(), dp.get.return_value)
+                self.assertEqual(res.headers['cache-control'], 'no-store')
+                dp.get.assert_called_once_with('/control/play-router/trace', timeout=2.0)
+                dp.get.side_effect = RuntimeError('sensitive upstream details')
+                self.assertEqual((await client.get(url, headers=headers)).status_code, 503)
+                dp.active = False
+                self.assertEqual((await client.get(url, headers=headers)).status_code, 503)
+
     def test_startup_requires_managed_playback_and_never_exposes_loopback_port(self):
         from types import SimpleNamespace
         compat = {'enabled': True}

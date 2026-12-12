@@ -154,6 +154,26 @@ func TestStartupWarmAndAuthenticatedPlayback(t *testing.T) {
 	if c.status().Hits != 2 || auth.Load() != 3 || permits.Load() != 2 {
 		t.Fatal("expected 3 authorizations and 2 local hits")
 	}
+	events := s.Trace()
+	var headsSeen, cacheHits, bypass int
+	for _, e := range events {
+		switch e.Kind {
+		case "warm_head":
+			if e.Result != "link_ready" || e.Parent == 0 || e.Route != "direct" {
+				t.Fatalf("unlinked warmup %+v", e)
+			}
+			headsSeen++
+		case "stream":
+			if e.UpstreamStatus == 302 && e.Status == 206 {
+				cacheHits++
+			} else if e.Status == 302 && e.FirstByteMS == nil {
+				bypass++
+			}
+		}
+	}
+	if headsSeen != 1 || cacheHits != 2 || bypass != 1 {
+		t.Fatalf("trace misclassified requests %+v", events)
+	}
 	s.ClearCache()
 	if c.ctx.Err() == nil || s.Status().Startup.Bytes != 0 {
 		t.Fatal("cache survived clear")

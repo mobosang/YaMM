@@ -407,6 +407,17 @@ async def nova_router_clear_cache():
     return {'cleared': await app.state.nova_router.aclear_cache()}
 
 
+@app.get('/api/nova/play-router/trace')
+async def nova_router_trace():
+    dp = app.state.dataplane
+    if not dp.active:
+        raise HTTPException(503, 'Go 播放分流服务未运行')
+    try:
+        return await asyncio.to_thread(dp.get, '/control/play-router/trace', timeout=2.0)
+    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+        raise HTTPException(503, '暂时无法读取起播时间线') from exc
+
+
 class OrganizerRuleFile(BaseModel):
     text: str = Field(max_length=RULE_SIZE)
 

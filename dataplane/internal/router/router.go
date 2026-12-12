@@ -1,12 +1,10 @@
 package router
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/http"
@@ -73,6 +71,7 @@ type cacheEntry struct {
 }
 
 type snapshot struct {
+	trace       *playTrace
 	startup     *startupCache
 	generation  uint64
 	defaultBase string
@@ -132,19 +131,8 @@ func ExtractMediaSourceID(r *http.Request) string {
 		}
 	}
 	if r.Method == http.MethodPost && playbackInfoRe.MatchString(r.URL.Path) && r.Body != nil {
-		const limit = 256 << 10
-		if r.ContentLength > limit {
-			return ""
-		}
-		body := r.Body
-		buf, err := io.ReadAll(io.LimitReader(body, limit+1))
-		// Preserve the original bytes, including unknown-length and oversized bodies.
-		r.Body = struct {
-			io.Reader
-			io.Closer
-		}{io.MultiReader(bytes.NewReader(buf), body), body}
 		var info struct{ MediaSourceID string }
-		if err == nil && len(buf) <= limit && json.Unmarshal(buf, &info) == nil {
+		if readJSONPrefix(r, 256<<10, &info) {
 			return strings.TrimSpace(info.MediaSourceID)
 		}
 	}
@@ -464,11 +452,10 @@ func (s *Service) lookupVersionRealPath(ctx context.Context, snap snapshot, item
 	return ""
 }
 
-func (s *Service) resolveStreamUpstream(ctx context.Context, snap snapshot, itemID string, r *http.Request) cacheEntry {
+func (s *Service) resolveStreamUpstream(ctx context.Context, snap snapshot, itemID, mediaSourceID string, r *http.Request) cacheEntry {
 	if len(snap.prefixes) == 0 || snap.directBase == "" || snap.directURL == nil {
 		return cacheEntry{}
 	}
-	mediaSourceID := ExtractMediaSourceID(r)
 	key := cacheKey{itemID: itemID, mediaSourceID: mediaSourceID}
 	now := time.Now()
 
@@ -544,22 +531,27 @@ func (s *Service) resolveStreamUpstream(ctx context.Context, snap snapshot, item
 }
 
 func (s *Service) handleProxy(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	snap := s.currentSnapshot()
 	targetURL := snap.defaultURL
 	var entry cacheEntry
-	var itemID string
-	var metadata bool
+	var itemID, source, kind string
 	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodPost {
 		if info := playbackInfoRe.FindStringSubmatch(r.URL.Path); info != nil {
-			itemID = info[1]
-			metadata = true
+			itemID, kind = info[1], "playback_info"
 		} else if detail := itemDetailRe.FindStringSubmatch(r.URL.Path); detail != nil && r.Method == http.MethodGet && snap.startup != nil {
-			itemID, metadata = detail[1], true
+			itemID, kind = detail[1], "detail"
 		} else if r.Method != http.MethodPost {
 			itemID = MatchVideoItemID(r.URL.Path)
 		}
 		if itemID != "" {
-			entry = s.resolveStreamUpstream(r.Context(), snap, itemID, r)
+			if kind == "" {
+				kind = "stream"
+			}
+			if len(snap.prefixes) > 0 && snap.directURL != nil {
+				source = ExtractMediaSourceID(r)
+			}
+			entry = s.resolveStreamUpstream(r.Context(), snap, itemID, source, r)
 			if entry.direct {
 				targetURL = snap.directURL
 				s.directHits.Add(1)
@@ -568,10 +560,22 @@ func (s *Service) handleProxy(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	trace := snap.trace.request(r, kind, itemID, source, start)
+	if trace != nil {
+		trace.LookupMS = time.Since(start).Milliseconds()
+		if entry.direct {
+			trace.Route = "direct"
+		}
+	}
 	if targetURL == nil {
+		if trace != nil {
+			trace.Status = http.StatusServiceUnavailable
+			trace.finish()
+		}
 		http.Error(w, "Upstream not configured", http.StatusServiceUnavailable)
 		return
 	}
+	upstreamStart := time.Now()
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(targetURL)
@@ -599,15 +603,35 @@ func (s *Service) handleProxy(w http.ResponseWriter, r *http.Request) {
 		},
 		Transport: s.transport,
 		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, err error) {
+			if trace != nil {
+				trace.UpstreamMS = time.Since(upstreamStart).Milliseconds()
+				trace.Status = http.StatusBadGateway
+				trace.Result = "upstream_error"
+				if errors.Is(err, context.Canceled) {
+					trace.Result = "canceled"
+				}
+				trace.finish()
+			}
 			if !errors.Is(err, context.Canceled) {
-				log.Printf("nova_play_router: upstream error target=%s path=%s err=%v", targetURL.String(), req.URL.Path, err)
+				log.Printf("nova_play_router: upstream error host=%s err=%T", targetURL.Host, err)
 			}
 			http.Error(rw, "Upstream unavailable", http.StatusBadGateway)
 		},
 	}
-	if entry.sourceID != "" && snap.startup != nil && r.Method != http.MethodHead {
+	accelerate := entry.sourceID != "" && snap.startup != nil && r.Method != http.MethodHead
+	if trace != nil || accelerate {
 		proxy.ModifyResponse = func(resp *http.Response) error {
-			snap.startup.handle(r, resp, snap.directBase, itemID, entry.sourceID, metadata)
+			if trace != nil {
+				trace.UpstreamMS = time.Since(upstreamStart).Milliseconds()
+				trace.UpstreamStatus = resp.StatusCode
+			}
+			if accelerate {
+				snap.startup.handle(r, resp, snap.directBase, itemID, entry.sourceID, kind != "stream", trace)
+			}
+			if trace != nil {
+				trace.Status = resp.StatusCode
+				trace.finish()
+			}
 			return nil
 		}
 	}
@@ -621,6 +645,7 @@ func (s *Service) ClearCache() int {
 	cleared := len(s.cache)
 	clear(s.cache)
 	s.snap.generation++
+	s.snap.trace = newPlayTrace()
 	s.resetStartup(s.appliedCfg)
 	return cleared
 }
@@ -694,7 +719,11 @@ func (s *Service) UpdateConfig(cfg Config) error {
 		s.appliedVer = cfg.ConfigVersion
 	}
 	startupChanged := s.appliedCfg.StartupPort != normCfg.StartupPort || s.appliedCfg.Enabled != normCfg.Enabled
-	reset := !sameRouterConfig(s.appliedCfg, normCfg) || s.snap.startup == nil
+	changedConfig := !sameRouterConfig(s.appliedCfg, normCfg)
+	if changedConfig || s.snap.trace == nil {
+		s.snap.trace = newPlayTrace()
+	}
+	reset := changedConfig || s.snap.startup == nil
 	s.appliedCfg = normCfg
 	if reset {
 		s.resetStartup(normCfg)
@@ -813,6 +842,7 @@ func (s *Service) UpdateConfig(cfg Config) error {
 // Stop gracefully shuts down the active listener.
 func (s *Service) Stop(ctx context.Context) error {
 	s.mu.Lock()
+	s.snap.trace = nil
 	s.resetStartup(Config{})
 	s.cfgGen++
 	srv := s.server

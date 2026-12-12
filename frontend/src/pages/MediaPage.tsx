@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button"
 import { Input, Textarea } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Badge } from "@/components/ui/badge"
+import { PlaybackTrace } from "@/components/PlaybackTrace"
 
 export function MediaPage() {
   const [status, setStatus] = React.useState<any>(null)
@@ -405,6 +406,8 @@ export function MediaPage() {
           </form>
         </Card>
       </div>
+
+      {status?.play_router?.engine === "go" && status.play_router.running && <PlaybackTrace />}
 
       {/* Link Cache Table */}
       <Card>

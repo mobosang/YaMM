@@ -81,6 +81,10 @@ func (s *Server) Handler() http.Handler {
 		}
 		writeJSON(w, http.StatusOK, s.Router.Status())
 	})
+	mux.HandleFunc("GET /control/play-router/trace", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, map[string]any{"events": s.Router.Trace()})
+	})
 	mux.HandleFunc("POST /control/play-router/clear-cache", func(w http.ResponseWriter, r *http.Request) {
 		cleared := s.Router.ClearCache()
 		writeJSON(w, http.StatusOK, map[string]int{"cleared": cleared})

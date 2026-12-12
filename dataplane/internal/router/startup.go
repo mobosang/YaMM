@@ -141,15 +141,20 @@ func (it *itemDTO) startupSource(selected string, prefixes []string) string {
 	return ""
 }
 
-func (c *startupCache) handle(r *http.Request, resp *http.Response, base, item, source string, metadata bool) {
+func (c *startupCache) handle(r *http.Request, resp *http.Response, base, item, source string, metadata bool, trace *traceSpan) {
 	token := ExtractClientToken(r)
 	if token == "" || !startupItem.MatchString(item) || c.ctx.Err() != nil {
 		return
 	}
 	scope := sha256.Sum256([]byte(token + "\x00" + item + "\x00" + source))
 	if metadata {
-		if resp.StatusCode == http.StatusOK && c.beginWarm(scope) {
-			go c.warm(base, item, source, token, scope)
+		if resp.StatusCode == http.StatusOK {
+			if c.beginWarm(scope) {
+				trace.result("warm_started")
+				go c.warm(base, item, source, token, scope, trace.child("warm_head", "HEAD", "direct", time.Now()))
+			} else {
+				trace.result("warm_skipped")
+			}
 		}
 		return
 	}
@@ -163,10 +168,11 @@ func (c *startupCache) handle(r *http.Request, resp *http.Response, base, item, 
 	}
 	start, end, ok := singleRange(r.Header)
 	if !ok {
+		trace.result("range_passthrough")
 		return
 	}
 	key := fileKey(scope, location)
-	if !c.serveRange(r.Context(), resp, key, location, start, end) {
+	if !c.serveRange(trace.context(r.Context()), resp, key, location, start, end) {
 		c.bypass.Add(1)
 	}
 }
@@ -194,30 +200,53 @@ func (c *startupCache) beginWarm(scope [32]byte) bool {
 	return true
 }
 
-func (c *startupCache) warm(base, item, source, token string, scope [32]byte) {
+func (c *startupCache) warm(base, item, source, token string, scope [32]byte, trace *traceSpan) {
 	defer func() { c.mu.Lock(); c.warming = false; c.mu.Unlock() }()
 	ctx, cancel := context.WithTimeout(c.ctx, 4*time.Second)
 	defer cancel()
-	if !c.admit(ctx, "idle") {
+	admitted := c.admit(ctx, "idle")
+	if trace != nil {
+		trace.Range = "0-"
+		trace.GateMS = time.Since(trace.start).Milliseconds()
+	}
+	if !admitted {
+		trace.result("gate_denied")
+		trace.finish()
 		return
 	}
 	// The user's token, never the classifier's admin credential. RoundTrip
 	// deliberately does not follow a redirect with Nova credentials.
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, base+"/emby/Videos/"+item+"/original?MediaSourceId="+url.QueryEscape(source), nil)
 	if err != nil {
+		trace.result("invalid_request")
+		trace.finish()
 		return
 	}
 	req.Header.Set("X-Emby-Token", token)
 	req.Header.Set("Range", "bytes=0-")
+	sent := time.Now()
 	resp, err := c.local.RoundTrip(req)
+	if trace != nil {
+		trace.UpstreamMS = time.Since(sent).Milliseconds()
+	}
 	if err != nil {
+		trace.result("upstream_error")
+		trace.finish()
 		return
 	}
 	resp.Body.Close()
 	location := cdnLocation(resp)
+	if trace != nil {
+		trace.Status = resp.StatusCode
+	}
 	if location == "" {
+		trace.result("no_link")
+		trace.finish()
 		return
 	}
+	trace.result("link_ready")
+	trace.finish()
+	ctx = trace.context(ctx)
 	c.links.Add(1)
 	key := fileKey(scope, location)
 	head, _ := c.block(ctx, key, location, 0, startupHead, "warm")
