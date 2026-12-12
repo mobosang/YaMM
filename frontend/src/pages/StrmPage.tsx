@@ -1,16 +1,23 @@
 import * as React from "react"
-import { Plus, FolderCog, Play, Square, Eye, Trash2, RefreshCw, LoaderCircle, ScrollText } from "lucide-react"
+import { createPortal } from "react-dom"
+import { ArrowLeft, Plus, FolderCog, Play, Square, Eye, Trash2, RefreshCw, LoaderCircle, ScrollText, Settings2 } from "lucide-react"
 import { toast } from "@/components/ui/toaster"
+import { StrmPlanCard, runLabels, type StrmPlan } from "@/components/StrmPlanCard"
 import { StrmOmCache } from "@/components/StrmOmCache"
 import { TmdbRequestLog } from "@/components/TmdbRequestLog"
 import { api, fmtBytes, fmtTime } from "@/lib/api"
 import { useLiveStatus } from "@/lib/use-live-status"
-import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import { Card, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input, Textarea } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Badge } from "@/components/ui/badge"
 import { Sheet } from "@/components/ui/sheet"
+
+// Keep the fixed panels outside the animated, scrollable card list.
+function StrmSheet(props: React.ComponentProps<typeof Sheet>) {
+  return createPortal(<Sheet {...props} />, document.body)
+}
 
 type PreviewPlan = { id: number; name?: string }
 type PreviewItem = { output: string; path: string }
@@ -51,7 +58,6 @@ type StrmLive = {
 }
 
 const logLabels = { generated: "已生成", updated: "已更新", review: "待核对", failed: "任务失败" }
-const runLabels = { running: "生成中", stopping: "正在停止", stopped: "已停止", done: "已完成", failed: "失败", interrupted: "已中断" }
 type GenerationLog = {
   before: number | null
   next_before: number | null
@@ -122,19 +128,15 @@ type RecentItem = {
 const itemLabels: Record<string, string> = { done: "已生成", review: "待核对", removed: "已移除", waiting: "等待中" }
 const omLabels: Record<string, string> = { hit: "命中", partial: "部分命中", stored: "已缓存", known: "已有缓存", unavailable: "不可用" }
 
-function RecentItems({ plans, activeId }: { plans: PreviewPlan[]; activeId?: number | null }) {
-  const [selection, setSelection] = React.useState<number | null>(null)
-  const planId = plans.find(p => p.id === selection)?.id ?? plans[0]?.id
+function RecentItems({ planId, running, lastRunId }: { planId: number; running: boolean; lastRunId?: number }) {
   const [page, setPage] = React.useState(1)
   const [revision, refresh] = React.useReducer(n => n + 1, 0)
   const [result, setResult] = React.useState<{ items: RecentItem[]; total: number } | null>(null)
   const [error, setError] = React.useState("")
-  const running = planId === activeId
 
   React.useEffect(() => {
     setResult(null)
     setError("")
-    if (!planId) return
     const controller = new AbortController()
     api<{ items: RecentItem[]; total: number }>(`/api/strm?plan_id=${planId}&page=${page}`, { signal: controller.signal })
       .then(data => {
@@ -145,21 +147,13 @@ function RecentItems({ plans, activeId }: { plans: PreviewPlan[]; activeId?: num
       })
       .catch(e => { if (!controller.signal.aborted) setError(e.message) })
     return () => controller.abort()
-  }, [planId, page, revision, running])
+  }, [planId, page, revision, running, lastRunId])
 
-  if (!planId) return null
   return (
     <Card>
       <CardHeader>
         <CardTitle>最近生成记录</CardTitle>
-        <div className="flex flex-wrap items-center gap-2">
-          <select className="h-8 max-w-48 rounded-md border border-border bg-background px-2 text-xs"
-            aria-label="生成记录所属方案" value={planId}
-            onChange={e => { setSelection(Number(e.target.value)); setPage(1) }}>
-            {plans.map(p => <option key={p.id} value={p.id}>{p.name || p.id}</option>)}
-          </select>
-          <Button variant="ghost" size="sm" onClick={() => refresh()}><RefreshCw /> 刷新</Button>
-        </div>
+        <Button variant="ghost" size="sm" onClick={() => refresh()}><RefreshCw /> 刷新</Button>
       </CardHeader>
       {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
       {!error && !result && <p className="text-xs text-muted-foreground">正在读取生成记录…</p>}
@@ -198,9 +192,51 @@ function RecentItems({ plans, activeId }: { plans: PreviewPlan[]; activeId?: num
   )
 }
 
-export function StrmPage() {
-  const [data, setData] = React.useState<any>({ plans: [], stats: {}, mounts: [], effective_mounts: [], items: [] })
-  const [loaded, setLoaded] = React.useState(false)
+type Profile = { id: number; name: string; archive: string }
+type StrmOverview = {
+  plans: StrmPlan[]
+  profiles: Profile[]
+  mounts: string[]
+  effective_mounts: string[]
+  default_nova_series_index: string
+  stats: Pick<StrmPlan, "today" | "month" | "total">
+}
+
+function newPlan(profile?: Profile) {
+  return {
+    name: "",
+    profile_id: profile?.id ?? 1,
+    source: profile?.archive ?? "",
+    mount: "",
+    output: "",
+    mode: "push" as StrmPlan["mode"],
+    poll_minutes: "30",
+    push_rescan_enabled: false,
+    push_delay: 30,
+    push_token: "",
+    probe: false,
+    probe_mib: 5,
+    emby_notify: false,
+    notify_target: "emby" as "emby" | "novaemby",
+    emby_url: "",
+    emby_token: "",
+    emby_root: "",
+    nova_series_index: "",
+    emby_delay: 10,
+  }
+}
+
+export function StrmPage({ route }: { route: string }) {
+  const detail = route.startsWith("#strm/")
+  const selectedId = /^#strm\/([1-9]\d*)$/.exec(route)?.[1]
+  const { data, failed, refresh: load, updateData } = useLiveStatus<StrmOverview>("/api/strm", 30000)
+  const loaded = data !== null
+  const plans = data?.plans ?? []
+  const profiles = data?.profiles ?? []
+  const selected = plans.find(p => p.id === Number(selectedId))
+  const [saving, setSaving] = React.useState(false)
+  const [deleting, setDeleting] = React.useState<number | null>(null)
+  const [starting, setStarting] = React.useState<number | null>(null)
   const [mountsOpen, setMountsOpen] = React.useState(false)
   const [mountsText, setMountsText] = React.useState("")
   const [planOpen, setPlanOpen] = React.useState(false)
@@ -216,40 +252,22 @@ export function StrmPage() {
   const previewRequestRef = React.useRef<{ planId: number; controller: AbortController } | null>(null)
 
   const [savedNotify, setSavedNotify] = React.useState<{ target: string; url: string } | null>(null)
-  const [planForm, setPlanForm] = React.useState({
-    name: "",
-    profile_id: 1,
-    source: "",
-    mount: "",
-    output: "",
-    mode: "manual" as "manual" | "poll" | "push",
-    poll_minutes: "30",
-    push_rescan_enabled: false,
-    push_delay: 30,
-    push_token: "",
-    probe: false,
-    probe_mib: 5,
-    emby_notify: false,
-    notify_target: "emby" as "emby" | "novaemby",
-    emby_url: "",
-    emby_token: "",
-    emby_root: "",
-    nova_series_index: "",
-    emby_delay: 10,
-  })
+  const [planForm, setPlanForm] = React.useState(() => newPlan())
 
-  const load = React.useCallback(async () => {
-    try {
-      const res = await api<any>("/api/strm")
-      setData(res)
-      if (Array.isArray(res.mounts)) {
-        setMountsText(res.mounts.join("\n"))
-      }
-      setLoaded(true)
-    } catch (e: any) {
-      toast.error(e.message || "加载 STRM 数据失败")
-    }
-  }, [])
+  // The lightweight live endpoint covers active jobs. Refresh counts and timing at run boundaries.
+  const activeRun = progress.data?.run_id
+  const previousRun = React.useRef(activeRun)
+  React.useEffect(() => {
+    if (activeRun !== previousRun.current) load()
+    previousRun.current = activeRun
+  }, [activeRun, load])
+
+  const openMounts = () => {
+    const res = data
+    if (!res) return
+    setMountsText(res.mounts.join("\n"))
+    setMountsOpen(true)
+  }
 
   const stopRun = async (planId: number, runId: number) => {
     setStopPendingRunId(runId)
@@ -271,10 +289,10 @@ export function StrmPage() {
     request?.controller.abort()
   }, [])
 
-  React.useEffect(() => {
-    load()
-    return cancelPreviewRequest
-  }, [load, cancelPreviewRequest])
+  React.useEffect(() => () => {
+    editSeqRef.current++
+    cancelPreviewRequest()
+  }, [cancelPreviewRequest])
 
   const loadPreview = async (plan: PreviewPlan) => {
     if (previewRequestRef.current?.planId === plan.id) return
@@ -310,31 +328,11 @@ export function StrmPage() {
     editSeqRef.current++
     setEditingPlanId(null)
     setSavedNotify(null)
-    setPlanForm({
-      name: "",
-      profile_id: data.profiles?.[0]?.id || 1,
-      source: "",
-      mount: "",
-      output: "",
-      mode: "manual",
-      poll_minutes: "30",
-      push_rescan_enabled: false,
-      push_delay: 30,
-      push_token: "",
-      probe: false,
-      probe_mib: 5,
-      emby_notify: false,
-      notify_target: "emby",
-      emby_url: "",
-      emby_token: "",
-      emby_root: "",
-      nova_series_index: "",
-      emby_delay: 10,
-    })
+    setPlanForm(newPlan(profiles[0]))
     setPlanOpen(true)
   }
 
-  const openEditPlan = async (p: any) => {
+  const openEditPlan = async (p: StrmPlan) => {
     const seq = ++editSeqRef.current
     try {
       const detail = await api<any>(`/api/strm?plan_id=${encodeURIComponent(p.id)}`)
@@ -344,7 +342,7 @@ export function StrmPage() {
       setSavedNotify(s.emby_token_saved ? { target: s.notify_target || "emby", url: s.emby_url } : null)
       setPlanForm({
         name: s.name || "",
-        profile_id: Number(s.profile_id || data.profiles?.[0]?.id || 1),
+        profile_id: Number(s.profile_id || profiles[0]?.id || 1),
         source: s.source || "",
         mount: s.mount || "",
         output: s.output || "",
@@ -375,6 +373,11 @@ export function StrmPage() {
 
   const canReuseToken = savedNotify?.target === planForm.notify_target && savedNotify.url === planForm.emby_url.trim()
   const savePlan = async () => {
+    if (saving) return
+    if (!planForm.name.trim() || !planForm.source.trim() || !planForm.output.trim() || !planForm.mount.trim()) {
+      toast.error("请填写方案名称、归档源目录、本地输出目录和 STRM 写入前缀")
+      return
+    }
     if (planForm.emby_notify) {
       if (!planForm.emby_url.trim() || !planForm.emby_root.trim() || (!canReuseToken && !planForm.emby_token.trim())) {
         toast.error("请填写媒体库地址、API 令牌和媒体库根目录，切换服务后需重新填写令牌")
@@ -395,6 +398,7 @@ export function StrmPage() {
       toast.error("扫描周期需要填写 1 到 1440 之间的整数分钟")
       return
     }
+    setSaving(true)
     try {
       const qs = editingPlanId ? `?plan_id=${editingPlanId}` : ""
       await api(`/api/strm/settings${qs}`, {
@@ -413,6 +417,8 @@ export function StrmPage() {
       load()
     } catch (e: any) {
       toast.error(e.message)
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -439,188 +445,184 @@ export function StrmPage() {
     }
   }
 
-  const stats = data.stats || {}
-  const effectiveMounts = Array.isArray(data.effective_mounts) && data.effective_mounts.length
-    ? data.effective_mounts
-    : data.mounts || []
+  const activeId = progress.data ? progress.data.plan_id : plans.find(p => p.running)?.id
+  const stats = detail ? selected : data?.stats
+  const effectiveMounts = data?.effective_mounts.length ? data.effective_mounts : data?.mounts ?? []
+
+  const startPlan = async (p: StrmPlan) => {
+    if (starting !== null || activeId != null) return
+    setStarting(p.id)
+    try {
+      const run = await api<{ id: number }>(`/api/strm/run?plan_id=${p.id}`, { method: "POST" })
+      progress.updateData(() => ({ plan_id: p.id, run_id: run.id, resource: "" }))
+      toast.success(`已触发「${p.name}」扫描`)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "扫描未启动")
+      progress.refresh()
+    } finally {
+      setStarting(null)
+      load()
+    }
+  }
+
+  const deletePlan = async (p: StrmPlan) => {
+    if (deleting !== null || activeId === p.id || starting === p.id) return
+    if (!window.confirm(
+      `确认删除 STRM 方案「${p.name}」 (#${p.id})？\n\n` +
+      "将清除该方案的生成记录、日志和待处理推送，无法恢复。\n源视频和本地已生成的 STRM、NFO、图片会保留。"
+    )) return
+    editSeqRef.current++
+    setDeleting(p.id)
+    try {
+      await api(`/api/strm/plans/${p.id}`, { method: "DELETE" })
+      updateData(previous => ({ ...previous, plans: previous.plans.filter(plan => plan.id !== p.id) }))
+      if (detail && window.location.hash === route) window.location.hash = "#strm"
+      toast.success(`已删除方案「${p.name}」`)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "删除方案未成功")
+      load()
+    } finally {
+      setDeleting(null)
+    }
+  }
+
+  const renderPlan = (p: StrmPlan) => {
+    const running = activeId === p.id
+    const runId = running ? progress.data?.run_id : undefined
+    const stopping = running && (!!progress.data?.stopping || stopPendingRunId === runId)
+    const step = running ? progress.data?.step : undefined
+    const currentPath = step?.resource || progress.data?.resource || step?.directory || ""
+    const busy = running || starting === p.id || deleting === p.id
+    const blocked = running ? "请先停止生成，等待任务结束" : ""
+    const live = progress.failed ? <p role="status">进度刷新失败</p> : (
+      <>
+        <p className={detail ? "break-all" : "truncate"} title={currentPath}>
+          {step ? stepLabels[step.phase] : "等待进度"}{currentPath && ` · ${detail ? currentPath : currentPath.split("/").pop()}`}
+        </p>
+        {step && <p className="tabular-nums">
+          本步 {step.step_elapsed} 秒 · 已读 {step.directories} 个目录 · 已发现 {step.videos} 个视频 · 已生成 {step.generated} · 无变化 {step.unchanged}
+        </p>}
+      </>
+    )
+    return (
+      <StrmPlanCard key={p.id} plan={p} detail={detail} profileName={profiles.find(profile => profile.id === p.profile_id)?.name}
+        running={running} stopping={stopping} progress={live}>
+        <Button variant="outline" size="sm" className="max-sm:px-1.5"
+          disabled={deleting === p.id || (preview?.status === "loading" && preview.plan.id === p.id)}
+          onClick={() => loadPreview(p)}>
+          <Eye /> 预览
+        </Button>
+        <Button variant="outline" size="sm" className="max-sm:px-1.5" disabled={deleting === p.id}
+          onClick={() => { setLogTab("generation"); setLogPlan(p) }}>
+          <ScrollText /> 日志
+        </Button>
+        <div className="ml-auto flex items-center sm:gap-1">
+          <span title={blocked || "删除方案"}>
+            <Button variant="ghost" size="sm" className="hover:text-destructive max-sm:px-1.5"
+              aria-label={`删除方案「${p.name}」`} disabled={busy || deleting !== null} onClick={() => deletePlan(p)}>
+              <Trash2 /> {deleting === p.id ? "删除中…" : "删除"}
+            </Button>
+          </span>
+          <span title={blocked || "编辑方案"}>
+            <Button variant="ghost" size="icon" aria-label={`编辑方案「${p.name}」`} disabled={busy} onClick={() => openEditPlan(p)}>
+              <Settings2 />
+            </Button>
+          </span>
+          {running ? (
+            <Button variant="destructive" className="max-sm:px-2" disabled={runId === undefined || stopping}
+              onClick={() => runId !== undefined && stopRun(p.id, runId)}>
+              <Square /> 停止
+            </Button>
+          ) : (
+            <span title={activeId != null ? "其他方案正在生成，请等待完成" : "立即扫描归档目录"}>
+              <Button className="max-sm:px-2" disabled={starting !== null || activeId != null || deleting === p.id}
+                onClick={() => startPlan(p)}>
+                <Play /> 扫描
+              </Button>
+            </span>
+          )}
+        </div>
+      </StrmPlanCard>
+    )
+  }
 
   return (
-    <div className="flex flex-col gap-5">
+    <div className="flex min-w-0 flex-col gap-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight">STRM 生成</h1>
-          <p className="text-[13px] text-muted-foreground mt-0.5">
-            监听或定时检查 CD2 归档目录，在本地生成 STRM、NFO 与 TMDB 图片。
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button variant="outline" disabled={!loaded} onClick={() => setMountsOpen(true)}>
-            <FolderCog /> 挂载目录管理
-          </Button>
-          <Button onClick={openNewPlan}>
-            <Plus /> 新增方案
-          </Button>
-        </div>
+        {detail ? (
+          <a href="#strm" className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-primary">
+            <ArrowLeft className="size-4" /> 返回 STRM 方案
+          </a>
+        ) : (
+          <>
+            <div>
+              <h1 className="text-xl font-semibold tracking-tight">STRM 生成</h1>
+              <p className="mt-0.5 text-[13px] text-muted-foreground">
+                监听或定时检查 CD2 归档目录，在本地生成 STRM、NFO 与 TMDB 图片。
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button variant="outline" disabled={!loaded} onClick={openMounts}>
+                <FolderCog /> 挂载目录管理
+              </Button>
+              <Button disabled={!loaded} onClick={openNewPlan}>
+                <Plus /> 新增方案
+              </Button>
+            </div>
+          </>
+        )}
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-        <Card>
-          <span className="text-xs text-muted-foreground">今日 STRM</span>
-          <div className="text-[26px] font-bold tracking-tight tabular-nums leading-none">
-            {stats.today ?? 0}
-          </div>
-        </Card>
-        <Card>
-          <span className="text-xs text-muted-foreground">本月 STRM</span>
-          <div className="text-[26px] font-bold tracking-tight tabular-nums leading-none">
-            {stats.month ?? 0}
-          </div>
-        </Card>
-        <Card>
-          <span className="text-xs text-muted-foreground">当前有效总计</span>
-          <div className="text-[26px] font-bold tracking-tight tabular-nums leading-none">
-            {(stats.total ?? 0).toLocaleString("zh-CN")}
-          </div>
-        </Card>
-      </div>
-
-      <Card>
-        <CardHeader>
-          <div>
-            <CardTitle>STRM 同步方案</CardTitle>
-            <CardDescription>
-              可用本地根目录：{effectiveMounts.length ? effectiveMounts.join("、") : "/strm"}
-            </CardDescription>
-          </div>
-          <Button variant="ghost" size="sm" onClick={load}>
-            <RefreshCw /> 刷新
-          </Button>
-        </CardHeader>
-
-        <div className="rounded-lg border border-border overflow-x-auto">
-          <table className="w-full text-[13px] border-collapse">
-            <thead>
-              <tr className="border-b border-border bg-secondary/60 text-xs text-muted-foreground">
-                <th className="py-2.5 px-3 text-left font-medium">方案 / 目录</th>
-                <th className="py-2.5 px-3 text-left font-medium">同步状态</th>
-                <th className="py-2.5 px-3 text-right font-medium">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(data.plans || []).length === 0 ? (
-                <tr>
-                  <td colSpan={3} className="py-8 text-center text-xs text-muted-foreground">
-                    暂无 STRM 方案，点击右上角「新增方案」开始配置
-                  </td>
-                </tr>
-              ) : (
-                data.plans.map((p: any) => {
-                  const running = progress.data ? progress.data.plan_id === p.id : Boolean(p.running)
-                  const runId = running ? progress.data?.run_id : undefined
-                  const stopping = running && (progress.data?.stopping || stopPendingRunId === runId)
-                  const resource = running ? progress.data?.resource : undefined
-                  const step = running ? progress.data?.step : undefined
-                  const currentPath = step?.resource || resource || step?.directory || ""
-                  return <tr key={p.id} className="border-b border-border last:border-0 hover:bg-accent/50">
-                    <td className="py-2.5 px-3">
-                      <div className="font-medium">{p.name || `方案 #${p.id}`}</div>
-                      <div className="text-xs text-muted-foreground font-mono">
-                        {p.source || "—"} → {p.output_path || p.output || "—"}
-                      </div>
-                    </td>
-                    <td className="py-2.5 px-3">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <Badge variant={running && !stopping ? "success" : "outline"} dot>
-                          {stopping ? "正在停止" : running ? "运行中" : p.mode === "push" ? "推送监听" : p.mode === "poll" ? "定时轮询" : "手动模式"}
-                        </Badge>
-                        {running && progress.failed && <span className="text-xs text-muted-foreground">进度刷新失败</span>}
-                        {running && !progress.failed && (
-                          <span className="max-w-80 truncate text-xs text-muted-foreground" title={currentPath}>
-                            {step ? stepLabels[step.phase] : "等待进度"}{currentPath && ` · ${currentPath.split("/").pop()}`}
-                          </span>
-                        )}
-                      </div>
-                      {step && (
-                        <p className="mt-1.5 text-xs tabular-nums text-muted-foreground">
-                          本步 {step.step_elapsed} 秒 · 已读 {step.directories} 个目录 · 已发现 {step.videos} 个视频 · 已生成 {step.generated} · 无变化 {step.unchanged}
-                        </p>
-                      )}
-                    </td>
-                    <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1">
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          disabled={preview?.status === "loading" && preview.plan.id === p.id}
-                          onClick={() => loadPreview({ id: p.id, name: p.name })}
-                        >
-                          <Eye /> 预览
-                        </Button>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          disabled={running}
-                          onClick={async () => {
-                            try {
-                              await api(`/api/strm/run?plan_id=${encodeURIComponent(p.id)}`, {
-                                method: "POST",
-                              })
-                              toast.success("已触发 STRM 扫描")
-                              progress.updateData((previous) => previous)
-                              load()
-                            } catch (e: any) {
-                              toast.error(e.message)
-                            }
-                          }}
-                        >
-                          <Play /> 扫描
-                        </Button>
-                        <Button
-                          variant={running ? "destructive" : "outline"}
-                          size="sm"
-                          disabled={runId === undefined || stopping}
-                          onClick={() => runId !== undefined && stopRun(p.id, runId)}
-                        >
-                          <Square /> 停止
-                        </Button>
-                        <Button variant="outline" size="sm" onClick={() => {
-                          setLogTab("generation")
-                          setLogPlan({ id: p.id, name: p.name })
-                        }}>
-                          <ScrollText /> 日志
-                        </Button>
-                        <Button variant="ghost" size="sm" onClick={() => openEditPlan(p)}>
-                          编辑
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={async () => {
-                            if (!window.confirm(`确认删除方案「${p.name || p.id}」吗？`)) return
-                            try {
-                              await api(`/api/strm/plans/${encodeURIComponent(p.id)}`, { method: "DELETE" })
-                              toast.success("已删除方案")
-                              load()
-                            } catch (e: any) {
-                              toast.error(e.message)
-                            }
-                          }}
-                        >
-                          <Trash2 />
-                        </Button>
-                      </div>
-                    </td>
-                  </tr>
-                })
-              )}
-            </tbody>
-          </table>
+      {failed && <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
+        STRM 方案刷新失败
+        <Button variant="outline" size="sm" onClick={load}>重试</Button>
+      </div>}
+      {!loaded && !failed && <p role="status" className="text-sm text-muted-foreground">正在加载 STRM 方案…</p>}
+      {selected && renderPlan(selected)}
+      {detail && loaded && !selected && <Card><p role="status" className="text-sm">找不到这个 STRM 方案，可能已被删除。</p></Card>}
+      {stats && (
+        <div className="grid grid-cols-3 gap-2 sm:gap-3.5">
+          {([["今日 STRM", stats.today], ["本月 STRM", stats.month], ["当前有效总计", stats.total]] as const).map(([label, count]) => (
+            <Card key={label} className="min-w-0 max-sm:gap-2 max-sm:px-2.5 max-sm:py-3">
+              <span className="text-xs text-muted-foreground">{label}</span>
+              <div className="break-all text-lg font-bold leading-none tracking-tight tabular-nums sm:text-[26px]">
+                {count.toLocaleString("zh-CN")}
+              </div>
+            </Card>
+          ))}
         </div>
-      </Card>
+      )}
+      {selected && <RecentItems planId={selected.id} running={activeId === selected.id} lastRunId={selected.last_run?.id} />}
+      {!detail && loaded && (
+        <>
+          <section aria-label="STRM 同步方案" className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold">
+                STRM 同步方案
+                <span className="ml-2 text-xs font-normal text-muted-foreground">
+                  共 {plans.length} 个 · 自动 {plans.filter(p => p.mode !== "manual").length} 个
+                </span>
+              </h2>
+              <Button variant="ghost" size="sm" onClick={() => { load(); progress.refresh() }}>
+                <RefreshCw /> 刷新
+              </Button>
+            </div>
+            {plans.length ? (
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,360px),1fr))] gap-4">
+                {plans.map(renderPlan)}
+              </div>
+            ) : (
+              <Card className="items-center py-9">
+                <p className="text-sm text-muted-foreground">暂无 STRM 方案</p>
+                <Button variant="outline" onClick={openNewPlan}><Plus /> 新建自动生成方案</Button>
+              </Card>
+            )}
+          </section>
+          <StrmOmCache />
+        </>
+      )}
 
-      <StrmOmCache />
-
-      <Sheet
+      <StrmSheet
         open={logPlan !== null}
         onOpenChange={(open) => { if (!open) setLogPlan(null) }}
         title={logPlan ? `方案日志 · ${logPlan.name || `方案 #${logPlan.id}`}` : "方案日志"}
@@ -638,9 +640,9 @@ export function StrmPage() {
               <TmdbRequestLog key={logPlan.id} endpoint={`/api/strm/tmdb-calls?plan_id=${logPlan.id}`} />}
           </>
         )}
-      </Sheet>
+      </StrmSheet>
 
-      <Sheet
+      <StrmSheet
         open={preview !== null}
         onOpenChange={(open) => { if (!open) closePreview() }}
         title={preview ? `路径预览 · ${preview.plan.name || `方案 #${preview.plan.id}`}` : "路径预览"}
@@ -694,12 +696,10 @@ export function StrmPage() {
             </div>
           )
         )}
-      </Sheet>
-
-      <RecentItems plans={data.plans} activeId={progress.data?.plan_id} />
+      </StrmSheet>
 
       {/* Sheet: Mounts */}
-      <Sheet
+      <StrmSheet
         open={mountsOpen}
         onOpenChange={setMountsOpen}
         title="本地 STRM 挂载目录管理"
@@ -725,12 +725,13 @@ export function StrmPage() {
             onChange={(e) => setMountsText(e.target.value)}
           />
         </div>
-      </Sheet>
+      </StrmSheet>
 
       {/* Sheet: Plan */}
-      <Sheet
+      <StrmSheet
         open={planOpen}
         onOpenChange={(open) => {
+          if (saving) return
           if (!open) editSeqRef.current++
           setPlanOpen(open)
         }}
@@ -738,30 +739,39 @@ export function StrmPage() {
         description="配置 CD2 归档源目录、写入挂载前缀与本地 STRM 输出目录"
         footer={
           <>
-            <Button variant="outline" onClick={() => setPlanOpen(false)}>
+            <Button variant="outline" disabled={saving} onClick={() => setPlanOpen(false)}>
               取消
             </Button>
-            <Button onClick={savePlan}>保存方案</Button>
+            <Button disabled={saving} onClick={savePlan}>{saving ? "保存中…" : "保存方案"}</Button>
           </>
         }
       >
         <div className="flex flex-col gap-3">
           <div className="flex flex-col gap-1">
-            <label className="text-xs font-medium">方案名称</label>
+            <label htmlFor="strm-name" className="text-xs font-medium">方案名称</label>
             <Input
+              id="strm-name"
               value={planForm.name}
               onChange={(e) => setPlanForm((f) => ({ ...f, name: e.target.value }))}
-              placeholder="例如：光雅剧集库"
+              placeholder="例如：光鸭剧集库"
             />
           </div>
           <div className="flex flex-col gap-1">
-            <label className="text-xs font-medium">关联整理方案</label>
+            <label htmlFor="strm-profile" className="text-xs font-medium">关联整理方案</label>
             <select
+              id="strm-profile"
               value={planForm.profile_id}
-              onChange={(e) => setPlanForm((f) => ({ ...f, profile_id: Number(e.target.value) }))}
+              onChange={e => {
+                const id = Number(e.target.value)
+                setPlanForm(f => {
+                  const source = profiles.find(p => p.id === f.profile_id)?.archive
+                  const fillSource = !editingPlanId && (!f.source || f.source === source)
+                  return { ...f, profile_id: id, source: fillSource ? profiles.find(p => p.id === id)?.archive ?? "" : f.source }
+                })
+              }}
               className="h-8 rounded-md border border-border bg-background px-2.5 text-xs"
             >
-              {(data.profiles || []).map((prof: any) => (
+              {profiles.map((prof) => (
                 <option key={prof.id} value={prof.id}>
                   {prof.name}
                 </option>
@@ -769,8 +779,9 @@ export function StrmPage() {
             </select>
           </div>
           <div className="flex flex-col gap-1">
-            <label className="text-xs font-medium">CD2 归档源目录</label>
+            <label htmlFor="strm-source" className="text-xs font-medium">CD2 归档源目录</label>
             <Input
+              id="strm-source"
               className="font-mono"
               value={planForm.source}
               onChange={(e) => setPlanForm((f) => ({ ...f, source: e.target.value }))}
@@ -778,22 +789,26 @@ export function StrmPage() {
             />
           </div>
           <div className="flex flex-col gap-1">
-            <label className="text-xs font-medium">本地输出目录</label>
+            <label htmlFor="strm-output" className="text-xs font-medium">本地输出目录</label>
             <Input
+              id="strm-output"
               className="font-mono"
               value={planForm.output}
               onChange={(e) => setPlanForm((f) => ({ ...f, output: e.target.value }))}
               placeholder="/strm/tv"
             />
+            <p className="break-all text-xs text-muted-foreground">可用本地根目录：{effectiveMounts.join("、") || "/strm"}</p>
           </div>
           <div className="flex flex-col gap-1">
-            <label className="text-xs font-medium">STRM 写入前缀（mount）</label>
+            <label htmlFor="strm-mount" className="text-xs font-medium">STRM 写入前缀（mount）</label>
             <Input
+              id="strm-mount"
               className="font-mono"
               value={planForm.mount}
               onChange={(e) => setPlanForm((f) => ({ ...f, mount: e.target.value }))}
               placeholder="例如 /CloudNAS/光鸭云盘/Media"
             />
+            <p className="text-xs text-muted-foreground">填写媒体服务器访问原片时使用的路径前缀。</p>
           </div>
           <div className="flex flex-col gap-1">
             <label htmlFor="strm-plan-mode" className="text-xs font-medium">同步模式</label>
@@ -808,6 +823,11 @@ export function StrmPage() {
               <option value="push">CD2 推送监听</option>
             </select>
           </div>
+          {planForm.mode === "push" && (
+            <p className="text-xs text-muted-foreground">
+              保存后自动处理新入库和 CD2 推送的变更。已有文件可点击「扫描」生成。请确保 CD2 令牌有推送消息权限。
+            </p>
+          )}
           {planForm.mode === "push" && (
             <div className="flex items-center justify-between py-1 text-xs">
               <span>启用定时补扫</span>
@@ -879,7 +899,7 @@ export function StrmPage() {
               {planForm.notify_target === "novaemby" &&
                 <label className="grid gap-1">NovaEmby 剧名索引目录（可选）
                   <Input className="font-mono" value={planForm.nova_series_index}
-                    placeholder={data.default_nova_series_index || "/series-index/guangya"}
+                    placeholder={data?.default_nova_series_index || "/series-index/guangya"}
                     onChange={e => setPlanForm(f => ({ ...f, nova_series_index: e.target.value }))} />
                 </label>}
               <label className="grid gap-1">通知延迟（秒）
@@ -889,7 +909,7 @@ export function StrmPage() {
             </div>
           )}
         </div>
-      </Sheet>
+      </StrmSheet>
     </div>
   )
 }

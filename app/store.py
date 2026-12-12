@@ -52,6 +52,16 @@ class Store(NameMemory):
         CREATE TABLE IF NOT EXISTS organizer_scan_checkpoints (
           profile_id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, payload TEXT NOT NULL,
           scanned INTEGER NOT NULL, processed INTEGER NOT NULL, paused INTEGER NOT NULL, updated REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS organizer_changes (
+          profile_id INTEGER NOT NULL, path TEXT NOT NULL, reason TEXT NOT NULL, revision TEXT NOT NULL,
+          first_at REAL, updated REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+          retry_at REAL NOT NULL DEFAULT 0, PRIMARY KEY(profile_id,path));
+        CREATE TABLE IF NOT EXISTS organizer_batches (
+          run_id INTEGER PRIMARY KEY, profile_id INTEGER NOT NULL, changes TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS organizer_trigger_state (
+          profile_id INTEGER PRIMARY KEY, baseline TEXT, scope TEXT, retry_at REAL NOT NULL DEFAULT 0,
+          maintenance_at REAL NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS organizer_transfer_hints (job_id INTEGER PRIMARY KEY, names TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS organizer_events (
           id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, created REAL NOT NULL,
           level TEXT NOT NULL, message TEXT NOT NULL);
@@ -197,6 +207,10 @@ class Store(NameMemory):
             self.db.execute("ALTER TABLE strm_plans ADD COLUMN push_epoch TEXT NOT NULL DEFAULT ''")
         self.db.execute("UPDATE strm_plans SET push_epoch=hex(randomblob(16)) WHERE push_epoch=''")
         self.db.executescript("""
+            CREATE TRIGGER IF NOT EXISTS organizer_forget_transfer AFTER DELETE ON jobs
+              BEGIN DELETE FROM organizer_transfer_hints WHERE job_id=OLD.id; END;
+            CREATE INDEX IF NOT EXISTS organizer_due_work ON organizer_files(profile_id,retry_at)
+              WHERE retry_at>0 OR review_action<>'' OR state IN ('moving','planned','uncertain');
             CREATE TRIGGER IF NOT EXISTS strm_plan_insert AFTER INSERT ON strm_plans BEGIN
                 UPDATE strm_plans SET push_epoch=hex(randomblob(16)) WHERE id=NEW.id;
             END;
@@ -391,6 +405,11 @@ class Store(NameMemory):
         return rows[0]
 
     def update_job(self, job_id, **fields):
+        with self.db:
+            self.write_job(job_id, **fields)
+
+    def write_job(self, job_id, **fields):
+        """Update a transfer inside the caller's transaction."""
         allowed = {'status', 'attempts', 'next_at', 'remote_task', 'error', 'code', 'resource_name',
                    'completed_at', 'cleanup_enabled', 'cleanup_folder', 'cleanup_name', 'cleanup_manifest',
                    'cleanup_state', 'cleanup_task', 'cleanup_error', 'cleanup_next', 'cleanup_plan', 'cleanup_targets',
@@ -401,7 +420,7 @@ class Store(NameMemory):
         # Keep it past the consumed version even on a repeated or regressing clock.
         changes = [f'{k}=?' for k in fields]
         changes.append('updated=MAX(?,COALESCE(last_retry_version+0.000001,0))')
-        self.execute('UPDATE jobs SET ' + ','.join(changes) + ' WHERE id=?', (*fields.values(), time.time(), job_id))
+        self.db.execute('UPDATE jobs SET ' + ','.join(changes) + ' WHERE id=?', (*fields.values(), time.time(), job_id))
 
     def actionable_jobs(self, *, versioned=False):
         fields = 'id,status,updated,last_retry_version' if versioned else 'id,status'

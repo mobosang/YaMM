@@ -56,7 +56,11 @@ class Worker:
                 if not self.transfer_owner_matches(job):
                     return
                 if complete:
-                    self.store.update_job(jid, status='success', error='', completed_at=time.time())
+                    now = time.time()
+                    with self.store.db:
+                        self.store.write_job(jid, status='success', error='', completed_at=now)
+                        if self.organizer:
+                            self.organizer.triggers.transfer(job, now)
                     if job['cleanup_enabled']:
                         try:
                             if job['cleanup_folder']:
@@ -92,8 +96,9 @@ class Worker:
             if self.discard_oversized(jid, size) or self.defer_for_quota(job, self.store.transfer_quota(), size):
                 return
             stage = '读取分享'
-            if job['cleanup_enabled']:
-                access, ids, title, source_rows = await self.cloud.prepare(job['share_id'], job['code'], details=True)
+            if job['cleanup_enabled'] or self.organizer:
+                access, ids, title, *details = await self.cloud.prepare(job['share_id'], job['code'], details=True)
+                source_rows = details[0] if details else []
             else:
                 access, ids, title = await self.cloud.prepare(job['share_id'], job['code'])
             if not job['resource_name'] and title:
@@ -139,7 +144,12 @@ class Worker:
             # A timeout/5xx can happen AFTER the cloud accepted the request.
             self.store.update_job(jid, status='uncertain', error='提交未取得明确回执，可能已转存。请核对云盘后手动重试，避免重复文件')
             return
-        self.store.update_job(jid, status='submitted', remote_task=task, next_at=time.time() + 15)
+        with self.store.db:
+            self.store.write_job(jid, status='submitted', remote_task=task, next_at=time.time() + 15)
+            if self.organizer:
+                names = [file_spec(row)['name'] for row in source_rows]
+                self.store.db.execute('INSERT OR REPLACE INTO organizer_transfer_hints VALUES (?,?)',
+                                      (jid, json.dumps(names, ensure_ascii=False)))
 
     async def cleanup(self, job):
         jid = job['id']

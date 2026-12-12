@@ -98,6 +98,27 @@ test('OrganizerPage reads settings, live.running object, minutes, and exposes sh
   assert.match(src, /logRes\.events/);
 });
 
+test('Organizer exposes independent event, entry polling and full-scan controls and shows their status', () => {
+  const src = readSrc('pages/OrganizerPage.tsx');
+  const form = readSrc('components/OrganizerTriggerSettings.tsx');
+  const cards = readSrc('components/OrganizerProfiles.tsx');
+  const status = readSrc('lib/organizer.ts');
+  for (const field of ['transfer_trigger', 'push_trigger', 'poll_trigger', 'poll_seconds',
+                       'merge_seconds', 'merge_max_seconds', 'full_scan', 'minutes']) {
+    assert.ok(form.includes(field) && src.includes('form.' + field));
+  }
+  assert.match(form, /poll_trigger: false/);
+  assert.match(form, /merge_seconds: 15/);
+  assert.match(form, /merge_max_seconds: 60/);
+  assert.match(form, /minutes: 60/);
+  assert.match(src, /triggerError\(form\)/);
+  assert.match(cards, /下次全量补扫/);
+  assert.match(cards, /triggerStatus\(profile\)/);
+  assert.match(status, /profile\.change_count/);
+  assert.match(status, /profile\.push_state/);
+  assert.match(status, /profile\.trigger_label/);
+});
+
 test('Organizer opens the profile grid first and keeps detail and review routes scoped', () => {
   const src = readSrc('pages/OrganizerPage.tsx');
   const cards = readSrc('components/OrganizerProfiles.tsx');
@@ -315,11 +336,34 @@ test('STRM and Organizer pages poll live progress without reloading settings', (
   assert.match(polling, /requestRef\.current\?\.abort\(\)/);
 });
 
+test('STRM cards link to one plan, offer automatic creation and protect running plans', () => {
+  const app = readSrc('App.tsx');
+  const src = readSrc('pages/StrmPage.tsx');
+  const card = readSrc('components/StrmPlanCard.tsx');
+  assert.ok(app.includes('hash.startsWith("#strm/")'));
+  assert.ok(card.includes('#strm/${plan.id}'));
+  assert.ok(card.includes('plan.next_full'));
+  assert.ok(card.includes('plan.pending_count'));
+  assert.match(src, /plans\.map\(renderPlan\)/);
+  assert.match(src, /<RecentItems planId=\{selected\.id\}/);
+  assert.match(src, /找不到这个 STRM 方案/);
+  assert.match(src, /mode: "push"/);
+  assert.ok(src.includes('setPlanForm(newPlan(profiles[0]))'));
+  assert.ok(src.includes('activeId === p.id || starting === p.id'));
+  assert.ok(src.includes('/api/strm/plans/${p.id}'));
+  assert.match(src, /window\.confirm\([\s\S]*已生成的 STRM、NFO、图片会保留[\s\S]*method: "DELETE"/);
+  const html = fs.readFileSync(path.join(STATIC_DIR, 'index.html'), 'utf8');
+  const bundle = fs.readFileSync(path.join(STATIC_DIR, html.match(/src="\/static\/([^"]+\.js)"/)[1]), 'utf8');
+  for (const label of ['#strm/', '新建自动生成方案', '返回 STRM 方案', '确认删除 STRM 方案']) {
+    assert.ok(bundle.includes(label), label);
+  }
+});
+
 test('STRM has a stop action for the current plan and run', () => {
   const strm = readSrc('pages/StrmPage.tsx');
   assert.match(strm, /\/api\/strm\/stop\?plan_id=\$\{planId\}&run_id=\$\{runId\}.*method: "POST"/);
   assert.match(strm, /disabled=\{runId === undefined \|\| stopping\}[\s\S]*stopRun\(p\.id, runId\)[\s\S]*<Square \/> 停止/);
-  assert.match(strm, /stopped: "已停止"/);
+  assert.match(readSrc('components/StrmPlanCard.tsx'), /stopped: "已停止"/);
 });
 
 test('STRM exposes OM cache search and pagination in the production bundle', () => {

@@ -27,6 +27,7 @@ from .cloud import TaskFailed
 from .om_cache import fingerprint_sha1, identity_key
 from .organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB, TMDBRequestPool
 from .organizer_retirement import next_retirement_cleanup, retirement_status
+from .organizer_triggers import OrganizerTriggers, TriggerSettings, TRIGGER_LABELS, automatic
 from . import strm_queue
 from .organizer_rules import RULE_SIZE, RULE_URLS, SEASON, TMDB_TAG, Clues, Review, Rules, filename_quality, parse_name
 
@@ -89,7 +90,7 @@ class OrganizerRecognition(BaseModel):
     expected_version: int | None = Field(default=None, ge=0)
 
 
-class OrganizerSettings(OrganizerRecognition):
+class OrganizerSettings(OrganizerRecognition, TriggerSettings):
     enabled: bool = Field(default=False, strict=True)
     mode: Literal['builtin', 'mp_wash', 'external'] = Field(default='builtin')
     cd2_url: str = Field(default='', max_length=2048)
@@ -101,7 +102,6 @@ class OrganizerSettings(OrganizerRecognition):
     retired_cleanup: bool = Field(default=False, strict=True)
     retired_keep_days: int = Field(default=7, ge=0, le=365, strict=True)
     retired_cleanup_time: str = Field(default='03:00', pattern=r'^(?:[01][0-9]|2[0-3]):[0-5][0-9]$')
-    minutes: int = Field(default=5, ge=1, le=1440, strict=True)
     stable_seconds: int = Field(default=STABLE_SECONDS, ge=0, le=300, strict=True)
     scan_concurrency: int = Field(default=4, ge=1, le=16, strict=True)
     cd2_request_qps: int = Field(default=2, ge=1, strict=True)
@@ -266,6 +266,8 @@ class ScanRun:
     resume_config: list = field(default_factory=list)
     scan_identity: list | None = None
     cursor: ScanCursor | None = None
+    batch: list | None = None
+    missing_hints: set = field(default_factory=set)
     pending_entries: dict[str, Entry] = field(default_factory=dict)
     pending_empty_folders: dict[str, str | None] = field(default_factory=dict)
     backlog_after: str = ''
@@ -290,6 +292,7 @@ class ScanRun:
         return json.dumps({
             'config': self.resume_config, 'identity': self.scan_identity,
             'walk': self.cursor.snapshot() if self.cursor else None,
+            'missing_hints': sorted(self.missing_hints),
             'scanned': self.scanned, 'processed': self.processed, 'results': self.results,
             'stability_due': self.stability_due,
             'pending_entries': [asdict(entry) for entry in self.pending_entries.values()],
@@ -306,6 +309,7 @@ class ScanRun:
         data = json.loads(payload)
         self.resume_config, self.scan_identity = data['config'], data['identity']
         self.cursor = ScanCursor.restore(data['walk']) if data['walk'] is not None else None
+        self.missing_hints = set(data.get('missing_hints', []))
         self.scanned, self.processed = data['scanned'], data['processed']
         self.results = {int(record_id): state for record_id, state in data['results'].items()}
         self.stability_due = data['stability_due']
@@ -759,11 +763,13 @@ class Organizer:
         self.http = http or httpx.AsyncClient(timeout=15, trust_env=False, follow_redirects=False)
         self.tmdb_pool = TMDBRequestPool()
         self.lock, self.sync_lock, self.wake = asyncio.Lock(), asyncio.Lock(), asyncio.Event()
+        self.triggers = OrganizerTriggers(self, VIDEO_EXTENSIONS, SUBTITLE_EXTENSIONS, SUBTITLE_DIR_NAMES)
+        self.request_rates = {}
         self.next_sync = 0
         self.active_run = None
         self.rule_cache = None
         legacy = {**OrganizerSettings().model_dump(), **self.store.get('organizer', {})}
-        due = time.time() + legacy['minutes'] * 60 if legacy['enabled'] else None
+        due = time.time() + legacy['minutes'] * 60 if automatic(legacy) and legacy['full_scan'] else None
         with self.store.db:
             self.store.db.execute('''INSERT INTO organizer_profiles(id,name,settings,next_scan)
                 SELECT 1,?,?,? WHERE NOT EXISTS (SELECT 1 FROM organizer_profiles)''',
@@ -772,13 +778,16 @@ class Organizer:
                                   ('organizer_recognition', json.dumps({k: legacy[k] for k in RECOGNITION_KEYS})))
             self.store.db.execute("""UPDATE organizer_profiles SET next_scan=? WHERE next_scan IS NOT NULL
                 AND instr(json_extract(settings,'$.source'),?)=1
-                AND id IN (SELECT profile_id FROM organizer_runs WHERE state='running')""",
+                AND id IN (SELECT profile_id FROM organizer_runs WHERE state='running'
+                  AND id NOT IN (SELECT run_id FROM organizer_batches))""",
                                   (time.time(), self.guangya_mount() + '/'))
             self.store.db.execute("""UPDATE organizer_runs SET state='interrupted',finished=?,
                 message='服务重启，已提交的 CD2 操作将在下次运行时核对'
                 WHERE state IN ('running','stopping')""", (time.time(),))
             self.store.db.execute('''UPDATE organizer_profiles SET next_scan=NULL
                 WHERE id IN (SELECT profile_id FROM organizer_scan_checkpoints WHERE paused=1)''')
+            self.store.db.execute("""DELETE FROM organizer_batches WHERE run_id NOT IN
+                (SELECT run_id FROM organizer_scan_checkpoints UNION SELECT id FROM organizer_runs WHERE state='queued')""")
 
     def _connect_cd2(self, address, token):
         return CD2(address, token, guangya_mount=self.guangya_mount())
@@ -1054,6 +1063,9 @@ class Organizer:
 
     def validate(self, config):
         validate_cd2_request_qps(config['cd2_request_qps'])
+        triggers = TriggerSettings.model_validate(config)
+        if triggers.merge_seconds > triggers.merge_max_seconds:
+            raise ValueError('最大合并等待时间不能小于事件合并等待时间')
         for key in ('source', 'archive', 'retired', 'processed_dir'):
             if config[key].strip():
                 config[key] = drive_path(config[key])
@@ -1170,7 +1182,10 @@ class Organizer:
             self.store.db.execute('DELETE FROM organizer_files WHERE profile_id=?', (profile_id,))
             self.store.db.execute('DELETE FROM organizer_retirement_runs WHERE profile_id=?', (profile_id,))
             self.store.db.execute('DELETE FROM organizer_retirement_schedule WHERE profile_id=?', (profile_id,))
+            self.triggers.reset(profile_id)
             self.store.db.execute('DELETE FROM organizer_profiles WHERE id=?', (profile_id,))
+        self.request_rates.pop(profile_id, None)
+        self.triggers.changed.set()
         self.wake.set()
 
     def save(self, values, profile_id=1, name=None, *, require_version=False):
@@ -1185,7 +1200,7 @@ class Organizer:
             config = self.checked_config(current, values, profile_id)
             due = profile['next_scan']
             paused = self.store.rows('SELECT 1 FROM organizer_scan_checkpoints WHERE profile_id=? AND paused=1', (profile_id,))
-            if not config['enabled'] or config.get('mode') == 'external' or paused:
+            if not automatic(config) or not config['full_scan'] or paused:
                 due = None
             elif due is None or config['minutes'] != current['minutes']:
                 due = time.time() + config['minutes'] * 60
@@ -1197,7 +1212,15 @@ class Organizer:
             recognition = {k: config[k] for k in RECOGNITION_KEYS}
             recognition_changed = updates_recognition and recognition != current_recognition
             profile_changed = any(config[k] != current[k] for k in config
-                                  if k not in RECOGNITION_KEYS and k not in ('stable_seconds', 'cd2_request_qps'))
+                                  if k not in RECOGNITION_KEYS and k not in TriggerSettings.model_fields
+                                  and k not in ('stable_seconds', 'cd2_request_qps'))
+            if any(config[k] != current[k] for k in ('source', 'cd2_url', 'mode')):
+                self.store.db.execute("""UPDATE organizer_runs SET state='stopped',finished=?,message='方案已变更，取消旧路径的增量整理'
+                    WHERE profile_id=? AND state='queued' AND id IN (SELECT run_id FROM organizer_batches)""",
+                    (time.time(), profile_id))
+                self.triggers.reset(profile_id)
+            elif config['poll_trigger'] != current['poll_trigger']:
+                self.store.db.execute('UPDATE organizer_trigger_state SET baseline=NULL WHERE profile_id=?', (profile_id,))
             self.store.db.execute('UPDATE organizer_profiles SET name=?,settings=?,next_scan=? WHERE id=?',
                                   (profile['name'] if name is None else self.profile_name(name),
                                    self.profile_json(config), due, profile_id))
@@ -1214,17 +1237,20 @@ class Organizer:
             self.stop(profile_id)
         elif self.active_run and self.active_run.profile_id == profile_id and self.active_run.request_rate:
             update_cd2_request_qps(self.active_run.request_rate, config['cd2_request_qps'])
+        self.triggers.changed.set()
         self.wake.set()
 
     def profiles(self):
-        profiles = self.store.rows('''SELECT p.*,s.next_at AS next_retired_cleanup,r.id AS run_id,r.state AS run_state,r.message AS run_message,
+        profiles = self.store.rows('''SELECT p.*,s.next_at AS next_retired_cleanup,r.id AS run_id,r.state AS run_state,r.message AS run_message,r.trigger AS last_trigger,
             (SELECT MAX(started) FROM organizer_runs WHERE profile_id=p.id) AS last_scan
             FROM organizer_profiles p LEFT JOIN organizer_retirement_schedule s ON s.profile_id=p.id LEFT JOIN organizer_runs r
             ON r.id=(SELECT MAX(id) FROM organizer_runs WHERE profile_id=p.id) ORDER BY p.id''')
         for item in profiles:
             config = self.profile_config(item)
             del item['settings']
-            item.update({key: config[key] for key in ('source', 'archive', 'enabled', 'minutes', 'retired_cleanup', 'mode')})
+            item.update({key: config[key] for key in ('source', 'archive', 'enabled', 'minutes', 'full_scan', 'retired_cleanup', 'mode')})
+            item.update(self.triggers.summary(item['id'], config))
+            item['trigger_label'] = TRIGGER_LABELS.get(item['last_trigger'], '')
         return profiles
 
     def review_counts(self, profile_id=None):
@@ -1330,14 +1356,13 @@ class Organizer:
 
     def retry(self, job_id, profile_id=1):
         changed = self.store.execute("""UPDATE organizer_files
-            SET state='waiting',plan='',destination='',cursor=0,message='',updated=?
+            SET state='waiting',plan='',destination='',cursor=0,message='',retry_at=?,updated=?
             WHERE id=? AND profile_id=? AND state='review'
               AND (plan='' OR (cursor=0 AND message=?))""",
-            (time.time(), job_id, profile_id, RETIRE_CONFLICT_ERROR)).rowcount
+            (time.time(), time.time(), job_id, profile_id, RETIRE_CONFLICT_ERROR)).rowcount
         if not changed:
             raise ValueError('只有尚未提交移动的记录可以重新识别')
-        self.store.execute('UPDATE organizer_profiles SET next_scan=? WHERE id=? AND next_scan IS NOT NULL',
-                           (time.time(), profile_id))
+        self.store.execute('UPDATE organizer_trigger_state SET maintenance_at=0 WHERE profile_id=?', (profile_id,))
         self.wake.set()
 
     @staticmethod
@@ -1394,7 +1419,7 @@ class Organizer:
         if not path.startswith(config['source'] + '/'):
             raise ValueError('原文件位于当前待整理目录之外')
         active = self.active_run
-        rate = active.request_rate if active and active.profile_id == profile_id else None
+        rate = active.request_rate if active and active.profile_id == profile_id else self.request_rate(profile_id, config)
         async with self.scan_drive(config, None, request_rate=rate) as drive:
             with cd2_read_lane('status'):
                 source = await self.require_folder(drive, config['source'], False)
@@ -1435,14 +1460,19 @@ class Organizer:
             self.store.db.execute('''UPDATE organizer_files SET scope=?,modified=?,state=?,plan=?,destination=?,
                 cursor=0,retry_count=0,retry_at=0,message=?,review_action=?,updated=? WHERE id=?''',
                                   (scope, entry.modified, state, plan, destination, message, action, now, job_id))
-            scheduled = self.store.db.execute('UPDATE organizer_profiles SET next_scan=? WHERE id=? AND next_scan IS NOT NULL',
-                                              (now, profile_id)).rowcount
+            self.store.db.execute('UPDATE organizer_trigger_state SET maintenance_at=0 WHERE profile_id=?', (profile_id,))
+            scheduled = self.automatic_ready(profile_id, config)
         self.wake.set()
         if not scheduled:
             message += '，继续整理后执行'
         return {'id': job_id, 'state': state, 'message': message}
 
-    def start(self, profile_id, trigger='manual', *, fresh=False):
+    def automatic_ready(self, profile_id, config):
+        return (automatic(config) and (not config['full_scan'] or self.profile(profile_id)['next_scan'] is not None)
+                and not self.store.rows('SELECT 1 FROM organizer_scan_checkpoints WHERE profile_id=? AND paused=1',
+                                        (profile_id,)))
+
+    def start(self, profile_id, trigger='manual', *, fresh=False, batch=None):
         config = self.config(profile_id)
         if config.get('mode') == 'external':
             raise ValueError('当前方案为 MoviePilot V3 外部整理模式，由 MoviePilot 执行整理')
@@ -1455,18 +1485,22 @@ class Organizer:
                 raise ValueError('这条配置已在排队或运行')
             checkpoints = self.store.rows('SELECT run_id,paused,payload FROM organizer_scan_checkpoints WHERE profile_id=?', (profile_id,))
             checkpoint = checkpoints[0] if checkpoints else None
-            if checkpoint and checkpoint['paused'] and trigger == 'scheduled':
+            if checkpoint and checkpoint['paused'] and trigger != 'manual':
                 raise ValueError('这条配置已暂停，等待手动继续')
             if checkpoint and not fresh:
                 if json.loads(checkpoint['payload'])['config'] != checkpoint_settings(config):
                     raise CheckpointChanged('整理目录或连接已变更，请使用全新整理')
                 run_id = checkpoint['run_id']
-                self.store.db.execute("""UPDATE organizer_runs SET state='queued',trigger=?,finished=NULL,message='等待继续整理'
+                self.store.db.execute("""UPDATE organizer_runs SET state='queued',trigger=CASE WHEN id IN
+                    (SELECT run_id FROM organizer_batches) THEN trigger ELSE ? END,finished=NULL,message='等待继续整理'
                     WHERE id=?""", (trigger, run_id))
             else:
                 self.store.db.execute('DELETE FROM organizer_scan_checkpoints WHERE profile_id=?', (profile_id,))
+                self.store.db.execute('DELETE FROM organizer_batches WHERE profile_id=?', (profile_id,))
                 run_id = self.store.db.execute("""INSERT INTO organizer_runs(profile_id,trigger,state,created,message)
                     VALUES (?,?,'queued',?,'等待整理')""", (profile_id, trigger, time.time())).lastrowid
+                if batch is not None:
+                    self.triggers.claim(profile_id, run_id, batch)
         self.wake.set()
         return run_id
 
@@ -1486,9 +1520,11 @@ class Organizer:
                 (now, profile_id, queued_run_id, queued_run_id))
             if queued_run_id is not None and not cancelled.rowcount:
                 raise ValueError('排队任务已变化，请刷新后查看')
+            if cancelled.rowcount:
+                self.triggers.cancel_queued(profile_id, now)
             self.store.db.execute('UPDATE organizer_profiles SET next_scan=? WHERE id=?',
-                                  (now + config['minutes'] * 60 if config['enabled'] and
-                                   config['mode'] != 'external' and not held else None, profile_id))
+                                  (now + config['minutes'] * 60 if automatic(config) and
+                                   config['full_scan'] and not held else None, profile_id))
             if run:
                 run.stop.set()
                 self.store.db.execute("UPDATE organizer_runs SET state='stopping',message=? WHERE id=?",
@@ -1564,6 +1600,8 @@ class Organizer:
         try:
             config = self.config(run.profile_id)
             checkpoint = self.store.rows('SELECT payload FROM organizer_scan_checkpoints WHERE run_id=?', (run.id,))
+            run.batch = self.triggers.load_batch(run.id, run.profile_id,
+                                                 waited_for_transfer=not checkpoint and record.get('message') == WAITING_CLOUD)
             if checkpoint:
                 run.restore(checkpoint[0]['payload'])
                 if run.resume_config != checkpoint_settings(config):
@@ -1571,9 +1609,12 @@ class Organizer:
             else:
                 run.resume_config = checkpoint_settings(config)
             guangya = config['source'].startswith(self.guangya_mount() + '/')
+            label = TRIGGER_LABELS.get(record['trigger'], '整理')
             self.note(run, '从已保存的断点继续整理' if run.resumed else
-                      ('立即开始 · 开始扫描' if record['trigger'] == 'manual' else '定时整理 · 开始扫描'))
-            await self.scan(profile_id=run.profile_id, run=run, finish_stability=record['trigger'] == 'manual' or guangya)
+                      (f'{label} · 定向核对 {len(run.batch)} 个路径' if run.batch else
+                       '复核到期记录' if run.batch is not None else f'{label} · 开始扫描'))
+            await self.scan(profile_id=run.profile_id, run=run,
+                            finish_stability=record['trigger'] == 'manual' or guangya or run.batch is not None)
             run.check()
             counts = Counter(run.results.values())
             pending = sum(counts[k] for k in ('review', 'uncertain', 'planned', 'waiting')) + run.unstable
@@ -1602,11 +1643,11 @@ class Organizer:
                     now = time.time()
                     recover = state == 'interrupted' and config['source'].startswith(self.guangya_mount() + '/') and not run.stop.is_set()
                     due = now if recover else now + config['minutes'] * 60
-                    if state == 'done' and self.store.rows('''SELECT 1 FROM organizer_profiles p
-                        WHERE p.id=? AND p.next_scan>? AND p.next_scan<=? AND EXISTS (
-                            SELECT 1 FROM organizer_files f WHERE f.profile_id=p.id AND f.review_action<>''
-                            AND f.state IN ('waiting','planned'))''', (run.profile_id, attempt_started, now)):
-                        due = now
+                    if run.batch is not None:
+                        deadline = self.profile(run.profile_id)['next_scan']
+                        if deadline is not None:
+                            due = deadline
+                        self.triggers.finish(run, state, now)
                     has_work = run.cursor is not None or run.pending_entries or run.stability_due
                     if (state in ('paused', 'interrupted') or (state == 'failed' and has_work)) and run.resume_config:
                         self.store.db.execute('''INSERT OR REPLACE INTO organizer_scan_checkpoints
@@ -1614,10 +1655,11 @@ class Organizer:
                                               (run.profile_id, run.id, run.checkpoint(), run.scanned, run.processed, state == 'paused', now))
                     else:
                         self.store.db.execute('DELETE FROM organizer_scan_checkpoints WHERE profile_id=?', (run.profile_id,))
+                        self.store.db.execute('DELETE FROM organizer_batches WHERE run_id=?', (run.id,))
                     self.store.db.execute('UPDATE organizer_runs SET state=?,finished=?,message=? WHERE id=?',
                                           (state, now, message, run.id))
                     self.store.db.execute('UPDATE organizer_profiles SET next_scan=? WHERE id=?',
-                                          (due if config['enabled'] and config['mode'] != 'external'
+                                          (due if automatic(config) and config['full_scan']
                                            and state != 'paused' else None, run.profile_id))
                     self.store.db.execute('INSERT INTO organizer_events(run_id,created,level,message) VALUES (?,?,?,?)',
                                           (run.id, now, 'error' if state == 'failed' else 'info', message))
@@ -1639,33 +1681,75 @@ class Organizer:
                                           (row['id'], time.time(), 'info', f'{source} · {WAITING_CLOUD}'))
         return None
 
+    def schedule_due(self, now):
+        profiles = self.store.rows("""SELECT p.*, c.run_id AS checkpoint, b.run_id AS batch,
+                r.trigger, r.finished, s.retry_at FROM organizer_profiles p
+            LEFT JOIN organizer_scan_checkpoints c ON c.profile_id=p.id
+            LEFT JOIN organizer_batches b ON b.run_id=c.run_id
+            LEFT JOIN organizer_runs r ON r.id=c.run_id
+            LEFT JOIN organizer_trigger_state s ON s.profile_id=p.id
+            WHERE coalesce(c.paused,0)=0 AND NOT EXISTS (
+                SELECT 1 FROM organizer_runs a WHERE a.profile_id=p.id AND a.state IN ('queued','running','stopping'))
+            ORDER BY p.next_scan IS NULL,p.next_scan,p.id""")
+        for profile in profiles:
+            pid = profile['id']
+            config = self.profile_config(profile)
+            full = profile['next_scan'] is not None and profile['next_scan'] <= now
+            if not automatic(config) or not config['full_scan']:
+                if full:
+                    self.store.execute('UPDATE organizer_profiles SET next_scan=NULL WHERE id=?', (pid,))
+                if not automatic(config):
+                    continue
+                full = False
+            if profile['batch']:
+                if (profile['retry_at'] or 0) > now:
+                    continue
+                trigger, batch = profile['trigger'], None
+            elif full:
+                trigger, batch = 'scheduled', None
+            else:
+                if not self.automatic_ready(pid, config):
+                    continue
+                if profile['checkpoint'] and (config['full_scan'] or now < (profile['finished'] or 0) + 60):
+                    continue
+                pending = self.triggers.due(pid, config, now)
+                if pending is None:
+                    continue
+                # Keep the existing cursor when an interrupted manual run owns
+                # it. New events remain queued until that run has converged.
+                trigger, batch = (profile['trigger'], None) if profile['checkpoint'] else pending
+            try:
+                self.start(pid, trigger, batch=batch)
+            except CheckpointChanged:
+                self.start(pid, 'scheduled', fresh=True)
+            return True
+        return False
+
     async def run(self):
+        supervisor = asyncio.create_task(self.triggers.supervise())
+        try:
+            await self.run_scheduler()
+        finally:
+            supervisor.cancel()
+            await asyncio.gather(supervisor, return_exceptions=True)
+
+    async def run_scheduler(self):
         while True:
             self.wake.clear()
+            self.triggers.next_merge = None
             now = time.time()
             if not self.lock.locked():
                 queued = self.ready_run()
                 if queued:
                     await self.execute_run(queued)
                     continue
-                due = self.store.rows("""SELECT id FROM organizer_profiles p WHERE next_scan<=? AND NOT EXISTS
-                    (SELECT 1 FROM organizer_runs r WHERE r.profile_id=p.id AND r.state IN ('queued','running','stopping'))
-                    AND NOT EXISTS (SELECT 1 FROM organizer_scan_checkpoints c WHERE c.profile_id=p.id AND c.paused=1)
-                    ORDER BY next_scan,id LIMIT 1""", (now,))
-                if due:
-                    # Older versions could leave a timer on an external profile.
-                    if self.config(due[0]['id'])['mode'] == 'external':
-                        self.store.execute('UPDATE organizer_profiles SET next_scan=NULL WHERE id=?', (due[0]['id'],))
-                        continue
-                    try:
-                        self.start(due[0]['id'], 'scheduled')
-                    except CheckpointChanged:
-                        self.start(due[0]['id'], 'scheduled', fresh=True)
+                if self.schedule_due(now):
                     continue
                 if now >= self.next_sync:
                     self.next_sync = now + 5
-                    profiles = self.store.rows('SELECT settings FROM organizer_profiles WHERE next_scan IS NOT NULL')
-                    if any(self.profile_config(p)['auto_sync'] for p in profiles):
+                    profiles = self.store.rows('SELECT id,settings FROM organizer_profiles')
+                    if any((cfg := self.profile_config(p))['auto_sync'] and self.automatic_ready(p['id'], cfg)
+                           for p in profiles):
                         last = self.store.get('organizer_remote_rules', {}).get('at', 0)
                         self.next_sync = max(last + SYNC_INTERVAL, now + 300)
                         try:
@@ -1674,9 +1758,18 @@ class Organizer:
                         except ValueError as error:
                             logger.warning('Organizer rule sync: %s', error)
             try:
-                await asyncio.wait_for(self.wake.wait(), timeout=5)
+                deadline = self.triggers.next_merge
+                timeout = 5 if deadline is None else max(0.01, min(5, deadline - time.time()))
+                await asyncio.wait_for(self.wake.wait(), timeout=timeout)
             except TimeoutError:
                 pass
+
+    def request_rate(self, profile_id, config):
+        if profile_id not in self.request_rates:
+            self.request_rates[profile_id] = CD2RequestRate(config['cd2_request_qps'])
+        rate = self.request_rates[profile_id]
+        update_cd2_request_qps(rate, config['cd2_request_qps'])
+        return rate
 
     @asynccontextmanager
     async def scan_drive(self, config, run, *, request_rate=None):
@@ -1724,7 +1817,7 @@ class Organizer:
             lookup = None if mode == 'mp_wash' else TMDB(
                 self.http, config, rules, store=self.store, profile_id=profile_id,
                 run_id=run.id if run else None, preview=preview, pool=self.tmdb_pool)
-            async with self.scan_drive(config, run) as read_drive:
+            async with self.scan_drive(config, run, request_rate=self.request_rate(profile_id, config)) as read_drive:
                 # Keep archive snapshots on the writer side when directory reads overlap a move.
                 drive = CachedDrive(read_drive)
                 if run:
@@ -1745,6 +1838,8 @@ class Organizer:
                     if run.scan_identity is not None and run.scan_identity != scan_identity:
                         raise CheckpointChanged('源目录或归档目录身份已变化，请使用全新整理')
                     run.scan_identity = scan_identity
+                    self.store.execute("""INSERT INTO organizer_trigger_state(profile_id,scope) VALUES (?,?)
+                        ON CONFLICT(profile_id) DO UPDATE SET scope=excluded.scope""", (profile_id, scope))
                 self.store.execute("""UPDATE organizer_files SET state='review',plan='',destination='',message=?,updated=?
                     WHERE profile_id=? AND scope<>? AND cursor=0 AND (
                         (review_action='remove' AND state='planned') OR (review_action='reprocess' AND state='waiting')
@@ -1982,13 +2077,22 @@ class Organizer:
             try:
                 for entry in replay:
                     await put_check((entry, False, True))
+                if state.batch is not None and state.cursor is None:
+                    state.missing_hints.clear()
+                    seeds = await self.triggers.resolve(read_drive, source, state)
+                    if seeds == [source]:
+                        self.note(state, '转存线索不足，补查源目录', 'warning')
+                    else:
+                        state.cursor = ScanCursor([], {source.id}, entries=seeds)
+                    if state.missing_hints:
+                        self.note(state, f'CD2 暂未列出 {len(state.missing_hints)} 个路径，稍后定向复查', 'warning')
                 walker = (self.walk_targeted(read_drive, source, only_paths, state, failures=directory_failures)
                           if only_paths else self.walk(read_drive, source, state, concurrency=config['scan_concurrency'],
                                                        before_listing=wait_for_discovery_capacity,
                                                        on_empty=enqueue_empty_folder if config['retired'] or native_empty_folders else None))
                 async with aclosing(walker):
                     async for entry in walker:
-                        await enqueue(entry, fresh=bool(only_paths))
+                        await enqueue(entry, fresh=bool(only_paths) or (state.batch is not None and not state.resumed))
             except ScanStopped:
                 return
             except Exception as error:
@@ -2611,7 +2715,8 @@ class Organizer:
             if before_listing is not None:
                 await before_listing()
             with cd2_read_lane('directory', borrow_idle=True):
-                return await drive.children(directory, refresh=(directory == root.path))
+                return await drive.children(directory, refresh=(directory == root.path or
+                                                                 (run is not None and run.batch is not None)))
 
         def _schedule_prefetch():
             # Prefetch from the top of the DFS stack (end of pending list) up to concurrency limit.
@@ -2640,7 +2745,19 @@ class Organizer:
                         done, _ = await asyncio.wait({current_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
                         if stop_task in done:
                             raise ScanStopped
-                    entries = await current_task
+                    try:
+                        entries = await current_task
+                    except DriveError as error:
+                        if (not run or run.batch is None or directory == root.path
+                                or error.operation != 'GetSubFiles' or error.grpc_code != 'NOT_FOUND'):
+                            raise
+                        # A folder may leave the source after the parent was read.
+                        # Never send it to empty-directory cleanup or pin a failed cursor.
+                        self.note(run, f'增量目录已不在原位置，跳过 · {directory}')
+                        cursor.pending.pop()
+                        cursor.pending_directory_ids.pop(directory, None)
+                        current_task = None
+                        continue
                     current_task = None
                     if not entries and on_empty is not None and directory != root.path:
                         on_empty(directory, cursor.pending_directory_ids.get(directory))

@@ -1012,6 +1012,41 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
         # Local generated STRM file is preserved
         self.assertTrue((self.out / STREAM).is_file())
 
+    def test_deleted_plan_link_cannot_target_a_new_plan(self):
+        other = self.strm.save(self.settings.model_copy(update={'output': 'another'}))
+        self.strm.delete(other)
+        self.strm.delete(self.plan)
+        new = self.strm.save(self.settings)
+        self.assertGreater(new, other)
+        with self.assertRaisesRegex(ValueError, '不存在'):
+            self.strm.delete(other)
+        self.assertEqual(list(self.strm.plans()), [new])
+
+    async def test_plan_cards_report_actual_schedule_pending_paths_and_scoped_latest_run(self):
+        from app.strm_queue import handoff
+        self.strm.save(self.settings.model_copy(update={'mode': 'poll', 'poll_minutes': 7}), self.plan)
+        await self.scan()
+        run = await self.scan()
+        other = self.strm.save(self.settings.model_copy(update={
+            'mode': 'push', 'output': 'other', 'push_token': 'test-push-secret', 'emby_token': 'test-emby-secret',
+        }))
+        with self.store.db as db:
+            handoff(db, 1, SOURCE + '/' + FILE)
+        schedule = dict(self.strm.next_full)
+        poll, push = self.strm.status()['plans']
+        self.assertEqual(poll['last_run']['id'], run['id'])
+        self.assertEqual(poll['last_run']['state'], 'done')
+        self.assertEqual(poll['next_full'], run['finished'] + 420)
+        self.assertEqual((poll['profile_id'], poll['poll_minutes'], poll['pending_count']), (1, 7, 0))
+        self.assertEqual((push['id'], push['push_rescan_enabled'], push['pending_count']), (other, False, 1))
+        self.assertIsNone(push['last_run'])
+        self.assertIsNone(push['next_full'])
+        self.assertNotIn('test-push-secret', str(push))
+        self.assertNotIn('test-emby-secret', str(push))
+        self.assertEqual(self.strm.next_full, schedule)
+        self.strm.delete(other)
+        self.assertNotIn(other, self.strm.pending)
+
     async def test_status_reports_today_month_and_total_strm_counts(self):
         await self.scan()
         st = self.strm.status()

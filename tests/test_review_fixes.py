@@ -197,6 +197,7 @@ class ReviewFixesRegressionTests(unittest.IsolatedAsyncioTestCase):
                              [('strm.mkv', 'eyJh…0987')])
 
     def test_failed_recognition_version_write_rolls_back_both_settings(self):
+        original_minutes = self.organizer.config()['minutes']
         initial = self.organizer.save_recognition({'tmdb_token': 'initial-key'})
         version = initial['recognition_version']
         self.store.db.execute("""CREATE TRIGGER fail_recognition_version BEFORE INSERT ON settings
@@ -207,7 +208,7 @@ class ReviewFixesRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.organizer.save({'tmdb_token': 'new-key', 'expected_version': version, 'minutes': 11})
         self.assertEqual(self.organizer.recognition_config()['tmdb_token'], 'initial-key')
         self.assertEqual(self.organizer.recognition_version(), version)
-        self.assertEqual(self.organizer.config()['minutes'], 5)
+        self.assertEqual(self.organizer.config()['minutes'], original_minutes)
 
     async def test_p1_malformed_episode_range_does_not_abort_whole_scan(self):
         raw = CountingFakeDrive({

@@ -29,6 +29,7 @@ const VALID_PAGES = new Set<PageId>([
 
 function readHashPage(hash: string): PageId {
   if (hash.startsWith("#organizer/")) return "organizer"
+  if (hash.startsWith("#strm/")) return "strm"
   const h = hash.replace(/^#/, "") as PageId
   return VALID_PAGES.has(h) ? h : "overview"
 }
@@ -164,7 +165,7 @@ export function App() {
         {page === "jobs" && <JobsPage initialFilter={jobFilter} />}
         {page === "sources" && <SourcesPage state={state} onRefresh={loadState} />}
         {page === "organizer" && <OrganizerPage route={route} />}
-        {page === "strm" && <StrmPage />}
+        {page === "strm" && <StrmPage key={route} route={route} />}
         {page === "cleanup" && <CleanupPage state={state} onRefresh={loadState} />}
         {page === "telegram" && <TelegramPage state={state} onRefresh={loadState} />}
         {page === "cloud" && (

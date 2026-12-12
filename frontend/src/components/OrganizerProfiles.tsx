@@ -7,7 +7,7 @@ import { Input } from "@/components/ui/input"
 import { Sheet } from "@/components/ui/sheet"
 import { toast } from "@/components/ui/toaster"
 import { api, fmtTime } from "@/lib/api"
-import { nextScan, profileActivity, profileStatus, type OrganizerLive, type OrganizerProfile, type ProfileActivity } from "@/lib/organizer"
+import { nextScan, profileActivity, profileStatus, triggerStatus, type OrganizerLive, type OrganizerProfile, type ProfileActivity } from "@/lib/organizer"
 import { useLiveStatus } from "@/lib/use-live-status"
 
 interface ProfilesOverview {
@@ -144,10 +144,11 @@ function ProfileCard({ profile, activity, disabled, onChange, lastProfile, onDel
             <dd className="mt-1 text-[13px] font-medium tabular-nums">{fmtTime(profile.last_scan)}</dd>
           </div>
           <div>
-            <dt className="flex items-center gap-1 text-xs text-muted-foreground"><CalendarClock className="size-3.5" />下次整理</dt>
+            <dt className="flex items-center gap-1 text-xs text-muted-foreground"><CalendarClock className="size-3.5" />下次全量补扫</dt>
             <dd className="mt-1 text-[13px] font-medium tabular-nums">{nextScan(profile, activity)}</dd>
           </div>
         </dl>
+        {local && profile.enabled && <p className="mt-2 text-xs leading-relaxed text-muted-foreground">{triggerStatus(profile)}</p>}
         <div className="mt-2 flex items-center justify-between gap-2 border-t border-border/70 pt-2 text-xs">
           <p className={`truncate ${failed ? "text-destructive" : "text-muted-foreground"}`} title={summary}>
             {summary}

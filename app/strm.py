@@ -402,8 +402,10 @@ class Strm:
             if under(config['emby_root'], config['mount']) or under(config['mount'], config['emby_root']):
                 raise ValueError('媒体库通知路径必须对应本地 STRM 输出目录')
         if plan_id is None:
-            plan_id = self.store.execute('INSERT INTO strm_plans(settings) VALUES (?)',
-                                         (json.dumps(config, ensure_ascii=False),)).lastrowid
+            # A bookmarked card or an old confirmation dialog must never target a replacement plan.
+            plan_id = self.store.execute('''INSERT INTO strm_plans(id,settings)
+                SELECT max(coalesce(max(id),0),?)+1,? FROM strm_plans''',
+                (self.store.get('strm_max_deleted_id', 0), json.dumps(config, ensure_ascii=False))).lastrowid
         else:
             self.store.execute('UPDATE strm_plans SET settings=? WHERE id=?',
                                (json.dumps(config, ensure_ascii=False), plan_id))
@@ -443,6 +445,9 @@ class Strm:
         self.next_full.pop(plan_id, None)
         self.connections.pop(plan_id, None)
         with self.store.db:
+            if plan_id > self.store.get('strm_max_deleted_id', 0):
+                self.store.db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)',
+                                      ('strm_max_deleted_id', json.dumps(plan_id)))
             self.store.db.execute('DELETE FROM strm_events WHERE plan_id=?', (plan_id,))
             self.store.db.execute('DELETE FROM organizer_lookup_calls WHERE strm_plan_id=?', (plan_id,))
             self.store.db.execute(
@@ -478,8 +483,19 @@ class Strm:
         profiles = self.organizer.profiles()
         plans = self.plans()
         stats, by_plan = self.strm_counts()
+        latest = {r['plan_id']: r for r in self.store.rows('''
+            SELECT r.plan_id,r.id,r.trigger,r.state,r.started,r.finished,r.generated,r.unchanged,r.issues
+            FROM strm_plans p JOIN strm_runs r ON r.id=(
+                SELECT id FROM strm_runs WHERE plan_id=p.id ORDER BY id DESC LIMIT 1)''')}
+        pending = {r['plan_id']: r for r in self.store.rows('''
+            SELECT plan_id,COUNT(*) n,MIN(due) due FROM strm_push_pending GROUP BY plan_id''')}
         summary = [{'id': i, 'name': c['name'], 'mode': c['mode'], 'source': c['source'], 'output': c['output'],
                     'output_path': self.output_path(c['output']).as_posix(),
+                    'profile_id': c['profile_id'], 'poll_minutes': c.get('poll_minutes', 30),
+                    'push_rescan_enabled': c.get('push_rescan_enabled', False),
+                    'next_full': self.next_full.get(i), 'last_run': latest.get(i),
+                    'pending_count': pending[i]['n'] if i in pending else 0,
+                    'next_push': pending[i]['due'] if i in pending else None,
                     'connection': self.connections.get(i, ''), 'running': i == self.plan_running,
                     **by_plan.get(i, {'today': 0, 'month': 0, 'total': 0})}
                    for i, c in plans.items()]
@@ -1270,9 +1286,9 @@ class Strm:
                             if self.plans().get(plan_id) != config:
                                 return
                             self.queue(plan_id, config['source'], change, config['push_delay'])
-                self.connections[plan_id] = 'CD2 消息已断开，使用定时补扫'
+                self.connections[plan_id] = 'CD2 消息已断开，等待重连'
             except (DriveError, ValueError) as error:
-                self.connections[plan_id] = str(error) + '，使用定时补扫'
+                self.connections[plan_id] = str(error) + '，等待重连'
             await asyncio.sleep(30)
 
     @staticmethod

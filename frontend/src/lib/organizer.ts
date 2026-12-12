@@ -45,6 +45,12 @@ export interface OrganizerProfile {
   enabled: boolean
   mode: string
   minutes: number
+  full_scan: boolean
+  change_count: number
+  push_state: "off" | "connecting" | "listening" | "retrying"
+  poll_state: "off" | "waiting" | "ready" | "retrying"
+  trigger_label: string
+  last_trigger: string | null
   last_scan: number | null
   next_scan: number | null
   run_state: string | null
@@ -70,7 +76,7 @@ export function profileStatus(profile: OrganizerProfile, { running, queued, chec
   if (queued) return "排队中"
   if (profile.mode === "external") return "外部整理"
   if (!profile.enabled) return "未启用"
-  if (checkpoint && !profile.next_scan) return "已暂停"
+  if (checkpoint && profile.run_state === "paused") return "已暂停"
   if (profile.run_state === "failed") return "上次失败"
   if (checkpoint) return "有断点"
   return "空闲"
@@ -80,8 +86,17 @@ export function nextScan(profile: OrganizerProfile, { running, queued, checkpoin
   if (profile.mode === "external") return "由 MoviePilot 调度"
   if (!profile.enabled) return "未启用"
   if (running?.pausing) return "等待手动继续"
-  if (running || queued) return `本轮结束 ${profile.minutes} 分钟后`
+  if (profile.full_scan === false) return "已关闭"
+  if ((running || queued) && ["manual", "scheduled"].includes(profile.last_trigger ?? "")) return `本轮结束 ${profile.minutes} 分钟后`
   if (!profile.next_scan) return checkpoint ? "等待手动继续" : "尚未安排"
   if (profile.next_scan * 1000 <= Date.now()) return "等待调度"
   return fmtTime(profile.next_scan)
+}
+
+export function triggerStatus(profile: OrganizerProfile) {
+  if (!profile.enabled || profile.mode === "external") return ""
+  const push = { off: "", connecting: "推送连接中", listening: "推送监听中", retrying: "推送重连中" }
+  const poll = { off: "", waiting: "等待轮询", ready: "入口轮询中", retrying: "轮询重试中" }
+  return [profile.trigger_label && `触发来源 ${profile.trigger_label}`,
+    push[profile.push_state], poll[profile.poll_state], `待核对路径 ${profile.change_count ?? 0}`].filter(Boolean).join(" · ")
 }

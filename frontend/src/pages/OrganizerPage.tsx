@@ -6,7 +6,8 @@ import { useLiveStatus } from "@/lib/use-live-status"
 import { OrganizerTrafficCard } from "@/components/OrganizerTrafficCard"
 import { OrganizerNameMemory, OrganizerReviewRecords } from "@/components/OrganizerRecords"
 import { OrganizerProfiles, OrganizerRunButtons } from "@/components/OrganizerProfiles"
-import { profileActivity, profileStatus, type OrganizerLive } from "@/lib/organizer"
+import { profileActivity, profileStatus, triggerStatus, type OrganizerLive } from "@/lib/organizer"
+import { OrganizerTriggerSettings, triggerDefaults, triggerError } from "@/components/OrganizerTriggerSettings"
 import { TmdbRequestLog } from "@/components/TmdbRequestLog"
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button, buttonVariants } from "@/components/ui/button"
@@ -124,7 +125,7 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
     retired_keep_days: 7,
     cd2_request_qps: 2,
     stable_seconds: 5,
-    minutes: 5,
+    ...triggerDefaults,
   })
 
   const [tmdbCredentials, setTmdbCredentials] = React.useState<TMDBCredentialRow[]>([])
@@ -189,7 +190,7 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
             retired_keep_days: s.retired_keep_days ?? 7,
             cd2_request_qps: s.cd2_request_qps ?? 2,
             stable_seconds: s.stable_seconds ?? 5,
-            minutes: s.minutes ?? 5,
+            ...Object.fromEntries(Object.entries(triggerDefaults).map(([key, value]) => [key, s[key] ?? value])),
           })
           setLoadedProfileId(org.profile?.id ?? targetProfileId)
           if (recognitionEditor.open || recognitionEditor !== recognitionEditorRef.current) return
@@ -257,6 +258,11 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
       toast.error("CD2 请求并发数需要填写大于等于 1 的整数")
       return
     }
+    const error = triggerError(form)
+    if (error) {
+      toast.error(error)
+      return
+    }
     cfgSavingRef.current = true
     setCfgSaving(true)
     try {
@@ -273,6 +279,13 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
         cd2_request_qps: requestQps,
         stable_seconds: stableSeconds,
         minutes: Number(form.minutes),
+        full_scan: form.full_scan,
+        transfer_trigger: form.transfer_trigger,
+        push_trigger: form.push_trigger,
+        poll_trigger: form.poll_trigger,
+        poll_seconds: Number(form.poll_seconds),
+        merge_seconds: Number(form.merge_seconds),
+        merge_max_seconds: Number(form.merge_max_seconds),
       }
       if (form.cd2_token) payload.cd2_token = form.cd2_token
       await api(`/api/organizer/settings?profile_id=${profileId}`, {
@@ -490,7 +503,8 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
           </CardHeader>
           <div className="text-sm font-mono truncate">{data.settings?.archive || "未配置"}</div>
           <div className="text-xs text-muted-foreground font-mono truncate">
-            CD2：{data.settings?.cd2_url || "未配置"} · 每 {data.settings?.minutes ?? 5} 分钟
+            CD2 {data.settings?.cd2_url || "未配置"} · {data.settings?.full_scan === false ? "全量补扫已关闭" : `每 ${data.settings?.minutes ?? 60} 分钟全量补扫`}
+            {data.profile && <span className="mt-1 block">{triggerStatus(data.profile)}</span>}
           </div>
         </Card>
 
@@ -754,8 +768,8 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
             <Input maxLength={100} value={form.name ?? ""} onChange={e => setForm((f: any) => ({ ...f, name: e.target.value }))} />
           </label>
           <div className="flex items-center justify-between py-1 text-xs">
-            <span className="font-medium">启用定时自动整理</span>
-            <Switch checked={form.enabled} onCheckedChange={(v) => setForm((f: any) => ({ ...f, enabled: v }))} />
+            <span className="font-medium">启用自动整理</span>
+            <Switch aria-label="启用自动整理" checked={form.enabled} onCheckedChange={(v) => setForm((f: any) => ({ ...f, enabled: v }))} />
           </div>
           <div className="flex flex-col gap-1">
             <label className="text-xs font-medium">CD2 地址</label>
@@ -791,8 +805,8 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
               onChange={(e) => setForm((f: any) => ({ ...f, archive: e.target.value }))}
             />
           </div>
-          <div className="grid grid-cols-2 gap-2.5">
-            <div className="flex flex-col gap-1">
+          <OrganizerTriggerSettings form={form} update={patch => setForm((f: any) => ({ ...f, ...patch }))} />
+          <div className="flex flex-col gap-1">
               <label htmlFor="organizer-cd2-request-qps" className="text-xs font-medium">CD2 请求并发数</label>
               <Input
                 id="organizer-cd2-request-qps"
@@ -811,17 +825,6 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
                   超过 5 QPS 可能触发光鸭限流。可继续保存。
                 </p>
               )}
-            </div>
-            <div className="flex flex-col gap-1">
-              <label className="text-xs font-medium">轮询间隔（分钟）</label>
-              <Input
-                type="number"
-                min={1}
-                max={1440}
-                value={form.minutes}
-                onChange={(e) => setForm((f: any) => ({ ...f, minutes: e.target.value }))}
-              />
-            </div>
           </div>
           <div className="flex flex-col gap-1">
             <label htmlFor="organizer-stable-seconds" className="text-xs font-medium">文件稳定观察期（秒）</label>
