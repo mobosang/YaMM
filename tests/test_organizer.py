@@ -1981,6 +1981,131 @@ tv:
             clues, media = await lookup.recognize(entry)
             self.assertEqual((clues.tmdb, clues.season, clues.episodes, media['title']), (8888, 1, (10,), '不为人知的故事'))
 
+    async def test_numbered_episode_titles_share_verified_show_after_first_retired(self):
+        self.scan.save({'wash': True, 'rename': True, 'stable_seconds': 0})
+        self.scan.save_recognition({'ai_url': 'http://ai.local/v1/chat/completions', 'ai_model': 'qwen'})
+        folder = SOURCE + '/【G】灮 阝月 ZHi 夕 卜'
+        season = ARCHIVE + '/电视剧/光阴之外 (2025) [tmdbid-281233]/Season 01'
+        for path in (folder, dirname(dirname(season)), dirname(season), season):
+            self.drive.add_folder(path)
+        self.drive.add(season + '/光阴之外 - S01E01.2160p.mkv', 'resident')
+        names = [
+            '01 为.了.活.着~[4K][HEVC.AAC][2025-12-28].mp4',
+            '13 我应该在船底~[4K][HEVC.AAC][2026.03.14].mp4',
+            '14 “坚不可摧”的盟友~ [4K][HEVC.AAC][2026.03.21].mp4',
+            '15 欠我的都得还 [4K][HEVC.AAC][2026.03.28].mp4',
+            '28~[4K][HEVC.AAC][2026.06.27].mp4',
+            '51~[4K][HEVC.AAC][2026.12.05].mp4',
+        ]
+        for name in names:
+            self.drive.add(f'{folder}/{name}', name[:2])
+        calls, ai = [], []
+        show = {'id': 281233, 'name': '光阴之外', 'first_air_date': '2025-12-28'}
+
+        def handler(request):
+            if request.url.host == 'ai.local':
+                filename = json.loads(json.loads(request.content)['messages'][1]['content'])['filename']
+                ai.append(filename)
+                answer = {'title': '光阴之外', 'year': 2025, 'media_type': 'tv',
+                          'season': 1, 'episodes': [int(filename[:2])]}
+                return httpx.Response(200, json={'choices': [{'message': {'content': json.dumps(answer)}}]})
+            path = request.url.path
+            calls.append((path, request.url.params.get('query')))
+            if path == '/3/tv/281233/season/1':
+                return httpx.Response(200, json={'episodes': [{'episode_number': i} for i in range(1, 52)]})
+            if path == '/3/tv/281233':
+                return httpx.Response(200, json=show)
+            matched = path == '/3/search/tv' and request.url.params.get('query') == '光阴之外'
+            return httpx.Response(200, json={'results': [show] if matched else []})
+
+        await self.scan.http.aclose()
+        self.scan.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        await self.scan.scan()
+        self.assertEqual(ai, [names[0]])
+        self.assertFalse(any(path == '/3/search/movie' for path, _ in calls))
+        self.assertEqual(calls.count(('/3/tv/281233/season/1', None)), 1)
+        self.assertEqual(calls.count(('/3/tv/281233', None)), 1)
+        self.assertFalse(any(query and query[:2].isdigit() for _, query in calls))
+        self.assertIn(RETIRED + '/' + names[0], self.drive.entries)
+        for name in names[1:]:
+            dest = f'{season}/光阴之外 - S01E{name[:2]}.mp4'
+            self.assertEqual(self.drive.entries[dest].id, name[:2])
+        self.assertEqual(self.store.list_name_memory()['total'], 0)
+
+    async def test_numbered_release_checks_each_episode_and_does_not_cache_unverified_ai(self):
+        folder = SOURCE + '/待还原剧名/Season 02'
+        config = {**self.scan.config(), 'ai_url': 'http://ai.local', 'ai_model': 'test'}
+
+        def handler(request):
+            if request.url.path == '/3/search/tv' and request.url.params.get('query') == '样本剧':
+                return httpx.Response(200, json={'results': [{'id': 241, 'name': '样本剧'}]})
+            return self.tmdb_route(request)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            lookup = TMDB(client, config, Rules([RULES], '', ''), store=self.store)
+            guesses = [parse_name('样本剧.S02E02'), parse_name('错误候选.S02E01'), parse_name('样本剧.S02E02')]
+            with patch.object(lookup, 'ai', side_effect=guesses) as ai:
+                with self.assertRaisesRegex(Review, '集号与 AI'):
+                    await lookup.recognize(Entry(folder + '/01 先行版~[4K].mp4', 'early'))
+                with self.assertRaisesRegex(Review, '暂无唯一'):
+                    await lookup.recognize(Entry(folder + '/01 开篇~[4K].mp4', '1'))
+                clues, media = await lookup.recognize(Entry(folder + '/02 再遇~[4K].mp4', '2'))
+                self.assertEqual((clues.tmdb, clues.season, clues.episodes), (241, 2, (2,)))
+                self.assertEqual(media['alias_sample']['raw_alias'], '待还原剧名')
+                with self.assertRaisesRegex(Review, '季集在 TMDB 上未能核实'):
+                    await lookup.recognize(Entry(folder + '/99~[4K].mp4', '99'))
+                self.assertEqual(ai.await_count, 3)
+
+    async def test_numbered_release_respects_other_titles_specials_and_mixed_folders(self):
+        lookup = TMDB(self.tmdb, self.scan.config(), Rules([RULES], '', ''), store=self.store)
+        folder = SOURCE + '/样本剧/Season 02'
+        with patch.object(lookup, 'match', return_value=('tv', 241)):
+            await lookup.recognize(Entry(folder + '/01 开篇~[4K].mp4', '1'))
+
+        async def independent(path):
+            with patch.object(lookup, 'match', side_effect=Review('独立识别')) as match:
+                with self.assertRaisesRegex(Review, '独立识别'):
+                    await lookup.recognize(Entry(path, 'independent'))
+                parent = dirname(path)
+                original = parse_name(splitext(basename(path))[0], basename(parent), basename(dirname(parent)))
+                self.assertEqual(match.await_args.args[0], original, path)
+
+        for filename in ('12 Angry Men (1957).mkv', '02 另一部 (2008)~[4K].mp4', '02 另一部~[4K][1999].mp4',
+                         '02 番外~[4K].mp4', '02 特辑~[4K].mp4', '02-03 连集~[4K].mp4',
+                         '02 SP01~[4K].mp4', '02 另一部 S01E02~[4K].mp4', '02 其他 [tmdbid-77]~[4K].mp4'):
+            await independent(folder + '/' + filename)
+        for base in (SOURCE, SOURCE + '/电影/某影片', SOURCE + '/多部合集', SOURCE + '/样本剧/Season 00'):
+            await independent(base + '/02 单独作品~[4K].mp4')
+
+        # A movie discovered in this scan disqualifies even a previously verified folder.
+        await lookup.recognize(Entry(folder + '/哥斯拉vs碧奥兰蒂 (1989) [tmdbid-18289].mkv', 'movie'))
+        await independent(folder + '/02 另一部~[4K].mp4')
+
+        # The same exclusion applies to mixed history in a fresh scan.
+        for fid in (241, 999):
+            record = self.scan.discover('history', Entry(f'{folder}/{fid}.mkv', str(fid), size=9000), 1)
+            self.scan.update(record['id'], state='done', plan=json.dumps({'tmdb': fid, 'kind': 'tv'}))
+        lookup = TMDB(self.tmdb, self.scan.config(), Rules([RULES], '', ''), store=self.store)
+        await independent(folder + '/02 另一部~[4K].mp4')
+
+    async def test_numbered_release_honors_corrected_and_rejected_file_aliases(self):
+        lookup = TMDB(self.tmdb, self.scan.config(), Rules([RULES], '', ''), store=self.store)
+        folder = SOURCE + '/样本剧'
+        with patch.object(lookup, 'match', return_value=('tv', 241)):
+            await lookup.recognize(Entry(folder + '/03 开篇~[4K].mp4', '3'))
+        # Existing rules remap episodes 3 and 4 to S02E01 and S02E02.
+        episode = Entry(folder + '/04 单片~[4K].mp4', '4')
+        original = dict(title='样本剧', original_title='样本剧', media_type='tv', tmdb_id=241, year=2024)
+        record = self.store.save_name_memory('04单片', '04 单片~', original)
+        self.store.delete_name_memory(record['id'], record['version'])
+        with self.assertRaisesRegex(Review, '人工否定'):
+            await lookup.recognize(episode)
+        corrected = dict(title='哥斯拉vs碧奥兰蒂', original_title='Godzilla', media_type='movie', tmdb_id=18289, year=1989)
+        self.store.save_name_memory('04单片', '04 单片~', corrected)
+        clues, media = await lookup.recognize(episode)
+        self.assertEqual((clues.kind, clues.tmdb, clues.episodes), ('movie', 18289, ()))
+        self.assertEqual(media['memory_hit']['raw_alias'], '04 单片~')
+
     async def test_obfuscated_series_folder_calls_ai_only_once_across_episodes(self):
         ai_calls = 0
 

@@ -28,6 +28,11 @@ EPISODE = re.compile(r'第\s*(\d{1,4})(?:\s*[-~到至]\s*(\d{1,4}))?\s*[集话�
 FANSUB_EPISODE = re.compile(r'(?:\s+-\s+|\[\s*)(\d{1,4})(?:v\d)?(?:\s*\]|\s+(?=\[|\(|\d{3,4}[pi]|4K|WEB|BDRip|BD|HD|END|完|$)|\s*$)', re.I)
 LEADING_NUMERIC_EP = re.compile(r'^(\d{1,4})(?:v\d)?(?:\s*$|[\s._-]+(?:\d{3,4}[pi]|4K|UHD|WEB|Blu|BD|HDR|DV|DoVi|HEVC|H\.?26[45]|AAC|DDP|FLAC|高码|国语|中字))', re.I)
 SPECIAL_EPISODE = re.compile(r'(?<![a-z0-9])(?:SP|OVA|OAD)[ ._-]*(\d{1,3})?(?![a-z0-9])', re.I)
+NUMBERED_RELEASE = re.compile(
+    r'(?P<number>[0-9]{1,3})(?:\s+(?P<caption>[^\s~\[\]][^~\[\]]*?))?'
+    r'(?P<separator>~)?\s*(?P<tags>\[[^\]]+\](?:\s*\[[^\]]+\])*)')
+EPISODE_DATE = re.compile(r'\[\d{4}[.-]\d{2}[.-]\d{2}\]')
+EXTRA_TITLE = re.compile(r'片头|片尾|预告|番外|花絮|特典|特辑|特别篇|剧场版|\b(?:NC)?(?:OP|ED|PV|MV)\d*\b', re.I)
 LEADING_TAGS = re.compile(r'^(?:\s*(?:\[[^\]]{1,48}\]|【[^】]{1,48}】))+\s*')
 TRAILING_GROUP = re.compile(r'-[A-Za-z0-9@._]{2,24}$')
 RELEASE = re.compile(
@@ -181,6 +186,22 @@ def parse_name(stem, parent='', ancestor=''):
     if len(ids) > 1:
         raise Review('文件名和目录给出了不同的 TMDB 编号')
     return Clues(title, year, 'tv' if episodes else '', next(iter(ids), None), season, episodes, en_title)
+
+
+def numbered_release_clues(stem, parent, ancestor):
+    """A show-folder hint only. A leading number alone can be part of a movie title."""
+    match = NUMBERED_RELEASE.fullmatch(unicodedata.normalize('NFKC', stem))
+    if not match or not RELEASE.match(match['tags']) or int(match['number']) in (0, 480, 720):
+        return None
+    if not match['separator'] and not EPISODE_DATE.search(match['tags']):
+        return None
+    if (YEAR.search(EPISODE_DATE.sub('', match[0])) or SEASON.search(match[0]) or EXTRA_TITLE.search(match[0])
+            or _season_from(parent) == 0 or _season_from(ancestor) == 0
+            or re.match(r'[-至到]\s*\d', match['caption'] or '')):
+        return None
+    # A release date such as [2026.03.14] belongs to the episode. Only the
+    # directory can supply the show's year, including for seasons crossing January.
+    return parse_name('E' + match['number'], parent, ancestor)
 
 
 def decode_rules(text, allowed=RULE_FAMILIES):
