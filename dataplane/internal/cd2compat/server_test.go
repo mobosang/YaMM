@@ -44,6 +44,66 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
 }
 
+func TestManagedLinkScopedForwarding(t *testing.T) {
+	s := NewService(nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("Authorization") != "Bearer scoped" {
+			t.Fatal("caller token lost")
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/grpc-web+proto"}},
+			Body: io.NopCloser(bytes.NewBufferString(r.URL.Host))}, nil
+	}))
+	err := s.UpdateConfig(Config{UpstreamCD2URL: "http://cd2:19798", SourceRoots: []string{"/gy"},
+		ManagedLinkPort: 27111, ConfigVersion: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ method, path, host string }{
+		{"GetDownloadUrlPath", "/gy/show.mkv", "127.0.0.1:27111"},
+		{"GetDownloadUrlPath", "/gy2/show.mkv", "cd2:19798"},
+		{"GetSubFiles", "/gy/show.mkv", "cd2:19798"},
+	} {
+		frame := packDataFrame(append(encodeStringField(1, tc.path), encodeBoolField(4, true)...), nil)
+		req := httptest.NewRequest("POST", rpcPrefix+tc.method, bytes.NewReader(frame))
+		req.Header.Set("Authorization", "Bearer scoped")
+		req.Header.Set("Content-Type", "application/grpc-web+proto")
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		if w.Code != 200 || w.Body.String() != tc.host {
+			t.Fatalf("%s %s: %d %s", tc.method, tc.path, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestManagedNativeLinksWithoutUpstream(t *testing.T) {
+	s := NewService(nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "127.0.0.1:27111" {
+			t.Fatalf("unexpected upstream %s", r.URL.Host)
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: http.NoBody}, nil
+	}))
+	if err := s.UpdateConfig(Config{SourceRoots: []string{"/gy"}, ManagedLinkPort: 27111}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		method, path string
+		status       int
+	}{
+		{"GetDownloadUrlPath", "/gy/show.mkv", 200},
+		{"GetDownloadUrlPath", "/other/show.mkv", 503},
+		{"GetSubFiles", "/gy", 503},
+	} {
+		frame := packDataFrame(append(encodeStringField(1, tc.path), encodeBoolField(4, true)...), nil)
+		req := httptest.NewRequest("POST", rpcPrefix+tc.method, bytes.NewReader(frame))
+		req.Header.Set("Authorization", "Bearer scoped")
+		req.Header.Set("Content-Type", "application/grpc-web+proto")
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		if w.Code != tc.status {
+			t.Fatalf("%s %s: got %d", tc.method, tc.path, w.Code)
+		}
+	}
+}
+
 func TestWireArchivePathAndAdvisoryAgentStripping(t *testing.T) {
 	reqMsg := append(encodeStringField(1, "/光鸭云盘/Media/Movie.mkv"), encodeBoolField(4, true)...)
 	reqFrame := packDataFrame(reqMsg, nil)

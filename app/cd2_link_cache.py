@@ -45,6 +45,12 @@ class CD2LinkCache:
                 );
                 CREATE INDEX IF NOT EXISTS link_events_path ON link_events(path, created DESC);
                 CREATE INDEX IF NOT EXISTS link_events_created ON link_events(created DESC);
+                CREATE TABLE IF NOT EXISTS link_attempts (
+                    id INTEGER PRIMARY KEY, path TEXT NOT NULL, created REAL NOT NULL,
+                    provider TEXT NOT NULL, prefetch INTEGER NOT NULL, result TEXT NOT NULL,
+                    elapsed_ms INTEGER NOT NULL, reason TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS link_attempts_created ON link_attempts(created);
             ''')
 
     @contextmanager
@@ -62,7 +68,17 @@ class CD2LinkCache:
             generation, = db.execute('SELECT value FROM cache_generation WHERE id=1').fetchone()
             return None, generation
 
-    def save(self, key, path, response, generation, now):
+    def peek(self, key, now):
+        with self.connection() as db:
+            row = db.execute('''SELECT value, response, created, last_used, expires_at FROM cache_generation
+                LEFT JOIN links ON request_key=? AND expires_at>? WHERE cache_generation.id=1''', (key, now)).fetchone()
+            return dict(row)
+
+    def discard(self, key, created):
+        with self.connection() as db:
+            db.execute('DELETE FROM links WHERE request_key=? AND created=?', (key, created))
+
+    def save(self, key, path, response, generation, now, ttl=LINK_CACHE_SECONDS):
         with self.connection() as db:
             db.execute('DELETE FROM links WHERE expires_at<=?', (now,))
             # A lookup started before clearing the cache must not put its link back.
@@ -70,7 +86,25 @@ class CD2LinkCache:
                 SELECT ?,?,?,?,?,? FROM cache_generation WHERE id=1 AND value=?
                 ON CONFLICT(request_key) DO UPDATE SET path=excluded.path,response=excluded.response,
                     created=excluded.created,expires_at=excluded.expires_at,last_used=excluded.last_used,hits=0''',
-                       (key, path, response, now, now + LINK_CACHE_SECONDS, now, generation))
+                       (key, path, response, now, now + ttl, now, generation))
+
+    def attempt(self, path, provider, prefetch, result, elapsed_ms, reason, user_agent, *, hit=None):
+        """Commit usage, request telemetry and the conditional hit in one transaction."""
+        now = time.time()
+        with self.connection() as db:
+            if hit:
+                key, created = hit
+                if not db.execute('''UPDATE links SET last_used=?,hits=hits+1
+                        WHERE request_key=? AND created=? AND expires_at>?''',
+                                  (now, key, created, now)).rowcount:
+                    return False  # Cleared, expired or replaced while probing.
+            if not prefetch and result in ('fetch', 'hit', 'refresh'):
+                self._record_event(db, path, now, result == 'hit', user_agent)
+            db.execute('''INSERT INTO link_attempts(path,created,provider,prefetch,result,elapsed_ms,reason)
+                VALUES (?,?,?,?,?,?,?)''', (path, now, provider, int(prefetch), result, elapsed_ms, reason))
+            db.execute('DELETE FROM link_attempts WHERE id <= last_insert_rowid() - ?', (MAX_LINK_EVENTS,))
+            db.execute('DELETE FROM link_attempts WHERE created < ?', (now - EVENT_RETENTION_DAYS * 86400,))
+            return True
 
     def page(self, page, page_size=20):
         now = time.time()
@@ -83,8 +117,10 @@ class CD2LinkCache:
             rows = db.execute('''SELECT id,path,created,expires_at,hits,last_used,1 AS usable
                 FROM links WHERE expires_at>? ORDER BY last_used DESC,id DESC LIMIT ? OFFSET ?''',
                               (now, page_size, (page - 1) * page_size))
+            attempts = db.execute('''SELECT id,path,created,provider,prefetch,result,elapsed_ms,reason
+                FROM link_attempts ORDER BY id DESC LIMIT 20''')
             return {'total': total, 'valid': total, 'page': page, 'pages': pages, 'page_size': page_size,
-                    'items': [dict(row) for row in rows]}
+                    'items': [dict(row) for row in rows], 'attempts': [dict(row) for row in attempts]}
 
     def clear(self):
         with self.connection() as db:
@@ -95,20 +131,17 @@ class CD2LinkCache:
         """Record a NovaEmby GetDownloadUrlPath event for per-resource traffic auditing."""
         if not isinstance(path, str) or not path:
             return
-        ua = _clean_ua(user_agent)
-        cutoff = now - EVENT_RETENTION_DAYS * 86400
         with self.connection() as db:
-            db.execute(
-                'INSERT INTO link_events(path, created, cached, user_agent) VALUES (?, ?, ?, ?)',
-                (path, now, int(bool(cached)), ua),
-            )
-            db.execute('DELETE FROM link_events WHERE created < ?', (cutoff,))
-            db.execute(
-                '''DELETE FROM link_events WHERE id <= (
-                    SELECT id FROM link_events ORDER BY id DESC LIMIT 1 OFFSET ?
-                )''',
-                (MAX_LINK_EVENTS,),
-            )
+            self._record_event(db, path, now, cached, user_agent)
+
+    @staticmethod
+    def _record_event(db, path, now, cached, user_agent):
+        db.execute('INSERT INTO link_events(path, created, cached, user_agent) VALUES (?, ?, ?, ?)',
+                   (path, now, int(bool(cached)), _clean_ua(user_agent)))
+        db.execute('DELETE FROM link_events WHERE created < ?', (now - EVENT_RETENTION_DAYS * 86400,))
+        db.execute('''DELETE FROM link_events WHERE id <= (
+            SELECT id FROM link_events ORDER BY id DESC LIMIT 1 OFFSET ?
+        )''', (MAX_LINK_EVENTS,))
 
     def events_for_paths(self, paths):
         """Return aggregated link-fetch audit info keyed by Guangya path."""

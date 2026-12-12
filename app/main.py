@@ -81,7 +81,8 @@ async def lifespan(app):
     except (OSError, sqlite3.Error) as error:
         log.warning('CD2 link cache is unavailable (%s)', type(error).__name__)
         app.state.link_cache = None
-    app.state.nova_cd2 = NovaCD2CompatService(store, app.state.organizer, app.state.link_cache, dataplane=app.state.dataplane)
+    app.state.nova_cd2 = NovaCD2CompatService(store, app.state.organizer, app.state.link_cache,
+                                            dataplane=app.state.dataplane, cloud=cloud)
     app.state.nova_cd2.apply()
     app.state.nova_router = NovaPlayRouterService(store, app.state.strm, dataplane=app.state.dataplane)
     await app.state.nova_router.apply()
@@ -191,6 +192,7 @@ async def lifespan(app):
     await app.state.nova_router.stop()
     app.state.nova_cd2.stop()
     app.state.dataplane.stop()
+    await app.state.nova_cd2.playback.close()
     if app.state.cloud_login_task:
         tasks.append(app.state.cloud_login_task)
     for task in tasks:
@@ -675,9 +677,12 @@ async def organizer_retry(job_id: int, profile_id: int = Query(1, ge=1)):
 
 
 @app.post('/api/media/cache/clear')
-def clear_media_cache():
+async def clear_media_cache():
     try:
-        return {'cleared': link_cache().clear()}
+        cache = link_cache()
+        if app.state.nova_cd2.playback:
+            app.state.nova_cd2.playback.cancel_prefetch()
+        return {'cleared': await asyncio.to_thread(cache.clear)}
     except sqlite3.Error:
         raise HTTPException(503, '直链缓存暂不可用') from None
 

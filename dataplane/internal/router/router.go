@@ -1,10 +1,12 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -24,8 +26,9 @@ const (
 )
 
 var (
-	videoStreamRe = regexp.MustCompile(`(?i)^/(?:emby/)?videos/([^/]+)/(?:original(?:\.[^/]+)?|stream(?:\.[^/]+)?|master\.m3u8|main\.m3u8)$`)
-	authTokenRe   = regexp.MustCompile(`(?i)Token="([^"]+)"`)
+	playbackInfoRe = regexp.MustCompile(`(?i)^/(?:emby/)?items/([^/]+)/playbackinfo/?$`)
+	videoStreamRe  = regexp.MustCompile(`(?i)^/(?:emby/)?videos/([^/]+)/(?:original(?:\.[^/]+)?|stream(?:\.[^/]+)?|master\.m3u8|main\.m3u8)$`)
+	authTokenRe    = regexp.MustCompile(`(?i)Token="([^"]+)"`)
 )
 
 // Config defines runtime routing settings pushed from the Python control plane or CLI.
@@ -66,13 +69,13 @@ type cacheEntry struct {
 }
 
 type snapshot struct {
-	generation      uint64
-	defaultBase     string
-	directBase      string
-	defaultURL      *url.URL
-	directURL       *url.URL
-	prefixes        []string
-	novaAPIKey      string
+	generation  uint64
+	defaultBase string
+	directBase  string
+	defaultURL  *url.URL
+	directURL   *url.URL
+	prefixes    []string
+	novaAPIKey  string
 }
 
 // NormalizePrefixes cleans and deduplicates path prefixes to "/.../" form.
@@ -121,6 +124,23 @@ func ExtractMediaSourceID(r *http.Request) string {
 					return trimmed
 				}
 			}
+		}
+	}
+	if r.Method == http.MethodPost && playbackInfoRe.MatchString(r.URL.Path) && r.Body != nil {
+		const limit = 256 << 10
+		if r.ContentLength > limit {
+			return ""
+		}
+		body := r.Body
+		buf, err := io.ReadAll(io.LimitReader(body, limit+1))
+		// Preserve the original bytes, including unknown-length and oversized bodies.
+		r.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(buf), body), body}
+		var info struct{ MediaSourceID string }
+		if err == nil && len(buf) <= limit && json.Unmarshal(buf, &info) == nil {
+			return strings.TrimSpace(info.MediaSourceID)
 		}
 	}
 	return ""
@@ -334,8 +354,8 @@ func NewService(transport http.RoundTripper) *Service {
 		}
 	}
 	return &Service{
-		cache:    make(map[cacheKey]cacheEntry),
-		cacheTTL: DefaultCacheTTL,
+		cache:     make(map[cacheKey]cacheEntry),
+		cacheTTL:  DefaultCacheTTL,
 		transport: transport,
 		httpClient: &http.Client{
 			Transport: transport,
@@ -512,8 +532,14 @@ func (s *Service) resolveStreamUpstream(ctx context.Context, itemID string, r *h
 func (s *Service) handleProxy(w http.ResponseWriter, r *http.Request) {
 	snap := s.currentSnapshot()
 	targetURL := snap.defaultURL
-	if r.Method == http.MethodGet || r.Method == http.MethodHead {
-		if itemID := MatchVideoItemID(r.URL.Path); itemID != "" {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodPost {
+		itemID := ""
+		if info := playbackInfoRe.FindStringSubmatch(r.URL.Path); info != nil {
+			itemID = info[1]
+		} else if r.Method != http.MethodPost {
+			itemID = MatchVideoItemID(r.URL.Path)
+		}
+		if itemID != "" {
 			matched, snapDirect, snapDefault := s.resolveStreamUpstream(r.Context(), itemID, r)
 			if matched {
 				targetURL = snapDirect

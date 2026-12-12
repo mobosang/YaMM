@@ -45,12 +45,13 @@ var (
 
 // Config defines hot-reloadable CD2 compat proxy settings.
 type Config struct {
-	Enabled        bool     `json:"enabled"`
-	ListenHost     string   `json:"listen_host"`
-	ListenPort     int      `json:"listen_port"`
-	UpstreamCD2URL string   `json:"upstream_cd2_url"`
-	SourceRoots    []string `json:"source_roots"`
-	ConfigVersion  uint64   `json:"config_version,omitempty"`
+	Enabled         bool     `json:"enabled"`
+	ListenHost      string   `json:"listen_host"`
+	ListenPort      int      `json:"listen_port"`
+	UpstreamCD2URL  string   `json:"upstream_cd2_url"`
+	ManagedLinkPort int      `json:"managed_link_port,omitempty"`
+	SourceRoots     []string `json:"source_roots"`
+	ConfigVersion   uint64   `json:"config_version,omitempty"`
 }
 
 // Status reports live state back to the control plane.
@@ -247,12 +248,8 @@ func (s *Service) handlePOST(w http.ResponseWriter, r *http.Request) {
 	upstream := s.upstream
 	roots := append([]string(nil), s.sourceRoots...)
 	cache := s.cache
+	linkPort := s.appliedCfg.ManagedLinkPort
 	s.mu.RUnlock()
-
-	if upstream == "" {
-		http.Error(w, "Upstream not configured", http.StatusServiceUnavailable)
-		return
-	}
 
 	body, err := io.ReadAll(io.LimitReader(r.Body, MaxMessageBytes+1))
 	if err != nil || int64(len(body)) != r.ContentLength {
@@ -263,6 +260,16 @@ func (s *Service) handlePOST(w http.ResponseWriter, r *http.Request) {
 	var path string
 	if method == "GetDownloadUrlPath" {
 		path = ArchivePath(body, roots)
+	}
+	// The managed service shares the application's OAuth session, rate limiter,
+	// STRM index and link cache. Never satisfy its requests from a second cache.
+	if path != "" && linkPort != 0 {
+		upstream = "http://127.0.0.1:" + strconv.Itoa(linkPort)
+		path = ""
+	}
+	if upstream == "" {
+		http.Error(w, "Upstream not configured", http.StatusServiceUnavailable)
+		return
 	}
 	var key string
 	var lock *sync.Mutex
@@ -386,6 +393,9 @@ func (s *Service) handlePOST(w http.ResponseWriter, r *http.Request) {
 }
 
 func sameCD2Config(a, b Config) bool {
+	if a.ManagedLinkPort != b.ManagedLinkPort {
+		return false
+	}
 	if a.Enabled != b.Enabled || a.ListenHost != b.ListenHost || a.ListenPort != b.ListenPort || a.UpstreamCD2URL != b.UpstreamCD2URL {
 		return false
 	}
@@ -402,6 +412,9 @@ func sameCD2Config(a, b Config) bool {
 
 // UpdateConfig hot-reloads upstream/source roots and starts/stops the listener.
 func (s *Service) UpdateConfig(cfg Config) error {
+	if cfg.ManagedLinkPort < 0 || cfg.ManagedLinkPort > 65535 || (cfg.ManagedLinkPort != 0 && cfg.ManagedLinkPort == cfg.ListenPort) {
+		return errors.New("invalid managed link port")
+	}
 	roots, err := NormalizeSourceRoots(cfg.SourceRoots)
 	if err != nil {
 		return err
@@ -414,12 +427,13 @@ func (s *Service) UpdateConfig(cfg Config) error {
 		}
 	}
 	normCfg := Config{
-		Enabled:        cfg.Enabled,
-		ListenHost:     strings.TrimSpace(cfg.ListenHost),
-		ListenPort:     cfg.ListenPort,
-		UpstreamCD2URL: upstream,
-		SourceRoots:    roots,
-		ConfigVersion:  cfg.ConfigVersion,
+		ManagedLinkPort: cfg.ManagedLinkPort,
+		Enabled:         cfg.Enabled,
+		ListenHost:      strings.TrimSpace(cfg.ListenHost),
+		ListenPort:      cfg.ListenPort,
+		UpstreamCD2URL:  upstream,
+		SourceRoots:     roots,
+		ConfigVersion:   cfg.ConfigVersion,
 	}
 
 	s.mu.Lock()

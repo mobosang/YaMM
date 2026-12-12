@@ -18,6 +18,10 @@ export function MediaPage() {
     listen_host: "0.0.0.0",
     listen_port: 19799,
     upstream_cd2_url: "",
+    link_provider: "cd2",
+    prefetch_next: false,
+    native_client_token: "",
+    reset_native_token: false,
     auto_sync_organizer_archives: true,
     source_roots: "",
   })
@@ -57,6 +61,10 @@ export function MediaPage() {
           listen_host: c.listen_host || "0.0.0.0",
           listen_port: c.listen_port || 19799,
           upstream_cd2_url: c.upstream_cd2_url || "",
+          link_provider: c.link_provider || "cd2",
+          prefetch_next: Boolean(c.prefetch_next),
+          native_client_token: "",
+          reset_native_token: false,
           auto_sync_organizer_archives: c.auto_sync_organizer_archives !== false,
           source_roots: Array.isArray(c.source_roots) ? c.source_roots.join("\n") : c.source_roots || "",
         })
@@ -116,7 +124,7 @@ export function MediaPage() {
       if (errMsg) {
         toast.error(errMsg)
       } else {
-        toast.success("CD2 直链兼容配置已保存并应用")
+        toast.success("光鸭播放取链设置已保存并应用")
       }
       loadAll(cachePage.page || 1)
     } catch (err: any) {
@@ -160,7 +168,7 @@ export function MediaPage() {
         <div>
           <h1 className="text-xl font-semibold tracking-tight">NovaEmby 集成</h1>
           <p className="text-[13px] text-muted-foreground mt-0.5">
-            内置 CD2 gRPC-Web 直链兼容缓存与播放路径分流代理，无需维护额外容器。
+            选择光鸭取链方式，设置剧集预取和播放路径分流。
           </p>
         </div>
         <Button variant="outline" size="sm" onClick={() => loadAll(cachePage.page || 1)}>
@@ -173,19 +181,54 @@ export function MediaPage() {
           <form onSubmit={saveCd2} className="flex flex-col gap-3.5">
             <CardHeader>
               <div>
-                <CardTitle>CD2 直链兼容与缓存服务</CardTitle>
-                <CardDescription>自动剥离光鸭直链附加 UA 并复用 5 分钟缓存</CardDescription>
+                <CardTitle>光鸭播放取链</CardTitle>
+                <CardDescription>NovaEmby 继续使用原有 CD2 兼容地址</CardDescription>
               </div>
               <div className="flex items-center gap-2">
                 <Badge variant={status?.cd2_compat?.running ? "success" : "outline"} dot>
                   {status?.cd2_compat?.running ? "运行中" : "未运行"}
                 </Badge>
                 <Switch
+                  aria-label="启用光鸭播放取链"
                   checked={cd2Form.enabled}
                   onCheckedChange={(v) => setCd2Form((f) => ({ ...f, enabled: v }))}
                 />
               </div>
             </CardHeader>
+
+            <div className="grid grid-cols-2 gap-2.5" role="group" aria-label="取链方式">
+              {([["cd2", "CD2 取链"], ["native", "光鸭原生接口"]] as const).map(([value, label]) => (
+                <Button key={value} type="button" variant={cd2Form.link_provider === value ? "default" : "outline"}
+                  aria-pressed={cd2Form.link_provider === value}
+                  onClick={() => setCd2Form((f) => f.link_provider === value ? f :
+                    { ...f, link_provider: value, native_client_token: "", reset_native_token: false })}>{label}</Button>
+              ))}
+            </div>
+            {cd2Form.link_provider === "native" ? (
+              <div className="flex flex-col gap-2">
+                <p className="text-xs text-muted-foreground">使用已登录的光鸭账号和已生成 STRM 的文件 ID。仅接管下方目录内的光鸭播放取链。目录查询仍走 CD2。缺少记录或鉴权失败时不自动切换。</p>
+                {status?.cd2_compat?.native_account_changed &&
+                  <p role="alert" className="text-xs text-destructive">光鸭账号已变更，请核实当前账号与文件索引一致后重新保存。</p>}
+                <label htmlFor="native-link-token" className="text-xs font-medium">NovaEmby 中配置的 CD2 令牌（可选）</label>
+                <Input id="native-link-token" type="password" autoComplete="new-password"
+                  value={cd2Form.native_client_token}
+                  placeholder={status?.cd2_compat?.native_token_saved && !cd2Form.reset_native_token ? "已单独设置，留空保持" : "默认使用对应整理方案的 CD2 令牌"}
+                  onChange={(e) => setCd2Form((f) => ({...f, native_client_token: e.target.value, reset_native_token: false}))}/>
+                <p className="text-xs text-muted-foreground">令牌与整理方案不同或无 CD2 上游时请填写。只保存摘要，用于验证 NovaEmby 请求。</p>
+                {status?.cd2_compat?.native_token_saved && !cd2Form.reset_native_token &&
+                  <button type="button" className="text-left text-xs underline" onClick={() => setCd2Form((f) => ({...f, native_client_token: "", reset_native_token: true}))}>恢复使用整理方案令牌</button>}
+              </div>
+            ) : <p className="text-xs text-muted-foreground">通过 CD2 获取光鸭直链。签名到期时间未知时缓存 5 分钟。</p>}
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <div className="text-xs font-medium">预取同季下一集</div>
+                <p className="mt-1 text-xs text-muted-foreground">{cd2Form.link_provider === "native"
+                  ? "当前集取链成功 3 秒后预取下一集地址，光鸭接口忙时跳过。"
+                  : "按本地时长估算，在片尾前 3 分钟预取。没有时长时跳过。"} 多版本无法区分时跳过。</p>
+              </div>
+              <Switch aria-label="预取同季下一集" checked={cd2Form.prefetch_next}
+                onCheckedChange={(v) => setCd2Form((f) => ({ ...f, prefetch_next: v }))} />
+            </div>
 
             <div className="grid grid-cols-2 gap-2.5">
               <div className="flex flex-col gap-1">
@@ -249,7 +292,7 @@ export function MediaPage() {
             <CardHeader>
               <div>
                 <CardTitle>播放路径分流代理</CardTitle>
-                <CardDescription>命中光鸭前缀直转 302，其余接口原样透传给默认上游</CardDescription>
+                <CardDescription>光鸭的播放准备和视频请求直达 NovaEmby，其余走默认上游</CardDescription>
               </div>
               <div className="flex items-center gap-2">
                 <Badge variant={status?.play_router?.running ? "success" : "outline"} dot>
@@ -339,7 +382,7 @@ export function MediaPage() {
         <CardHeader>
           <div>
             <CardTitle>光鸭直链缓存</CardTitle>
-            <CardDescription>直链复用 5 分钟，共计 {cachePage.total || 0} 条缓存</CardDescription>
+            <CardDescription>按签名有效期缓存，未知时保留 5 分钟。当前有效 {cachePage.total || 0} 条</CardDescription>
           </div>
           <div className="flex items-center gap-2">
             <Button variant="outline" size="sm" onClick={() => loadCache(cachePage.page || 1)}>
@@ -384,7 +427,7 @@ export function MediaPage() {
                 cachePage.items.map((item: any, idx: number) => (
                   <tr key={idx} className="border-b border-border last:border-0 hover:bg-accent/50">
                     <td className="py-2 px-3 font-mono text-xs truncate max-w-[360px]">{item.path || item.key}</td>
-                    <td className="py-2 px-3 text-xs tabular-nums">{fmtTime(item.created_at)}</td>
+                    <td className="py-2 px-3 text-xs tabular-nums">{fmtTime(item.created)}</td>
                     <td className="py-2 px-3 text-xs tabular-nums">{fmtTime(item.expires_at)}</td>
                     <td className="py-2 px-3 text-right text-xs tabular-nums font-medium">{item.hits ?? 0}</td>
                   </tr>
@@ -416,6 +459,30 @@ export function MediaPage() {
               下一页
             </Button>
           </div>
+        </div>
+      </Card>
+      <Card>
+        <CardHeader>
+          <div>
+            <CardTitle>最近取链请求</CardTitle>
+            <CardDescription>最近 20 条，耗时包含排队和失效检查。预取单独标记。</CardDescription>
+          </div>
+          <Button variant="outline" size="sm" onClick={() => loadCache(cachePage.page || 1)}><RefreshCw /> 刷新</Button>
+        </CardHeader>
+        <div className="divide-y rounded-lg border text-xs">
+          {!cachePage.attempts?.length && <div className="p-5 text-center text-muted-foreground">暂无取链记录</div>}
+          {cachePage.attempts?.map((item: any) => (
+            <div key={item.id} className="flex flex-wrap items-center gap-2 px-3 py-2">
+              <span className="text-muted-foreground tabular-nums">{fmtTime(item.created)}</span>
+              <span>{item.provider === "native" ? "光鸭原生" : "CD2"} · {item.prefetch ? "预取" : "播放"}</span>
+              <Badge variant={item.result === "error" ? "outline" : "success"}>
+                {({ hit: "命中缓存", fetch: "获取成功", refresh: "刷新成功", pass: "透传", error: "取链失败" } as Record<string, string>)[item.result]}
+              </Badge>
+              <span className="tabular-nums">{item.elapsed_ms} ms</span>
+              <span className="min-w-0 max-w-full truncate flex-1 basis-56" title={item.path}>{item.path.split("/").pop()}</span>
+              {item.reason && <span className="text-muted-foreground">{item.reason}</span>}
+            </div>
+          ))}
         </div>
       </Card>
     </div>

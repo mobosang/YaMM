@@ -7,6 +7,7 @@ from .proxy import validate_http_environment, ProxyConfigError
 
 ACCOUNT = 'https://account.guangyapan.com/v1'
 API = 'https://api.guangyapan.com/userres/v1'
+DOWNLOAD_API = 'https://api.guangyapan.com/nd.bizuserres.s/v1/get_res_download_url'
 CLIENT_ID = 'aMe-8VSlkrbQXpUR'
 
 
@@ -113,18 +114,29 @@ class Cloud:
 
     async def call(self, path, payload):
         owner = self.store.get('cloud_cache_owner') if path == '/restore_share' else None
+        return await self._call_url(API + path, payload, owner)
+
+    async def download_link(self, file_id, owner):
+        if not owner or not file_id:
+            raise CloudError('缺少光鸭账号或文件 ID')
+        result = await self._call_url(DOWNLOAD_API, {'fileId': str(file_id)}, owner)
+        if not isinstance(result, dict) or owner != self.store.get('cloud_cache_owner'):
+            raise CloudError('光鸭响应无效或账号已切换')
+        return result
+
+    async def _call_url(self, url, payload, owner):
         token = await self.token()
         if owner and self.store.get('cloud_cache_owner') != owner:
-            raise CloudError('光鸭账号已切换，转存已中止')
+            raise CloudError('光鸭账号已切换，转存已中止' if url != DOWNLOAD_API else '光鸭账号已切换')
         try:
-            body = await self.raw(API + path, payload, token)
+            body = await self.raw(url, payload, token)
         except CloudError as error:
             if not error.login:
                 raise
             token = await self.token(force=True)
             if owner and self.store.get('cloud_cache_owner') != owner:
-                raise CloudError('光鸭账号已切换，不能重发转存')
-            body = await self.raw(API + path, payload, token)
+                raise CloudError('光鸭账号已切换，不能重发转存' if url != DOWNLOAD_API else '光鸭账号已切换')
+            body = await self.raw(url, payload, token)
         return check(body).get('data')
 
     async def qr(self):

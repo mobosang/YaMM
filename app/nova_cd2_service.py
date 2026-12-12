@@ -9,6 +9,7 @@ import logging
 import sqlite3
 import struct
 from threading import Lock, Thread
+from typing import Literal
 import time
 from urllib.parse import urlsplit
 
@@ -195,9 +196,6 @@ class CompatHandler(BaseHTTPRequestHandler):
             self.send_error(413)
             return
         upstream = self._upstream()
-        if not upstream:
-            self.send_error(503)
-            return
         self.connection.settimeout(15)
         started = False
         try:
@@ -208,6 +206,24 @@ class CompatHandler(BaseHTTPRequestHandler):
             headers = {key: self.headers[key] for key in FORWARD_HEADERS if key in self.headers}
             headers['Accept-Encoding'] = 'identity'
             path = archive_path(body, self._source_roots()) if method == 'GetDownloadUrlPath' else None
+            playback = getattr(self.server, 'playback', None)
+            if getattr(self.server, 'playback_only', False) or (path and playback is not None):
+                if method != 'GetDownloadUrlPath':
+                    self.send_error(404)
+                    return
+                status, reply_headers, reply = playback.from_thread(body, headers)
+                self.send_response(status)
+                self.send_header('Connection', 'close')
+                self.send_header('Content-Length', str(len(reply)))
+                for k in REPLY_HEADERS:
+                    if k in reply_headers:
+                        self.send_header(k, reply_headers[k])
+                self.end_headers()
+                self.wfile.write(reply)
+                return
+            if not upstream:
+                self.send_error(503)
+                return
             if path:
                 headers['Grpc-Accept-Encoding'] = 'identity'
             cache = getattr(self.server, 'link_cache', None) if path else None
@@ -279,14 +295,22 @@ class NovaCD2CompatSettings(BaseModel):
     upstream_cd2_url: str = Field(default='', max_length=2048)
     auto_sync_organizer_archives: bool = Field(default=True, strict=True)
     source_roots: list[str] = Field(default_factory=list, max_length=50)
+    link_provider: Literal['cd2', 'native'] = 'cd2'
+    prefetch_next: bool = Field(default=False, strict=True)
+    native_client_token: str = Field(default='', max_length=8192, repr=False)
+    reset_native_token: bool = Field(default=False, strict=True)
 
 
 class NovaCD2CompatService:
-    def __init__(self, store, organizer, link_cache, dataplane=None):
+    def __init__(self, store, organizer, link_cache, dataplane=None, *, cloud=None):
         self.store = store
         self.organizer = organizer
         self.link_cache = link_cache
         self.dataplane = dataplane
+        self.playback = None
+        if cloud is not None:
+            from .playback import PlaybackLinks
+            self.playback = PlaybackLinks(self, cloud)
         self._lock = Lock()
         self._server = None
         self._thread = None
@@ -300,7 +324,7 @@ class NovaCD2CompatService:
         self.error = ''
 
     def config(self):
-        defaults = NovaCD2CompatSettings().model_dump()
+        defaults = NovaCD2CompatSettings().model_dump(exclude={'native_client_token', 'reset_native_token'})
         saved = self.store.get('nova_cd2_compat', {})
         if not isinstance(saved, dict):
             saved = {}
@@ -333,7 +357,17 @@ class NovaCD2CompatService:
         return normalize_source_roots([self.store.guangya_mount()])
 
     def validate(self, settings: NovaCD2CompatSettings):
-        cfg = settings.model_dump()
+        cfg = settings.model_dump(exclude={'native_client_token', 'reset_native_token'})
+        previous = self.config()
+        token = settings.native_client_token.strip()
+        if token:
+            cfg['_native_digest'] = hashlib.sha256(token.encode()).hexdigest()
+        elif not settings.reset_native_token and previous.get('_native_digest'):
+            cfg['_native_digest'] = previous['_native_digest']
+        if cfg['link_provider'] == 'native' and cfg['enabled']:
+            if not self.store.get('cloud_token') or not self.store.get('cloud_cache_owner'):
+                raise ValueError('请先在光鸭云盘页面登录，再启用原生取链')
+            cfg['_native_owner'] = self.store.get('cloud_cache_owner')
         host = cfg['listen_host'].strip() or '0.0.0.0'
         if any(c.isspace() or ord(c) < 32 for c in host):
             raise ValueError('监听地址格式无效')
@@ -341,13 +375,16 @@ class NovaCD2CompatService:
         upstream = cfg['upstream_cd2_url'].strip()
         cfg['upstream_cd2_url'] = cd2_address(upstream) if upstream else ''
         cfg['source_roots'] = list(normalize_source_roots(cfg['source_roots']))
-        if cfg['enabled'] and not self.effective_upstream(cfg):
+        native_only = cfg['link_provider'] == 'native' and cfg.get('_native_digest') and self.playback
+        if cfg['enabled'] and not self.effective_upstream(cfg) and not native_only:
             raise ValueError('请填写上游 CD2 地址，或先在自动整理方案中配置 CD2 地址')
         return cfg
 
     def save(self, settings: NovaCD2CompatSettings):
         cfg = self.validate(settings)
         self.store.set('nova_cd2_compat', cfg)
+        if self.playback:
+            self.playback.cancel_prefetch()
         self._config_ver += 1
         self.apply(cfg, config_ver=self._config_ver)
         return self.status()
@@ -362,6 +399,7 @@ class NovaCD2CompatService:
             'listen_host': host,
             'listen_port': port,
             'upstream_cd2_url': self.effective_upstream(cfg),
+            'managed_link_port': self.playback.port if self.playback and cfg.get('enabled') else 0,
             'source_roots': list(self.effective_source_roots(cfg)),
             'config_version': int(self._config_ver if config_ver is None else config_ver),
         }
@@ -457,6 +495,8 @@ class NovaCD2CompatService:
     async def asave(self, settings: NovaCD2CompatSettings):
         cfg = self.validate(settings)
         self.store.set('nova_cd2_compat', cfg)
+        if self.playback:
+            self.playback.cancel_prefetch()
         self._config_ver += 1
         ver = self._config_ver
         await self.aapply(cfg, config_ver=ver)
@@ -505,6 +545,7 @@ class NovaCD2CompatService:
                 self._server.upstream = upstream
                 self._server.source_roots = roots
                 self._server.link_cache = self.link_cache
+                self._server.playback = self.playback
                 self.error = ''
                 return
             self._stop_locked()
@@ -515,6 +556,7 @@ class NovaCD2CompatService:
                 server.source_roots = roots
                 server.client = client
                 server.link_cache = self.link_cache
+                server.playback = self.playback
                 thread = Thread(target=server.serve_forever, name='nova-cd2-compat', daemon=True)
                 thread.start()
                 self._client = client
@@ -553,6 +595,10 @@ class NovaCD2CompatService:
             self._stop_locked()
 
     def _format_status(self, cfg, *, remote=None):
+        cfg = {**{k: v for k, v in cfg.items() if not k.startswith('_')},
+               'native_token_saved': bool(cfg.get('_native_digest')),
+               'native_account_changed': bool(cfg.get('_native_owner') and
+                                              cfg['_native_owner'] != self.store.get('cloud_cache_owner'))}
         effective_upstream = self.effective_upstream(cfg)
         effective_roots = list(self.effective_source_roots(cfg))
         if remote is not None:

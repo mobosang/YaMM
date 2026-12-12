@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import json
 import logging
 import os
 import re
@@ -16,6 +17,7 @@ from pydantic import BaseModel, Field
 log = logging.getLogger('nova_play_router')
 
 VIDEO_STREAM_RE = re.compile(r'^/(?:emby/)?videos/([^/]+)/(?:original(?:\.[^/]+)?|stream(?:\.[^/]+)?|master\.m3u8|main\.m3u8)$', re.I)
+PLAYBACK_INFO_RE = re.compile(r'^/(?:emby/)?items/([^/]+)/playbackinfo/?$', re.I)
 HOP_BY_HOP_HEADERS = {
     'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
     'te', 'trailers', 'transfer-encoding', 'upgrade', 'host',
@@ -272,14 +274,14 @@ def create_app(
                 continue
         return ''
 
-    async def resolve_stream_upstream(item_id: str, request: Request) -> tuple[bool, str, str]:
+    async def resolve_stream_upstream(item_id: str, request: Request, media_source_id='') -> tuple[bool, str, str]:
         gen = rt.generation
         prefixes = rt.prefixes
         direct_base = rt.direct_base
         default_base = rt.default_base
         if not prefixes or not direct_base:
             return False, direct_base, default_base
-        media_source_id = extract_media_source_id(request)
+        media_source_id = extract_media_source_id(request) or media_source_id
         cache_key = (item_id, media_source_id)
         now = time.monotonic()
         cached = rt.cache.get(cache_key)
@@ -345,8 +347,22 @@ def create_app(
         raw_path = request.url.path
         target_base = rt.default_base
         item_id = match_video_item_id(raw_path) if request.method in ('GET', 'HEAD') else None
+        info = PLAYBACK_INFO_RE.fullmatch(raw_path) if request.method in ('GET', 'HEAD', 'POST') else None
+        selected = ''
+        if info:
+            item_id = info[1]
+            if request.method == 'POST' and not extract_media_source_id(request):
+                body = await request.body()
+                if body and len(body) <= 256 * 1024:
+                    try:
+                        payload = json.loads(body)
+                    except (ValueError, RecursionError):
+                        payload = None
+                    if isinstance(payload, dict):
+                        selected = next((v.strip() for k, v in payload.items()
+                                         if k.lower() == 'mediasourceid' and isinstance(v, str)), '')
         if item_id is not None:
-            matched, snap_direct, snap_default = await resolve_stream_upstream(item_id, request)
+            matched, snap_direct, snap_default = await resolve_stream_upstream(item_id, request, selected)
             if matched:
                 target_base = snap_direct
                 rt.direct_hits += 1

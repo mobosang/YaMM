@@ -1,0 +1,385 @@
+"""Managed playback only. Cloud OAuth and the STRM index stay on the app loop."""
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+from pathlib import Path, PurePosixPath
+import re
+import sqlite3
+from threading import Thread
+import time
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
+
+from . import cd2_pb2 as wire
+from .cd2_link_cache import LINK_CACHE_SECONDS
+from .cloud import CloudError
+from .nova_cd2_service import (
+    CompatHandler, FRAME, GRPC_WEB, MAX_MESSAGE_BYTES, RPC, _ReusableThreadingHTTPServer,
+    archive_path, data_frame, without_advisory_agent,
+)
+
+log = logging.getLogger(__name__)
+EPISODE = re.compile(r'(?<![a-z0-9])S(\d{1,3})E(\d{1,4})(?!\d|E\d|[-~]E?\d)', re.I)
+TRAILER = b'grpc-status: 0\r\n'
+MAX_TTL = 6 * 3600
+PROBE_AFTER = 90
+DIRECT_HEADERS = {'Content-Type': 'application/grpc-web+proto', 'Grpc-Status': '0'}
+
+
+class LinkError(Exception):
+    def __init__(self, reason, status=502):
+        self.reason = reason
+        self.status = status
+
+
+def framed(message):
+    buf = message.SerializeToString()
+    return FRAME.pack(0, len(buf)) + buf
+
+
+def link_ttl(url, now, duration=None):
+    """Only explicit expiry or a provider-supplied lifetime is authoritative."""
+    query = parse_qs(urlsplit(url).query)
+    limits = []
+    for k in ('Expires', 'expires', 'exp'):
+        value = query.get(k, [''])[0]
+        if value.isdecimal() and len(value) in (10, 13):
+            limits.append(int(value) / (1000 if len(value) == 13 else 1) - now)
+    if str(duration).isdecimal() and len(str(duration)) <= 10:
+        issued = query.get('ts', [''])[0]
+        start = min(now, int(issued)) if issued.isdecimal() and len(issued) == 10 else now
+        limits.append(start + int(duration) - now)
+    if not limits:
+        return LINK_CACHE_SECONDS
+    ttl = min(MAX_TTL, *limits)
+    return max(0, ttl - min(60, max(2, ttl * .1)))
+
+
+def direct_url(reply):
+    data = data_frame(reply)
+    return wire.DownloadUrlPathInfo.FromString(data[0]).directUrl if data else ''
+
+
+def episode_parts(path):
+    name = PurePosixPath(path).name
+    matches = list(EPISODE.finditer(name))
+    if len(matches) != 1:
+        return None
+    m = matches[0]
+    return name[:m.start()].casefold(), int(m[1]), int(m[2]), name[m.end():].casefold()
+
+
+def next_episode(path, candidates):
+    current = episode_parts(path)
+    if not current:
+        return None
+    title, season, number, version = current
+    matches = []
+    for candidate in candidates:
+        if candidate.rpartition('/')[0] != path.rpartition('/')[0]:
+            continue
+        parts = episode_parts(candidate)
+        if parts and parts[:3] == (title, season, number + 1):
+            matches.append((candidate, parts[3]))
+    if len(matches) > 1:
+        matches = [m for m in matches if m[1] == version]
+    return matches[0][0] if len(matches) == 1 else None
+
+
+def duration_seconds(item):
+    try:
+        data = json.loads(item['probe_result'] or '{}')
+        ticks = data.get('ticks')
+        if not ticks:
+            root = Path(item['output'])
+            rel = PurePosixPath(item['source']).relative_to(item['root'])
+            file = root / rel.with_name(rel.stem + '-mediainfo.json')
+            if file.resolve() != file or not file.is_file() or file.stat().st_size > 2_000_000:
+                return 0
+            ticks = json.loads(file.read_bytes())[0]['MediaSourceInfo']['RunTimeTicks']
+        return int(ticks) // 10_000_000
+    except (OSError, ValueError, TypeError, AttributeError, IndexError, KeyError, RuntimeError):
+        return 0
+
+
+class PlaybackLinks:
+    def __init__(self, service, cloud):
+        self.service, self.cloud = service, cloud
+        self.store, self.cache = service.store, service.link_cache
+        self.loop = asyncio.get_running_loop()
+        self.http = httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=httpx.Timeout(12, connect=4))
+        self.locks = [asyncio.Lock() for _ in range(128)]
+        self.pending = {}
+        self.server = None
+        self.port = 0
+        if service.dataplane and service.dataplane.configured:
+            # gRPC-Web stays on Go's listener. This loopback port accepts only
+            # scoped GetDownloadUrlPath and uses the same auth as the public request.
+            self.server = _ReusableThreadingHTTPServer(('127.0.0.1', 0), CompatHandler)
+            self.server.playback_only = True
+            self.server.playback = self
+            self.port = self.server.server_port
+            Thread(target=self.server.serve_forever, kwargs={'poll_interval': .1}, daemon=True).start()
+
+    async def close(self):
+        if self.server:
+            await asyncio.to_thread(self.server.shutdown)
+            self.server.server_close()
+        pending = list(self.pending.values())
+        self.cancel_prefetch()
+        await asyncio.gather(*pending, return_exceptions=True)
+        await self.http.aclose()
+
+    def cancel_prefetch(self):
+        for task in self.pending.values():
+            task.cancel()
+        self.pending.clear()
+
+    def from_thread(self, body, headers):
+        task = asyncio.run_coroutine_threadsafe(self.resolve(body, headers), self.loop)
+        try:
+            return task.result(timeout=14)
+        except Exception as exc:
+            task.cancel()
+            log.warning('Playback request interrupted (%s)', type(exc).__name__)
+            return 503, {}, b''
+
+    def indexed(self, path):
+        # The primary key (plan_id, source) avoids scanning the STRM library.
+        rows = self.store.rows("""SELECT i.plan_id,i.source,i.fingerprint,i.probe_result,
+            json_extract(p.settings,'$.source') AS root,json_extract(p.settings,'$.output') AS output,
+            coalesce(json_extract(p.settings,'$.profile_id'),1) AS profile_id
+            FROM strm_plans p CROSS JOIN strm_items i
+            WHERE i.plan_id=p.id AND i.source=? AND i.state='done'""", (path,))
+        valid = [r for r in rows if r['root'] and path.startswith(r['root'].rstrip('/') + '/')]
+        if not valid or len({(r['profile_id'], r['fingerprint']) for r in valid}) != 1:
+            return None
+        return valid[0]
+
+    def native_identity(self, config, path, token):
+        owner = self.store.get('cloud_cache_owner')
+        if not owner or owner != config.get('_native_owner') or not self.store.get('cloud_token'):
+            raise LinkError('光鸭账号已变更，请重新确认取链设置', 403)
+        item = self.indexed(path)
+        if not item:
+            raise LinkError('缺少唯一的已生成 STRM 记录', 404)
+        expected = config.get('_native_digest')
+        if not expected:
+            profile = self.service.organizer.config(item['profile_id'])
+            if not profile.get('cd2_token') or profile.get('cd2_url', '').rstrip('/') != self.service.effective_upstream(config).rstrip('/'):
+                raise LinkError('请指定 NovaEmby 调用令牌', 403)
+            expected = hashlib.sha256(profile['cd2_token'].encode()).hexdigest()
+        if not hmac.compare_digest(hashlib.sha256(token.encode()).hexdigest(), expected):
+            raise LinkError('NovaEmby 调用令牌不匹配', 403)
+        try:
+            file_id, size, _ = json.loads(item['fingerprint'])
+            if not isinstance(file_id, str) or not file_id.isascii() or not file_id.isdigit() or int(size) <= 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise LinkError('STRM 文件 ID 无效', 404) from None
+        return owner, file_id, item['fingerprint']
+
+    async def native_fetch(self, identity):
+        owner, file_id, _ = identity
+        data = await self.cloud.download_link(file_id, owner)
+        url = data.get('signedURL') or data.get('signedUrl') or data.get('downloadURL') or data.get('downloadUrl')
+        if not isinstance(url, str) or not url or len(url.encode()) > MAX_MESSAGE_BYTES - 100:
+            raise LinkError('光鸭未返回有效直链')
+        reply = framed(wire.DownloadUrlPathInfo(directUrl=url)) + FRAME.pack(0x80, len(TRAILER)) + TRAILER
+        if not without_advisory_agent(reply)[1]:
+            raise LinkError('光鸭直链不符合 HTTPS CDN 规则')
+        ttl = link_ttl(url, time.time(), data.get('urlDuration'))
+        if not ttl:
+            raise LinkError('光鸭签名已到期')
+        return (200, DIRECT_HEADERS, reply), ttl
+
+    async def cd2_fetch(self, upstream, body, headers):
+        headers = {**headers, 'Accept-Encoding': 'identity', 'Grpc-Accept-Encoding': 'identity'}
+        async with self.http.stream('POST', upstream.rstrip('/') + RPC + 'GetDownloadUrlPath',
+                                    headers=headers, content=body) as resp:
+            raw = bytearray()
+            async for data in resp.aiter_bytes():
+                raw.extend(data)
+                if len(raw) > MAX_MESSAGE_BYTES:
+                    raise LinkError('CD2 取链响应过大')
+            reply = bytes(raw)
+            typ = resp.headers.get('Content-Type', '').split(';')[0].lower().strip()
+            ttl = 0
+            if resp.status_code == 200 and typ in GRPC_WEB and resp.headers.get('Grpc-Status', '0') == '0':
+                reply, host = without_advisory_agent(reply)
+                if host:
+                    ttl = link_ttl(direct_url(reply), time.time())
+                    if not ttl:
+                        raise LinkError('CD2 返回的直链签名已到期')
+            return (resp.status_code, resp.headers, reply), ttl
+
+    async def stale(self, row):
+        if time.time() - row['last_used'] < PROBE_AFTER:
+            return False
+        try:
+            reply, host = without_advisory_agent(row['response'])
+            if not host:
+                return True
+            # After a 302 the player talks to the CDN directly. On later reuse
+            # check one byte, never follow a redirect or read a full media body.
+            async with self.http.stream('GET', direct_url(reply), headers={'Range': 'bytes=0-0'},
+                                        timeout=2) as resp:
+                return resp.status_code in (401, 403, 404, 410)
+        except httpx.HTTPError:
+            return False
+
+    def native_busy(self):
+        return self.cloud.request_lock.locked() or self.cloud.next_request_at > time.monotonic()
+
+    async def cached_link(self, key, row, path, provider, user_agent, start):
+        if await self.stale(row):
+            await asyncio.to_thread(self.cache.discard, key, row['created'])
+            return 'stale'
+        used = await asyncio.to_thread(self.cache.attempt, path, provider, False, 'hit',
+                                       round(1000 * (time.monotonic() - start)), '', user_agent,
+                                       hit=(key, row['created']))
+        return 'hit' if used else 'miss'
+
+    async def resolve(self, body, headers, *, prefetch=False, expected_generation=None):
+        cfg = self.service.config()
+        path = archive_path(body, self.service.effective_source_roots(cfg))
+        if not cfg['enabled'] or not path:
+            return 403, {}, b''
+        auth = headers.get('Authorization', '').split()
+        if len(auth) != 2 or auth[0].lower() != 'bearer':
+            return 401, {}, b''
+        token = auth[1]
+        guangya = path.startswith(self.store.guangya_mount().rstrip('/') + '/')
+        native = cfg['link_provider'] == 'native' and guangya
+        provider = 'native' if native else 'cd2'
+        start = time.monotonic()
+        user_agent = headers.get('User-Agent', '')
+        result, reason = 'error', ''
+        try:
+            async with asyncio.timeout(13):
+                identity = self.native_identity(cfg, path, token) if native else None
+                version = self.service._config_ver
+                upstream = self.service.effective_upstream(cfg)
+                if not native and not upstream:
+                    raise LinkError('未配置 CD2 地址', 503)
+                scope = json.dumps([provider, upstream, identity, token], separators=(',', ':')).encode()
+                # Different clients can serialize the same request fields in different orders.
+                canonical = wire.GetDownloadUrlPathRequest.FromString(data_frame(body)[0]).SerializeToString()
+                key = hashlib.sha256(scope + b'\0' + canonical).hexdigest()
+                async with self.locks[int(key[:2], 16) % len(self.locks)]:
+                    cache_state = 'miss'
+                    row = None
+                    if self.cache:
+                        try:
+                            row = await asyncio.to_thread(self.cache.peek, key, time.time())
+                        except sqlite3.Error:
+                            reason = '缓存不可用'
+                    if prefetch and (not row or row['value'] != expected_generation):
+                        result = 'skip'
+                        return 409, {}, b''
+                    if row and row['response']:
+                        if prefetch:
+                            result = 'skip'
+                            return 200, {}, b''
+                        try:
+                            cache_state = await self.cached_link(key, row, path, provider, user_agent, start)
+                        except sqlite3.Error:
+                            reason = '缓存不可用'
+                    if cache_state == 'hit':
+                        result = 'hit'
+                        response = (200, DIRECT_HEADERS, row['response'])
+                    else:
+                        if version != self.service._config_ver:
+                            raise LinkError('配置已变更', 409)
+                        if native:
+                            if prefetch and self.native_busy():
+                                result = 'skip'
+                                return 409, {}, b''
+                            if self.cloud.next_request_at > time.monotonic() + 13:
+                                raise LinkError('光鸭接口退避中，请稍后重试', 503)
+                            response, ttl = await self.native_fetch(identity)
+                        else:
+                            response, ttl = await self.cd2_fetch(upstream, body, headers)
+                        if not ttl:
+                            status = response[1].get('Grpc-Status', '0')
+                            if response[0] == 200 and status == '0' and data_frame(response[2]):
+                                result, reason = 'pass', 'CD2 响应原样转发，未缓存'
+                            else:
+                                reason = f'CD2 HTTP {response[0]}，未获得可用的光鸭直链'
+                            return response
+                        result = 'refresh' if cache_state == 'stale' else 'fetch'
+                    if version != self.service._config_ver or (native and self.native_identity(cfg, path, token) != identity):
+                        raise LinkError('取链期间账号、文件或配置发生变化', 409)
+                    if row and result != 'hit':
+                        try:
+                            await asyncio.to_thread(self.cache.save, key, path, response[2], row['value'], time.time(), ttl)
+                        except sqlite3.Error:
+                            reason = '缓存写入失败'
+                    if not prefetch and guangya and cfg['prefetch_next'] and row and episode_parts(path):
+                        self.schedule(key, path, body, headers, native, version, row['value'])
+                    return response
+        except asyncio.CancelledError:
+            result = 'skip'
+            raise
+        except LinkError as exc:
+            result, reason = 'error', exc.reason
+            return exc.status, {}, b''
+        except (TimeoutError, httpx.TimeoutException):
+            result, reason = 'error', '取链等待超时'
+            return 504, {}, b''
+        except CloudError as exc:
+            result = 'error'
+            reason = '光鸭登录过期' if exc.login else ('光鸭限流或服务繁忙' if exc.retryable else '光鸭接口拒绝请求')
+            return 503 if exc.retryable else 502, {}, b''
+        except Exception as exc:
+            result, reason = 'error', '取链异常 ' + type(exc).__name__
+            return 502, {}, b''
+        finally:
+            if self.cache and result not in ('skip', 'hit'):
+                ms = round(1000 * (time.monotonic() - start))
+                try:
+                    await asyncio.to_thread(self.cache.attempt, path, provider, prefetch, result, ms, reason, user_agent)
+                except sqlite3.Error:
+                    log.warning('Unable to save link timing')
+
+    def schedule(self, key, path, body, headers, native, version, generation):
+        if key in self.pending or len(self.pending) >= 32:
+            return
+        task = asyncio.create_task(self.prefetch(path, body, headers, native, version, generation))
+        self.pending[key] = task
+        task.add_done_callback(lambda done: self.pending.pop(key) if self.pending.get(key) is done else None)
+
+    async def prefetch(self, path, body, headers, native, version, generation):
+        try:
+            item = self.indexed(path)
+            if not item:
+                return
+            # CD2 does not supply a lifetime. Schedule its short-lived link near
+            # the estimated end, using only existing local media information.
+            duration = 0 if native else await asyncio.to_thread(duration_seconds, item)
+            if not native and not 0 < duration <= 4 * 3600:
+                return
+            await asyncio.sleep(max(3, duration - 180))
+            if version != self.service._config_ver or self.indexed(path) != item:
+                return
+            if native and self.native_busy():
+                return
+            parent = str(PurePosixPath(path).parent)
+            rows = self.store.rows("""SELECT source FROM strm_items WHERE plan_id=?
+                AND source>=? AND source<? AND state='done' LIMIT 2001""",
+                (item['plan_id'], parent + '/', parent + '0'))
+            if len(rows) > 2000:
+                return
+            target = next_episode(path, (r['source'] for r in rows))
+            if not target:
+                return
+            request = wire.GetDownloadUrlPathRequest.FromString(data_frame(body)[0])
+            request.path = target
+            # A background request has no dependency on the first player's deadline.
+            forward = {k: v for k, v in headers.items() if k.lower() != 'grpc-timeout'}
+            await self.resolve(framed(request), forward, prefetch=True, expected_generation=generation)
+        except Exception as exc:
+            log.warning('Episode prefetch skipped (%s)', type(exc).__name__)

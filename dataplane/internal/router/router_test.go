@@ -26,6 +26,42 @@ func jsonResp(status int, v any) *http.Response {
 	}
 }
 
+func TestPlaybackInfoRoutesBySelectedVersionAndPreservesBody(t *testing.T) {
+	s := NewService(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/emby/Items" {
+			return jsonResp(200, map[string]any{"Items": []any{map[string]any{
+				"Path": "/gy/a.strm", "MediaSources": []any{
+					map[string]string{"Id": "a", "Path": "/gy/a.strm"},
+					map[string]string{"Id": "b", "Path": "/115/b.strm"},
+				},
+			}}}), nil
+		}
+		var b []byte
+		if r.Body != nil {
+			b, _ = io.ReadAll(r.Body)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(r.URL.Host + " " + string(b)))}, nil
+	}))
+	if err := s.UpdateConfig(Config{DefaultUpstream: "http://other", DirectUpstream: "http://nova",
+		DirectPrefixes: []string{"/gy"}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ method, path, body, want string }{
+		{"POST", "/emby/Items/1/PlaybackInfo", `{"MediaSourceId":"b"}`, "other"},
+		{"POST", "/items/1/playbackinfo", `{"MediaSourceId":"a","foo":5}`, "nova"},
+		{"POST", "/items/1/playbackinfo?MediaSourceId=b", `{"MediaSourceId":"a"}`, "other"},
+		{"GET", "/Items/1/PlaybackInfo", "", "nova"},
+		{"POST", "/emby/Items/1/Other", "unchanged", "other"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		if w.Code != 200 || w.Body.String() != tc.want+" "+tc.body {
+			t.Fatalf("route or body changed: %s %d %s", tc.path, w.Code, w.Body.String())
+		}
+	}
+}
+
 func TestMultiVersionLiveNovaEmbyContract(t *testing.T) {
 	gyPrefixes := []string{"/sbtg2cloud-strm/"}
 	versionPaths := map[string]string{

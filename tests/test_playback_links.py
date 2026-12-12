@@ -1,0 +1,289 @@
+import asyncio
+import json
+import sqlite3
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, patch
+
+import httpx
+
+from app import cd2_pb2 as wire
+from app.cd2_link_cache import CD2LinkCache
+from app.cloud import Cloud, DOWNLOAD_API
+from app.nova_cd2_service import FRAME, NovaCD2CompatService, NovaCD2CompatSettings, RPC
+from app.playback import direct_url, duration_seconds, framed, link_ttl, next_episode
+from app.store import Store
+
+ROOT = '/光鸭云盘/已整理'
+EP1 = ROOT + '/剧名/Season 01/剧名 - S01E01 - 1080p.mkv'
+EP2 = EP1.replace('E01', 'E02')
+EP3 = EP1.replace('E01', 'E03')
+URL = 'https://edge.guangyacdn.com/movie?signature=private'
+HEADERS = {'Authorization': 'Bearer client-one', 'Content-Type': 'application/grpc-web+proto'}
+
+
+def request(path=EP1):
+    return framed(wire.GetDownloadUrlPathRequest(path=path, get_direct_url=True, lazy_read=True))
+
+
+class PlaybackTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = Store(self.tmp.name)
+        self.addCleanup(self.store.db.close)
+        self.store.set('cloud_cache_owner', 'owner')
+        self.store.set('cloud_token', {'access_token': 'cloud-token', 'expires_at': time.time() + 2000})
+        plan = {'source': ROOT, 'output': self.tmp.name, 'profile_id': 1}
+        self.store.execute("INSERT INTO strm_plans(id,settings) VALUES(1,?)", (json.dumps(plan),))
+        for i, src in enumerate([EP1, EP2, EP3]):
+            self.store.execute("""INSERT INTO strm_items(plan_id,source,state,fingerprint,updated,probe_result)
+                VALUES(1,?,'done',?,0,?)""", (src, json.dumps([str(100+i), 1234, 'mod']), '{"ticks":12000000000}'))
+        self.org = SimpleNamespace(config=lambda _: {'cd2_url': 'http://cd2', 'cd2_token': 'client-one'},
+                                   profiles=lambda: [{'id': 1, 'archive': ROOT}])
+        self.cache = CD2LinkCache(Path(self.tmp.name) / 'links.sqlite3')
+        self.cloud = Cloud(self.store)
+        await self.cloud.http.aclose()
+        self.cloud.http = httpx.AsyncClient(transport=httpx.MockTransport(self.cloud_request))
+        self.addAsyncCleanup(self.cloud.http.aclose)
+        self.cloud.next_request_at = 0
+        self.cloud.proxy_error = ''
+        self.calls = []
+        self.service = NovaCD2CompatService(self.store, self.org, self.cache, cloud=self.cloud,
+                                            dataplane=SimpleNamespace(configured=True, active=False))
+        self.links = self.service.playback
+        self.addAsyncCleanup(self.links.close)
+        await self.links.http.aclose()
+        self.links.http = httpx.AsyncClient(transport=httpx.MockTransport(self.cd2_request))
+        self.configure()
+
+    def configure(self, mode='native', **extra):
+        cfg = self.service.validate(NovaCD2CompatSettings(enabled=True, link_provider=mode, **extra))
+        self.store.set('nova_cd2_compat', cfg)
+        self.service._config_ver += 1
+
+    def cloud_request(self, req):
+        self.assertEqual(str(req.url), DOWNLOAD_API)
+        self.assertEqual(req.headers['authorization'], 'Bearer cloud-token')
+        fid = json.loads(req.content)['fileId']
+        self.calls.append(('native', fid))
+        return httpx.Response(200, json={'data': {'signedURL': URL + '&id=' + fid, 'urlDuration': 21600}})
+
+    def cd2_request(self, req):
+        self.assertEqual(req.url.host, 'cd2')
+        self.assertEqual(req.url.path, RPC + 'GetDownloadUrlPath')
+        self.calls.append(('cd2', req.content))
+        return httpx.Response(200, headers={'Content-Type': HEADERS['Content-Type']},
+                              content=framed(wire.DownloadUrlPathInfo(directUrl=URL, userAgent='agent')))
+
+    async def test_loopback_native_same_request_coalesced_and_no_credentials_exposed(self):
+        async with httpx.AsyncClient(trust_env=False) as http:
+            url = 'http://127.0.0.1:%s%sGetDownloadUrlPath' % (self.links.port, RPC)
+            replies = await asyncio.gather(*(http.post(url, headers=HEADERS, content=request()) for _ in range(4)))
+            for reply in replies:
+                self.assertEqual(reply.status_code, 200)
+                self.assertEqual(direct_url(reply.content), URL + '&id=100')
+            other = await http.post(url, headers={**HEADERS, 'Authorization': 'Bearer other'}, content=request())
+            self.assertEqual(other.status_code, 403)
+        self.assertEqual(self.calls, [('native', '100')])
+        page = self.cache.page(1)
+        self.assertEqual(page['items'][0]['hits'], 3)
+        self.assertAlmostEqual(page['items'][0]['expires_at'] - page['items'][0]['created'], 21540, delta=1)
+        self.assertEqual(len(page['attempts']), 5)
+        self.assertNotIn('private', str(page))
+        self.assertNotIn('client-one', str(page))
+
+    async def test_separate_caller_token_hash_and_native_account_switch(self):
+        self.configure(native_client_token='separate')
+        cfg = self.service.config()
+        self.assertNotIn('separate', str(cfg))
+        status = self.service.status()
+        self.assertTrue(status['native_token_saved'])
+        self.assertNotIn(cfg['_native_digest'], str(status))
+        self.assertEqual((await self.links.resolve(request(), HEADERS))[0], 403)
+        heads = {**HEADERS, 'Authorization': 'Bearer separate'}
+        self.assertEqual((await self.links.resolve(request(), heads))[0], 200)
+        self.store.set('cloud_cache_owner', 'other')
+        self.assertEqual((await self.links.resolve(request(), heads))[0], 403)
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_native_only_signing_without_cd2_upstream(self):
+        self.org.config = lambda _: {}
+        with self.assertRaises(ValueError):
+            self.configure('cd2')
+        self.configure(native_client_token='client-one')
+        self.assertEqual((await self.links.resolve(request(), HEADERS))[0], 200)
+        self.assertEqual(self.calls, [('native', '100')])
+
+    async def test_account_or_generation_change_during_fetch_prevents_cache_fill(self):
+        async def change_owner(*_):
+            self.store.set('cloud_cache_owner', 'new-owner')
+            return {'signedURL': URL}
+
+        self.cloud.download_link = AsyncMock(side_effect=change_owner)
+        self.assertEqual((await self.links.resolve(request(), HEADERS))[0], 403)
+        self.assertEqual(self.cache.page(1)['total'], 0)
+        self.configure()
+
+        async def clear(*_):
+            self.cache.clear()
+            return {'signedURL': URL}
+
+        self.cloud.download_link = AsyncMock(side_effect=clear)
+        self.assertEqual((await self.links.resolve(request(), HEADERS))[0], 200)
+        self.assertEqual(self.cache.page(1)['total'], 0)
+
+    async def test_rate_limited_native_does_not_retry_or_switch_to_cd2(self):
+        await self.cloud.http.aclose()
+        self.cloud.http = httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda req: httpx.Response(429, headers={'Retry-After': '120'})))
+        self.addAsyncCleanup(self.cloud.http.aclose)
+        self.configure(prefetch_next=True)
+        res = await self.links.resolve(request(), HEADERS)
+        self.assertEqual(res[0], 503)
+        self.assertGreater(self.cloud.next_request_at, time.monotonic()+110)
+        with patch.object(self.cloud, 'download_link', new_callable=AsyncMock) as sign:
+            self.assertEqual((await self.links.resolve(request(), HEADERS))[0], 503)
+            sign.assert_not_awaited()
+        self.assertFalse(self.links.pending)
+        self.assertFalse(self.calls)
+        self.assertEqual(self.cache.page(1)['attempts'][0]['result'], 'error')
+
+    async def test_cd2_rejects_expired_link_and_handles_cache_write_failure(self):
+        self.configure('cd2')
+        expired = framed(wire.DownloadUrlPathInfo(directUrl=URL + '&exp=1500000000'))
+        await self.links.http.aclose()
+        self.links.http = httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, headers=HEADERS, content=expired)))
+        self.assertEqual((await self.links.resolve(request(), HEADERS))[0], 502)
+        self.assertEqual(self.cache.page(1)['total'], 0)
+        self.configure()
+        self.cloud.download_link = AsyncMock(return_value={'signedURL': URL})
+        await self.links.resolve(request(), HEADERS)
+        with patch.object(self.cache, 'attempt', side_effect=sqlite3.OperationalError('busy')):
+            res = await self.links.resolve(request(), HEADERS)
+            self.assertEqual(direct_url(res[2]), URL)
+
+    async def test_identical_protobuf_fields_in_different_wire_order_share_prefetch(self):
+        msg = request()[FRAME.size:]
+        self.assertEqual(msg[-4:], b'\x18\x01\x20\x01')
+        reordered = request()[:FRAME.size] + msg[-4:] + msg[:-4]
+        await self.links.resolve(request(), HEADERS)
+        self.assertEqual((await self.links.resolve(reordered, HEADERS))[0], 200)
+        self.assertEqual(self.calls, [('native', '100')])
+        self.assertEqual(self.cache.events_for_paths([EP1])[EP1]['cached'], 1)
+
+    async def test_unindexed_ambiguous_and_removed_paths_are_never_signed(self):
+        for path in (ROOT + '/missing.mkv', ROOT + '/../test.mkv', '/other/a.mkv'):
+            self.assertGreaterEqual((await self.links.resolve(request(path), HEADERS))[0], 400)
+        self.store.execute('INSERT INTO strm_plans(id,settings) SELECT 2,settings FROM strm_plans')
+        self.store.execute("""INSERT INTO strm_items(plan_id,source,state,fingerprint,updated)
+                              VALUES(2,?,'done','["900",5,"x"]',0)""", (EP1,))
+        self.assertEqual((await self.links.resolve(request(), HEADERS))[0], 404)
+        self.store.execute("UPDATE strm_items SET state='removed'")
+        self.assertEqual((await self.links.resolve(request(), HEADERS))[0], 404)
+        self.assertEqual(self.calls, [])
+
+    async def test_cd2_and_native_do_not_share_cache_or_fail_over(self):
+        self.configure('cd2')
+        res = await self.links.resolve(request(), HEADERS)
+        self.assertEqual(direct_url(res[2]), URL)
+        self.assertNotIn(b'agent', res[2])
+        self.configure()
+        self.assertEqual(direct_url((await self.links.resolve(request(), HEADERS))[2]), URL+'&id=100')
+        self.assertEqual(self.cache.page(1)['total'], 2)
+        self.cloud.download_link = AsyncMock(return_value={'signedURL':'https://other.example/video'})
+        self.assertEqual((await self.links.resolve(request(EP2), HEADERS))[0], 502)
+        self.assertEqual([r[0] for r in self.calls], ['cd2','native'])
+
+    async def test_expired_cdn_replaced_once_then_reused(self):
+        self.cloud.download_link = AsyncMock(side_effect=[{'signedURL': URL}, {'signedURL': URL + '&new=1'}])
+        await self.links.resolve(request(), HEADERS)
+        with self.cache.connection() as db:
+            db.execute('UPDATE links SET last_used=last_used-100')
+        def probe(req):
+            self.assertEqual(req.headers['range'], 'bytes=0-0')
+            return httpx.Response(403)
+        await self.links.http.aclose()
+        self.links.http = httpx.AsyncClient(transport=httpx.MockTransport(probe))
+        for _ in range(2):
+            res = await self.links.resolve(request(), HEADERS)
+            self.assertEqual(direct_url(res[2]), URL + '&new=1')
+        self.assertEqual(self.cloud.download_link.await_count, 2)
+        self.assertEqual(self.cache.page(1)['attempts'][1]['result'], 'refresh')
+
+    async def test_prefetch_deduplicated_no_recursive_chain_or_play_counts(self):
+        self.configure(prefetch_next=True)
+        self.cloud.download_link = AsyncMock(return_value={'signedURL': URL, 'urlDuration': 21600})
+        with patch('app.playback.asyncio.sleep', new_callable=AsyncMock) as wait:
+            res = await self.links.resolve(request(), HEADERS)
+            self.assertEqual(res[0], 200)
+            await asyncio.gather(*list(self.links.pending.values()))
+            wait.assert_any_await(3)
+        self.assertEqual([c.args[0] for c in self.cloud.download_link.await_args_list], ['100','101'])
+        self.assertNotIn(EP2, self.cache.events_for_paths([EP2]))
+        self.assertNotIn(EP3, str(self.cache.page(1)))
+        self.configure()
+        await self.links.resolve(request(EP2), HEADERS)
+        self.assertEqual(self.cloud.download_link.await_count, 2)
+        self.assertEqual(self.cache.page(1)['attempts'][0]['result'], 'hit')
+
+    async def test_cd2_prefetch_near_end_and_clear_during_delay(self):
+        self.configure('cd2', prefetch_next=True)
+        with patch('app.playback.asyncio.sleep', new_callable=AsyncMock) as wait:
+            await self.links.resolve(request(), HEADERS)
+            await asyncio.gather(*list(self.links.pending.values()))
+            wait.assert_any_await(1020)
+        self.assertEqual(self.calls, [('cd2',request()), ('cd2',request(EP2))])
+        self.cache.clear()
+        with patch('app.playback.asyncio.sleep', new_callable=AsyncMock):
+            await self.links.prefetch(EP1, request(), HEADERS, False, self.service._config_ver, 0)
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_prefetch_skips_when_occupied_and_stops_after_settings_change(self):
+        self.configure(prefetch_next=True)
+        self.cloud.download_link = AsyncMock(return_value={'signedURL': URL, 'urlDuration': 21600})
+        async with self.cloud.request_lock:
+            with patch('app.playback.asyncio.sleep', new_callable=AsyncMock):
+                await self.links.resolve(request(), HEADERS)
+                await asyncio.gather(*list(self.links.pending.values()))
+        self.assertEqual(self.cloud.download_link.await_count, 1)
+        await self.links.resolve(request(), HEADERS)
+        await self.links.resolve(request(), HEADERS)
+        pending = list(self.links.pending.values())
+        self.assertEqual(len(pending), 1)
+        await self.service.asave(NovaCD2CompatSettings(enabled=False))
+        await asyncio.gather(*pending, return_exceptions=True)
+        self.assertTrue(pending[0].cancelled())
+        self.assertFalse(self.links.pending)
+        self.assertEqual(self.cloud.download_link.await_count, 1)
+
+    async def test_cd2_prefetch_uses_local_sidecar_or_skips_without_duration(self):
+        self.configure('cd2', prefetch_next=True)
+        self.store.execute("UPDATE strm_items SET probe_result=''")
+        await self.links.resolve(request(), HEADERS)
+        await asyncio.gather(*list(self.links.pending.values()))
+        self.assertEqual(len(self.calls), 1)
+        item = self.links.indexed(EP1)
+        file = Path(self.tmp.name, EP1.removeprefix(ROOT + '/')).with_suffix('')
+        file.parent.mkdir(parents=True)
+        file.with_name(file.name + '-mediainfo.json').write_text(
+            '[{"MediaSourceInfo":{"RunTimeTicks":6000000000}}]', encoding='utf8')
+        self.assertEqual(duration_seconds(item), 600)
+
+    def test_next_episode_avoids_ambiguous_versions_other_seasons_and_gaps(self):
+        other = EP2.replace('1080p','2160p')
+        self.assertEqual(next_episode(EP1, [EP3, EP2, other]), EP2)
+        self.assertIsNone(next_episode(EP1, [EP3, other, EP2.replace('1080p','720p')]))
+        self.assertIsNone(next_episode(EP1, [EP3, EP2.replace('S01', 'S02'), EP2.replace('剧名/', 'other/')]))
+        self.assertIsNone(next_episode('/movie.mkv', [EP2]))
+
+    def test_signature_expiry_and_unknown_ttl(self):
+        now = 1797000000
+        self.assertEqual(link_ttl(URL, now), 300)
+        self.assertEqual(link_ttl(URL + '&ts=1796999900', now, '21600'), 21440)
+        self.assertEqual(link_ttl(URL + '&Expires=1797001200', now, 21600), 1140)
+        self.assertEqual(link_ttl(URL + '&exp=1796999999', now), 0)

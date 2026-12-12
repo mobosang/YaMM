@@ -174,6 +174,18 @@ test('OrganizerPage separates TMDB and AI provider saves, validates URL change t
   assert.match(src, /loadSeqRef/);
 });
 
+test('MediaPage defaults to CD2 and exposes opt-in native signing, next episode prefetch and redacted attempts', () => {
+  const src = readSrc('pages/MediaPage.tsx');
+  assert.match(src, /link_provider: "cd2"/);
+  assert.match(src, /prefetch_next: false/);
+  assert.match(src, /光鸭原生接口/);
+  assert.match(src, /预取同季下一集/);
+  assert.match(src, /id="native-link-token" type="password"/);
+  assert.match(src, /item\.prefetch/);
+  assert.match(src, /item\.elapsed_ms/);
+  assert.doesNotMatch(src, /signedURL|directUrl|_native_digest/);
+});
+
 test('MediaPage separates cd2Loaded/routerLoaded and supports in-place reload; CloudPage serializes mount save', () => {
   const media = readSrc('pages/MediaPage.tsx');
   const cloud = readSrc('pages/CloudPage.tsx');

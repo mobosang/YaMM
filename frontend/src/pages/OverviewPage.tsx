@@ -226,7 +226,7 @@ export function OverviewPage({ state, onRefresh, onNavigate, onOpenManualShare }
                 <div className="font-medium">NovaEmby CD2 直链兼容</div>
                 <div className="text-xs text-muted-foreground font-mono">
                   {novaStatus?.cd2_compat?.enabled
-                    ? `:${novaStatus.cd2_compat.listen_port || 19799} · 5 分钟缓存`
+                    ? `:${novaStatus.cd2_compat.listen_port || 19799} · ${novaStatus.cd2_compat.link_provider === "native" ? "光鸭原生" : "CD2"} 取链`
                     : "未启用"}
                 </div>
               </div>

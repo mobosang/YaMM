@@ -32,6 +32,23 @@ class NovaPlayRouterTests(unittest.TestCase):
         self.assertTrue(item_matches_prefixes(guangya_tv, prefixes))
         self.assertFalse(item_matches_prefixes(pan115_tv, prefixes))
 
+    def test_playback_info_preserves_body_and_routes_selected_source(self):
+        def handler(req):
+            if req.url.path == '/emby/Items':
+                return httpx.Response(200, json={'Items': [{'Id': '42', 'Path': '/gy/movie.strm',
+                    'MediaSources': [{'Id': 'a', 'Path': '/gy/movie.strm'},
+                                     {'Id': 'b', 'Path': '/115/movie.strm'}]}]})
+            return httpx.Response(200, content=req.content, headers={'x-host': req.url.host})
+
+        app = create_app('http://rt.local', 'http://nova.local', ('/gy/',), nova_api_key='test-key',
+                         http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+        with TestClient(app) as tc:
+            body = b'{ "MediaSourceId": "b", "DeviceProfile": {} }'
+            for suffix, host in [('', 'rt.local'), ('?MediaSourceId=a', 'nova.local')]:
+                res = tc.post('/emby/Items/42/PlaybackInfo' + suffix, content=body)
+                self.assertEqual(res.headers['x-host'], host)
+                self.assertEqual(res.content, body)
+
     def test_routes_guangya_streams_direct_and_everything_else_to_resourcetool(self):
         seen = []
 
@@ -55,7 +72,7 @@ class NovaPlayRouterTests(unittest.TestCase):
                 return httpx.Response(302, headers={'Location': 'https://cdn.guangyacdn.com/movie.mkv'})
             if request.url.host == 'rt.local' and request.url.path == '/emby/videos/245201/original.mkv':
                 return httpx.Response(302, headers={'Location': 'https://cdn.115cdn.net/episode.mkv'})
-            if request.url.host == 'rt.local' and request.url.path == '/emby/Items/573264/PlaybackInfo':
+            if request.url.host == 'nova.local' and request.url.path == '/emby/Items/573264/PlaybackInfo':
                 return httpx.Response(200, json={'MediaSources': [{'Id': 'ms1'}]})
             return httpx.Response(404)
 
@@ -68,10 +85,10 @@ class NovaPlayRouterTests(unittest.TestCase):
             http_client=client,
         )
         with TestClient(app) as tc:
-            # 1. PlaybackInfo always goes to resource-tool
+            # PlaybackInfo follows the same provider as the video.
             r1 = tc.post('/emby/Items/573264/PlaybackInfo')
             self.assertEqual(r1.status_code, 200)
-            self.assertEqual(seen[-1][1], 'http://rt.local:29990/emby/Items/573264/PlaybackInfo')
+            self.assertEqual(seen[-1][1], 'http://nova.local:8098/emby/Items/573264/PlaybackInfo')
 
             # 2. Guangya video stream routes directly to NovaEmby (returns 302 Guangya CDN)
             r2 = tc.get('/emby/videos/573264/original.mkv?MediaSourceId=ms1', follow_redirects=False)

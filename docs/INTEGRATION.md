@@ -54,13 +54,15 @@
 
 ### NovaEmby 直链缓存
 
-独立的 NovaEmby CD2 兼容入口从 CloudDrive2 取得光鸭 HTTPS 直链。只缓存 `/Media` 和 `/test-end` 下成功取得、无需附加请求头的光鸭 CDN 链接。键包含 CD2 凭据及请求内容的摘要，缓存命中时跳过 CD2 取链。NovaEmby 继续处理播放器的用户授权和 HTTP 302 跳转。
+内置 NovaEmby CD2 兼容入口将归档范围内的 `GetDownloadUrlPath` 交给同一取链模块。Go 入口经回环端口调用 Python，Python 入口直接调用。只缓存无需附加请求头、主机为 `*.guangyacdn.com` 的 HTTPS 直链。缓存键分别绑定取链方式、上游、调用凭据和规范化的请求，原生模式还绑定当前光鸭会话标识、文件 ID 和指纹。NovaEmby 负责用户授权和 HTTP 302 跳转。
 
-CD2 的响应未提供适用于缓存的签名到期时间。缓存按取得时间保留 5 分钟，写入与 sbtg2cloud 共用的专用 SQLite 数据库。过期后由下一次播放重新向 CD2 取链；清空缓存会使正在取链的请求停止回填旧记录。链接若提前失效，可在管理页清空缓存。
+默认通过 CD2 取链。可选光鸭原生模式使用已生成的 STRM 索引和当前登录会话，向 `https://api.guangyapan.com/nd.bizuserres.s/v1/get_res_download_url` 提交 `fileId`，复用光鸭请求锁、间隔和退避。接口参考 [OpenList v4.2.10 光鸭驱动](https://github.com/OpenListTeam/OpenList/blob/v4.2.10/drivers/guangyapan/driver.go)。缺少唯一索引、令牌不符或账号变化时拒绝签发。独立脚本保持原有 CD2 逻辑。
 
-完整签名响应保存在本地专用目录内。管理接口只返回文件路径、时间和命中次数，缓存刷新只读取本地数据库。
+内置服务按显式到期时间和原生返回的 `urlDuration` 计算缓存期限，预留至多 60 秒，未知时缓存 5 分钟。空闲 90 秒后复用时，YaMM 向验证过的 CDN 主机发起单字节 Range 检查，禁止跟随跳转。收到 401、403、404 或 410 时丢弃旧链接，重新取链一次。清空缓存会阻止在途请求回填旧记录。详见[取链及预取流程](PLAYBACK.md)。
 
-所有云盘 HTTP 请求固定发往 account/api.guangyapan.com，不请求消息提供的任意地址；严格校验分享主机和路径，避免服务端任意 URL 访问。管理 API 要求同源及自定义请求头，拒绝跨站请求；页面使用 textContent 展示频道和服务数据，CSP 限制脚本来源。此机制不代替身份认证，局域网其他可访问端口的设备可管理该服务。
+完整签名响应只保存在本地专用缓存和播放器响应中。管理页请求记录显示路径、时间、来源、耗时、处理结果和固定原因，隐藏签名与凭据。成功的预取单独计入取链记录，播放统计仅记录前台取链。刷新管理页只读本地数据。
+
+云盘账号和资源 API 请求固定发往 account/api.guangyapan.com，分享主机和路径严格校验。管理 API 要求同源及自定义请求头，拒绝跨站请求。页面使用 textContent 展示频道和服务数据，CSP 限制脚本来源。此机制不代替身份认证，局域网其他可访问端口的设备可管理该服务。
 
 单进程 asyncio + 单消费者，SQLite WAL 持久化；`submitting` 在发出写请求前落盘，得到云端 taskId 后切换 `submitted`。仍存在服务端已接受但本地未保存回执的窗口，此时保守转为 `uncertain`，由用户核对，无法承诺跨云服务 exactly-once。
 
