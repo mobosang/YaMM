@@ -2,7 +2,7 @@ import math
 import re
 import unicodedata
 from dataclasses import dataclass, replace
-from posixpath import basename, splitext
+from posixpath import basename, dirname, splitext
 
 import yaml
 
@@ -24,6 +24,10 @@ X_EPISODE = re.compile(
     r'(?<![a-z0-9])(\d{1,2})x(\d{1,4})(?:[-~](\d{1,4}))?(?![a-z0-9])', re.I)
 CN_DIGITS = {'零': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9, '十': 10}
 SEASON = re.compile(r'(?:\bSeason[ ._-]*|\bS)(\d{1,3})(?!\d)|第\s*(\d{1,3}|[一二两三四五六七八九十]{1,3})\s*季', re.I)
+SEASON_RANGE = re.compile(r'(?:第|S)?\s*\d{1,3}\s*[-~至到]\s*(?:S)?\d{1,3}\s*季', re.I)
+SEASON_QUALITY = re.compile(r'(?:[ ._-]+(?:[248]K|\d{3,4}p|UHD|HDR|SDR|DV|HEVC|10bit))+$', re.I)
+EDITION = re.compile(r'花絮|先导片|直播回放|陪看|加更版|衍生版|幕后特辑|番外篇|'
+                     r'(?:第?[0-9一二三四五六七八九十百]+[期集话話]|(?:EP|E)\d+)[(【\[]?[上中下](?:半|部|篇|集|期|[)】\]]|$|[0-9])', re.I)
 EPISODE = re.compile(r'第\s*(\d{1,4})(?:\s*[-~到至]\s*(\d{1,4}))?\s*[集话話]|(?<![a-z0-9])(?:EP|E)[ ._-]*(\d{1,4})(?:[-~](?:EP|E)?(\d{1,4}))?(?!\d)', re.I)
 FANSUB_EPISODE = re.compile(r'(?:\s+-\s+|\[\s*)(\d{1,4})(?:v\d)?(?:\s*\]|\s+(?=\[|\(|\d{3,4}[pi]|4K|WEB|BDRip|BD|HD|END|完|$)|\s*$)', re.I)
 LEADING_NUMERIC_EP = re.compile(r'^(\d{1,4})(?:v\d)?(?:\s*$|[\s._-]+(?:\d{3,4}[pi]|4K|UHD|WEB|Blu|BD|HDR|DV|DoVi|HEVC|H\.?26[45]|AAC|DDP|FLAC|高码|国语|中字))', re.I)
@@ -59,6 +63,8 @@ class Clues:
     season: int | None = None
     episodes: tuple[int, ...] = ()
     en_title: str = ''
+    alternatives: tuple[str, ...] = ()
+    uncertain: bool = False
 
 
 def name_key(value):
@@ -90,6 +96,32 @@ def _parse_season_num(raw):
 def _season_from(text):
     match = SEASON.search(text or '')
     return _parse_season_num(match[1] or match[2]) if match else None
+
+
+def series_directory(path, root=''):
+    """Peel off structural wrappers such as 1-6季/S01 4K, never a named show."""
+    folder = dirname(path)
+    while folder and folder != root and folder != '/':
+        label = SEASON_QUALITY.sub('', TMDB_TAG.sub('', basename(folder)).strip())
+        if not (SEASON.fullmatch(label) or SEASON_RANGE.fullmatch(label)):
+            break
+        folder = dirname(folder)
+    return folder
+
+
+def needs_edition_review(stem):
+    # Punctuation is frequently inserted into labels such as 直.播.回.放.
+    label = re.sub(r'[\s._~·-]+', '', unicodedata.normalize('NFKC', stem))
+    label = re.sub(r'[\[【](?:4K|8K|HEVC|HDR|\d{3,4}p).*$', '', label, flags=re.I)
+    return bool(EDITION.search(label))
+
+
+def release_season(title):
+    """A transfer season is only a hint for an otherwise unlabelled episode."""
+    if SEASON_RANGE.search(title):
+        return None
+    seasons = {_season_from(m[0]) for m in SEASON.finditer(title)}
+    return seasons.pop() if len(seasons) == 1 else None
 
 
 def _split_bilingual(title):

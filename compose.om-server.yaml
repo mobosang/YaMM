@@ -1,0 +1,22 @@
+name: yamm-om
+services:
+  om:
+    image: ${YAMM_OM_SERVER_IMAGE:-jjjjmo/sbtg2cloud:om-latest}
+    build:
+      context: .
+      target: om-server
+    restart: unless-stopped
+    user: "${PUID:-65532}:${PGID:-65532}"
+    environment:
+      YAMM_OM_TOKEN: ${YAMM_OM_TOKEN:?set OM read key}
+      YAMM_OM_WRITE_TOKEN: ${YAMM_OM_WRITE_TOKEN:?set OM write key}
+      YAMM_OM_ADMIN_TOKEN: ${YAMM_OM_ADMIN_TOKEN:?set OM admin key}
+    volumes:
+      - ${YAMM_OM_DATA:-./om-server-data}:/data
+    ports:
+      - "127.0.0.1:${YAMM_OM_PORT:-8091}:8091"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: local

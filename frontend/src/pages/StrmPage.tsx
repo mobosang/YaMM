@@ -3,7 +3,6 @@ import { createPortal } from "react-dom"
 import { ArrowLeft, Plus, FolderCog, Play, Square, Eye, Trash2, RefreshCw, LoaderCircle, ScrollText, Settings2 } from "lucide-react"
 import { toast } from "@/components/ui/toaster"
 import { StrmPlanCard, runLabels, type StrmPlan } from "@/components/StrmPlanCard"
-import { StrmOmCache } from "@/components/StrmOmCache"
 import { TmdbRequestLog } from "@/components/TmdbRequestLog"
 import { api, fmtBytes, fmtTime } from "@/lib/api"
 import { useLiveStatus } from "@/lib/use-live-status"
@@ -618,7 +617,6 @@ export function StrmPage({ route }: { route: string }) {
               </Card>
             )}
           </section>
-          <StrmOmCache />
         </>
       )}
 

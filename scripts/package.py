@@ -6,7 +6,7 @@ from zipfile import ZipFile, ZIP_DEFLATED
 root = Path(__file__).resolve().parents[1]
 out = root / 'dist' / 'sbtg2cloud-source.zip'
 out.parent.mkdir(exist_ok=True)
-files = [root / name for name in ('Dockerfile', 'compose.yaml', 'requirements.txt', 'README.md', 'CHANGELOG.md',
+files = [root / name for name in ('Dockerfile', 'compose.yaml', 'compose.om.yaml', 'compose.om-server.yaml', 'requirements.txt', 'README.md', 'CHANGELOG.md',
                                   '.env.example', '.dockerignore', '.gitignore')]
 # Keep local scripts, data and credentials out of the distribution. The built
 # UI may have new content hashes before staging; include only referenced assets.

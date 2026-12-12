@@ -5,6 +5,7 @@ import {
   Radio,
   ListChecks,
   TvMinimalPlay,
+  Database,
   Trash2,
   Send,
   Cloud,
@@ -28,6 +29,7 @@ export type PageId =
   | "sources"
   | "organizer"
   | "strm"
+  | "om-cache"
   | "cleanup"
   | "telegram"
   | "cloud"
@@ -50,6 +52,7 @@ export const NAV_GROUPS: {
       { id: "sources", label: "监听来源", icon: Radio },
       { id: "organizer", label: "自动整理", icon: ListChecks },
       { id: "strm", label: "STRM 生成", icon: TvMinimalPlay },
+      { id: "om-cache", label: "OM 缓存中心", icon: Database },
       { id: "cleanup", label: "自动清理", icon: Trash2 },
     ],
   },

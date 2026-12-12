@@ -366,11 +366,15 @@ test('STRM has a stop action for the current plan and run', () => {
   assert.match(readSrc('components/StrmPlanCard.tsx'), /stopped: "已停止"/);
 });
 
-test('STRM exposes OM cache search and pagination in the production bundle', () => {
+test('independent OM center replaces the STRM accordion and keeps search and pagination', () => {
   const strm = readSrc('pages/StrmPage.tsx');
-  const cache = readSrc('components/StrmOmCache.tsx');
-  assert.match(strm, /<StrmOmCache\s*\/>/);
-  assert.match(cache, /<summary[^>]*>OM 缓存库<\/summary>/);
+  const cache = readSrc('components/OmLibrary.tsx');
+  assert.doesNotMatch(strm, /StrmOmCache|OmLibrary|OM 缓存库/);
+  assert.match(strm, /it\.om_status/);
+  assert.match(readSrc('components/AppShell.tsx'), /id: "om-cache", label: "OM 缓存中心"/);
+  assert.match(readSrc('App.tsx'), /page === "om-cache" && <OmCachePage/);
+  assert.match(readSrc('pages/OmCachePage.tsx'), /<OmLibrary /);
+  assert.doesNotMatch(cache, /<details/);
   for (const field of ['name', 'tmdb_id', 'sha1']) {
     assert.ok(cache.includes(`name="${field}"`));
   }
@@ -381,7 +385,21 @@ test('STRM exposes OM cache search and pagination in the production bundle', () 
   const html = fs.readFileSync(path.join(STATIC_DIR, 'index.html'), 'utf8');
   const modulePath = html.match(/src="\/static\/([^"]+\.js)"/)[1];
   const bundle = fs.readFileSync(path.join(STATIC_DIR, modulePath), 'utf8');
-  assert.ok(bundle.includes('/api/strm/om-cache'));
+  for (const fragment of ['OM 缓存中心', '本地缓存库', '/api/om-cache/entries', '/api/om-cache/settings',
+    '/api/om-cache/test', '/api/om-cache/sync', '/api/om-cache/clients']) assert.ok(bundle.includes(fragment), fragment);
+  assert.ok(!bundle.includes('/api/strm/om-cache'));
+});
+
+test('OM center separates identity statistics and explicit historical upload from settings', () => {
+  const page = readSrc('pages/OmCachePage.tsx');
+  const settings = readSrc('components/OmConnection.tsx');
+  assert.match(page, /useLiveStatus<OmStatus>\("\/api\/om-cache\/status"/);
+  assert.match(page, /local \+ remote \+ miss/);
+  assert.match(page, /window\.confirm\([\s\S]*?\/api\/om-cache\/sync/);
+  assert.match(page, /run\.sent \+ run\.skipped \+ run\.conflicts/);
+  assert.match(settings, /type="password" autoComplete="new-password"/);
+  assert.equal((settings.match(/<\/Sheet>, document\.body/g) || []).length, 2);
+  assert.doesNotMatch(settings, /localStorage|sessionStorage|\/api\/om-cache\/sync/);
 });
 
 test('Organizer and STRM request logs show the mask returned by their own history endpoint', () => {

@@ -3,17 +3,31 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import tempfile
 import time
 import unicodedata
+from collections import OrderedDict
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from xml.etree import ElementTree
 
 
+@dataclass(frozen=True)
+class BlobRef:
+    """A verified inline asset or a content address for the streaming worker."""
+    digest: str
+    size: int
+    data: bytes | None = None
+
+
 MAX_ASSET_BYTES = 8 * 1024 * 1024
+# Small, fully cached bundles are cheaper to materialize than a worker round trip.
+INLINE_BUNDLE_BYTES = 1024 * 1024
 ROLES = frozenset(('nfo', 'mediainfo', 'tvshow', 'poster', 'fanart', 'logo', 'still'))
 SHARED_ROLES = frozenset(('tvshow', 'poster', 'fanart', 'logo'))
+SHARED_FILE_LIMIT = 512
 SHA1 = re.compile(r'[0-9a-f]{40}')
 ENTRY_SCHEMA = '''
 CREATE TABLE om_entries (
@@ -63,6 +77,11 @@ def json_object(value):
     return data if isinstance(data, dict) else {}
 
 
+def merge_metadata(base, preferred):
+    """Keep known values, including empty fields for which TMDB already answered."""
+    return {**base, **{k: v for k, v in preferred.items() if v is not None or k not in base}}
+
+
 def entry_labels(identity, strm_name, nfo):
     try:
         tmdb_id = json.loads(identity)[1]
@@ -90,6 +109,11 @@ class OMCache:
         root = Path(directory)
         root.mkdir(parents=True, exist_ok=True)
         self.blobs = root / 'assets'
+        self.remote = None
+        # Identity lookup counts, distinct from per-file STRM material reuse.
+        self.lookups = dict(local=0, remote=0, miss=0)
+        # Small, process-local index across push batches. Never retain image bytes.
+        self._shared_files = OrderedDict()
         self.db = sqlite3.connect(root / 'index.sqlite3')
         self.db.row_factory = sqlite3.Row
         try:
@@ -139,6 +163,14 @@ class OMCache:
 
     def close(self):
         self.db.close()
+
+    async def resolve(self, hash_type, sha1, size, *, track=True):
+        local = self.lookup_resource(hash_type, sha1, size)
+        peer = self.remote
+        result = await peer.resolve(hash_type, sha1, size, local) if peer else local
+        if track:
+            self.lookups['local' if local else 'remote' if result else 'miss'] += 1
+        return result
 
     def lookup_resource(self, hash_type, sha1, size):
         """Return the portable resource record for a file fingerprint."""
@@ -192,11 +224,13 @@ class OMCache:
                 'SELECT detail FROM om_archive_metadata WHERE kind=? AND tmdb_id=?', (kind, tmdb_id)
             ).fetchone()
             old = json_object(existing['detail']) if existing else {}
-            merged = {**old, **{field: value for field, value in metadata.items() if value is not None or field not in old}}
+            merged = merge_metadata(old, metadata)
             if merged != old:
                 self.db.execute('''INSERT INTO om_archive_metadata(kind,tmdb_id,detail) VALUES (?,?,?)
                     ON CONFLICT(kind,tmdb_id) DO UPDATE SET detail=excluded.detail''',
                                 (kind, tmdb_id, json.dumps(merged, ensure_ascii=False, separators=(',', ':'))))
+            if self.remote and (not current or current['identity'] != identity or merged != old):
+                self.remote.enqueue(sha1)
         return True
 
     def lookup(self, key):
@@ -219,7 +253,7 @@ class OMCache:
             return None
         return self.read_blob(manifest.get('mediainfo'), verify=True)
 
-    def lookup_shared(self, kind, tmdb_id):
+    def lookup_shared(self, kind, tmdb_id, *, roles=SHARED_ROLES, references=False):
         """Reuse shared work-level artwork/tvshow.nfo across versions of the same TMDB entry."""
         if kind not in ('movie', 'tv') or type(tmdb_id) is not int or tmdb_id <= 0:
             return {}
@@ -235,25 +269,44 @@ class OMCache:
         if not isinstance(manifest, dict):
             return {}
         shared = {}
-        for role in SHARED_ROLES:
+        for role in SHARED_ROLES.intersection(roles):
             if role in manifest:
-                data = self.read_blob(manifest[role])
+                data = self._asset(manifest[role], references)
                 if data is not None:
                     shared[role] = data
         return shared
 
-    def read(self, manifest):
+    def _asset(self, digest, references):
+        if references:
+            size = self._blob_size(digest)
+            return BlobRef(digest, size) if size else None
+        return self.read_blob(digest)
+
+    def read(self, manifest, *, existing_shared=(), references=False):
         if not isinstance(manifest, dict):
             return None
         assets = {}
         for role, digest in manifest.items():
             if role not in ROLES:
                 return None
-            data = self.read_blob(digest)
+            if role in SHARED_ROLES and role in existing_shared:
+                # Keep the original cache-miss path if the blob has disappeared.
+                if not self._blob_present(digest):
+                    return None
+                continue
+            data = self._asset(digest, references)
             if data is None:
                 return None
             assets[role] = data
-        return assets if 'nfo' in assets else None
+        if 'nfo' not in assets:
+            return None
+        if references and sum(ref.size for ref in assets.values()) <= INLINE_BUNDLE_BYTES:
+            for role, ref in assets.items():
+                data = self.read_blob(ref.digest, verify=True)
+                if data is None:
+                    return None
+                assets[role] = BlobRef(ref.digest, len(data), data)
+        return assets
 
     def read_blob(self, digest, *, verify=False):
         if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
@@ -270,7 +323,46 @@ class OMCache:
             return None
         return data
 
-    def put(self, key, strm_name, assets):
+    def _blob_size(self, digest):
+        if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+            return 0
+        try:
+            info = (self.blobs / digest[:2] / digest).stat(follow_symlinks=False)
+        except FileNotFoundError:
+            return 0
+        return info.st_size if stat.S_ISREG(info.st_mode) and 0 < info.st_size <= MAX_ASSET_BYTES else 0
+
+    def _blob_present(self, digest, size=None):
+        actual = self._blob_size(digest)
+        return actual > 0 and (size is None or actual == size)
+
+    def _shared_file_digest(self, path):
+        """Reuse an exported work-level asset only while the same file and blob exist."""
+        try:
+            info = path.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_ASSET_BYTES:
+            return None
+        stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        previous = self._shared_files.get(path)
+        if previous and previous[0] == stamp and self._blob_present(previous[1], info.st_size):
+            self._shared_files.move_to_end(path)
+            return previous[1]
+        with path.open('rb') as stream:
+            data = stream.read(MAX_ASSET_BYTES + 1)
+            current = os.fstat(stream.fileno())
+        if (len(data) != info.st_size or not os.path.samestat(info, current)
+                or info.st_mtime_ns != current.st_mtime_ns or info.st_ctime_ns != current.st_ctime_ns):
+            return None
+        digest = self.put_blob(data)
+        self._shared_files[path] = stamp, digest
+        self._shared_files.move_to_end(path)
+        if len(self._shared_files) > SHARED_FILE_LIMIT:
+            self._shared_files.popitem(last=False)
+        return digest
+
+    def put(self, key, strm_name, assets, *, shared_paths=None):
         hash_type, sha1, size, identity = key
         sha1 = sha1.strip().lower()
         if not SHA1.fullmatch(sha1):
@@ -281,6 +373,11 @@ class OMCache:
                 manifest[role] = self.put_blob(data)
         if 'nfo' not in manifest:
             return False
+        for role, path in (shared_paths or {}).items():
+            if role in SHARED_ROLES:
+                digest = self._shared_file_digest(path)
+                if digest:
+                    manifest[role] = digest
         labels = entry_labels(identity, strm_name, assets['nfo'])
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
@@ -298,12 +395,57 @@ class OMCache:
                 WHERE om_entries.hash_type=excluded.hash_type AND om_entries.size=excluded.size''',
                                       (sha1, hash_type, size, identity, *labels, strm_name,
                                        json.dumps(manifest, separators=(',', ':')), time.time())).rowcount
+            if changed and self.remote:
+                self.remote.enqueue(sha1)
         return bool(changed)
 
-    def put_blob(self, data):
+    def accept_remote(self, key, strm_name, resource):
+        """Import only verified, path-independent assets. Never replace a local identity."""
+        hash_type, sha1, size, identity = key
+        sha1 = fingerprint_sha1(hash_type, sha1, size)
+        parsed = resource_identity(identity)
+        if not sha1 or not parsed or resource['fingerprint'] != dict(hash_type=hash_type, sha1=sha1, size=size):
+            return False
+        kind, tmdb_id, season, episodes = parsed
+        if resource['identity'] != dict(media_type=kind, tmdb_id=tmdb_id, season=season, episodes=episodes):
+            return False
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            row = self.db.execute('SELECT hash_type,size,identity,assets FROM om_entries WHERE sha1=?',
+                                  (sha1,)).fetchone()
+            if row and (row['hash_type'], row['size'], row['identity']) != (hash_type, size, identity):
+                return False
+            # Another task may have finished a local export while the download was in flight.
+            manifest = dict(resource['assets'])
+            if not all(self._blob_present(d) for d in manifest.values()):
+                return False
+            if row:
+                manifest.update({k: v for k, v in json_object(row['assets']).items()
+                                 if k in ROLES and self._blob_present(v)})
+            nfo = self.read_blob(manifest.get('nfo'), verify=True)
+            if not nfo:
+                return False
+            labels = entry_labels(identity, strm_name, nfo)
+            self.db.execute('''INSERT INTO om_entries
+                (sha1,hash_type,size,identity,tmdb_id,media_name,search_name,strm_name,assets,created)
+                VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(sha1) DO UPDATE SET
+                media_name=excluded.media_name,search_name=excluded.search_name,
+                strm_name=excluded.strm_name,assets=excluded.assets''',
+                            (sha1, hash_type, size, identity, *labels, strm_name,
+                             json.dumps(manifest, separators=(',', ':')), time.time()))
+            if resource['archive_metadata']:
+                current = self.db.execute('SELECT detail FROM om_archive_metadata WHERE kind=? AND tmdb_id=?',
+                                          (kind, tmdb_id)).fetchone()
+                merged = merge_metadata(resource['archive_metadata'], json_object(current['detail']) if current else {})
+                self.db.execute('''INSERT INTO om_archive_metadata(kind,tmdb_id,detail) VALUES (?,?,?)
+                    ON CONFLICT(kind,tmdb_id) DO UPDATE SET detail=excluded.detail''',
+                                (kind, tmdb_id, json.dumps(merged, ensure_ascii=False, separators=(',', ':'))))
+        return True
+
+    def put_blob(self, data, *, repair=False):
         digest = hashlib.sha256(data).hexdigest()
         path = self.blobs / digest[:2] / digest
-        if path.is_file() and path.stat().st_size == len(data):
+        if not repair and path.is_file() and path.stat().st_size == len(data):
             return digest
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, temp = tempfile.mkstemp(prefix='.om-', dir=path.parent)

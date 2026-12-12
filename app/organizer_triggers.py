@@ -52,7 +52,7 @@ class OrganizerTriggers:
         self.next_merge = None
 
     def reset(self, profile_id):
-        for table in ('organizer_changes', 'organizer_batches', 'organizer_trigger_state'):
+        for table in ('organizer_changes', 'organizer_batches', 'organizer_trigger_state', 'organizer_transfer_sources'):
             self.store.db.execute(f'DELETE FROM {table} WHERE profile_id=?', (profile_id,))
         self.health.pop(profile_id, None)
 
@@ -87,9 +87,14 @@ class OrganizerTriggers:
             valid.add(name)
         for profile in self.store.rows('SELECT id,settings FROM organizer_profiles'):
             config = self.owner.profile_config(profile)
+            root = config['source']
+            # A manual scan or a delayed push needs the same title as an immediate transfer.
+            if root and (parent == root or inside(root, parent)):
+                self.store.db.executemany("""INSERT INTO organizer_transfer_sources(profile_id,path,job_id)
+                    VALUES (?,?,?) ON CONFLICT(profile_id,path) DO UPDATE SET job_id=excluded.job_id""",
+                    ((profile['id'], parent + '/' + name, job['id']) for name in valid if not name.startswith('.')))
             if not automatic(config) or not config['transfer_trigger']:
                 continue
-            root = config['source']
             if root.startswith(parent + '/'):
                 if root[len(parent)+1:].split('/')[0] in valid:
                     self.enqueue(profile['id'], root, 'compensate', now)

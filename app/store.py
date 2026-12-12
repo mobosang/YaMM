@@ -5,6 +5,7 @@ import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from posixpath import dirname
 
 from .name_memory import NameMemory
 
@@ -62,6 +63,9 @@ class Store(NameMemory):
           profile_id INTEGER PRIMARY KEY, baseline TEXT, scope TEXT, retry_at REAL NOT NULL DEFAULT 0,
           maintenance_at REAL NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS organizer_transfer_hints (job_id INTEGER PRIMARY KEY, names TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS organizer_transfer_sources (
+          profile_id INTEGER NOT NULL, path TEXT NOT NULL, job_id INTEGER NOT NULL, PRIMARY KEY(profile_id,path));
+        CREATE INDEX IF NOT EXISTS organizer_transfer_job ON organizer_transfer_sources(job_id);
         CREATE TABLE IF NOT EXISTS organizer_events (
           id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, created REAL NOT NULL,
           level TEXT NOT NULL, message TEXT NOT NULL);
@@ -209,6 +213,8 @@ class Store(NameMemory):
         self.db.executescript("""
             CREATE TRIGGER IF NOT EXISTS organizer_forget_transfer AFTER DELETE ON jobs
               BEGIN DELETE FROM organizer_transfer_hints WHERE job_id=OLD.id; END;
+            CREATE TRIGGER IF NOT EXISTS organizer_forget_transfer_source AFTER DELETE ON jobs
+              BEGIN DELETE FROM organizer_transfer_sources WHERE job_id=OLD.id; END;
             CREATE INDEX IF NOT EXISTS organizer_due_work ON organizer_files(profile_id,retry_at)
               WHERE retry_at>0 OR review_action<>'' OR state IN ('moving','planned','uncertain');
             CREATE TRIGGER IF NOT EXISTS strm_plan_insert AFTER INSERT ON strm_plans BEGIN
@@ -356,6 +362,20 @@ class Store(NameMemory):
                                 ('cloud_cache_owner', json.dumps(owner)))
                 # Jobs accepted before the first login bind once, never on a later switch.
                 self.db.execute("UPDATE jobs SET transfer_owner=? WHERE transfer_owner='' AND status='queued'", (owner,))
+
+    def transfer_title(self, profile_id, path, root):
+        """Only use a successful receipt for this exact file or an ancestor inside this profile."""
+        if not root or not path.startswith(root + '/'):
+            return ''
+        paths = []
+        while path.startswith(root + '/'):
+            paths.append(path)
+            path = dirname(path)
+        row = self.db.execute(f"""SELECT j.resource_name FROM organizer_transfer_sources s
+            JOIN jobs j ON j.id=s.job_id AND j.status='success'
+            WHERE s.profile_id=? AND s.path IN ({','.join('?' for _ in paths)})
+            ORDER BY length(s.path) DESC LIMIT 1""", (profile_id, *paths)).fetchone()
+        return row[0].strip()[:240] if row else ''
 
     def rows(self, sql, params=()):
         return [dict(x) for x in self.db.execute(sql, params).fetchall()]

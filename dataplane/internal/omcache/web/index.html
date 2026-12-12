@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>OM 缓存服务 · YaMM</title>
+  <link rel="icon" href="./favicon.svg">
+  <link rel="stylesheet" href="./admin.css">
+  <script src="./admin.js" defer></script>
+</head>
+<body>
+<svg width="0" height="0" aria-hidden="true" class="defs" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="icon-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14a8 3 0 0 0 16 0V5M4 12a8 3 0 0 0 16 0"/></symbol>
+  <symbol id="icon-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
+  <symbol id="icon-people" viewBox="0 0 24 24"><circle cx="9" cy="8" r="4"/><path d="M2 20v-1a6 5 0 0 1 6-5h2a6 5 0 0 1 6 5v1M16 4a4 4 0 0 1 0 8m2 3a6 5 0 0 1 4 5"/></symbol>
+  <symbol id="icon-list" viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8m-8 4h8m-8 4h4"/></symbol>
+  <symbol id="icon-sliders" viewBox="0 0 24 24"><path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></symbol>
+  <symbol id="icon-logout" viewBox="0 0 24 24"><path d="M10 4H4v16h6m6-13 5 5-5 5m5-5H9"/></symbol>
+  <symbol id="icon-reload" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-1 7m1-13v6h-6"/></symbol>
+  <symbol id="icon-activity" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></symbol>
+  <symbol id="icon-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/></symbol>
+</svg>
+<section id="login">
+  <form id="auth" class="panel">
+    <div class="brand"><span><svg><use href="#icon-database"/></svg></span>YaMM OM</div>
+    <h1>登录缓存管理台</h1>
+    <p>使用此服务的管理令牌登录。</p>
+    <label>管理令牌<input type="password" id="token" placeholder="YAMM_OM_ADMIN_TOKEN" required autocomplete="off" maxlength="1024"></label>
+    <div id="auth-error" role="alert"></div>
+    <button class="primary">登录</button>
+    <small>令牌只在当前页面使用，刷新后需重新登录。</small>
+  </form>
+</section>
+<div id="shell" hidden>
+  <aside>
+    <div class="brand"><span><svg><use href="#icon-database"/></svg></span>YaMM OM</div>
+    <div class="kicker">缓存服务</div>
+    <nav aria-label="主导航">
+      <a href="#overview"><svg><use href="#icon-grid"/></svg>运行概览</a>
+      <a href="#users"><svg><use href="#icon-people"/></svg>用户管理</a>
+      <a href="#cache"><svg><use href="#icon-database"/></svg>缓存库</a>
+      <a href="#logs"><svg><use href="#icon-list"/></svg>请求日志</a>
+      <a href="#settings"><svg><use href="#icon-sliders"/></svg>系统设置</a>
+    </nav>
+    <button id="logout" class="quiet"><svg><use href="#icon-logout"/></svg>退出登录</button>
+  </aside>
+  <main>
+    <header>
+      <div><h1 id="title"></h1><p id="intro"></p></div>
+      <div class="actions"><span id="live" class="muted"></span>
+        <button id="refresh"><svg><use href="#icon-reload"/></svg>刷新</button>
+        <button id="add" class="primary">＋ 新建用户</button>
+      </div>
+    </header>
+    <div id="error" role="alert" hidden></div>
+    <section id="overview">
+      <div class="cards">
+        <article class="panel"><div>实时 QPS<svg><use href="#icon-activity"/></svg></div><strong id="qps">—</strong><small id="active"></small></article>
+        <article class="panel"><div>指纹命中率<svg><use href="#icon-target"/></svg></div><strong id="rate">—</strong><small id="hits"></small></article>
+        <article class="panel"><div>用户数<svg><use href="#icon-people"/></svg></div><strong id="count">—</strong><small id="today"></small></article>
+        <article class="panel"><div>缓存条目<svg><use href="#icon-database"/></svg></div><strong id="entries">—</strong><small id="volume"></small></article>
+      </div>
+      <div class="panel">
+        <div class="row"><h2>请求动态</h2><a href="#logs">查看全部日志 →</a></div>
+        <div class="strip"><span id="accepted"></span><span id="blocked"></span><span id="traffic"></span></div>
+        <div id="latest"></div>
+      </div>
+    </section>
+    <section id="users" class="panel" hidden>
+      <div class="row"><h2>访问用户</h2><input type="search" id="user-query" aria-label="搜索用户" placeholder="搜索用户名或 ID"></div>
+      <div id="accounts"></div>
+      <p>每日额度按北京时间零点重置。素材上传和下载使用独立并发限制。</p>
+    </section>
+    <section id="cache" class="panel" hidden>
+      <form id="search" class="actions"><input id="query" type="search" placeholder="片名、TMDB ID 或完整 SHA-1" aria-label="查找缓存" maxlength="100"><button class="primary">查询</button><button type="button" id="clear">清空</button></form>
+      <div id="library"></div>
+      <div class="row"><span id="pages"></span><div class="actions"><button id="prev">上一页</button><button id="next">下一页</button></div></div>
+    </section>
+    <section id="logs" class="panel" hidden>
+      <div class="row"><h2>最近请求</h2>
+        <div class="actions"><input type="search" id="log-query" placeholder="用户名或资源指纹" aria-label="筛选日志">
+          <select id="filter" aria-label="请求结果"><option value="">全部结果</option><option value="429">限流</option><option value="hit">命中</option><option value="miss">未命中</option><option value="error">错误</option></select>
+        </div>
+      </div>
+      <div id="events"></div>
+    </section>
+    <section id="settings" hidden>
+      <form class="panel" id="prefs">
+        <h2>全局限制</h2>
+        <label>总请求上限（QPS）<input name="global_qps" type="number" min="0" max="100000" required><small>0 表示不限。所有用户和服务端预设密钥的查询、回填、素材请求共用。</small></label>
+        <label>保留最近请求（条）<input name="log_capacity" type="number" min="0" max="2000" required><small>最多保留 2,000 条，服务重启后清空。设为 0 将立即清空并停止记录。</small></label>
+        <button class="primary">保存设置</button>
+      </form>
+      <article class="panel"><h2>接入方式</h2>
+        <p>在 YaMM 的「OM 缓存中心 → 远程设置」填入下方地址和分配给该用户的 API Key。</p>
+        <code id="origin"></code>
+        <p>管理令牌只用于管理台。服务端环境变量中的预设读写密钥仅供自用，不受用户配额限制。请为其他应用单独创建用户。</p>
+      </article>
+    </section>
+  </main>
+</div>
+<dialog id="modal" aria-labelledby="modal-title">
+  <div class="row"><h2 id="modal-title"></h2><button class="quiet" aria-label="关闭" id="close">×</button></div>
+  <form id="edit" hidden>
+    <div class="fields">
+      <label class="wide">用户名<input name="name" placeholder="例如 家庭 NAS" maxlength="60" required></label>
+      <label>访问权限<select name="writable"><option value="false">只读</option><option value="true">读写</option></select></label>
+      <label>有效期至（北京时间）<input name="expires" type="datetime-local" max="9999-12-31T23:59"></label>
+      <label>查询 QPS<input name="qps" type="number" required min="1" max="10000"></label>
+      <label>回填 QPS<input name="write_qps" type="number" required min="1" max="10000"></label>
+      <label>下载并发<input name="downloads" type="number" required min="1" max="8"></label>
+      <label>上传并发<input name="uploads" type="number" required min="1" max="8"></label>
+      <label class="wide">每日查询额度<input name="daily_quota" type="number" required min="0" max="1000000000"></label>
+    </div>
+    <p>0 表示每日不限。每次有效的 SHA-1 查询计 1 次，包含未命中。有效期留空则长期有效。</p>
+    <button id="save" class="primary">保存</button>
+  </form>
+  <div id="result" hidden></div>
+  <div id="modal-error" role="alert"></div>
+</dialog>
+<div role="status" id="toast" hidden></div>
+</body>
+</html>

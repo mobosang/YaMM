@@ -1,8 +1,10 @@
 package control
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"net/http"
+	"os"
 
 	"sbtg2cloud/dataplane/internal/cd2compat"
 	"sbtg2cloud/dataplane/internal/router"
@@ -22,8 +24,27 @@ type Server struct {
 // Handler returns the control plane HTTP mux.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	token := os.Getenv("SBTG_STRM_IO_TOKEN")
+	filesEnabled := strmio.SupportsFileBatches && token != "" && s.Downloader != nil
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "strm_files": filesEnabled})
+	})
+	mux.HandleFunc("POST /control/strm/files", func(w http.ResponseWriter, r *http.Request) {
+		if !filesEnabled || subtle.ConstantTimeCompare([]byte(token), []byte(r.Header.Get("X-STRM-Token"))) != 1 {
+			writeJSON(w, http.StatusForbidden, map[string]string{"detail": "STRM 文件操作未授权"})
+			return
+		}
+		var batch strmio.FileBatch
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<20)).Decode(&batch); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"detail": "STRM 文件参数无效"})
+			return
+		}
+		result, err := s.Downloader.Files(r.Context(), batch)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"detail": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
 	})
 	mux.HandleFunc("GET /control/status", func(w http.ResponseWriter, r *http.Request) {
 		resp := map[string]any{

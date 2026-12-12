@@ -492,6 +492,22 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('继续整理后执行', receipt['message'])
         self.assertIsNone(self.scan.profile(1)['next_scan'])
 
+    async def test_split_editions_stop_before_wash_even_with_known_show(self):
+        self.scan.save({'stable_seconds': 0, 'wash': True})
+        folder = SOURCE + '/样本剧 第2季 [tmdbid-241]'
+        self.drive.add_folder(folder)
+        for index, label in enumerate(['第1期上', '第1期下', '第1期陪看', '花絮特辑1', 'S02E01（下）']):
+            self.drive.add(f'{folder}/2026.12.12-{label}.mp4', str(index))
+        with patch.object(self.scan, 'plan', side_effect=AssertionError('must not plan a move')):
+            await self.scan.scan()
+        rows = self.store.rows('SELECT state,message,plan FROM organizer_files')
+        self.assertEqual(len(rows), 5)
+        for row in rows:
+            self.assertEqual(row['state'], 'review')
+            self.assertIn('未参与洗版', row['message'])
+            self.assertFalse(row['plan'])
+        self.assertEqual(self.drive.writes, [])
+
     async def test_mixed_title_rules_preserve_raw_input_and_verify_tmdb_episode(self):
         requests = []
         folder = '【Y】ǒu 伱 白勺 Liàn 哥欠 第3季'
@@ -503,6 +519,7 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
                 messages = json.loads(request.content)['messages']
                 self.assertEqual(json.loads(messages[1]['content']), {
                     'filename': filename, 'directory': folder, 'parent': '待整理',
+                    'relative_path': f'{folder}/{filename}',
                 })
                 for clue in ('白勺→的', '缺首字母', '🐷→猪→主', '完结季只表示进度'):
                     self.assertIn(clue, messages[0]['content'])

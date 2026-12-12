@@ -17,7 +17,19 @@ jobs:
           node-version: '22'
       - name: Install Python dependencies
         run: pip install -r requirements.txt
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+          cache-dependency-path: dataplane/go.mod
+      - name: Build Go services for Python integration tests
+        working-directory: dataplane
+        run: |
+          go mod tidy
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/" ./cmd/sbtg-dataplane ./cmd/yamm-om
       - name: Run Python unit tests
+        env:
+          YAMM_OM_BIN: ${{ runner.temp }}/yamm-om
+          SBTG_DATAPLANE_BIN: ${{ runner.temp }}/sbtg-dataplane
         run: python -m unittest discover -s tests -p "test_*.py"
       - name: Run frontend UI tests
         run: node tests/test_clear_ui.cjs

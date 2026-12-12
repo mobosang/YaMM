@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import os
 import tempfile
@@ -15,9 +16,11 @@ import httpx
 
 from app import cd2_pb2 as cd2_wire
 from app.cd2 import CD2, DirectoryPhase, DriveError, Entry
+from app.dataplane_client import GoDataplaneClient
 from app.organizer_lookup import TMDBRequestPool
+from app.organizer_rules import Review
 from app.store import Store
-from app.strm import FLAG_FIELDS, Strm, StrmSettings
+from app.strm import FLAG_FIELDS, Exports, Strm, StrmSettings
 from app.strm_metadata import MIB, Probe, StrmMetadata, mediainfo
 
 
@@ -115,6 +118,272 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
         run_id = self.strm.start(self.plan, paths=paths)
         await self.strm.running
         return self.store.rows('SELECT * FROM strm_runs WHERE id=?', (run_id,))[0]
+
+    async def start_file_worker(self):
+        client = GoDataplaneClient(self.root / 'links.sqlite3', state_db_path=self.root / 'state.sqlite3')
+        self.addCleanup(client.stop)
+        if not client.configured:
+            self.skipTest('build sbtg-dataplane and set SBTG_DATAPLANE_BIN to run integration checks')
+        self.assertTrue(await asyncio.to_thread(client.start))
+        self.assertTrue(client.strm_files_enabled)
+        self.strm.dataplane = client
+        return client
+
+    async def test_go_batch_rescan_matches_exact_pointers_and_preserves_manual_edits(self):
+        self.drive.records = {SOURCE: self.drive.records[SOURCE]}
+        folder, paths = self.add_series(range(1, 69))
+        worker = await self.start_file_worker()
+        with patch.object(StrmMetadata, 'describe', AsyncMock(return_value=(b'<episode/>', b'<tvshow/>', {}))):
+            run = await self.scan()
+            self.assertEqual((run['generated'], run['issues']), (68, 0))
+            with patch.object(worker, 'post', wraps=worker.post) as post:
+                run = await self.scan()
+                self.assertEqual((run['unchanged'], run['issues']), (68, 0))
+                self.assertEqual([len(c.args[1]['checks']) for c in post.call_args_list], [64, 4])
+            parent = self.out / folder / 'Season 01'
+            edited = parent / '样本 - S01E01.strm'
+            missing = parent / '样本 - S01E02.nfo'
+            edited.write_bytes(b'/manual/play.mkv\n')
+            missing.unlink()
+            run = await self.scan()
+            self.assertEqual((run['issues'], run['generated'], run['unchanged']), (1, 1, 66))
+            self.assertEqual(edited.read_bytes(), b'/manual/play.mkv\n')
+            self.assertEqual(missing.read_bytes(), b'<episode/>')
+            self.assertEqual((parent / '样本 - S01E68.strm').read_text(),
+                             MOUNT + paths[-1][len(SOURCE):] + '\n')
+            self.assertFalse(list(self.out.glob('.sbtg-strm-*')))
+
+    async def test_local_inspection_rechecks_symlinks_and_mounts_after_prior_success(self):
+        self.out.mkdir(parents=True, exist_ok=True)
+        exports = Exports(self.out)
+        exports.write('season/ep.strm', b'/ep.mkv')
+        self.assertTrue(exports.is_file('season/ep.strm'))
+        season = self.out / 'season'
+        stat_path = os.lstat
+
+        def switched(path):
+            info = stat_path(path)
+            if Path(path) == season:
+                return SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev + 1)
+            return info
+
+        with patch('app.strm.os.lstat', side_effect=switched), self.assertRaisesRegex(Review, '挂载点'):
+            exports.file('season/ep.strm')
+        season.rename(self.out / 'real')
+        try:
+            season.symlink_to(self.out / 'real', target_is_directory=True)
+        except OSError:
+            self.skipTest('symlinks unavailable')
+        with self.assertRaisesRegex(Review, '符号链接'):
+            exports.write('season/new.strm', b'/new.mkv')
+        self.assertFalse((self.out / 'real/new.strm').exists())
+
+    async def test_batch_walk_does_not_mix_siblings_with_their_parent(self):
+        root = self.drive.records[SOURCE]
+        tail = SOURCE + '/last.mkv'
+        self.drive.records[tail] = Entry(tail, 'last')
+        groups = [[item.path for item in batch] async for batch in self.strm.walk_batches(self.drive, root, {}, None)]
+        self.assertEqual(groups, [[SOURCE + '/' + FILE], [tail]])
+
+    async def test_go_prepared_files_are_not_published_when_source_changes(self):
+        await self.start_file_worker()
+        original = self.drive.stat
+
+        async def changed(path):
+            item = await original(path)
+            if path == SOURCE + '/' + FILE:
+                self.assertTrue(list(self.out.glob('.sbtg-strm-*/pointer')))
+                return replace(item, size=item.size + 1)
+            return item
+
+        self.drive.stat = changed
+        with patch.object(StrmMetadata, 'describe', AsyncMock(return_value=(b'<movie/>', None, {}))):
+            run = await self.scan()
+        self.assertEqual((run['generated'], run['issues']), (0, 1))
+        self.assertFalse(list(self.out.iterdir()))
+        row = self.store.rows('SELECT * FROM strm_items WHERE plan_id=?', (self.plan,))[0]
+        self.assertIn('发生变化', row['message'])
+        self.assertFalse(json.loads(row['artifacts']))
+
+    async def test_go_streams_large_cached_bundle_and_rejects_corrupt_blob(self):
+        source = SOURCE + '/' + FILE
+        self.drive.records[source] = replace(self.drive.records[source], optical_hash=(3, '1' * 40))
+        poster = b'\xff\xd8\xff' + b'p' * (1024 * 1024)
+        with patch.object(StrmMetadata, 'image', AsyncMock(side_effect=[poster, b'background', b'logo'])):
+            self.assertEqual((await self.scan())['generated'], 1)
+        worker = await self.start_file_worker()
+        self.requests.clear()
+        self.plan = self.strm.save(self.settings.model_copy(update={'output': 'rebuilt'}))
+        with patch.object(worker, 'post', wraps=worker.post) as post:
+            run = await self.scan()
+        self.assertEqual((run['om_hits'], run['generated'], run['issues']), (1, 1, 0))
+        digest = hashlib.sha256(poster).hexdigest()
+        self.assertEqual(post.call_args.args[1]['files']['poster'], {'blob': digest})
+        self.assertEqual((self.root / 'strm/rebuilt' / MOVIE / 'poster.jpg').read_bytes(), poster)
+        self.assertFalse(self.requests)
+        (self.strm.om.blobs / digest[:2] / digest).write_bytes(b'?' + poster[1:])
+        self.plan = self.strm.save(self.settings.model_copy(update={'output': 'corrupt'}))
+        run = await self.scan()
+        self.assertEqual((run['generated'], run['issues']), (0, 1))
+        self.assertFalse(list((self.root / 'strm/corrupt').iterdir()))
+
+    async def test_worker_invalid_write_receipt_is_never_published_or_notified(self):
+        def partial(route, payload, **kwargs):
+            (Path(payload['root']) / payload['stage'] / 'pointer').write_bytes(b'incomplete')
+            return {'digests': {'pointer': 'f' * 64}}
+
+        self.strm.dataplane = SimpleNamespace(active=True, strm_files_enabled=True, post=partial)
+        run = await self.scan()
+        self.assertEqual((run['issues'], run['generated']), (1, 0))
+        self.assertFalse(list(self.out.iterdir()))
+        row = self.store.rows('SELECT * FROM strm_items WHERE plan_id=?', (self.plan,))[0]
+        self.assertIsNone(row['notice_due'])
+        self.assertIn('回执不完整', row['message'])
+
+    async def test_small_verified_om_bundle_rebuilds_without_per_episode_rpc(self):
+        folder, paths = self.add_series(range(1, 6))
+        with patch.object(StrmMetadata, 'describe', AsyncMock(side_effect=self.describe_episode)), \
+                patch.object(StrmMetadata, 'image', AsyncMock(side_effect=lambda w, name, fmt: name.encode())):
+            self.assertEqual((await self.scan(paths))['generated'], 5)
+
+        def unexpected(*args, **kwargs):
+            self.fail('small local bundle should not need a worker round trip')
+
+        self.strm.dataplane = SimpleNamespace(active=True, strm_files_enabled=True, post=unexpected)
+        self.plan = self.strm.save(self.settings.model_copy(update={'output': 'inline'}))
+        run = await self.scan(paths)
+        self.assertEqual((run['generated'], run['om_hits'], run['issues']), (5, 5, 0))
+        target = self.root / 'strm/inline'
+        for path in (self.out / folder).rglob('*'):
+            if path.is_file():
+                self.assertEqual(path.read_bytes(), (target / path.relative_to(self.out)).read_bytes())
+
+    async def test_batch_checks_are_invalidated_after_a_rebuild(self):
+        self.drive.records = {SOURCE: self.drive.records[SOURCE]}
+        folder, _ = self.add_series(range(1, 5))
+        with patch.object(StrmMetadata, 'describe', AsyncMock(return_value=(b'<episode/>', b'<tvshow/>', {}))):
+            self.assertEqual((await self.scan())['generated'], 4)
+        parent = self.out / folder / 'Season 01'
+        (parent / '样本 - S01E01.nfo').unlink()
+        edited = parent / '样本 - S01E02.strm'
+
+        def checked(route, payload, **kwargs):
+            flags = [not item['pointer'].endswith('E01.strm') for item in payload['checks']]
+            edited.write_bytes(b'/changed-after-check.mkv\n')
+            return {'valid': flags}
+
+        self.strm.dataplane = SimpleNamespace(active=True, strm_files_enabled=True, post=checked)
+        run = await self.scan()
+        self.assertEqual((run['generated'], run['unchanged'], run['issues']), (1, 2, 1))
+        self.assertEqual(edited.read_bytes(), b'/changed-after-check.mkv\n')
+
+    async def test_batch_worker_failure_rechecks_locally_without_skipping_a_changed_pointer(self):
+        self.drive.records = {SOURCE: self.drive.records[SOURCE]}
+        folder, _ = self.add_series(range(1, 5))
+        with patch.object(StrmMetadata, 'describe', AsyncMock(return_value=(b'<episode/>', b'<tvshow/>', {}))):
+            self.assertEqual((await self.scan())['generated'], 4)
+        edited = self.out / folder / 'Season 01' / '样本 - S01E01.strm'
+        edited.write_bytes(b'/other.mkv\n')
+
+        def timeout(*args, **kwargs):
+            raise httpx.ReadTimeout('unavailable')
+
+        self.strm.dataplane = SimpleNamespace(active=True, strm_files_enabled=True, post=timeout)
+        with self.assertLogs('app.strm_io', level='WARNING'):
+            run = await self.scan()
+        self.assertEqual((run['unchanged'], run['issues']), (3, 1))
+        self.assertEqual(edited.read_bytes(), b'/other.mkv\n')
+
+    def add_series(self, episodes):
+        folder = '电视剧/样本 [tmdbid-321]'
+        for subdir in ('电视剧', folder, folder + '/Season 01'):
+            path = SOURCE + '/' + subdir
+            self.drive.records[path] = Entry(path, path, directory=True)
+        paths = []
+        for n in episodes:
+            path = f'{SOURCE}/{folder}/Season 01/样本 - S01E{n:02d}.mkv'
+            paths.append(path)
+            self.drive.records[path] = Entry(path, str(n), size=12345, optical_hash=(3, f'{n:040x}'))
+        return folder, paths
+
+    @staticmethod
+    async def describe_episode(rel, catalog):
+        ep = catalog.episodes[0]
+        artwork = {role: ('w', role, 'jpeg') for role in ('poster', 'fanart', 'logo')}
+        artwork['still'] = ('w', f'still-{ep}', 'jpeg')
+        return f'<episodedetails><title>{ep}</title></episodedetails>'.encode(), b'<tvshow/>', artwork
+
+    async def test_episode_artwork_reused_on_generation_and_om_rebuild(self):
+        folder, paths = self.add_series(range(1, 5))
+        images = AsyncMock(side_effect=lambda width, name, fmt: name.encode())
+        om = self.strm.om
+        with patch.object(StrmMetadata, 'describe', AsyncMock(side_effect=self.describe_episode)), \
+                patch.object(StrmMetadata, 'image', images), \
+                patch.object(om, 'put_blob', wraps=om.put_blob) as put, \
+                patch.object(om, 'read_blob', wraps=om.read_blob) as read:
+            run = await self.scan(paths)
+            self.assertEqual((run['generated'], run['issues']), (4, 0))
+            self.assertEqual(images.await_count, 3 + len(paths))
+            digests = set()
+            for role in ('poster', 'fanart', 'logo'):
+                self.assertEqual(sum(c.args[0] == role.encode() for c in put.call_args_list), 1)
+                digests.add(hashlib.sha256(role.encode()).hexdigest())
+            self.assertFalse(any(c.args[0] in digests for c in read.call_args_list))
+            self.plan = self.strm.save(self.settings.model_copy(update={'output': 'rebuilt'}))
+            run = await self.scan(paths)
+            self.assertEqual((run['generated'], run['om_hits'], run['issues']), (4, 4, 0))
+            self.assertEqual(images.await_count, 3 + len(paths))
+            self.assertEqual(sum(c.args[0] in digests for c in read.call_args_list), 3)
+        for n in range(1, 5):
+            for root in (self.out, self.root / 'strm/rebuilt'):
+                base = root / folder / 'Season 01' / f'样本 - S01E{n:02d}'
+                self.assertEqual(base.with_suffix('.nfo').read_bytes(),
+                                 f'<episodedetails><title>{n}</title></episodedetails>'.encode())
+                self.assertEqual(base.with_name(base.name + '-thumb.jpg').read_bytes(), f'still-{n}'.encode())
+                self.assertEqual((root / folder / 'poster.jpg').read_bytes(), b'poster')
+
+    async def test_shared_artwork_detects_replacement_and_repairs_missing_files_across_pushes(self):
+        folder, paths = self.add_series(range(1, 5))
+        om = self.strm.om
+        poster = self.out / folder / 'poster.jpg'
+        images = AsyncMock(side_effect=lambda width, name, fmt: name.encode())
+        with patch.object(StrmMetadata, 'describe', AsyncMock(side_effect=self.describe_episode)), \
+                patch.object(StrmMetadata, 'image', images):
+            self.assertEqual((await self.scan(paths[:1]))['generated'], 1)
+            stamp = poster.stat().st_mtime_ns
+            temp = poster.with_suffix('.new')
+            temp.write_bytes(b'manual')
+            os.utime(temp, ns=(stamp, stamp))
+            temp.replace(poster)
+            self.assertEqual((await self.scan(paths[1:2]))['generated'], 1)
+            digest = hashlib.sha256(b'manual').hexdigest()
+            blob = om.blobs / digest[:2] / digest
+            self.assertEqual(blob.read_bytes(), b'manual')
+            blob.unlink()
+            self.assertEqual((await self.scan(paths[2:3]))['generated'], 1)
+            self.assertEqual(blob.read_bytes(), b'manual')
+            poster.unlink()
+            with patch.object(om, 'read_blob', wraps=om.read_blob) as read:
+                self.assertEqual((await self.scan(paths[3:]))['generated'], 1)
+                self.assertEqual([c.args[0] for c in read.call_args_list if c.args[0]], [digest])
+            self.assertEqual(poster.read_bytes(), b'manual')
+            self.assertEqual(sum(c.args[1] == 'poster' for c in images.await_args_list), 1)
+
+    async def test_missing_om_poster_does_not_count_as_a_hit_when_local_poster_exists(self):
+        folder, paths = self.add_series([1])
+        images = AsyncMock(side_effect=lambda width, name, fmt: name.encode())
+        with patch.object(StrmMetadata, 'describe', AsyncMock(side_effect=self.describe_episode)), \
+                patch.object(StrmMetadata, 'image', images):
+            self.assertEqual((await self.scan(paths))['generated'], 1)
+            digest = hashlib.sha256(b'poster').hexdigest()
+            blob = self.strm.om.blobs / digest[:2] / digest
+            blob.unlink()
+            output = self.out / folder
+            next(output.rglob('*.strm')).unlink()
+            run = await self.scan(paths)
+            self.assertEqual((run['generated'], run['issues'], run['om_hits']), (1, 0, 0))
+            self.assertEqual(blob.read_bytes(), (output / 'poster.jpg').read_bytes())
+            self.assertEqual(sum(c.args[1] == 'poster' for c in images.await_args_list), 1)
 
     async def test_handoff_reuses_one_listing_for_siblings_but_confirms_every_write(self):
         from app.strm_queue import handoff

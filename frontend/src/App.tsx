@@ -10,6 +10,7 @@ import { JobsPage } from "@/pages/JobsPage"
 import { SourcesPage } from "@/pages/SourcesPage"
 import { OrganizerPage } from "@/pages/OrganizerPage"
 import { StrmPage } from "@/pages/StrmPage"
+import { OmCachePage } from "@/pages/OmCachePage"
 import { CleanupPage } from "@/pages/CleanupPage"
 import { TelegramPage } from "@/pages/TelegramPage"
 import { CloudPage } from "@/pages/CloudPage"
@@ -21,6 +22,7 @@ const VALID_PAGES = new Set<PageId>([
   "sources",
   "organizer",
   "strm",
+  "om-cache",
   "cleanup",
   "telegram",
   "cloud",
@@ -166,6 +168,7 @@ export function App() {
         {page === "sources" && <SourcesPage state={state} onRefresh={loadState} />}
         {page === "organizer" && <OrganizerPage route={route} />}
         {page === "strm" && <StrmPage key={route} route={route} />}
+        {page === "om-cache" && <OmCachePage />}
         {page === "cleanup" && <CleanupPage state={state} onRefresh={loadState} />}
         {page === "telegram" && <TelegramPage state={state} onRefresh={loadState} />}
         {page === "cloud" && (

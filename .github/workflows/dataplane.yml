@@ -21,5 +21,5 @@ jobs:
         run: go mod tidy
       - name: Run Go unit tests with race detector
         run: go test -race -v ./...
-      - name: Cross-compile static linux/amd64 binary
-        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o sbtg-dataplane ./cmd/sbtg-dataplane
+      - name: Cross-compile static linux/amd64 binaries
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ./ ./cmd/sbtg-dataplane ./cmd/yamm-om

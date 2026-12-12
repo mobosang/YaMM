@@ -1,5 +1,5 @@
 import asyncio
-from functools import lru_cache
+from functools import cached_property, lru_cache
 import hashlib
 import json
 import logging
@@ -7,7 +7,7 @@ import re
 import sqlite3
 import time
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import asdict, dataclass, field, replace
 from itertools import islice
@@ -29,7 +29,8 @@ from .organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB, TMDBRequestP
 from .organizer_retirement import next_retirement_cleanup, retirement_status
 from .organizer_triggers import OrganizerTriggers, TriggerSettings, TRIGGER_LABELS, automatic
 from . import strm_queue
-from .organizer_rules import RULE_SIZE, RULE_URLS, SEASON, TMDB_TAG, Clues, Review, Rules, filename_quality, parse_name
+from .organizer_rules import (RULE_SIZE, RULE_URLS, SEASON, TMDB_TAG, Clues, Review, Rules, filename_quality,
+                              parse_name, release_season, series_directory)
 
 
 logger = logging.getLogger(__name__)
@@ -388,6 +389,41 @@ class ScanRun:
             del self.recent[:-8]
 
 
+class DirectorySnapshot(tuple):
+    """Indexes live only as long as this ordered, immutable CD2 listing."""
+
+    @classmethod
+    def of(cls, entries):
+        return entries if isinstance(entries, cls) else cls(entries)
+
+    @cached_property
+    def by_name(self):
+        names = defaultdict(list)
+        for entry in self:
+            names[entry.name.casefold()].append(entry)
+        return names
+
+    @cached_property
+    def by_tmdb(self):
+        folders = defaultdict(list)
+        for entry in self:
+            if entry.directory:
+                tags = TMDB_TAG.findall(entry.name)
+                if len(tags) == 1:
+                    folders[tags[0]].append(entry)
+        return folders
+
+    @cached_property
+    def by_season(self):
+        folders = defaultdict(list)
+        for entry in self:
+            if entry.directory and SEASON.fullmatch(entry.name):
+                season = release_season(entry.name)
+                if season is not None:
+                    folders[season].append(entry)
+        return folders
+
+
 class CachedDrive:
     """Per-scan CD2 wrapper caching non-forced directory listings and stats with mutation invalidation."""
 
@@ -410,7 +446,7 @@ class CachedDrive:
     async def children(self, path, refresh=False):
         if not refresh and path in self._children:
             return self._children[path]
-        entries = await self._inner.children(path, refresh=refresh)
+        entries = DirectorySnapshot.of(await self._inner.children(path, refresh=refresh))
         self._children[path] = entries
         for entry in entries:
             self._stats[entry.path] = entry
@@ -475,7 +511,11 @@ def video(entry):
 
 
 def find_exact(entries, name):
-    found = [entry for entry in entries if entry.name.casefold() == name.casefold()]
+    key = name.casefold()
+    if isinstance(entries, DirectorySnapshot):
+        found = entries.by_name.get(key)
+    else:
+        found = [entry for entry in entries if entry.name.casefold() == key]
     if not found:
         return None
     if len(found) != 1 or found[0].name != name:
@@ -1859,7 +1899,7 @@ class Organizer:
             with cd2_read_lane('status'):
                 entries = await drive.children(parent, refresh=True)
             refreshed_parents.clear()
-            refreshed_parents[parent] = entries
+            refreshed_parents[parent] = DirectorySnapshot.of(entries)
         fresh = find_exact(refreshed_parents[parent], entry.name)
         return fresh if fresh and video(fresh) else None
 
@@ -2012,6 +2052,8 @@ class Organizer:
                 state.cursor.counted = True
             if entry.path not in pending:
                 self.discover(scope, entry, profile_id)
+                if lookup:
+                    lookup.observe_filename(entry)
                 pending[entry.path] = entry
                 if backlog:
                     state.backlog_queued += 1
@@ -2169,7 +2211,7 @@ class Organizer:
                 pending[entry.path] = current
                 entry = current
                 parent = dirname(entry.path)
-                series = dirname(parent) if SEASON.fullmatch(TMDB_TAG.sub('', basename(parent)).strip()) else parent
+                series = series_directory(entry.path, config['source'])
                 previous = series_moves.get(series)
                 if previous is not None:
                     clues = rules.name_rules(splitext(entry.name)[0], basename(parent), basename(dirname(parent)))
@@ -2489,9 +2531,7 @@ class Organizer:
             )
             if not rows:
                 continue
-            parent_dir = dirname(entry.path)
-            parent = basename(parent_dir)
-            series_folder = dirname(parent_dir) if SEASON.fullmatch(TMDB_TAG.sub('', parent).strip()) else parent_dir
+            series_folder = series_directory(entry.path, config['source'])
             if lookup.sibling_series_evidence(series_folder, entry.path) is None:
                 continue
             record = rows[0]
@@ -2896,22 +2936,19 @@ class Organizer:
         parent = dirname(resource)
         if not await self.folder(drive, archive, parent):
             return path
-        candidates = [entry for entry in await drive.children(parent) if entry.directory
-                      and TMDB_TAG.findall(entry.name) == [str(clues.tmdb)]]
+        category = DirectorySnapshot.of(await drive.children(parent))
+        candidates = category.by_tmdb.get(str(clues.tmdb), ())
         if len(candidates) > 1:
             raise Review('分类目录下存在多个同 TMDB 编号的资源目录')
         if not candidates:
             return path
         if not tail:
             return candidates[0].path
-        seasons = []
-        for entry in await drive.children(candidates[0].path):
-            match = SEASON.fullmatch(entry.name)
-            if entry.directory and match and int(match[1] or match[2]) == clues.season:
-                seasons.append(entry.path)
+        series = DirectorySnapshot.of(await drive.children(candidates[0].path))
+        seasons = series.by_season.get(clues.season, ())
         if len(seasons) > 1:
             raise Review('已有多个同季目录，请先确认归档位置')
-        return seasons[0] if seasons else candidates[0].path + '/' + basename(path)
+        return seasons[0].path if seasons else candidates[0].path + '/' + basename(path)
 
     async def identify_candidate(self, lookup, rules, config, entry, *, refresh_identity=False):
         facts = filename_quality(entry.name, rules)
@@ -2924,7 +2961,7 @@ class Organizer:
                 resource = None
                 if not refresh_identity:
                     try:
-                        resource = self.om_cache.lookup_resource(*fingerprint, entry.size)
+                        resource = await self.om_cache.resolve(*fingerprint, entry.size)
                     except (sqlite3.Error, ValueError, TypeError):
                         logger.warning('Unable to look up OM archive metadata', exc_info=True)
                 clues, media = await lookup.recognize(entry, cached_resource=resource, archive_cache=True)
@@ -3449,10 +3486,8 @@ class Organizer:
                                 plan['fallback_dir_tried'] = True
                                 reused = None
                                 if plan.get('tmdb') and await self.folder(drive, config['archive'], category_dir):
-                                    matches_tmdb = [
-                                        entry for entry in await drive.children(category_dir, refresh=True)
-                                        if entry.directory and TMDB_TAG.findall(entry.name) == [str(plan['tmdb'])]
-                                    ]
+                                    category = DirectorySnapshot.of(await drive.children(category_dir, refresh=True))
+                                    matches_tmdb = category.by_tmdb.get(str(plan['tmdb']), ())
                                     if len(matches_tmdb) > 1:
                                         raise Review(f'CreateFolder 光鸭 166 回退冲突：分类下已有多个 TMDB {plan["tmdb"]} 目录') from None
                                     if len(matches_tmdb) == 1:
@@ -3618,9 +3653,7 @@ class Organizer:
                 if not incoming_retirement:
                     strm_queue.handoff(db, profile_id, plan['destination'])
             if not incoming_retirement and lookup is not None and plan.get('tmdb'):
-                pdir = dirname(record['source'])
-                pname = basename(pdir)
-                sfolder = dirname(pdir) if SEASON.fullmatch(TMDB_TAG.sub('', pname).strip()) else pdir
+                sfolder = series_directory(record['source'], config['source'])
                 lookup.record_confirmed_evidence(sfolder, jid, record['source'], plan.get('kind') or 'movie', plan['tmdb'])
             if not incoming_retirement:
                 self.record_om_archive(plan, om_archive)

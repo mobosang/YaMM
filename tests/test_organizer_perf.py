@@ -6,11 +6,12 @@ import unittest
 from pathlib import Path
 from posixpath import basename, dirname
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from app.cd2 import Entry
-from app.organizer import PLAN_SETTINGS, CachedDrive, Organizer
+from app.organizer import PLAN_SETTINGS, CachedDrive, Organizer, find_exact
 from app.organizer_lookup import TMDB
-from app.organizer_rules import Clues, parse_name
+from app.organizer_rules import Clues, Review, parse_name
 from app.store import Store
 
 
@@ -97,6 +98,78 @@ class OrganizerPerformanceTests(unittest.IsolatedAsyncioTestCase):
         await self.organizer.close()
         self.store.db.close()
         self.tmp.cleanup()
+
+    async def test_directory_lookups_reuse_one_snapshot_until_refreshed(self):
+        show = '/tv/原名 [tmdbid-123]'
+        raw = CountingFakeDrive({
+            '/tv': [Entry(show, 'show', True), Entry('/tv/其他 [tmdbid-1]', 'other', True)],
+            show: [Entry(show + '/S01', 's1', True)],
+        })
+        drive = CachedDrive(raw)
+        clues = SimpleNamespace(kind='tv', tmdb=123, season=1)
+
+        async def lookup():
+            return await self.organizer.archive_path(drive, '/tv', '新名 [tmdbid-123]/Season 01', clues)
+
+        with patch('app.cd2.basename', wraps=basename) as names:
+            for _ in range(20):
+                self.assertEqual(await lookup(), show + '/S01')
+                self.assertEqual(find_exact(await drive.children('/tv'), '其他 [tmdbid-1]').id, 'other')
+            self.assertLess(names.call_count, 30)
+        self.assertEqual(raw.children_calls, [('/tv', False), (show, False)])
+        raw.tree[show].append(Entry(show + '/Season 1', 'duplicate', True))
+        await drive.children(show, refresh=True)
+        with self.assertRaisesRegex(Review, '多个同季'):
+            await lookup()
+        raw.tree['/tv'].append(Entry('/tv/另一个 {tmdb-123}', 'duplicate', True))
+        await drive.children('/tv', refresh=True)
+        with self.assertRaisesRegex(Review, '多个同 TMDB'):
+            await lookup()
+        await drive.rename('/tv/另一个 {tmdb-123}', '另一个 [tmdbid-456]')
+        await drive.rename(show + '/Season 1', 'Season 2')
+        self.assertEqual(await lookup(), show + '/S01')
+        self.assertIsNone(find_exact(await drive.children('/tv'), '另一个 {tmdb-123}'))
+        await drive.mkdir(show, '第一季')
+        with self.assertRaisesRegex(Review, '多个同季'):
+            await lookup()
+
+    async def test_source_snapshot_does_not_retain_a_moved_video_after_refresh(self):
+        source = Entry('/in', 'root', True)
+        episode = Entry('/in/Season 1/ep.mkv', 'one', size=10)
+        parent = dirname(episode.path)
+        raw = CountingFakeDrive({parent: [episode], '/out': []})
+        drive = CachedDrive(raw)
+        refreshed = {}
+        for _ in range(2):
+            self.assertEqual(await self.organizer.source_snapshot(raw, source, episode, refreshed), episode)
+        self.assertEqual(raw.children_calls, [(parent, True)])
+        self.assertIsNone(find_exact(await drive.children('/out'), episode.name))
+        await drive.move(episode.path, '/out')
+        step = {'source': episode.path, 'destination': '/out/ep.mkv'}
+        current, target, receipts = await self.organizer.applying_entries_fresh(drive, step)
+        self.assertIsNone(current)
+        self.assertEqual(target.id, episode.id)
+        refreshed[parent] = receipts[parent]
+        self.assertIsNone(await self.organizer.source_snapshot(raw, source, episode, refreshed))
+        self.assertEqual(raw.children_calls, [(parent, True), ('/out', False), (parent, True), ('/out', True)])
+
+    async def test_index_preserves_collisions_and_exact_tmdb_tags(self):
+        raw = CountingFakeDrive({'/tv': [
+            Entry('/tv/Straße', 'de', True), Entry('/tv/STRASSE', 'upper', True),
+            Entry('/tv/Exact', 'one', True), Entry('/tv/Exact', 'two', True),
+            Entry('/tv/Single', 'single', True), Entry('/tv/A {tmdb-12} [tmdbid-12]', 'multi', True),
+            Entry('/tv/B [tmdbid-12].mkv', 'file'), Entry('/tv/C [tmdbid-012]', 'padded', True),
+        ]})
+        drive = CachedDrive(raw)
+        entries = await drive.children('/tv')
+        for name in ('Straße', 'Exact', 'single'):
+            with self.assertRaisesRegex(Review, '重名或大小写冲突'):
+                find_exact(entries, name)
+        self.assertIsNone(find_exact(entries, 'absent'))
+        self.assertEqual(find_exact(entries, 'Single').id, 'single')
+        clues = SimpleNamespace(kind='movie', tmdb=12)
+        self.assertEqual(await self.organizer.archive_path(drive, '/tv', '新 [tmdbid-12]', clues),
+                         '/tv/新 [tmdbid-12]')
 
     async def test_cached_drive_reuses_non_refresh_listings_and_invalidates_on_mutations(self):
         raw = CountingFakeDrive({

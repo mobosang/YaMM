@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import sqlite3
+import stat
 import tempfile
 import time
 from collections import Counter
@@ -19,11 +20,12 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import BaseModel, Field
 
+from . import strm_io
 from .cd2 import CD2, DirectoryPhase, DriveError, drive_path, path_segment
 from .organizer import SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS, subtitle_suffix_for_video
 from .organizer_lookup import LookupError
 from .organizer_rules import Review
-from .om_cache import MAX_ASSET_BYTES, OMCache
+from .om_cache import MAX_ASSET_BYTES, SHARED_ROLES, BlobRef, OMCache
 from .strm_queue import enqueue_paths
 from .strm_metadata import Probe, StrmMetadata, mediainfo
 
@@ -121,28 +123,69 @@ def checksum(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+class StrmDirectory:
+    """Index one CD2 listing once, even when a season has hundreds of episodes."""
+    def __init__(self, entries):
+        self.entries = entries
+        self.subtitles = []
+        self.video_count = 0
+        for entry in entries:
+            if entry.directory:
+                continue
+            suffix = PurePosixPath(entry.path).suffix.lower()
+            if suffix in SUBTITLE_EXTENSIONS:
+                self.subtitles.append(entry)
+            if suffix in VIDEO_EXTENSIONS:
+                self.video_count += 1
+
+
 class Exports:
     def __init__(self, root):
+        if not root.is_absolute() or '..' in root.parts:
+            raise Review('本地输出目录必须是规范的绝对路径')
         self.root = root
+        # Cache path strings only. Recheck every component on every operation.
+        self._ancestors = tuple(os.fspath(p) for p in reversed(root.parents))
 
     def file(self, rel):
+        return self.inspect(rel)[0]
+
+    def inspect(self, rel):
         parts = tuple(path_segment(part) for part in rel.split('/'))
         path = self.root.joinpath(*parts)
-        if path.resolve() != path:
+        if os.name != 'posix' and (not path.is_relative_to(self.root) or path.resolve() != path):
             raise Review('本地输出路径包含符号链接')
-        if self.root.is_dir():
-            device = self.root.stat().st_dev
-            ancestor = path
-            while ancestor != self.root:
-                try:
-                    target_device = ancestor.stat().st_dev
-                except FileNotFoundError:
-                    ancestor = ancestor.parent
-                    continue
-                if target_device != device:
+        try:
+            for ancestor in self._ancestors:
+                self._lstat(ancestor)
+            current = os.fspath(self.root)
+            info = self._lstat(current)
+            device = info.st_dev
+            for part in parts:
+                current = os.path.join(current, part)
+                info = self._lstat(current)
+                if info.st_dev != device:
                     raise Review('本地输出路径跨越了挂载点')
-                break
-        return path
+        except FileNotFoundError:
+            return path, None
+        return path, info
+
+    @staticmethod
+    def _lstat(path):
+        info = os.lstat(path)
+        if stat.S_ISLNK(info.st_mode):
+            raise Review('本地输出路径包含符号链接')
+        return info
+
+    def is_file(self, rel):
+        _, info = self.inspect(rel)
+        return info is not None and stat.S_ISREG(info.st_mode)
+
+    def matches(self, owned, pointer, target):
+        path, info = self.inspect(pointer)
+        return (info is not None and stat.S_ISREG(info.st_mode) and info.st_size == len(target)
+                and all(self.is_file(name) for name in owned if name != pointer)
+                and path.read_bytes() == target)
 
     def mkdir(self, directory):
         if directory.is_dir():
@@ -158,28 +201,39 @@ class Exports:
         directory.chmod(0o755)
 
     def write(self, rel, content, *, expected=None, shared=False, max_bytes=8 * 1024 * 1024):
-        path = self.file(rel)
-        next_hash = hashlib.sha256(content).hexdigest()
-        if path.exists():
-            if not path.is_file():
+        path, current = self.inspect(rel)
+        if current is not None:
+            if not stat.S_ISREG(current.st_mode):
                 raise Review('本地输出位置被同名目录占用')
             if shared:
                 return None
-            if path.stat().st_size > max_bytes:
+            if current.st_size > max_bytes:
                 raise Review('本地同名文件不属于本次生成')
+        prepared = isinstance(content, strm_io.PreparedFile)
+        if isinstance(content, BlobRef):
+            if content.data is None:
+                raise Review('OM 缓存素材尚未读取')
+            next_hash, content = content.digest, content.data
+        else:
+            next_hash = content.digest if prepared else hashlib.sha256(content).hexdigest()
+        if current is not None:
             old_hash = checksum(path)
             if old_hash == next_hash:
                 return expected
             if old_hash != expected:
                 raise Review('本地同名文件已有其他内容，请核对输出目录')
         self.mkdir(path.parent)
-        fd, temp = tempfile.mkstemp(prefix='.sbtg-strm-', dir=path.parent)
+        if prepared:
+            temp = content.path
+        else:
+            fd, temp = tempfile.mkstemp(prefix='.sbtg-strm-', dir=path.parent)
         try:
-            with os.fdopen(fd, 'wb') as stream:
-                stream.write(content)
-                # Let Emby read the completed sidecars through the shared local mount.
-                os.chmod(temp, 0o644)
-            if expected and path.exists():
+            if not prepared:
+                with os.fdopen(fd, 'wb') as stream:
+                    stream.write(content)
+                    # Let Emby read the completed sidecars through the shared local mount.
+                    os.chmod(temp, 0o644)
+            if expected and current is not None and path.exists():
                 os.replace(temp, path)
             else:
                 os.link(temp, path)
@@ -559,40 +613,51 @@ class Strm:
         return CD2(base['cd2_url'], token, guangya_mount=self.store.guangya_mount())
 
     async def walk(self, drive, entry, dir_cache=None, progress=None):
+        async for batch in self.walk_batches(drive, entry, dir_cache, progress, size=1):
+            yield batch[0]
+
+    async def walk_batches(self, drive, entry, dir_cache, progress, *, size=strm_io.BATCH_SIZE):
+        # Drain siblings before the next network request. Keep DFS and preview order.
         stack = [entry]
+        batch = []
         while stack:
             item = stack.pop()
             if item.directory:
+                if batch:
+                    yield batch
+                    batch = []
                 if progress is not None:
                     progress.set_stage('listing', directory=item.path)
                 children = await drive.children(item.path)
                 if progress is not None:
                     progress.directories += 1
                 if dir_cache is not None:
-                    dir_cache[item.path] = children
+                    dir_cache[item.path] = StrmDirectory(children)
                 for child in reversed(children):
                     if str(PurePosixPath(child.path).parent) != item.path:
                         raise DriveError('CD2 目录条目越界')
                     stack.append(child)
             elif PurePosixPath(item.path).suffix.lower() in VIDEO_EXTENSIONS:
+                if batch and item.path.rpartition('/')[0] != batch[-1].path.rpartition('/')[0]:
+                    yield batch
+                    batch = []
                 if progress is not None:
                     progress.videos += 1
-                yield item
+                batch.append(item)
+                if len(batch) == size:
+                    yield batch
+                    batch = []
+        if batch:
+            yield batch
 
     @staticmethod
-    def match_archive_subtitles(config, entry, dir_entries):
-        if not dir_entries:
-            return {}
+    def match_archive_subtitles(config, entry, directory):
         prefix = config['source'] + '/'
-        subs = [e for e in dir_entries if not e.directory and PurePosixPath(e.path).suffix.lower() in SUBTITLE_EXTENSIONS]
-        if not subs:
-            return {}
-        video_count = sum(1 for e in dir_entries if not e.directory and PurePosixPath(e.path).suffix.lower() in VIDEO_EXTENSIONS)
         matched = {}
-        for sub in subs:
+        for sub in directory.subtitles:
             if not sub.path.startswith(prefix):
                 continue
-            if subtitle_suffix_for_video(entry.name, sub.name) or video_count <= 1:
+            if subtitle_suffix_for_video(entry.name, sub.name) or directory.video_count <= 1:
                 matched[sub.path[len(prefix):]] = sub
         return matched
 
@@ -666,7 +731,7 @@ class Strm:
         dir_entries = dir_cache.get(parent)
         if dir_entries is None:
             try:
-                dir_entries = await drive.children(parent)
+                dir_entries = StrmDirectory(await drive.children(parent))
                 dir_cache[parent] = dir_entries
             except DriveError:
                 return dict(prev_subs), False
@@ -768,12 +833,16 @@ class Strm:
             return (*entry.optical_hash, entry.size, catalog.key)
         return None
 
-    def om_assets(self, key):
+    def om_assets(self, key, exports, locations, *, references=False):
         if key is None:
             return None
         try:
             manifest = self.om.lookup(key)
-            return self.om.read(manifest) if manifest else None
+            if not isinstance(manifest, dict) or not manifest:
+                return None
+            present = {role for role in SHARED_ROLES.intersection(manifest, locations)
+                       if exports.is_file(locations[role])}
+            return self.om.read(manifest, existing_shared=present, references=references)
         except (OSError, sqlite3.Error, ValueError, TypeError):
             log.warning('Unable to read OM cache entry', exc_info=True)
             return None
@@ -787,23 +856,27 @@ class Strm:
             log.warning('Unable to read OM cached mediainfo', exc_info=True)
             return None
 
-    def om_shared(self, kind, tmdb_id):
-        if self.om is None:
+    def om_shared(self, kind, tmdb_id, roles, *, references=False):
+        if self.om is None or not roles:
             return {}
         try:
-            return self.om.lookup_shared(kind, tmdb_id)
+            return self.om.lookup_shared(kind, tmdb_id, roles=roles, references=references)
         except (OSError, sqlite3.Error, ValueError, TypeError):
             log.warning('Unable to read OM shared artwork', exc_info=True)
             return {}
 
     def cache_exports(self, key, pointer, exports, locations, owned):
         assets = {}
+        shared_paths = {}
         try:
             for role, relative in locations.items():
                 expected = owned.get(relative)
                 if role in ('nfo', 'mediainfo') and not expected:
                     continue
                 path = exports.file(relative)
+                if role in SHARED_ROLES and not expected:
+                    shared_paths[role] = path
+                    continue
                 if not path.is_file() or path.stat().st_size > MAX_ASSET_BYTES:
                     continue
                 with path.open('rb') as stream:
@@ -811,7 +884,7 @@ class Strm:
                 if expected and hashlib.sha256(value).hexdigest() != expected:
                     continue
                 assets[role] = value
-            return self.om.put(key, PurePosixPath(pointer).name, assets)
+            return self.om.put(key, PurePosixPath(pointer).name, assets, shared_paths=shared_paths)
         except (OSError, Review, sqlite3.Error, ValueError):
             log.warning('Unable to save OM cache entry', exc_info=True)
             return False
@@ -872,7 +945,8 @@ class Strm:
             db.execute("UPDATE strm_items SET artifacts=?,subtitle_state=? WHERE plan_id=? AND source=?",
                        (previous['artifacts'], previous['subtitle_state'], plan_id, source))
 
-    async def generate(self, plan_id, config, drive, metadata, exports, entry, counts, run_id, dir_cache=None):
+    async def generate(self, plan_id, config, drive, metadata, exports, entry, counts, run_id, dir_cache=None,
+                       *, verified_artifacts=None):
         source = entry.path
         rel = PurePosixPath(source[len(config['source']) + 1:])
         pointer = str(rel.with_suffix('.strm'))
@@ -880,8 +954,9 @@ class Strm:
         probe_file = str(rel.with_name(rel.stem + '-mediainfo.json'))
         destination = config['mount'] + '/' + rel.as_posix()
         fingerprint = json.dumps(entry.fingerprint)
-        self.store.execute('INSERT OR IGNORE INTO strm_items(plan_id,source,updated) VALUES (?,?,?)',
-                           (plan_id, source, time.time()))
+        if verified_artifacts is None:
+            self.store.execute('INSERT OR IGNORE INTO strm_items(plan_id,source,updated) VALUES (?,?,?)',
+                               (plan_id, source, time.time()))
         row = self.store.rows('SELECT * FROM strm_items WHERE plan_id=? AND source=?', (plan_id, source))[0]
         owned = json.loads(row['artifacts'])
         prev_subs = json.loads(row.get('subtitle_state') or '{}')
@@ -903,10 +978,11 @@ class Strm:
                 # An intervening CD2 event can replace the queued retry with an earlier due time.
                 self.defer_path(plan_id, source, delay=remaining)
         same = row['fingerprint'] == fingerprint and not hash_changed
+        pointer_data = (destination + '\n').encode()
+        staging = None
         try:
             if (row['state'] == 'done' and same and (same_probe or not config['probe'])
-                    and all(exports.file(path).is_file() for path in owned)
-                    and exports.file(pointer).read_bytes() == (destination + '\n').encode()):
+                    and (verified_artifacts == row['artifacts'] or exports.matches(owned, pointer, pointer_data))):
                 if optical_hash and self.om is not None and not row['om_status']:
                     try:
                         catalog = self.catalog_for(config, entry, rel, metadata)
@@ -930,14 +1006,14 @@ class Strm:
                 counts['issues'] += 1
                 return
             # Check name collisions before starting any video reads.
-            path = exports.file(pointer)
+            path, info = exports.inspect(pointer)
             previous = None
-            if path.exists():
-                if not path.is_file() or path.stat().st_size > 16384:
+            if info is not None:
+                if not stat.S_ISREG(info.st_mode) or info.st_size > 16384:
                     raise Review('本地同名 STRM 无法核对')
                 old_pointer = path.read_bytes()
                 digest = hashlib.sha256(old_pointer).hexdigest()
-                if old_pointer != (destination + '\n').encode() and digest != owned.get(pointer):
+                if old_pointer != pointer_data and digest != owned.get(pointer):
                     previous = self.previous_owner(plan_id, source, pointer, digest) if not owned else None
                     if not previous:
                         raise Review('已存在指向其他视频的同名 STRM')
@@ -952,20 +1028,36 @@ class Strm:
             catalog = self.catalog_for(config, entry, rel, metadata)
             locations = catalog.locations(rel)
             key = self.om_key(entry, catalog)
-            assets = self.om_assets(key)
+            use_go = strm_io.available(self.dataplane)
+            images = {}
+            assets = self.om_assets(key, exports, locations, references=use_go)
+            if (key and self.om.remote and
+                    (assets is None or (config['probe'] and 'mediainfo' not in assets))):
+                if await self.om.remote.fill(key, rel.with_suffix('.strm').name, need_media=assets is not None):
+                    assets = self.om_assets(key, exports, locations, references=use_go)
             cached = assets is not None
             cached_probe = cached and 'mediainfo' in assets
+            if cached and use_go and assets['nfo'].data is not None:
+                # No image downloads and the cache has already supplied all bytes.
+                use_go = False
+                await asyncio.sleep(0)
             if not cached:
                 video_nfo, show_nfo, artwork = await metadata.describe(rel, catalog)
-                shared = self.om_shared(catalog.kind, catalog.tmdb)
+                missing = {role: options for role, options in artwork.items()
+                           if options[1] and not exports.is_file(locations[role])}
+                shared = self.om_shared(catalog.kind, catalog.tmdb, SHARED_ROLES.intersection(missing),
+                                        references=use_go)
                 assets = {'nfo': video_nfo}
                 if show_nfo:
                     assets['tvshow'] = show_nfo
-                for role, options in artwork.items():
-                    if options[1] and not exports.file(locations[role]).is_file():
-                        content = shared.get(role) if role in shared else await metadata.image(*options)
-                        if content:
-                            assets[role] = content
+                for role, options in missing.items():
+                    if use_go and role not in shared:
+                        if isinstance(options[1], str):
+                            images[role] = options[1]
+                        continue
+                    content = shared.get(role) if role in shared else await metadata.image(*options)
+                    if content:
+                        assets[role] = content
             data = assets.get('mediainfo')
             if not cached_probe:
                 reused_media = self.om_mediainfo(entry)
@@ -993,6 +1085,15 @@ class Strm:
                 probe_state = ('ready' if data else 'incomplete') if result.get('state') == 'ok' else result.get('state', 'failed')
                 self.update(plan_id, source, probe_key=probe_key, probe_status=probe_state,
                             probe_result=json.dumps(result), probe_bytes=result.get('bytes'))
+            if use_go:
+                staging = tempfile.TemporaryDirectory(prefix='.sbtg-strm-', dir=exports.root)
+                if data:
+                    assets['mediainfo'] = data
+                assets['pointer'] = pointer_data
+                assets = await strm_io.prepare(self.dataplane, Path(staging.name), assets, images,
+                                               self.om.blobs if self.om is not None else None)
+                pointer_data = assets.pop('pointer')
+                data = assets.get('mediainfo')
             check = await drive.stat(source)
             if (not check or check.fingerprint != entry.fingerprint
                     or (entry.optical_hash and check.optical_hash and check.optical_hash != entry.optical_hash)):
@@ -1023,7 +1124,7 @@ class Strm:
             if not config['probe'] and not cached_probe and not same:
                 self.update(plan_id, source, probe_key='', probe_status='', probe_result='', probe_bytes=None)
             existed = path.is_file()
-            write(pointer, (destination + '\n').encode())
+            write(pointer, pointer_data)
             next_subs, _ = await self.sync_subtitles(
                 plan_id, config, drive, exports, entry, source, owned, prev_subs, dir_cache,
             )
@@ -1065,6 +1166,8 @@ class Strm:
                 self.defer_path(plan_id, source)
         finally:
             self.current_resource = ''
+            if staging is not None:
+                staging.cleanup()
 
     async def prune(self, plan_id, config, drive, exports, root, scope, seen, counts):
         # BINARY collation: '0' immediately follows '/', so this range covers
@@ -1105,7 +1208,7 @@ class Strm:
         # the initial stat: generate() still verifies each before writing.
         if parent in dir_cache and PurePosixPath(scope).suffix.lower() in VIDEO_EXTENSIONS:
             if parent not in siblings:
-                siblings[parent] = {e.path: e for e in dir_cache[parent] if not e.directory}
+                siblings[parent] = {e.path: e for e in dir_cache[parent].entries if not e.directory}
             node = siblings[parent].get(scope)
             if node and not self.store.rows('SELECT 1 FROM strm_items WHERE plan_id=? AND source=?',
                                             (plan_id, scope)):
@@ -1160,12 +1263,25 @@ class Strm:
                         continue
                     seen = set()
                     if node:
-                        async for entry in self.walk(drive, node, dir_cache=dir_cache, progress=progress):
-                            seen.add(entry.path)
-                            progress.set_stage('checking_video', directory=str(PurePosixPath(entry.path).parent), resource=entry.name)
-                            await self.generate(plan_id, config, drive, metadata, exports, entry, counts, run_id, dir_cache=dir_cache)
-                            if progress.stop_requested:
-                                return
+                        async for batch in self.walk_batches(drive, node, dir_cache, progress):
+                            progress.set_stage('checking_video', directory=str(PurePosixPath(batch[0].path).parent),
+                                               resource=batch[0].name)
+                            verified = await strm_io.verify_existing(self.dataplane, self.store, plan_id, config,
+                                                                     exports.root, batch)
+                            for entry in batch:
+                                if progress.stop_requested:
+                                    return
+                                seen.add(entry.path)
+                                unchanged_before = counts['unchanged']
+                                progress.set_stage('checking_video', directory=str(PurePosixPath(entry.path).parent),
+                                                   resource=entry.name)
+                                await self.generate(plan_id, config, drive, metadata, exports, entry, counts, run_id,
+                                                    dir_cache=dir_cache, verified_artifacts=verified.get(entry.path))
+                                if counts['unchanged'] == unchanged_before:
+                                    # A rebuild or ownership transfer can invalidate later checks.
+                                    verified.clear()
+                                if progress.stop_requested:
+                                    return
                     progress.set_stage('pruning', directory=scope)
                     # A stale parent listing is not an exact negative lookup, even
                     # when the handoff spent the whole visibility window in a queue.

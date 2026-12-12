@@ -1,0 +1,25 @@
+# Optional overlay: docker compose -f compose.yaml -f compose.om.yaml up -d
+services:
+  sbtg2cloud:
+    image: ${YAMM_OM_IMAGE:-jjjjmo/sbtg2cloud:latest}
+    environment:
+      YAMM_OM_URL: http://om-cache:8091
+  om-cache:
+    image: ${YAMM_OM_IMAGE:-jjjjmo/sbtg2cloud:latest}
+    platform: linux/amd64
+    user: "${PUID:-99}:${PGID:-100}"
+    command: ["/usr/local/bin/yamm-om", "-addr", ":8091", "-dir", "/data"]
+    restart: unless-stopped
+    environment:
+      YAMM_OM_TOKEN: ${YAMM_OM_TOKEN:?set the OM read token}
+      YAMM_OM_WRITE_TOKEN: ${YAMM_OM_WRITE_TOKEN:?set the separate OM write token}
+      YAMM_OM_ADMIN_TOKEN: ${YAMM_OM_ADMIN_TOKEN:-}
+    volumes:
+      - ${YAMM_OM_DATA:-./om-shared}:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8091/healthz', timeout=2)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]

@@ -190,6 +190,10 @@ class OrganizerTriggersTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.events())
         await worker.process(job())
         self.assertEqual(job()['status'], 'success')
+        self.assertEqual(self.store.transfer_title(1, root + '/A/1-6季/S01 4K/E01.mp4', root), job()['resource_name'])
+        self.assertTrue(job()['resource_name'])
+        self.assertFalse(self.store.transfer_title(1, root + '/A2/E01.mp4', root))
+        self.assertFalse(self.store.transfer_title(2, root + '/A/E01.mp4', root))
         self.assertEqual([row['path'] for row in self.events()], [root + '/' + n for n in names])
         self.assertFalse(self.store.rows('SELECT 1 FROM organizer_transfer_hints'))
         for name in [*names, 'untouched']:

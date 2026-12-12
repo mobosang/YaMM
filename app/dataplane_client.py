@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 from pathlib import Path
+import secrets
 import socket
 import subprocess
 import threading
@@ -44,6 +45,7 @@ class GoDataplaneClient:
         self._proc = None
         self._base_url = ''
         self.instance_id = 0
+        self.strm_files_enabled = False
         self._stopped = False
         self._http = httpx.Client(trust_env=False, timeout=httpx.Timeout(5.0, connect=2.0))
 
@@ -75,7 +77,9 @@ class GoDataplaneClient:
             if self.state_db_path:
                 cmd.extend(['-state-db', self.state_db_path])
             try:
-                self._proc = subprocess.Popen(cmd, stdout=None, stderr=None)
+                self._strm_token = secrets.token_hex(32)
+                self._proc = subprocess.Popen(cmd, stdout=None, stderr=None,
+                                              env={**os.environ, 'SBTG_STRM_IO_TOKEN': self._strm_token})
             except OSError as exc:
                 log.warning('Failed to launch Go dataplane (%s): %s', self.binary_path, exc)
                 self._proc = None
@@ -90,6 +94,7 @@ class GoDataplaneClient:
             try:
                 resp = self._http.get(f'{self._base_url}/healthz', timeout=1.0)
                 if resp.status_code == 200:
+                    self.strm_files_enabled = resp.json().get('strm_files') is True
                     log.info('Go dataplane ready at %s (pid=%s)', self._base_url, proc.pid)
                     return True
             except httpx.HTTPError:
@@ -101,6 +106,7 @@ class GoDataplaneClient:
         return False
 
     def _cleanup_proc_locked(self):
+        self.strm_files_enabled = False
         proc = self._proc
         self._proc = None
         self._base_url = ''
@@ -158,6 +164,8 @@ class GoDataplaneClient:
             raise RuntimeError('Go dataplane is not active')
         base = self._base_url
         kwargs = {'timeout': timeout} if timeout is not None else {}
+        if path == '/control/strm/files':
+            kwargs['headers'] = {'X-STRM-Token': self._strm_token}
         resp = self._http.post(f'{base}{path}', json=payload, **kwargs)
         data = resp.json()
         if resp.status_code >= 400:

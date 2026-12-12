@@ -12,7 +12,7 @@ from typing import Annotated, Literal
 
 import httpx
 import qrcode
-from fastapi import FastAPI, HTTPException, Request, Response, Query
+from fastapi import Body, FastAPI, HTTPException, Request, Response, Query
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
@@ -37,6 +37,7 @@ from .organizer_retirement import OrganizerRetirement
 from .organizer_rules import RULE_SIZE
 from .name_memory import memory_key, usable_alias
 from .organizer_traffic import OrganizerTraffic, TrafficSettings
+from .om_center import OMCenter, Connection as OMConnection, ClientAction as OMClientAction
 from .strm import Strm, StrmSettings
 from .version import display_version
 
@@ -74,6 +75,7 @@ async def lifespan(app):
     app.state.strm = Strm(store, app.state.organizer, os.environ.get('STRM_OUTPUT_ROOT') or DATA / 'strm',
                          strm_mounts, DATA / 'om-cache', dataplane=app.state.dataplane)
     app.state.om_cache = app.state.organizer.om_cache = app.state.strm.om
+    app.state.om_center = OMCenter(store, app.state.om_cache)
     app.state.organizer_traffic = OrganizerTraffic(store, app.state.organizer, dataplane=app.state.dataplane)
     app.state.organizer_retirement = OrganizerRetirement(store, cloud, app.state.organizer, app.state.directory_clear)
     try:
@@ -188,7 +190,9 @@ async def lifespan(app):
              asyncio.create_task(app.state.organizer.run()), asyncio.create_task(app.state.organizer_traffic.run()),
              asyncio.create_task(app.state.organizer_retirement.run()), asyncio.create_task(app.state.strm.run()),
              asyncio.create_task(app.state.dataplane.supervise(recover_dataplane, on_check=reconcile_dataplane))]
+    app.state.om_center.start()
     yield
+    await app.state.om_center.close()
     await app.state.nova_router.stop()
     app.state.nova_cd2.stop()
     app.state.dataplane.stop()
@@ -238,7 +242,7 @@ async def value_exception(request, error):
 
 @app.exception_handler(RequestValidationError)
 async def organizer_validation_exception(request, error):
-    if request.url.path.startswith(('/api/organizer', '/api/strm', '/api/nova')):
+    if request.url.path.startswith(('/api/organizer', '/api/strm', '/api/nova', '/api/om-cache')):
         return JSONResponse({'detail': '配置格式有误，请检查输入'}, status_code=422)
     return await request_validation_exception_handler(request, error)
 
@@ -457,6 +461,32 @@ async def strm_output_folders(path: str | None = Query(None, max_length=4096)):
     return app.state.strm.output_folders(path)
 
 
+@app.get('/api/om-cache/status')
+async def om_center_status():
+    return app.state.om_center.status()
+
+
+@app.post('/api/om-cache/settings')
+async def om_center_settings(value: OMConnection):
+    return await app.state.om_center.save(value)
+
+
+@app.post('/api/om-cache/test')
+async def om_center_test(value: OMConnection):
+    return await app.state.om_center.test(value)
+
+
+@app.post('/api/om-cache/sync')
+async def om_center_sync(url: str = Body(..., embed=True, max_length=2048)):
+    return app.state.om_center.sync(url)
+
+
+@app.post('/api/om-cache/clients')
+async def om_center_clients(action: OMClientAction):
+    return await app.state.om_center.clients(action)
+
+
+@app.get('/api/om-cache/entries')
 @app.get('/api/strm/om-cache')
 async def strm_om_cache(page: int = Query(1, ge=1, le=1_000_000),
                         tmdb_id: int | None = Query(None, ge=1, le=2_147_483_647),
@@ -474,7 +504,7 @@ async def om_cache_lookup(hash_type: int = Query(..., ge=2, le=3),
     cache = app.state.om_cache
     if cache is None:
         raise HTTPException(503, 'OM 缓存库暂不可用')
-    return {'resource': cache.lookup_resource(hash_type, sha1, size)}
+    return {'resource': await cache.resolve(hash_type, sha1, size, track=False)}
 
 
 @app.post('/api/strm/preview')
