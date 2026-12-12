@@ -251,6 +251,9 @@ class CompatHandler(BaseHTTPRequestHandler):
                             started = True
                             self.send_cached(cached)
                             return
+                if playback is not None and not playback.admit_proxy(method, body):
+                    self.send_error(503)
+                    return
                 if method == 'GetDownloadUrlPath':
                     log.info('NovaEmby requested a CloudDrive2 URL guangya_archive=%s', bool(path))
                 with self.server.client.stream('POST', upstream + self.path,

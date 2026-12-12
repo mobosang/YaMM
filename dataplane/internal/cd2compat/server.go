@@ -322,6 +322,12 @@ func (s *Service) handlePOST(w http.ResponseWriter, r *http.Request) {
 		upReq.Header.Set("Grpc-Accept-Encoding", "identity")
 	}
 
+	// Managed links are admitted on the Python side only on a cache miss.
+	// Other RPCs keep streaming here, but share the same application clock.
+	if !managed && linkPort != 0 && !s.admitProxy(upCtx, linkPort, method, body) {
+		http.Error(w, "CD2 admission unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	upResp, err := s.httpClient.Do(upReq)
 	if err != nil {
 		log.Printf("nova_cd2_compat: CloudDrive2 %s failed err=%v", method, err)
@@ -397,6 +403,22 @@ func (s *Service) handlePOST(w http.ResponseWriter, r *http.Request) {
 		log.Printf("nova_cd2_compat: stream copy failed method=%s err=%v", method, cerr)
 		panic(http.ErrAbortHandler)
 	}
+}
+
+func (s *Service) admitProxy(ctx context.Context, port int, method string, body []byte) bool {
+	ctx, cancel := context.WithTimeout(ctx, 13*time.Second)
+	defer cancel()
+	endpoint := "http://127.0.0.1:" + strconv.Itoa(port) + "/internal/cd2-slot/" + method
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return false
+	}
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusNoContent
 }
 
 func sameCD2Config(a, b Config) bool {

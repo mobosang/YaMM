@@ -4,6 +4,7 @@ import json
 import time
 from collections import deque
 import httpx
+from .cd2 import DriveError, wait_guangya_send
 from .proxy import validate_http_environment, ProxyConfigError
 
 ACCOUNT = 'https://account.guangyapan.com/v1'
@@ -97,6 +98,10 @@ class Cloud:
                         turn.clear()
                         selected.set()
                         continue
+                    try:
+                        await wait_guangya_send()
+                    except DriveError:
+                        raise CloudError('等待光鸭全局请求名额超时', retryable=True) from None
                     if before_send is not None:
                         before_send()
                     self._priority_streak = self._priority_streak + 1 if queue is not self._ordinary and self._ordinary else 0

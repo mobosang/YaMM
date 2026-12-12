@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 from app import cd2_pb2 as wire
+from app.cd2 import CD2, CD2RequestRate, DriveError, GuangyaRequestQueue, _GuangyaSendClock, cd2_request_rate
 from app.cd2_link_cache import CD2LinkCache
 from app.cloud import Cloud, DOWNLOAD_API
 from app.nova_cd2_service import FRAME, NovaCD2CompatService, NovaCD2CompatSettings, RPC
@@ -21,12 +22,20 @@ ROOT = '/光鸭云盘/已整理'
 EP1 = ROOT + '/剧名/Season 01/剧名 - S01E01 - 1080p.mkv'
 EP2 = EP1.replace('E01', 'E02')
 EP3 = EP1.replace('E01', 'E03')
+EXTRA = '/光鸭云盘/Media/'
+EXTERNAL_VIDEO = EXTRA + '电影/示例 (2026)/示例.mkv'
 URL = 'https://edge.guangyacdn.com/movie?signature=private'
 HEADERS = {'Authorization': 'Bearer client-one', 'Content-Type': 'application/grpc-web+proto'}
 
 
 def request(path=EP1):
     return framed(wire.GetDownloadUrlPathRequest(path=path, get_direct_url=True, lazy_read=True))
+
+
+def external_file(**changes):
+    values = dict(id='9988', size=12345, name='示例.mkv', fullPathName=EXTERNAL_VIDEO,
+                  fileType=wire.CloudDriveFile.File, CloudAPI=wire.CloudAPI(name='光鸭云盘'))
+    return wire.CloudDriveFile(**{**values, **changes})
 
 
 class PlaybackTests(unittest.IsolatedAsyncioTestCase):
@@ -96,6 +105,26 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(denied.headers['connection'], 'close')
         self.assertEqual(self.cloud.download_link.await_count, 2)
         self.assertEqual(self.cache.page(1)['items'][0]['hits'], 0)
+
+    async def test_loopback_admission_covers_go_forwarding_without_signing(self):
+        url = f'http://127.0.0.1:{self.links.port}/internal/cd2-slot/'
+        requests = [
+            ('FindFileByPath', framed(wire.FindFileByPathRequest(path=EP1))),
+            ('GetSubFiles', framed(wire.ListSubFileRequest(path=ROOT))),
+            ('GetDownloadUrlPath', request(EXTERNAL_VIDEO)),
+            ('GetSubFiles', framed(wire.ListSubFileRequest(path='//光鸭云盘/a'))),
+            ('FindFileByPath', b'unknown framing'),
+        ]
+        async with httpx.AsyncClient(trust_env=False) as http:
+            with patch('app.playback.wait_guangya_send', new_callable=AsyncMock) as gate:
+                for method, body in requests:
+                    self.assertEqual((await http.post(url + method, content=body)).status_code, 204)
+                self.assertEqual((await http.post(url + 'GetDownloadUrlPath', content=request('/115/a'))).status_code, 204)
+                self.assertEqual((await http.post(url + 'MoveFile', content=request())).status_code, 400)
+                self.assertEqual(gate.await_count, len(requests))
+                gate.side_effect = DriveError('admission timed out')
+                self.assertEqual((await http.post(url + 'GetDownloadUrlPath', content=request())).status_code, 503)
+        self.assertEqual(self.calls, [])
 
     async def test_loopback_closes_ambiguous_request_framing_before_signing(self):
         for extra in (b'Transfer-Encoding: chunked', b'Content-Length: 1'):
@@ -301,6 +330,114 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.store.execute("UPDATE strm_items SET state='removed'")
         self.assertEqual((await self.links.resolve(request(), HEADERS))[0], 404)
         self.assertEqual(self.calls, [])
+
+    async def test_native_external_root_resolves_exact_cd2_id_once_and_signs_with_cloud(self):
+        self.configure(source_roots=[EXTRA], native_client_token='nova', prefetch_next=True)
+        headers = {**HEADERS, 'Authorization': 'Bearer nova'}
+        with patch.object(CD2, 'unary', autospec=True, return_value=external_file()) as find:
+            replies = await asyncio.gather(*(self.links.resolve(request(EXTERNAL_VIDEO), headers) for _ in range(4)))
+            self.assertEqual([r[0] for r in replies], [200]*4)
+            self.assertTrue(all(direct_url(r[2]) == URL + '&id=9988' for r in replies))
+            find.assert_awaited_once()
+            drive, method, req, _ = find.await_args.args
+            self.assertEqual((drive.metadata[0][1], method, req.path),
+                             ('Bearer nova', 'FindFileByPath', EXTERNAL_VIDEO))
+            self.assertEqual(find.await_args.kwargs['paths'], (EXTERNAL_VIDEO,))
+        self.assertEqual(self.calls, [('native', '9988')])
+        self.assertEqual(self.cache.page(1)['items'][0]['hits'], 3)
+        self.assertFalse(self.links.pending)
+        self.assertFalse(self.store.rows("SELECT 1 FROM strm_items WHERE source=?", (EXTERNAL_VIDEO,)))
+
+    async def test_external_lookup_distinguishes_managed_paths_and_checks_token_before_cd2(self):
+        self.configure(source_roots=[EXTRA, ROOT], native_client_token='client-one')
+        with patch.object(CD2, 'unary', autospec=True) as find:
+            bad = {**HEADERS, 'Authorization': 'Bearer rejected'}
+            self.assertEqual((await self.links.resolve(request(EXTERNAL_VIDEO), bad))[0], 403)
+            for path in (ROOT + '/pending.mkv', EXTRA+'../a.mkv', EXTRA+'x.txt', EXTRA.rstrip('/')+'2/movie.mkv'):
+                self.assertGreaterEqual((await self.links.resolve(request(path), HEADERS))[0], 400)
+            self.store.execute("UPDATE strm_items SET state='removed' WHERE source=?", (EP1,))
+            self.assertEqual((await self.links.resolve(request(), HEADERS))[0], 404)
+            self.store.execute('INSERT INTO strm_plans(id,settings) VALUES(2,?)', (json.dumps({'source': EXTRA[:-1]}),))
+            self.assertEqual((await self.links.resolve(request(EXTERNAL_VIDEO), HEADERS))[0], 404)
+            find.assert_not_awaited()
+        self.assertFalse(self.calls)
+
+    async def test_external_lookup_rejects_wrong_or_untrusted_cd2_metadata(self):
+        self.configure(source_roots=[EXTRA], native_client_token='client-one')
+        for row in (None, external_file(fullPathName=EP1), external_file(name='other.mkv'),
+                    external_file(isForbidden=True), external_file(isDirectory=True), external_file(size=0),
+                    external_file(fileType=wire.CloudDriveFile.Directory), external_file(id='wrong'),
+                    external_file(CloudAPI=wire.CloudAPI(name='other'))):
+            with self.subTest(row=row), patch.object(CD2, 'unary', autospec=True, return_value=row) as find:
+                self.assertGreaterEqual((await self.links.resolve(request(EXTERNAL_VIDEO), HEADERS))[0], 400)
+                find.assert_awaited_once()
+        with patch.object(CD2, 'unary', side_effect=DriveError('sensitive', grpc_code='PERMISSION_DENIED')):
+            self.assertEqual((await self.links.resolve(request(EXTERNAL_VIDEO), HEADERS))[0], 403)
+        self.assertNotIn('sensitive', str(self.cache.page(1)))
+        self.assertFalse(self.calls)
+
+    async def test_external_lookup_cannot_sign_across_account_change(self):
+        self.configure(source_roots=[EXTRA], native_client_token='client-one')
+        async def switch(*args, **kwargs):
+            self.store.set('cloud_cache_owner', 'another')
+            return external_file()
+        with patch.object(CD2, 'unary', side_effect=switch):
+            self.assertEqual((await self.links.resolve(request(EXTERNAL_VIDEO), HEADERS))[0], 403)
+        self.assertFalse(self.calls)
+
+    async def test_external_rechecks_identity_after_burst_and_never_reuses_replaced_file(self):
+        self.configure(source_roots=[EXTRA], native_client_token='client-one')
+        with (patch('app.playback.EXTERNAL_ID_SECONDS', 0),
+              patch.object(CD2, 'unary', side_effect=[external_file(), external_file(id='9999')])):
+            self.assertEqual((await self.links.resolve(request(EXTERNAL_VIDEO), HEADERS))[0], 200)
+            self.cloud.next_request_at = 0
+            self.assertEqual(direct_url((await self.links.resolve(request(EXTERNAL_VIDEO), HEADERS))[2]), URL+'&id=9999')
+        self.assertEqual(self.calls, [('native', '9988'), ('native', '9999')])
+
+    async def test_mixed_native_cd2_and_compat_share_five_starts_per_second(self):
+        self.configure('cd2')
+        clock = 0
+        starts = []
+        queue = GuangyaRequestQueue()
+
+        async def advance(delay):
+            nonlocal clock
+            clock += round(delay * 1_000_000_000)
+            await asyncio.sleep(0)
+
+        def sign(req):
+            starts.append(('playback', clock))
+            return self.cd2_request(req)
+
+        async def cloud(*args):
+            starts.append(('native', clock))
+            return {}
+
+        async def direct():
+            with cd2_request_rate(CD2RequestRate(30)):
+                async with queue.slot('status'):
+                    starts.append(('cd2', clock))
+
+        async def proxy():
+            await self.links.pace_proxy('FindFileByPath', framed(wire.FindFileByPathRequest(path=EP1)))
+            starts.append(('compat', clock))
+
+        await self.links.http.aclose()
+        self.links.http = httpx.AsyncClient(transport=httpx.MockTransport(sign))
+        with (patch('app.cd2.monotonic_ns', lambda: clock),
+              patch('app.cd2._guangya_send_clock', new_callable=_GuangyaSendClock),
+              patch('app.cd2.guangya_request_queue', return_value=queue),
+              patch.object(queue, 'wait_for_turn', new=advance), patch.object(self.cloud, '_raw', cloud)):
+            await asyncio.gather(self.cloud.raw(DOWNLOAD_API, {}), self.links.resolve(request(), HEADERS),
+                                 proxy(), *(direct() for _ in range(8)))
+            self.assertEqual(len(starts), 11)
+            self.assertEqual({kind for kind, _ in starts}, {'playback','native','cd2','compat'})
+            self.assertEqual(max(sum(t - 10**9 < s <= t for _, s in starts) for _, t in starts), 5)
+            self.assertTrue(all(b-a >= 200_000_000 for (_,a),(_,b) in zip(starts, starts[1:])))
+            with patch.object(queue, 'slot', side_effect=AssertionError('unnecessary quota')):
+                await self.links.pace_proxy('GetSubFiles', framed(wire.ListSubFileRequest(path='/115/a')))
+                self.assertEqual((await self.links.resolve(request(), HEADERS))[0], 200)
+            self.assertEqual(len(starts), 11)
 
     async def test_cd2_and_native_do_not_share_cache_or_fail_over(self):
         self.configure('cd2')

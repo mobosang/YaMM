@@ -818,11 +818,11 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
                 onChange={(e) => setForm((f: any) => ({ ...f, cd2_request_qps: e.target.value }))}
               />
               <p id="organizer-cd2-qps-help" className="text-xs text-muted-foreground">
-                本方案发往光鸭的 CD2 请求每秒总上限。发现文件、核对与识别、移动与回执共用。默认 2，安全范围 1–5。
+                本方案的发现、核对与移动共用 1–5 QPS，默认 2。YaMM 通过 CD2 和原生 API 发往光鸭的请求合计每秒最多 5 次。
               </p>
               {showQpsWarning && (
                 <p id="organizer-cd2-qps-warning" role="status" className="text-xs text-amber-600 dark:text-amber-400">
-                  超过 5 QPS 可能触发光鸭限流。可继续保存。
+                  已超过光鸭总上限，保存时将按 5 QPS 生效。
                 </p>
               )}
           </div>

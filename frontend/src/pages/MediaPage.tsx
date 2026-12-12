@@ -206,7 +206,7 @@ export function MediaPage() {
             </div>
             {cd2Form.link_provider === "native" ? (
               <div className="flex flex-col gap-2">
-                <p className="text-xs text-muted-foreground">使用已登录的光鸭账号和已生成 STRM 的文件 ID。仅接管下方目录内的光鸭播放取链。目录查询仍走 CD2。缺少记录或鉴权失败时不自动切换。</p>
+                <p className="text-xs text-muted-foreground">YaMM 管理的目录使用已生成 STRM 的文件 ID。其他手工添加的目录需填写下方令牌，由 CD2 按路径查询文件 ID，再由光鸭签发直链。鉴权失败时停止取链。</p>
                 {status?.cd2_compat?.native_account_changed &&
                   <p role="alert" className="text-xs text-destructive">光鸭账号已变更，请核实当前账号与文件索引一致后重新保存。</p>}
                 <label htmlFor="native-link-token" className="text-xs font-medium">NovaEmby 中配置的 CD2 令牌（可选）</label>

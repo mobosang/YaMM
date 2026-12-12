@@ -45,7 +45,15 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func TestManagedLinkScopedForwarding(t *testing.T) {
+	var admissions []string
 	s := NewService(nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "127.0.0.1:27111" && r.URL.Path != rpcPrefix+"GetDownloadUrlPath" {
+			if r.Header.Get("Authorization") != "" {
+				t.Fatal("admission should not receive credentials")
+			}
+			admissions = append(admissions, r.URL.Path)
+			return &http.Response{StatusCode: 204, Body: http.NoBody}, nil
+		}
 		if r.Header.Get("Authorization") != "Bearer scoped" {
 			t.Fatal("caller token lost")
 		}
@@ -61,6 +69,7 @@ func TestManagedLinkScopedForwarding(t *testing.T) {
 		{"GetDownloadUrlPath", "/gy/show.mkv", "127.0.0.1:27111"},
 		{"GetDownloadUrlPath", "/gy2/show.mkv", "cd2:19798"},
 		{"GetSubFiles", "/gy/show.mkv", "cd2:19798"},
+		{"FindFileByPath", "/gy/show.mkv", "cd2:19798"},
 	} {
 		frame := packDataFrame(append(encodeStringField(1, tc.path), encodeBoolField(4, true)...), nil)
 		req := httptest.NewRequest("POST", rpcPrefix+tc.method, bytes.NewReader(frame))
@@ -78,6 +87,30 @@ func TestManagedLinkScopedForwarding(t *testing.T) {
 		} else if w.Header().Get("Connection") != "close" {
 			t.Fatalf("pass-through framing changed: %v", w.Header())
 		}
+	}
+	if fmt.Sprint(admissions) != "[/internal/cd2-slot/GetDownloadUrlPath /internal/cd2-slot/GetSubFiles /internal/cd2-slot/FindFileByPath]" {
+		t.Fatalf("missing or double admission: %v", admissions)
+	}
+}
+
+func TestManagedPassthroughFailsClosedWithoutSendSlot(t *testing.T) {
+	s := NewService(nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "127.0.0.1:27111" {
+			t.Fatal("upstream contacted without admission")
+		}
+		return &http.Response{StatusCode: 503, Body: http.NoBody}, nil
+	}))
+	if err := s.UpdateConfig(Config{UpstreamCD2URL: "http://cd2:19798", ManagedLinkPort: 27111}); err != nil {
+		t.Fatal(err)
+	}
+	frame := packDataFrame(encodeStringField(2, "/gy/movie.mkv"), nil)
+	req := httptest.NewRequest("POST", rpcPrefix+"FindFileByPath", bytes.NewReader(frame))
+	req.Header.Set("Authorization", "Bearer demo")
+	req.Header.Set("Content-Type", "application/grpc-web+proto")
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503, got %d", w.Code)
 	}
 }
 

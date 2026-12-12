@@ -1670,7 +1670,8 @@ tv:
             async with self.scan.scan_drive(config, run):
                 self.assertEqual(run.status(config)['pipeline']['qps_limit'], 2)
                 self.scan.save({'cd2_request_qps': 7})
-                self.assertEqual(run.status(config)['pipeline']['qps_limit'], 7)
+                self.assertEqual(run.status(config)['pipeline']['qps_limit'], 5)
+                self.assertEqual(self.scan.config(1)['cd2_request_qps'], 5)
                 self.assertFalse(run.stop.is_set())
                 self.assertEqual(self.scan.config(1)['scan_concurrency'], 6)
                 with patch('app.cd2.get_running_loop', side_effect=RuntimeError('no running event loop')):
@@ -3894,14 +3895,15 @@ class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
                         lanes = ('directory', 'status', 'mutation', 'receipt') * 4
                         await asyncio.gather(*(send(drive, lane) for lane in lanes))
                         self.assertEqual(len(starts), len(lanes))
-                        self.assertEqual(max(peaks), limit)
-                        self.assertEqual(max(sum(t - 1_000_000_000 < start <= t for start in starts) for t in starts), limit)
+                        self.assertEqual(max(peaks), min(limit, 5))
+                        self.assertEqual(max(sum(t - 1_000_000_000 < start <= t for start in starts) for t in starts),
+                                         min(limit, 5))
 
                         starts.clear()
                         peaks.clear()
                         clock.now_ns += 1_000_000_000
                         await asyncio.gather(*(send(drive, 'directory') for _ in range(limit + 2)))
-                        self.assertEqual(max(peaks), limit)
+                        self.assertEqual(max(peaks), min(limit, 5))
 
                         # Lowering the active limit must also honor requests sent before the edit.
                         update_cd2_request_qps(rate, 1)

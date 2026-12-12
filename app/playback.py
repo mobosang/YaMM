@@ -9,17 +9,21 @@ import re
 import sqlite3
 from threading import Thread
 import time
+from typing import NamedTuple
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
+from google.protobuf.message import DecodeError
 
 from . import cd2_pb2 as wire
+from .cd2 import CD2, DriveError, wait_guangya_send
 from .cd2_link_cache import LINK_CACHE_SECONDS
 from .cloud import CloudError
 from .nova_cd2_service import (
     CompatHandler, FRAME, GRPC_WEB, MAX_MESSAGE_BYTES, RPC, _ReusableThreadingHTTPServer,
     archive_path, data_frame, without_advisory_agent,
 )
+from .organizer import VIDEO_EXTENSIONS
 
 log = logging.getLogger(__name__)
 EPISODE = re.compile(r'(?<![a-z0-9])S(\d{1,3})E(\d{1,4})(?!\d|E\d|[-~]E?\d)', re.I)
@@ -27,6 +31,13 @@ TRAILER = b'grpc-status: 0\r\n'
 MAX_TTL = 6 * 3600
 PROBE_AFTER = 90
 PREFETCH_RECHECKS = (1, 2, 4)
+EXTERNAL_ID_SECONDS = 15
+MAX_EXTERNAL_IDS = 256
+PROXY_REQUESTS = {
+    'FindFileByPath': wire.FindFileByPathRequest,
+    'GetSubFiles': wire.ListSubFileRequest,
+    'GetDownloadUrlPath': wire.GetDownloadUrlPathRequest,
+}
 DIRECT_HEADERS = {'Content-Type': 'application/grpc-web+proto', 'Grpc-Status': '0'}
 
 
@@ -34,6 +45,12 @@ class LinkError(Exception):
     def __init__(self, reason, status=502):
         self.reason = reason
         self.status = status
+
+
+class ExternalSource(NamedTuple):
+    """An authenticated extra root without a YaMM STRM plan."""
+    owner: str
+    upstream: str
 
 
 def framed(message):
@@ -116,6 +133,22 @@ class _PlaybackHandler(CompatHandler):
         if 'Transfer-Encoding' in self.headers or len(self.headers.get_all('Content-Length', [])) != 1:
             self.send_error(400)
             return
+        if self.path.startswith('/internal/cd2-slot/'):
+            # Loopback only. Keep streaming responses on Go and admit the
+            # outbound request here alongside the native and organizer queues.
+            method = self.path.removeprefix('/internal/cd2-slot/')
+            length = self.headers['Content-Length']
+            if (method not in PROXY_REQUESTS or len(length) > len(str(MAX_MESSAGE_BYTES))
+                    or not length.isascii() or not length.isdecimal() or not 0 < int(length) <= MAX_MESSAGE_BYTES):
+                self.send_error(400)
+                return
+            body = self.rfile.read(int(length))
+            if len(body) != int(length) or not self.server.playback.admit_proxy(method, body):
+                self.send_error(503)
+                return
+            self.send_response(204)
+            self.end_headers()
+            return
         super().do_POST()
 
 
@@ -134,14 +167,14 @@ class PlaybackLinks:
         self.http = httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=httpx.Timeout(12, connect=4))
         self.locks = [asyncio.Lock() for _ in range(128)]
         self.pending = {}
+        self.external_ids = {}
         self.server = None
         self.port = 0
         self.closed = False
         if self.cache:
             self.cache.enable_reuse()
         if service.dataplane and service.dataplane.configured:
-            # gRPC-Web stays on Go's listener. This loopback port accepts only
-            # scoped GetDownloadUrlPath and uses the same auth as the public request.
+            # Go uses this loopback port for admission and authenticated link resolution.
             self.server = _PlaybackServer(('127.0.0.1', 0), _PlaybackHandler)
             self.server.playback = self
             self.port = self.server.server_port
@@ -163,6 +196,7 @@ class PlaybackLinks:
         for task in self.pending.values():
             task.cancel()
         self.pending.clear()
+        self.external_ids.clear()
 
     def from_thread(self, body, headers):
         if self.closed:
@@ -174,6 +208,31 @@ class PlaybackLinks:
             task.cancel()
             log.warning('Playback request interrupted (%s)', type(exc).__name__)
             return 503, {}, b''
+
+    async def pace_proxy(self, method, body):
+        frame = data_frame(body)
+        path = ''
+        if frame and not frame[1]:
+            try:
+                path = PROXY_REQUESTS[method].FromString(frame[0]).path
+            except DecodeError:
+                pass
+        # Unrecognised framing is conservatively charged, never sent for free.
+        root = self.store.guangya_mount().rstrip('/')
+        if (not path.startswith('/') or path.startswith('//') or '\\' in path
+                or '..' in path.split('/') or path == root or path.startswith(root + '/')):
+            await wait_guangya_send()
+
+    def admit_proxy(self, method, body):
+        if self.closed:
+            return False
+        task = asyncio.run_coroutine_threadsafe(self.pace_proxy(method, body), self.loop)
+        try:
+            task.result(timeout=12)
+            return True
+        except Exception:
+            task.cancel()
+            return False
 
     def indexed(self, path):
         # The primary key (plan_id, source) avoids scanning the STRM library.
@@ -187,21 +246,44 @@ class PlaybackLinks:
             return None
         return valid[0]
 
+    def external_video(self, config, path):
+        # Never use a missing, removed or ambiguous YaMM entry as permission
+        # to bypass the index, even if an extra prefix overlaps a plan.
+        if not path.startswith(tuple(config.get('source_roots') or ())):
+            return False
+        if PurePosixPath(path).suffix.lower() not in VIDEO_EXTENSIONS:
+            return False
+        for profile in self.service.organizer.profiles():
+            archive = (profile.get('archive') or '').rstrip('/')
+            if archive and path.startswith(archive + '/'):
+                return False
+        return not self.store.rows("""SELECT 1 FROM strm_plans p
+            WHERE instr(?,rtrim(json_extract(p.settings,'$.source'),'/') || '/')=1
+            OR EXISTS (SELECT 1 FROM strm_items i WHERE i.plan_id=p.id AND i.source=?)
+            LIMIT 1""", (path, path))
+
     def native_identity(self, config, path, token):
         owner = self.store.get('cloud_cache_owner')
         if not owner or owner != config.get('_native_owner') or not self.store.get('cloud_token'):
             raise LinkError('光鸭账号已变更，请重新确认取链设置', 403)
         item = self.indexed(path)
-        if not item:
+        if not item and not self.external_video(config, path):
             raise LinkError('缺少唯一的已生成 STRM 记录', 404)
         expected = config.get('_native_digest')
         if not expected:
+            if not item:
+                raise LinkError('额外目录需配置 NovaEmby 调用令牌', 403)
             profile = self.service.organizer.config(item['profile_id'])
             if not profile.get('cd2_token') or profile.get('cd2_url', '').rstrip('/') != self.service.effective_upstream(config).rstrip('/'):
                 raise LinkError('请指定 NovaEmby 调用令牌', 403)
             expected = hashlib.sha256(profile['cd2_token'].encode()).hexdigest()
         if not hmac.compare_digest(hashlib.sha256(token.encode()).hexdigest(), expected):
             raise LinkError('NovaEmby 调用令牌不匹配', 403)
+        if not item:
+            upstream = self.service.effective_upstream(config)
+            if not upstream:
+                raise LinkError('额外目录需配置 CD2 地址以查询文件 ID', 503)
+            return ExternalSource(owner, upstream)
         try:
             file_id, size, _ = json.loads(item['fingerprint'])
             if not isinstance(file_id, str) or not file_id.isascii() or not file_id.isdigit() or int(size) <= 0:
@@ -209,6 +291,36 @@ class PlaybackLinks:
         except (TypeError, ValueError):
             raise LinkError('STRM 文件 ID 无效', 404) from None
         return owner, file_id, item['fingerprint']
+
+    async def external_identity(self, source, path, token, key, verify):
+        # Called under the request lock. Share a short burst of player requests
+        # without persisting a synthetic STRM record or a plaintext credential.
+        verify()
+        cached = self.external_ids.get(key)
+        if cached and cached[0] > time.monotonic():
+            return cached[1]
+        try:
+            async with CD2(source.upstream, token, guangya_mount=self.store.guangya_mount()) as drive:
+                row = await drive.unary('FindFileByPath', wire.FindFileByPathRequest(path=path),
+                                        wire.CloudDriveFile, timeout=5, paths=(path,), before_send=verify)
+        except DriveError as exc:
+            if exc.grpc_code in ('UNAUTHENTICATED', 'PERMISSION_DENIED'):
+                raise LinkError('NovaEmby 令牌无 CD2 路径查询权限', 403) from None
+            raise LinkError('CD2 查询额外目录文件 ID 失败', 502) from None
+        verify()
+        if row is None:
+            raise LinkError('CD2 未找到额外目录中的视频', 404)
+        if (row.fullPathName != path or row.name != PurePosixPath(path).name or row.isForbidden
+                or row.isDirectory or row.fileType != wire.CloudDriveFile.File or row.size <= 0
+                or not row.id.isascii() or not row.id.isdigit() or not row.id.strip('0')
+                or row.CloudAPI.name.strip().casefold() not in ('光鸭云盘', 'guangyapan')):
+            raise LinkError('CD2 返回的光鸭路径或文件身份不匹配', 409)
+        modified = row.writeTime.ToJsonString() if row.HasField('writeTime') else ''
+        identity = source.owner, row.id, json.dumps([row.id, row.size, modified])
+        if len(self.external_ids) >= MAX_EXTERNAL_IDS:
+            self.external_ids.pop(next(iter(self.external_ids)))
+        self.external_ids[key] = time.monotonic() + EXTERNAL_ID_SECONDS, identity
+        return identity
 
     async def native_fetch(self, identity, before_send, prefetch):
         owner, file_id, _ = identity
@@ -226,6 +338,7 @@ class PlaybackLinks:
 
     async def cd2_fetch(self, upstream, body, headers):
         headers = {**headers, 'Accept-Encoding': 'identity', 'Grpc-Accept-Encoding': 'identity'}
+        await self.pace_proxy('GetDownloadUrlPath', body)
         async with self.http.stream('POST', upstream.rstrip('/') + RPC + 'GetDownloadUrlPath',
                                     headers=headers, content=body) as resp:
             raw = bytearray()
@@ -296,16 +409,28 @@ class PlaybackLinks:
         result, reason = 'error', ''
         try:
             async with asyncio.timeout(13):
-                identity = self.native_identity(cfg, path, token) if native else None
+                proof = self.native_identity(cfg, path, token) if native else None
                 version = self.service._config_ver
                 upstream = self.service.effective_upstream(cfg)
                 if not native and not upstream:
                     raise LinkError('未配置 CD2 地址', 503)
-                scope = json.dumps([provider, upstream, identity, token], separators=(',', ':')).encode()
                 # Different clients can serialize the same request fields in different orders.
                 canonical = wire.GetDownloadUrlPathRequest.FromString(data_frame(body)[0]).SerializeToString()
-                key = hashlib.sha256(scope + b'\0' + canonical).hexdigest()
+
+                def request_key(identity):
+                    scope = json.dumps([provider, upstream, identity, token], separators=(',', ':')).encode()
+                    return hashlib.sha256(scope + b'\0' + canonical).hexdigest()
+
+                def verify():
+                    if version != self.service._config_ver or (native and self.native_identity(cfg, path, token) != proof):
+                        raise LinkError('取链期间账号、文件或配置发生变化', 409)
+
+                key = request_key(proof)
                 async with self.locks[int(key[:2], 16) % len(self.locks)]:
+                    identity = proof
+                    if isinstance(proof, ExternalSource):
+                        identity = await self.external_identity(proof, path, token, key, verify)
+                        key = request_key(identity)
                     cache_state = 'miss'
                     row = None
                     if self.cache:
@@ -338,11 +463,7 @@ class PlaybackLinks:
                             if self.cloud.next_request_at > time.monotonic() + 13:
                                 raise LinkError('光鸭接口退避中，请稍后重试', 503)
 
-                            def before_send():
-                                if version != self.service._config_ver or self.native_identity(cfg, path, token) != identity:
-                                    raise LinkError('取链排队期间账号、文件或配置发生变化', 409)
-
-                            response, ttl = await self.native_fetch(identity, before_send, prefetch)
+                            response, ttl = await self.native_fetch(identity, verify, prefetch)
                         else:
                             response, ttl = await self.cd2_fetch(upstream, body, headers)
                         if not ttl:
@@ -353,14 +474,14 @@ class PlaybackLinks:
                                 reason = f'CD2 HTTP {response[0]}，未获得可用的光鸭直链'
                             return response
                         result = 'refresh' if cache_state == 'stale' else 'fetch'
-                    if version != self.service._config_ver or (native and self.native_identity(cfg, path, token) != identity):
-                        raise LinkError('取链期间账号、文件或配置发生变化', 409)
+                    verify()
                     if row and result != 'hit':
                         try:
                             await asyncio.to_thread(self.cache.save, key, path, response[2], row['value'], time.time(), ttl)
                         except sqlite3.Error:
                             reason = '缓存写入失败'
-                    if not prefetch and guangya and cfg['prefetch_next'] and row and episode_parts(path):
+                    if (not prefetch and guangya and not isinstance(proof, ExternalSource)
+                            and cfg['prefetch_next'] and row and episode_parts(path)):
                         self.schedule(key, path, body, headers, native, version, row['value'])
                     return response
         except asyncio.CancelledError:

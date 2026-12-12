@@ -19,7 +19,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from .cd2 import (
-    CD2, CD2RequestRate, DirectoryMetrics, DirectoryPhase, DriveError, Entry, cd2_address, cd2_pipeline_pressure,
+    CD2, CD2RequestRate, DirectoryMetrics, DirectoryPhase, DriveError, Entry, GUANGYA_MAX_QPS, cd2_address, cd2_pipeline_pressure,
     cd2_read_lane, cd2_request_rate, drive_path, guangya_request_queue, update_cd2_request_qps, validate_cd2_request_qps,
 )
 from .cleanup import cleanup_file_paths, file_spec
@@ -845,6 +845,8 @@ class Organizer:
     @staticmethod
     def profile_config(profile):
         config = {**OrganizerSettings().model_dump(), **json.loads(profile['settings'])}
+        if type(config['cd2_request_qps']) is int:
+            config['cd2_request_qps'] = min(config['cd2_request_qps'], GUANGYA_MAX_QPS)
         config.pop('expected_version', None)
         return config
 
@@ -1103,6 +1105,7 @@ class Organizer:
 
     def validate(self, config):
         validate_cd2_request_qps(config['cd2_request_qps'])
+        config['cd2_request_qps'] = min(config['cd2_request_qps'], GUANGYA_MAX_QPS)
         triggers = TriggerSettings.model_validate(config)
         if triggers.merge_seconds > triggers.merge_max_seconds:
             raise ValueError('最大合并等待时间不能小于事件合并等待时间')

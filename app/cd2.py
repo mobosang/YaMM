@@ -26,7 +26,8 @@ _SHA1 = re.compile(r'[0-9a-f]{40}')
 _SHA1_KINDS = (wire.CloudDriveFile.Sha1, wire.CloudDriveFile.PikPakSha1)
 _DIRECTORY_YIELD_ROWS = 256
 SECOND_NS = 1_000_000_000
-GUANGYA_REQUEST_INTERVAL_NS = SECOND_NS // 5
+GUANGYA_MAX_QPS = 5
+GUANGYA_REQUEST_INTERVAL_NS = SECOND_NS // GUANGYA_MAX_QPS
 GUANGYA_LANE_INTERVAL_NS = SECOND_NS
 GUANGYA_IDLE_DIRECTORY_INTERVAL_NS = GUANGYA_LANE_INTERVAL_NS // 4
 GUANGYA_ORDINARY_LANES = ('directory', 'status', 'mutation')
@@ -42,19 +43,13 @@ CD2_MUTATIONS = frozenset(('CreateFolder', 'MoveFile', 'RenameFile'))
 
 @dataclass
 class _GuangyaSendClock:
-    _last_start_ns: int | None = None
     _not_before_ns: int = 0
 
-    def available_at(self, interval_ns: int | None = None) -> int:
-        if interval_ns is None or self._last_start_ns is None:
-            return self._not_before_ns
-        # Honour the incoming request's spacing as well as the previous sender's deadline.
-        return max(self._not_before_ns, self._last_start_ns + interval_ns)
+    def available_at(self) -> int:
+        return self._not_before_ns
 
-    def record(self, started: int, interval_ns: int) -> None:
-        if self._last_start_ns is None or self._last_start_ns < started:
-            self._last_start_ns = started
-        self.defer_until(started + interval_ns)
+    def record(self, started: int) -> None:
+        self.defer_until(started + GUANGYA_REQUEST_INTERVAL_NS)
 
     def defer_until(self, deadline: int) -> None:
         self._not_before_ns = max(self._not_before_ns, deadline)
@@ -122,6 +117,7 @@ class CD2RequestRate:
 
     def __post_init__(self):
         validate_cd2_request_qps(self.qps)
+        self.qps = min(self.qps, GUANGYA_MAX_QPS)
 
     @property
     def interval_ns(self):
@@ -143,6 +139,7 @@ class CD2RequestRate:
 
     def update_qps(self, qps: int) -> bool:
         validate_cd2_request_qps(qps)
+        qps = min(qps, GUANGYA_MAX_QPS)
         if self.qps == qps:
             return False
         self.qps = qps
@@ -181,8 +178,9 @@ class GuangyaRequestQueue:
     """FIFO base quotas, priority receipts, and one shared send clock."""
 
     def __init__(self):
-        self.pending = {lane: deque() for lane in GUANGYA_LANES}
-        self.active = dict.fromkeys(GUANGYA_LANES, 0)
+        self.pending = {lane: deque() for lane in (*GUANGYA_LANES, 'api')}
+        self.active = dict.fromkeys(self.pending, 0)
+        self.last_api = False
         self.next_send = dict.fromkeys((
             *GUANGYA_LANES, 'spare', 'receipt_loan', 'directory_loan', 'checking_boost', 'moving_boost',
         ), 0)
@@ -192,9 +190,23 @@ class GuangyaRequestQueue:
         self.changed = Event()
 
     def next_request(self, now):
+        # Native HTTP and compatibility requests share the same send clock,
+        # not the organizer's lane quotas. Alternate if both have work ready.
+        api = self.pending['api']
+        while api and api[0].turn.cancelled():
+            api.popleft()
+        if api and not self.last_api:
+            return _DispatchChoice('api', api[0]), now
+        choice, due = self.next_cd2_request(now)
+        if api and choice is None:
+            return _DispatchChoice('api', api[0]), now
+        return choice, due
+
+    def next_cd2_request(self, now):
         extra_in_use = self.active['directory'] > 1 or self.active['status'] > 1
         ready = {}
-        for lane, queue in self.pending.items():
+        for lane in GUANGYA_LANES:
+            queue = self.pending[lane]
             while queue and queue[0].turn.cancelled():
                 queue.popleft()
             # Each lane has one place. Directory or status may borrow the fourth
@@ -291,19 +303,17 @@ class GuangyaRequestQueue:
                 if due is None:
                     return
                 rate = choice.waiter.rate if choice is not None else None
-                interval = min(GUANGYA_REQUEST_INTERVAL_NS, rate.interval_ns) if rate else GUANGYA_REQUEST_INTERVAL_NS
                 with _guangya_clock_lock:
                     delay = max(due, _guangya_send_clock.available_at()) - now
                     if choice is not None and delay <= 0:
-                        delay = _guangya_send_clock.available_at(interval) - now
-                        if delay <= 0:
-                            _guangya_send_clock.record(now, interval)
+                        _guangya_send_clock.record(now)
                 if delay > 0:
                     await self.wait_for_turn(delay / SECOND_NS)
                     continue
                 lane, waiter = choice.lane, choice.waiter
                 self.active[lane] += 1
-                if lane != 'receipt':
+                self.last_api = lane == 'api'
+                if lane in GUANGYA_ORDINARY_LANES:
                     self.next_lane = (GUANGYA_ORDINARY_LANES.index(lane) + 1) % len(GUANGYA_ORDINARY_LANES)
                 admitted = get_running_loop().create_future()
                 self.pending[lane].remove(waiter)
@@ -311,7 +321,7 @@ class GuangyaRequestQueue:
                 await admitted
                 started = monotonic_ns()
                 with _guangya_clock_lock:
-                    _guangya_send_clock.record(started, interval)
+                    _guangya_send_clock.record(started)
                 if rate is not None:
                     rate.record(started)
                 if choice.quota is not None:
@@ -329,7 +339,8 @@ class GuangyaRequestQueue:
     @asynccontextmanager
     async def slot(self, lane, *, borrow_idle=False):
         turn = get_running_loop().create_future()
-        waiter = _RequestWaiter(turn, borrow_idle, _pipeline_pressure.get(), _request_rate.get())
+        waiter = (_RequestWaiter(turn, False, None, None) if lane == 'api' else
+                  _RequestWaiter(turn, borrow_idle, _pipeline_pressure.get(), _request_rate.get()))
         self.pending[lane].append(waiter)
         self.wake()
         try:
@@ -370,6 +381,12 @@ def guangya_request_queue(*, create=True):
         if queue is None and create:
             queue = _guangya_queues[loop] = GuangyaRequestQueue()
         return queue
+
+
+async def wait_guangya_send():
+    """Reserve a single outbound start, without holding the lane during network I/O."""
+    async with guangya_request_queue().slot('api'):
+        pass
 
 
 def update_cd2_request_qps(rate: CD2RequestRate, qps: int) -> None:

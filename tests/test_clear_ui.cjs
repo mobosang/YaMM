@@ -168,6 +168,8 @@ test('OrganizerPage saves the shared CD2 request rate and displays a non-blockin
   const src = readSrc('pages/OrganizerPage.tsx');
   const save = src.slice(src.indexOf('const saveSettings'), src.indexOf('const saveTmdbOnly'));
   assert.match(src, /CD2 请求并发数/);
+  assert.match(src, /CD2 和原生 API 发往光鸭的请求合计每秒最多 5 次/);
+  assert.match(src, /保存时将按 5 QPS 生效/);
   assert.match(src, /cd2_request_qps:\s*s\.cd2_request_qps\s*\?\?\s*2/);
   assert.match(src, /requestQps\s*=\s*Number\(form\.cd2_request_qps\)/);
   assert.match(src, /isRequestQpsValid\s*=\s*Number\.isSafeInteger\(requestQps\)\s*&&\s*requestQps\s*>=\s*1/);
