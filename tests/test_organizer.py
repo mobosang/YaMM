@@ -986,6 +986,68 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(call.args[0] == dirname(MOVIE) and call.kwargs.get('refresh', False)
                              for call in children.await_args_list), 2)
 
+    async def test_unresolved_receipt_backs_off_only_after_first_reconciliation(self):
+        self.scan.save({'stable_seconds': 0})
+        path = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        self.drive.add(path, 'new')
+        self.drive.fail_before = path
+        await self.scan.scan()
+
+        def current():
+            return self.store.rows('SELECT * FROM organizer_files WHERE source=?', (path,))[0]
+
+        self.assertEqual((current()['state'], current()['retry_at']), ('uncertain', 0))
+        with patch.object(self.scan, 'apply', wraps=self.scan.apply) as apply:
+            for count, minutes in enumerate((15, 30, 60, 120, 240, 360, 360), 1):
+                self.store.execute('UPDATE organizer_files SET retry_at=0')
+                await self.scan.scan()
+                row = current()
+                self.assertEqual(row['retry_count'], count)
+                self.assertAlmostEqual(row['retry_at'] - row['updated'], minutes * 60, delta=2)
+                await self.scan.scan()
+                self.assertEqual(apply.await_count, count)
+        moves = [w for w in self.drive.writes if w[0] == 'move']
+        self.assertEqual(len(moves), 1)
+        self.drive.entries[moves[0][2]] = replace(self.drive.entries.pop(path), path=moves[0][2])
+        self.store.execute('UPDATE organizer_files SET retry_at=0')
+        await self.scan.scan()
+        self.assertEqual((current()['state'], current()['retry_count'], current()['retry_at']), ('done', 0, 0))
+
+    async def test_missing_backlog_parent_defers_only_not_found_and_rediscovery_bypasses_delay(self):
+        parent = SOURCE + '/电影'
+        path = parent + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        self.scan.save({'stable_seconds': 0})
+        self.drive.add(path, 'new')
+        scope = organizer_scope(self.scan.config(), self.drive.entries[SOURCE], 1)
+        self.scan.discover(scope, self.drive.entries.pop(path))
+        self.drive.entries.pop(parent, None)
+        original = self.drive.children
+        attempts = []
+        async def listing(directory, refresh=False):
+            if directory == parent and directory not in self.drive.entries:
+                attempts.append(directory)
+                code = 'UNAVAILABLE' if len(attempts) == 1 else 'NOT_FOUND'
+                raise DriveError(code, operation='GetSubFiles', grpc_code=code)
+            return await original(directory, refresh)
+        self.drive.children = listing
+
+        async def run():
+            self.scan.start(1)
+            await self.scan.execute_run(self.scan.ready_run())
+            return self.store.rows('SELECT * FROM organizer_files WHERE source=?', (path,))[0]
+
+        self.assertEqual((await run())['retry_count'], 0)
+        first = await run()
+        self.assertEqual(first['retry_count'], 1)
+        self.assertEqual((await run())['updated'], first['updated'])
+        self.assertEqual(len(attempts), 2)
+        self.store.execute('UPDATE organizer_files SET retry_at=0')
+        self.assertEqual((await run())['retry_count'], 2)
+        self.drive.add_folder(parent)
+        self.drive.add(path, 'new')
+        row = await run()
+        self.assertEqual((row['state'], row['retry_count'], row['retry_at']), ('done', 0, 0))
+
     async def test_source_uncertainty_is_reconciled_without_resubmission(self):
         self.scan.save({'wash': True})
         old = self.old_movie()

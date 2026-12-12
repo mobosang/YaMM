@@ -1104,8 +1104,14 @@ class Strm:
         scope = None
         try:
             # A notification arriving after this snapshot must survive completion of the older scan.
-            claimed = {r['path']: r['revision'] for r in self.store.rows(
-                'SELECT path,revision FROM strm_push_pending WHERE plan_id=? AND due<=?', (plan_id, time.time()))}
+            now = time.time()
+            pending = self.store.rows("""SELECT path,revision,(
+                    SELECT MAX(updated) FROM organizer_files WHERE destination=p.path AND profile_id=?
+                    AND state='done') AS archived_at
+                FROM strm_push_pending p WHERE plan_id=? AND due<=?""",
+                (config['profile_id'], plan_id, now))
+            claimed = {r['path']: r['revision'] for r in pending}
+            handoffs = {r['path']: r['archived_at'] for r in pending if r['archived_at'] is not None}
             if progress.stop_requested:
                 return
             metadata = StrmMetadata(self.http, self.organizer.recognition_config(), self.store, config['profile_id'],
@@ -1132,10 +1138,7 @@ class Strm:
                     if scope != root.path:
                         progress.set_stage('checking_source', directory=scope)
                     node = await self.scope_node(drive, root, scope, plan_id, dir_cache, siblings)
-                    if node is None and scope in claimed and self.store.rows(
-                            """SELECT 1 FROM organizer_files WHERE destination=? AND profile_id=?
-                               AND state='done' AND updated>? LIMIT 1""",
-                            (scope, config['profile_id'], time.time() - 60)):
+                    if node is None and scope in handoffs and handoffs[scope] > now - 60:
                         # Allow CD2 visibility to catch up before pruning any old local copy.
                         self.finish_paths(plan_id, claimed, scope, retry=True)
                         continue
@@ -1148,6 +1151,13 @@ class Strm:
                             if progress.stop_requested:
                                 return
                     progress.set_stage('pruning', directory=scope)
+                    # A stale parent listing is not an exact negative lookup, even
+                    # when the handoff spent the whole visibility window in a queue.
+                    missing = {p: claimed.pop(p) for p in handoffs
+                               if p != scope and p in claimed and p not in seen and under(p, scope)}
+                    if missing:
+                        seen.update(missing)
+                        self.finish_paths(plan_id, missing, scope, retry=True)
                     await self.prune(plan_id, config, drive, exports, root, scope, seen, counts)
                     self.finish_paths(plan_id, claimed, scope)
                     scope = None

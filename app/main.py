@@ -12,7 +12,7 @@ from typing import Annotated, Literal
 
 import httpx
 import qrcode
-from fastapi import FastAPI, HTTPException, Request, Query
+from fastapi import FastAPI, HTTPException, Request, Response, Query
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
@@ -962,6 +962,8 @@ async def jobs(before: int = 0):
     for item in items:
         item.pop('cleanup_manifest', None)
         item.pop('cleanup_plan', None)
+        item.pop('transfer_owner', None)
+        item.pop('last_retry_version', None)
     return items
 
 
@@ -990,6 +992,8 @@ async def job_pages(page: int = Query(1, ge=1), page_size: int = Query(20),
     for item in items:
         item.pop('cleanup_manifest', None)
         item.pop('cleanup_plan', None)
+        item.pop('transfer_owner', None)
+        item.pop('last_retry_version', None)
     return {'items': items, 'page': page, 'page_size': page_size, 'pages': pages, 'total': total, 'max_id': max_id,
             'status_filter': status_filter,
             'duplicates': store.rows("""SELECT d.job_id,d.created,j.status,d.source_id=0 AS manual,
@@ -1031,8 +1035,9 @@ class BulkRetry(JobBatch):
 
 @app.get('/api/jobs/retry-preview')
 @app.get('/api/jobs/discard-preview')
-async def job_action_preview():
-    jobs = app.state.store.actionable_jobs()
+async def job_action_preview(response: Response):
+    jobs = app.state.store.actionable_jobs(versioned=True)
+    response.headers['ETag'] = app.state.store.retry_tag(jobs)
     return {'ids': [job['id'] for job in jobs], 'count': len(jobs),
             'uncertain': sum(job['status'] == 'uncertain' for job in jobs)}
 
@@ -1044,9 +1049,9 @@ async def discard_batch(value: JobBatch):
 
 
 @app.post('/api/jobs/retry-batch')
-async def retry_batch(value: BulkRetry):
+async def retry_batch(value: BulkRetry, request: Request):
     try:
-        count = app.state.store.retry_jobs(value.ids, value.confirm_uncertain)
+        count = app.state.store.retry_jobs(value.ids, value.confirm_uncertain, expected=request.headers.get('if-match'))
     except ValueError as error:
         raise HTTPException(409, str(error)) from None
     return {'retried': count, 'skipped': len(set(value.ids)) - count}
@@ -1068,9 +1073,10 @@ async def discard(job_id: int):
 
 
 @app.post('/api/jobs/{job_id}/retry')
-async def retry(job_id: int, value: Retry):
+async def retry(job_id: int, value: Retry, request: Request):
     try:
-        count = app.state.store.retry_jobs([job_id], value.confirm_uncertain, value.code)
+        count = app.state.store.retry_jobs([job_id], value.confirm_uncertain, value.code,
+                                           expected=request.headers.get('if-match'))
     except ValueError as error:
         raise HTTPException(409, str(error)) from None
     if not count:

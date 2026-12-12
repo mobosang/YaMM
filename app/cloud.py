@@ -112,13 +112,18 @@ class Cloud:
             return token['access_token']
 
     async def call(self, path, payload):
+        owner = self.store.get('cloud_cache_owner') if path == '/restore_share' else None
         token = await self.token()
+        if owner and self.store.get('cloud_cache_owner') != owner:
+            raise CloudError('光鸭账号已切换，转存已中止')
         try:
             body = await self.raw(API + path, payload, token)
         except CloudError as error:
             if not error.login:
                 raise
             token = await self.token(force=True)
+            if owner and self.store.get('cloud_cache_owner') != owner:
+                raise CloudError('光鸭账号已切换，不能重发转存')
             body = await self.raw(API + path, payload, token)
         return check(body).get('data')
 
@@ -126,13 +131,15 @@ class Cloud:
         return check(await self.raw(ACCOUNT + '/auth/device/code', {'client_id': CLIENT_ID, 'scope': 'user'}))
 
     async def poll_qr(self, device_code):
-        body = await self.raw(ACCOUNT + '/auth/token', {
-            'client_id': CLIENT_ID, 'grant_type': 'urn:ietf:params:oauth:grant-type:device_code', 'device_code': device_code})
-        if body.get('error') in ('authorization_pending', 'slow_down'):
-            return body['error']
-        check(body)
-        self.save_token(body, new_session=True)
-        return 'authorized'
+        # Use the same lock order as token(): session, then HTTP request.
+        async with self.lock:
+            body = await self.raw(ACCOUNT + '/auth/token', {
+                'client_id': CLIENT_ID, 'grant_type': 'urn:ietf:params:oauth:grant-type:device_code', 'device_code': device_code})
+            if body.get('error') in ('authorization_pending', 'slow_down'):
+                return body['error']
+            check(body)
+            self.save_token(body, new_session=True)
+            return 'authorized'
 
     async def pages(self, path, payload, cursor_mode=False):
         items = []

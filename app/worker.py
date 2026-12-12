@@ -36,11 +36,26 @@ class Worker:
                                   next_at=quota['resets_at'], error='今日剩余转存额度不足，等待额度恢复后继续')
         return True
 
+    def transfer_owner_matches(self, job):
+        owner = job.get('transfer_owner')
+        if not owner or owner == self.store.get('cloud_cache_owner'):
+            return True
+        if job['remote_task']:
+            self.store.update_job(job['id'], status='uncertain', error='光鸭账号已切换，请核对原账号的转存回执')
+        else:
+            self.store.update_job(job['id'], status='failed', error='光鸭账号已切换，不能用新账号提交原转存任务')
+        return False
+
     async def process(self, job):
         jid = job['id']
+        if not self.transfer_owner_matches(job):
+            return
         if job['remote_task']:
             try:
-                if await self.cloud.task(job['remote_task']):
+                complete = await self.cloud.task(job['remote_task'])
+                if not self.transfer_owner_matches(job):
+                    return
+                if complete:
                     self.store.update_job(jid, status='success', error='', completed_at=time.time())
                     if job['cleanup_enabled']:
                         try:
@@ -107,6 +122,8 @@ class Worker:
             self.store.update_job(jid, status='failed', error=f'{stage}发生异常，未提交转存；请检查接口或配置后重试')
             return
         # Settings may change while share and destination metadata are being read.
+        if not self.transfer_owner_matches(job):
+            return
         if self.organizer and self.organizer.holds_transfer(job['target_name']):
             self.store.update_job(jid, status='queued', attempts=job['attempts'], quota_wait=job['quota_wait'])
             return

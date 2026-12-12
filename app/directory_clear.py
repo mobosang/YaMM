@@ -81,6 +81,12 @@ class DirectoryClear:
         return bool(self.cloud.operation_lock.locked() or self.store.rows("SELECT id FROM jobs WHERE status IN ('preparing','submitting','submitted') OR cleanup_state IN ('deleting','submitted') LIMIT 1")
                     or self.store.rows("SELECT id FROM directory_clears WHERE state IN ('queued','running') LIMIT 1"))
 
+    def pending_cleanup(self, ids):
+        return bool(self.store.rows("""SELECT 1 FROM json_each(?) wanted
+            JOIN cleanup_claims claim ON claim.file_id=wanted.value
+            JOIN jobs j ON j.id=claim.job_id
+            WHERE j.cleanup_state IN ('deleting','submitted','uncertain') LIMIT 1""", (json.dumps(ids),)))
+
     async def preview(self, parent):
         target = next((x for x in self.targets() if x['id'] == parent), None)
         if not target or not parent:
@@ -98,6 +104,8 @@ class DirectoryClear:
         claimed = {x['file_id'] for x in self.store.rows('SELECT file_id FROM directory_clear_claims')}
         if any(x['id'] in claimed for x in items):
             raise ValueError('目录中有已经提交过清空的目标，请先核对原任务和回收站；不会重复删除')
+        if self.pending_cleanup([x['id'] for x in items]):
+            raise ValueError('自动清理回执待核对，不能重复删除')
         if self.busy():
             raise ValueError('读取期间有任务开始处理，请稍后重新预览')
         token = uuid.uuid4().hex
@@ -118,6 +126,8 @@ class DirectoryClear:
         if self.busy():
             raise ValueError('有云端任务正在处理，请稍后重新预览')
         ids = [x['id'] for x in json.loads(job['items'])]
+        if self.pending_cleanup(ids):
+            raise ValueError('自动清理回执待核对，不能重复删除')
         with self.store.db:
             self.queue_parts(token, ids)
 
@@ -133,16 +143,24 @@ class DirectoryClear:
             VALUES (?,?,?,?,'queued',?,?)''', (token, parent, path, json.dumps(items, ensure_ascii=False), time.time(), run_id))
         self.queue_parts(token, [item['id'] for item in items])
 
-    async def recycle_files(self, token, parent, path, items, owner, run_id):
-        """Called under the shared operation lock. Only a persisted task may be polled again."""
+    def queue_files(self, token, parent, path, items, run_id):
+        """Persist the batch in the caller's transaction with the organizer intent."""
         ids = [item['id'] for item in items]
-        with self.store.db:
-            self.store.db.execute("""INSERT INTO directory_clears
-                (id,parent_id,parent_name,items,state,created,organizer_run_id)
-                VALUES (?,?,?,?,'organizer_files',?,?)""",
-                (token, parent, path, json.dumps(items, ensure_ascii=False), time.time(), run_id))
-            self.queue_parts(token, ids, state='organizer_files')
-        return await self.submit_part({'id': token}, 0, ids, organizer_owner=owner)
+        self.store.db.execute("""INSERT INTO directory_clears
+            (id,parent_id,parent_name,items,state,created,organizer_run_id)
+            VALUES (?,?,?,?,'organizer_files',?,?)""",
+            (token, parent, path, json.dumps(items, ensure_ascii=False), time.time(), run_id))
+        self.queue_parts(token, ids, state='organizer_files')
+
+    def unsent_files(self, token):
+        # Claims and 'deleting' are committed together before any delete request.
+        if not token:
+            return False
+        rows = self.store.rows("""SELECT c.state, p.state AS part, p.task FROM directory_clears c
+            LEFT JOIN directory_clear_parts p ON p.clear_id=c.id WHERE c.id=?""", (token,))
+        if any(r['state'] != 'organizer_files' or r['part'] != 'queued' or r['task'] for r in rows):
+            return False
+        return not self.store.rows('SELECT 1 FROM directory_clear_claims WHERE clear_id=? LIMIT 1', (token,))
 
     async def file_receipt(self, token, owner):
         parts = self.store.rows('SELECT state,task FROM directory_clear_parts WHERE clear_id=?', (token,))
@@ -157,8 +175,11 @@ class DirectoryClear:
             if not await self.cloud.task(part['task']):
                 return False
         except TaskFailed:
-            self.stop(token, 'blocked', '光鸭原生回收失败，不重发')
-            self.store.execute("UPDATE directory_clear_parts SET state='blocked' WHERE clear_id=?", (token,))
+            if owner != self.store.get('cloud_cache_owner'):
+                return False
+            with self.store.db as db:
+                db.execute("UPDATE directory_clears SET state='blocked',error='光鸭原生回收失败，不重发' WHERE id=?", (token,))
+                db.execute("UPDATE directory_clear_parts SET state='blocked' WHERE clear_id=?", (token,))
             raise
         except Exception:
             return False
@@ -369,7 +390,45 @@ class DirectoryClear:
     def stop(self, token, state, error):
         self.store.execute('UPDATE directory_clears SET state=?,error=? WHERE id=?',(state,error,token))
 
+    async def detached_file_receipt(self):
+        """A changed profile cannot consume the old plan. Only poll its persisted task."""
+        rows = self.store.rows("""SELECT f.id, f.plan, f.cursor, c.id AS token, p.state
+            FROM organizer_files f JOIN organizer_profiles a ON a.id=f.profile_id
+            JOIN directory_clears c ON c.id=json_extract(f.plan,'$.steps['||f.cursor||'].clear_id')
+            JOIN directory_clear_parts p ON p.clear_id=c.id AND p.part=0
+            WHERE f.state IN ('moving','uncertain') AND json_valid(f.plan)
+              AND p.state IN ('submitted','done','blocked') AND p.next_at<=?
+              AND json_extract(f.plan,'$.steps['||f.cursor||'].owner')=?
+              AND (json_extract(a.settings,'$.enabled')=0 OR EXISTS (
+                  SELECT 1 FROM json_each(f.plan,'$.settings') s
+                  WHERE s.value IS NOT json_extract(a.settings,'$.'||s.key)))
+            ORDER BY p.next_at,f.id LIMIT 1""", (time.time(), self.store.get('cloud_cache_owner')))
+        if not rows:
+            return False
+        row = rows[0]
+        token, cursor = row['token'], row['cursor']
+        plan = json.loads(row['plan'])
+        try:
+            success = row['state'] != 'blocked' and await self.file_receipt(token, plan['steps'][cursor]['owner'])
+            if not success and row['state'] == 'submitted':
+                self.store.execute("""UPDATE directory_clear_parts SET next_at=?
+                    WHERE clear_id=? AND state='submitted'""", (time.time() + 60, token))
+                return True
+        except TaskFailed:
+            success = False
+        # Never execute further writes from a detached plan against the new profile.
+        finished = success and cursor + 1 == len(plan['steps']) and (
+            plan.get('manual_remove') or plan.get('wash_rejection'))
+        message = '原方案回收已确认，配置已变更，请核对剩余步骤' if success else '原方案回收失败，请核对原任务'
+        self.store.execute("""UPDATE organizer_files SET state=?,cursor=?,message=?,updated=?,retry_count=0,retry_at=0
+            WHERE id=? AND cursor=? AND plan=? AND state IN ('moving','uncertain')""",
+            ('retired' if finished else 'review', cursor + int(success), plan['message'] if finished else message,
+             time.time(), row['id'], cursor, row['plan']))
+        return True
+
     async def step(self):
+        if await self.detached_file_receipt():
+            return True
         jobs = self.store.rows("SELECT * FROM directory_clears WHERE state IN ('queued','running') ORDER BY created LIMIT 1")
         if not jobs:
             return False
@@ -429,10 +488,21 @@ class DirectoryClear:
         await self.submit_part(job, part['part'], ids)
         return True
 
-    async def submit_part(self, job, part, ids, *, organizer_owner=None):
+    async def submit_part(self, job, part, ids, *, organizer_owner=None, stage=None):
         token = job['id']
         # Persist before the destructive call. Suspend overlapping automatic cleanup.
         with self.store.db:
+            self.store.db.execute('BEGIN IMMEDIATE')
+            if self.pending_cleanup(ids):
+                if stage:
+                    raise ValueError('自动清理回执待核对，不能重复删除')
+                self.store.db.execute("UPDATE directory_clears SET state='blocked',error='自动清理回执待核对，不能重复删除' WHERE id=?", (token,))
+                return False
+            if stage:
+                stage()
+            if not self.store.db.execute("""UPDATE directory_clear_parts SET state='deleting'
+                    WHERE clear_id=? AND part=? AND state='queued' AND task=''""", (token, part)).rowcount:
+                raise ValueError('该清理批次已处理，不能重复提交')
             if organizer_owner is not None:
                 marks = ','.join('?' for _ in ids)
                 self.store.db.execute(f"""UPDATE jobs SET cleanup_state='blocked',cleanup_error='该资源已进入光鸭原生回收流程'
@@ -447,7 +517,6 @@ class DirectoryClear:
             self.store.db.executemany('INSERT OR REPLACE INTO cleanup_claims VALUES (?,-1)',[(fid,) for fid in ids])
             if organizer_owner is None:
                 self.store.db.execute("UPDATE directory_clears SET state='running' WHERE id=?",(token,))
-            self.store.db.execute("UPDATE directory_clear_parts SET state='deleting' WHERE clear_id=? AND part=?",(token,part))
         try:
             kwargs = {'expected_owner': organizer_owner} if organizer_owner is not None else {}
             task = await self.cloud.delete_cleanup_targets(ids, **kwargs)

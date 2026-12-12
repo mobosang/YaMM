@@ -98,7 +98,10 @@ export function JobsPage({ initialFilter = "all" }: { initialFilter?: string }) 
 
   const handleRetryBatch = async () => {
     try {
-      const preview = await api<{ ids: number[]; count: number; uncertain: number }>("/api/jobs/retry-preview")
+      let version = ""
+      const preview = await api<{ ids: number[]; count: number; uncertain: number }>("/api/jobs/retry-preview", {
+        onHeaders: headers => { version = headers.get("ETag") || "" },
+      })
       if (!preview.count || !preview.ids?.length) {
         toast.info("当前没有需要重试的任务")
         return
@@ -112,6 +115,7 @@ export function JobsPage({ initialFilter = "all" }: { initialFilter?: string }) 
       }
       const res = await api<{ retried: number; skipped: number }>("/api/jobs/retry-batch", {
         method: "POST",
+        headers: confirmUncertain ? { "If-Match": version } : {},
         body: JSON.stringify({ ids: preview.ids, confirm_uncertain: confirmUncertain }),
       })
       toast.success(`已重试 ${res.retried} 条${res.skipped ? `，跳过 ${res.skipped} 条` : ""}`)
@@ -292,6 +296,7 @@ export function JobsPage({ initialFilter = "all" }: { initialFilter?: string }) 
                               try {
                                 await api(`/api/jobs/${j.id}/retry`, {
                                   method: "POST",
+                                  headers: confirmUncertain ? { "If-Match": `"${j.id}@${j.updated}"` } : {},
                                   body: JSON.stringify({ code: nextCode.trim(), confirm_uncertain: confirmUncertain }),
                                 })
                                 toast.success("已重新加入队列")

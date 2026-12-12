@@ -1,3 +1,4 @@
+import hashlib
 import json
 import secrets
 import sqlite3
@@ -141,10 +142,15 @@ class Store(NameMemory):
           next_at REAL NOT NULL DEFAULT 0, remote_task TEXT, error TEXT NOT NULL DEFAULT '',
           created REAL NOT NULL, updated REAL NOT NULL);
         ''')
-        if 'profile_id' not in {row[1] for row in self.db.execute('PRAGMA table_info(organizer_files)')}:
+        file_columns = {row[1] for row in self.db.execute('PRAGMA table_info(organizer_files)')}
+        if 'profile_id' not in file_columns:
             self.db.execute('ALTER TABLE organizer_files ADD COLUMN profile_id INTEGER NOT NULL DEFAULT 1')
-        if 'review_action' not in {row[1] for row in self.db.execute('PRAGMA table_info(organizer_files)')}:
+        if 'review_action' not in file_columns:
             self.db.execute("ALTER TABLE organizer_files ADD COLUMN review_action TEXT NOT NULL DEFAULT ''")
+        if 'retry_count' not in file_columns:
+            self.db.execute('ALTER TABLE organizer_files ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0')
+        if 'retry_at' not in file_columns:
+            self.db.execute('ALTER TABLE organizer_files ADD COLUMN retry_at REAL NOT NULL DEFAULT 0')
         memory_columns = {row[1] for row in self.db.execute('PRAGMA table_info(organizer_name_memory)')}
         for column, definition in {'original_title': "TEXT NOT NULL DEFAULT ''", 'confirmed_at': 'REAL',
                                    'version': "TEXT NOT NULL DEFAULT ''"}.items():
@@ -180,6 +186,8 @@ class Store(NameMemory):
         self.db.execute('CREATE INDEX IF NOT EXISTS directory_clears_retirement ON directory_clears(retirement_run_id)')
         self.db.execute('CREATE INDEX IF NOT EXISTS organizer_profile_history ON organizer_files(profile_id,updated DESC,id DESC)')
         self.db.execute('CREATE INDEX IF NOT EXISTS organizer_profile_state_source ON organizer_files(profile_id,state,source)')
+        self.db.execute("""CREATE INDEX IF NOT EXISTS organizer_open_receipts ON organizer_files(profile_id,id)
+            WHERE state IN ('moving','uncertain')""")
         self.db.execute("CREATE INDEX IF NOT EXISTS organizer_archive_lookup ON organizer_files(destination,profile_id,file_id,size,id DESC) WHERE state='done'")
         self.db.execute("CREATE INDEX IF NOT EXISTS strm_audit_recent ON strm_items(updated DESC,source,plan_id) WHERE state!='removed'")
         self.db.execute("CREATE INDEX IF NOT EXISTS strm_read_source ON strm_onemedia_reads(source,run_id)")
@@ -214,6 +222,8 @@ class Store(NameMemory):
             'cleanup_completed_at': 'REAL',
             'cleanup_plan': "TEXT NOT NULL DEFAULT ''", 'cleanup_targets': "TEXT NOT NULL DEFAULT ''",
             'quota_wait': 'INTEGER NOT NULL DEFAULT 0', 'transfer_bytes': 'INTEGER',
+            'transfer_owner': "TEXT NOT NULL DEFAULT ''",
+            'last_retry_version': 'REAL',
         }.items():
             if name not in columns:
                 self.db.execute(f'ALTER TABLE jobs ADD COLUMN {name} {definition}')
@@ -238,6 +248,9 @@ class Store(NameMemory):
         if self.get('cloud_token') and not self.get('cloud_cache_owner'):
             self.db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)',
                             ('cloud_cache_owner', json.dumps(secrets.token_hex(16))))
+        if 'transfer_owner' not in columns and self.get('cloud_cache_owner'):
+            self.db.execute("""UPDATE jobs SET transfer_owner=? WHERE transfer_owner=''
+                AND status NOT IN ('success','discarded')""", (self.get('cloud_cache_owner'),))
         self.db.commit()
 
     def get(self, key, default=None):
@@ -308,7 +321,8 @@ class Store(NameMemory):
             quota = self.transfer_quota()
             if quota['remaining_bytes'] < max(size, 1):
                 return quota
-            result = self.db.execute("""UPDATE jobs SET status='submitting',error='',transfer_bytes=?,updated=?
+            result = self.db.execute("""UPDATE jobs SET status='submitting',error='',transfer_bytes=?,
+                updated=MAX(?,COALESCE(last_retry_version+0.000001,0))
                 WHERE id=? AND status='preparing'""", (size, time.time(), job_id))
             if result.rowcount != 1:
                 raise ValueError('任务状态变化，无法提交转存')
@@ -321,8 +335,11 @@ class Store(NameMemory):
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', ('cloud_token', json.dumps(value)))
             if new_session or not self.get('cloud_cache_owner'):
+                owner = secrets.token_hex(16)
                 self.db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)',
-                                ('cloud_cache_owner', json.dumps(secrets.token_hex(16))))
+                                ('cloud_cache_owner', json.dumps(owner)))
+                # Jobs accepted before the first login bind once, never on a later switch.
+                self.db.execute("UPDATE jobs SET transfer_owner=? WHERE transfer_owner='' AND status='queued'", (owner,))
 
     def rows(self, sql, params=()):
         return [dict(x) for x in self.db.execute(sql, params).fetchall()]
@@ -378,12 +395,25 @@ class Store(NameMemory):
                    'cleanup_completed_at', 'quota_wait'}
         if not fields.keys() <= allowed:
             raise ValueError('Invalid job fields')
-        fields['updated'] = time.time()
-        self.execute('UPDATE jobs SET ' + ','.join(f'{k}=?' for k in fields) + ' WHERE id=?', (*fields.values(), job_id))
+        # The existing public updated field identifies a single-job confirmation.
+        # Keep it past the consumed version even on a repeated or regressing clock.
+        changes = [f'{k}=?' for k in fields]
+        changes.append('updated=MAX(?,COALESCE(last_retry_version+0.000001,0))')
+        self.execute('UPDATE jobs SET ' + ','.join(changes) + ' WHERE id=?', (*fields.values(), time.time(), job_id))
 
-    def actionable_jobs(self):
-        return self.rows("""SELECT id,status FROM jobs WHERE status IN ('failed','uncertain')
+    def actionable_jobs(self, *, versioned=False):
+        fields = 'id,status,updated,last_retry_version' if versioned else 'id,status'
+        return self.rows(f"""SELECT {fields} FROM jobs WHERE status IN ('failed','uncertain')
             AND cleanup_state NOT IN ('pending','deleting','submitted','uncertain') ORDER BY id""")
+
+    @staticmethod
+    def retry_tag(jobs):
+        if len(jobs) == 1:
+            job = jobs[0]
+            updated = job['updated']
+            return f'"{job["id"]}@{int(updated) if updated.is_integer() else updated}"'
+        snapshot = [(j['id'], j['status'], j['updated']) for j in jobs]
+        return '"' + hashlib.sha256(json.dumps(snapshot).encode()).hexdigest() + '"'
 
     def cleanup_progress(self, current_id=None):
         fields = 'id,resource_name,share_id,cleanup_state,cleanup_completed_at,completed_at,created,cleanup_next'
@@ -422,16 +452,23 @@ class Store(NameMemory):
                                 [(now, jid) for jid in selected])
         return len(selected)
 
-    def retry_jobs(self, ids, confirm_uncertain=False, code=''):
+    def retry_jobs(self, ids, confirm_uncertain=False, code='', *, expected=None):
         ids = set(ids)
-        selected = {job['id']: job['status'] for job in self.actionable_jobs() if job['id'] in ids}
-        if not confirm_uncertain and 'uncertain' in selected.values():
-            raise ValueError('请先核对云盘，确认结果待核对的任务均尚未转存')
-        now = time.time()
         with self.db:
-            self.db.executemany("""UPDATE jobs SET status='queued',attempts=0,next_at=0,
+            self.db.execute('BEGIN IMMEDIATE')
+            selected = [job for job in self.actionable_jobs(versioned=True) if job['id'] in ids]
+            uncertain = [job for job in selected if job['status'] == 'uncertain']
+            if uncertain and not confirm_uncertain:
+                raise ValueError('请先核对云盘，确认结果待核对的任务均尚未转存')
+            # Legacy clients may only confirm the first attempt. Subsequent attempts
+            # require a fresh snapshot, even if the job has returned to uncertain.
+            if ((expected is not None and expected != self.retry_tag(selected))
+                    or (expected is None and confirm_uncertain and any(j['last_retry_version'] is not None for j in selected))):
+                raise ValueError('转存状态已变化，请刷新后重新核对并确认本次重试')
+            now = time.time()
+            self.db.executemany("""UPDATE jobs SET status='queued',attempts=0,next_at=0,last_retry_version=updated,
                 remote_task=NULL,error='',code=CASE WHEN ?='' THEN code ELSE ? END,updated=? WHERE id=?""",
-                [(code, code, now, jid) for jid in selected])
+                [(code, code, now, job['id']) for job in selected])
         return len(selected)
 
     def enqueue(self, link, source, message_id, resource_name=''):
@@ -440,10 +477,10 @@ class Store(NameMemory):
         target_name = source['target_name'] if source['target_id'] is not None else default['name']
         now = time.time()
         result = self.execute('''INSERT OR IGNORE INTO jobs
-          (share_id,url,code,source_id,message_id,target_id,target_name,created,updated,resource_name,cleanup_enabled)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
+          (share_id,url,code,source_id,message_id,target_id,target_name,created,updated,resource_name,cleanup_enabled,transfer_owner)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?)''',
           (link['share_id'], link['url'], link['code'], source['id'], message_id, target_id, target_name, now, now, resource_name,
-           bool(self.get('auto_cleanup', False))))
+           bool(self.get('auto_cleanup', False)), self.get('cloud_cache_owner') or ''))
         if result.rowcount:
             return result.lastrowid
         if message_id and link['code']:

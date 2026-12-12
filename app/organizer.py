@@ -1129,6 +1129,9 @@ class Organizer:
                OR (c.retirement_run_id IN (SELECT id FROM organizer_retirement_runs WHERE profile_id=?)
                    AND c.state IN ('queued','running')) LIMIT 1""", (profile_id, profile_id)):
             raise ValueError('该方案仍有回收任务待核对，请完成后再删除')
+        if self.store.rows("""SELECT 1 FROM organizer_files
+                WHERE profile_id=? AND state IN ('moving','uncertain') LIMIT 1""", (profile_id,)):
+            raise ValueError('该方案仍有移动或回收回执待核对，不能删除')
         with self.store.db:
             self.store.db.execute("""UPDATE directory_clears SET state='blocked',error='所属整理方案已删除'
                 WHERE organizer_run_id IN (SELECT id FROM organizer_runs WHERE profile_id=?)
@@ -1376,7 +1379,7 @@ class Organizer:
                     self.store.db.execute('UPDATE organizer_files SET scope=? WHERE id=?',
                                           (f'{scope}:completed:{other["id"]}', other['id']))
             self.store.db.execute('''UPDATE organizer_files SET scope=?,modified=?,state=?,plan=?,destination=?,
-                cursor=0,message=?,review_action=?,updated=? WHERE id=?''',
+                cursor=0,retry_count=0,retry_at=0,message=?,review_action=?,updated=? WHERE id=?''',
                                   (scope, entry.modified, state, plan, destination, message, action, now, job_id))
             scheduled = self.store.db.execute('UPDATE organizer_profiles SET next_scan=? WHERE id=? AND next_scan IS NOT NULL',
                                               (now, profile_id)).rowcount
@@ -1427,7 +1430,8 @@ class Organizer:
             self.store.db.execute("""UPDATE organizer_runs SET state='stopped',finished=?,message='排队时已停止'
                 WHERE profile_id=? AND state='queued'""", (now, profile_id))
             self.store.db.execute('UPDATE organizer_profiles SET next_scan=? WHERE id=?',
-                                  (now + config['minutes'] * 60 if config['enabled'] and not held else None, profile_id))
+                                  (now + config['minutes'] * 60 if config['enabled'] and
+                                   config['mode'] != 'external' and not held else None, profile_id))
             if run:
                 run.stop.set()
                 self.store.db.execute("UPDATE organizer_runs SET state='stopping',message=? WHERE id=?",
@@ -1556,7 +1560,8 @@ class Organizer:
                     self.store.db.execute('UPDATE organizer_runs SET state=?,finished=?,message=? WHERE id=?',
                                           (state, now, message, run.id))
                     self.store.db.execute('UPDATE organizer_profiles SET next_scan=? WHERE id=?',
-                                          (due if config['enabled'] and state != 'paused' else None, run.profile_id))
+                                          (due if config['enabled'] and config['mode'] != 'external'
+                                           and state != 'paused' else None, run.profile_id))
                     self.store.db.execute('INSERT INTO organizer_events(run_id,created,level,message) VALUES (?,?,?,?)',
                                           (run.id, now, 'error' if state == 'failed' else 'info', message))
             finally:
@@ -1591,6 +1596,10 @@ class Organizer:
                     AND NOT EXISTS (SELECT 1 FROM organizer_scan_checkpoints c WHERE c.profile_id=p.id AND c.paused=1)
                     ORDER BY next_scan,id LIMIT 1""", (now,))
                 if due:
+                    # Older versions could leave a timer on an external profile.
+                    if self.config(due[0]['id'])['mode'] == 'external':
+                        self.store.execute('UPDATE organizer_profiles SET next_scan=NULL WHERE id=?', (due[0]['id'],))
+                        continue
                     try:
                         self.start(due[0]['id'], 'scheduled')
                     except CheckpointChanged:
@@ -1754,6 +1763,9 @@ class Organizer:
         if record['state'] != 'waiting':
             state.history_skipped += 1
             return None
+        if record['retry_count']:
+            # A real listing supersedes a previous missing-parent error.
+            self.store.execute('UPDATE organizer_files SET retry_at=0,retry_count=0 WHERE id=?', (record['id'],))
         settle_wait = config['stable_seconds']
         if settle_wait and time.time() < record['created'] + settle_wait:
             if run:
@@ -1799,8 +1811,16 @@ class Organizer:
         failures = []
         replay = list(pending.values())
         refreshed = {}
-        recovery = self.store.rows("""SELECT * FROM organizer_files WHERE scope=?
+        unfinished = self.store.rows("""SELECT * FROM organizer_files WHERE scope=?
             AND state IN ('planned','moving','uncertain') ORDER BY id""", (scope,)) if not only_paths or state.resumed else []
+        now = time.time()
+        recovery = []
+        for row in unfinished:
+            if row['state'] == 'uncertain' and (row['retry_at'] > now or
+                    (row['plan'] and json.loads(row['plan']).get('receipt_hold'))):
+                state.results[row['id']] = 'uncertain'
+            else:
+                recovery.append(row)
         recovery_counts = Counter(row['source'] for row in recovery)
         recovering = {path: asyncio.Event() for path in recovery_counts}
         recovery_done = asyncio.Event()
@@ -1926,10 +1946,10 @@ class Organizer:
                 return
             try:
                 by_parent = {}
-                for row in self.store.rows("""SELECT id,source,file_id,size,modified,review_action FROM organizer_files
-                    WHERE scope=? AND state='waiting' AND (review_action='reprocess' OR id IN (
+                for row in self.store.rows("""SELECT id,source,file_id,size,modified,review_action,retry_count,cursor FROM organizer_files
+                    WHERE scope=? AND state='waiting' AND retry_at<=? AND (review_action='reprocess' OR id IN (
                         SELECT MAX(id) FROM organizer_files WHERE scope=? AND state='waiting' GROUP BY source
-                    )) ORDER BY (review_action='reprocess') DESC,id DESC""", (scope, scope)):
+                    )) ORDER BY (review_action='reprocess') DESC,id DESC""", (scope, time.time(), scope)):
                     path = row['source']
                     parent = dirname(path)
                     if (parent > state.backlog_after or row['review_action'] == 'reprocess') and path.startswith(source.path + '/'):
@@ -1951,7 +1971,7 @@ class Organizer:
                                         continue
                                 missing.discard(entry.path)
                                 await enqueue(entry, fresh=True, backlog=True)
-                        self.remember_recheck_failures(errors, scope, state, run, retry_delay=None)
+                        self.remember_recheck_failures(errors, scope, state, run, retry_delay=None, backlog=records)
                         if not errors:
                             self.close_missing_waiters(scope, missing, checked_at)
                     state.backlog_after = max(state.backlog_after, directory)
@@ -2209,14 +2229,24 @@ class Organizer:
                     WHERE scope=? AND source=? AND state='waiting' AND updated<=? AND cursor=0 AND plan=''""",
                     ((time.time(), scope, path, checked_at) for path in paths))
 
-    def remember_recheck_failures(self, failures, scope, state, run, *, retry_delay=0):
+    def defer_recheck(self, row, expected_state, now):
+        # Only defer the same unresolved step. A later move needs its own first reconciliation.
+        delay = min(900 * 2 ** min(row['retry_count'], 5), 6 * 3600)
+        self.store.db.execute("""UPDATE organizer_files SET retry_at=?,retry_count=retry_count+1
+            WHERE id=? AND state=? AND cursor=?""",
+            (now + delay, row['id'], expected_state, row['cursor']))
+
+    def remember_recheck_failures(self, failures, scope, state, run, *, retry_delay=0, backlog=None):
         for directory, paths, reason in failures:
             now = time.time()
             if retry_delay is not None:
                 state.stability_due.update(dict.fromkeys(paths, now + retry_delay))
             with self.store.db:
+                if backlog and reason.operation == 'GetSubFiles' and reason.grpc_code == 'NOT_FOUND':
+                    for path in paths:
+                        self.defer_recheck(backlog[path], 'waiting', now)
                 self.store.db.executemany("""UPDATE organizer_files SET message=?,updated=?
-                    WHERE scope=? AND source=? AND state='waiting'""", ((reason, now, scope, path) for path in paths))
+                    WHERE scope=? AND source=? AND state='waiting'""", ((str(reason), now, scope, path) for path in paths))
             if run:
                 self.note(run, f'定向复查目录刷新失败：{directory} · {reason}', 'warning')
 
@@ -2605,7 +2635,7 @@ class Organizer:
             except DriveError as error:
                 if failures is None:
                     raise
-                failures.append((directory, sorted(by_parent[directory]), str(error)))
+                failures.append((directory, sorted(by_parent[directory]), error))
                 continue
             target_set = set(by_parent[directory])
             for entry in entries:
@@ -2613,6 +2643,14 @@ class Organizer:
                     yield entry
 
     def discover(self, scope, entry, profile_id=1):
+        # A changing timestamp does not release an outstanding write on this file ID.
+        if entry.id:
+            pending = self.store.rows("""SELECT * FROM organizer_files
+                WHERE profile_id=? AND scope=? AND source=? AND file_id=?
+                AND state IN ('moving','uncertain','planned') LIMIT 1""",
+                (profile_id, scope, entry.path, entry.id))
+            if pending:
+                return pending[0]
         identity = (scope, entry.path, *entry.fingerprint)
         query = """SELECT * FROM organizer_files
             WHERE scope=? AND source=? AND file_id=? AND size=? AND modified=?"""
@@ -2639,6 +2677,8 @@ class Organizer:
         return not matches(archived, identity) and matches(await drive.stat(entry.path), identity)
 
     def update(self, jid, **changes):
+        if 'cursor' in changes or ('state' in changes and changes['state'] != 'uncertain'):
+            changes.update(retry_at=0, retry_count=0)
         changes['updated'] = time.time()
         self.store.execute('UPDATE organizer_files SET ' + ','.join(k + '=?' for k in changes) + ' WHERE id=?',
                            (*changes.values(), jid))
@@ -2936,9 +2976,10 @@ class Organizer:
             except (OSError, sqlite3.Error, ValueError, TypeError):
                 logger.warning('Unable to save confirmed OM archive metadata', exc_info=True)
 
-    async def recycle_video(self, drive, record, config, plan, step, run, unknown):
+    async def recycle_video(self, drive, record, config, plan, cursor, run, unknown):
         """The caller holds the shared cloud write lock across verification and submission."""
         clear = self.directory_clear
+        step = plan['steps'][cursor]
         jid, path = record['id'], step['source']
         parent_path = dirname(path)
         owner = self.store.get('cloud_cache_owner')
@@ -3003,16 +3044,48 @@ class Organizer:
                     or not self.current_wash_rule(latest, plan) or self.memory_conflict(plan)):
                 raise Review('整理方案、账号或清理状态已变化，未提交回收')
             step.update(clear_id=uuid.uuid4().hex, owner=owner)
-            self.update(jid, state='moving', plan=json.dumps(plan, ensure_ascii=False),
-                        message='等待光鸭原生回收回执')
-            await clear.recycle_files(step['clear_id'], parent.id, parent_path[len(self.guangya_mount()):],
-                                      items, owner, run.id if run else None)
+
+            def stage_recycle():
+                moved = self.store.db.execute("""UPDATE organizer_files SET state='moving',plan=?,
+                    message='等待光鸭原生回收回执',retry_at=0,retry_count=0,updated=?
+                    WHERE id=? AND state='planned' AND cursor=?""",
+                    (json.dumps(plan, ensure_ascii=False), time.time(), jid, cursor))
+                if not moved.rowcount:
+                    raise Review('回收步骤已变化，未提交删除')
+                clear.queue_files(step['clear_id'], parent.id, parent_path[len(self.guangya_mount()):],
+                                  items, run.id if run else None)
+
+            try:
+                await clear.submit_part({'id': step['clear_id']}, 0, [item['id'] for item in items],
+                                        organizer_owner=owner, stage=stage_recycle)
+            except ValueError as error:
+                raise Review(str(error)) from error
+        elif clear.unsent_files(step['clear_id']):
+            # Older builds could crash before committing the submission marker.
+            with self.store.db as db:
+                db.execute("""UPDATE directory_clears SET state='blocked',error='提交前中断'
+                    WHERE id=? AND state='organizer_files'""", (step['clear_id'],))
+                db.execute("""UPDATE organizer_files SET state='review',message='回收提交前中断，请重新确认',
+                    plan=CASE WHEN cursor=0 THEN '' ELSE plan END, retry_at=0,retry_count=0,updated=?
+                    WHERE id=? AND state IN ('moving','uncertain') AND cursor=?""", (time.time(), jid, record['cursor']))
+            return False
         try:
             confirmed = await clear.file_receipt(step['clear_id'], step['owner'])
         except TaskFailed as error:
             raise Review('光鸭原生回收失败，请核对原任务') from error
         if not confirmed:
+            if self.store.rows("""SELECT 1 FROM directory_clear_parts
+                    WHERE clear_id=? AND state IN ('deleting','uncertain') AND task=''""", (step['clear_id'],)):
+                plan['receipt_hold'] = True
+                self.update(jid, state='uncertain', plan=json.dumps(plan, ensure_ascii=False),
+                            message='光鸭回收已记录提交但未取得任务 ID，请人工核对回收站，不重复删除')
+                return False
             self.update(jid, state='uncertain', message='光鸭原生回收结果待核对，不重复删除')
+            if (unknown and record['state'] == 'uncertain' and step['owner'] == owner
+                    and self.store.rows("SELECT 1 FROM directory_clear_parts WHERE clear_id=? AND state='submitted'",
+                                        (step['clear_id'],))):
+                with self.store.db:
+                    self.defer_recheck(record, 'uncertain', time.time())
             return False
         if run:
             self.note(run, f'已移入光鸭原生回收站：{path}')
@@ -3028,6 +3101,7 @@ class Organizer:
 
     async def apply(self, drive, record, config, run=None, lookup=None, refreshed_parents=None, *, prepare=None):
         jid = record['id']
+        checked_receipt = False
         profile_id = record['profile_id']
 
         async def get_english_title(filename):
@@ -3058,6 +3132,12 @@ class Organizer:
                     if record is None:
                         return
                 plan = json.loads(record['plan'])
+                if (prepare is None and any(s['mode'] == 'recycle' for s in plan['steps'])
+                        and not self.store.rows("""SELECT 1 FROM organizer_files
+                            WHERE id=? AND cursor=? AND state=? AND plan=?
+                              AND state IN ('planned','moving','uncertain')""",
+                            (jid, record['cursor'], record['state'], record['plan']))):
+                    raise ValueError('回收步骤已变化，请重新读取当前回执')
                 rejection = plan.get('wash_rejection')
                 manual_remove = plan.get('manual_remove', False)
                 incoming_retirement = rejection or manual_remove
@@ -3118,7 +3198,7 @@ class Organizer:
                         if not matches(find_exact(children, basename(replacement_path)), plan['incoming']):
                             raise Review('新版本在归档目录中无法核实，旧版本需保留')
                     if step['mode'] == 'recycle':
-                        if not await self.recycle_video(drive, record, config, plan, step, run, unknown):
+                        if not await self.recycle_video(drive, record, config, plan, cursor, run, unknown):
                             return
                         fresh_dirs.clear()
                         if incoming_retirement:
@@ -3233,6 +3313,7 @@ class Organizer:
                     if unknown and run:
                         run.set_stage('checking_receipt', f'正在核对已提交的 CD2 操作：{destination}', basename(source))
                     with cd2_read_lane('receipt' if unknown else 'status', borrow_idle=not unknown):
+                        checked_receipt = unknown and record['state'] == 'uncertain'
                         current, target = await self.applying_entries(drive, step, reused_dirs=fresh_dirs if not unknown else None)
                     fresh_dirs = {}
                     identity = step['entry']
@@ -3414,6 +3495,10 @@ class Organizer:
             state = self.store.rows('SELECT state FROM organizer_files WHERE id=?', (jid,))[0]['state']
             self.update(jid, state='uncertain' if state in ('moving', 'uncertain') else 'planned',
                         message=str(error))
+        finally:
+            if checked_receipt:
+                with self.store.db:
+                    self.defer_recheck(record, 'uncertain', time.time())
 
     async def retire_companion_subtitles(self, drive, old_video_path, retired_dir, job_id, run=None, *,
                                         archive_entries=None, retired_entries=None):

@@ -1,8 +1,8 @@
 export async function api<T = any>(
   path: string,
-  init?: RequestInit & { timeoutMs?: number }
+  init?: RequestInit & { timeoutMs?: number; onHeaders?: (headers: Headers) => void }
 ): Promise<T> {
-  const { timeoutMs = 15000, signal: externalSignal, ...rest } = init || {};
+  const { timeoutMs = 15000, signal: externalSignal, onHeaders, ...rest } = init || {};
   const controller = new AbortController();
   const timer = timeoutMs > 0 ? window.setTimeout(() => controller.abort(), timeoutMs) : undefined;
   if (externalSignal) {
@@ -38,6 +38,7 @@ export async function api<T = any>(
             : res.statusText || `HTTP ${res.status}`;
       throw new Error(msg);
     }
+    onHeaders?.(res.headers);
     return data as T;
   } catch (err: any) {
     if (err?.name === "AbortError") {
