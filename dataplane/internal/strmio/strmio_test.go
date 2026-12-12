@@ -159,17 +159,42 @@ func TestDecodePushMessage(t *testing.T) {
 }
 
 func TestWatcherQueueOverflowSchedulesFullSourceRescan(t *testing.T) {
-	wm := NewWatcherManager()
-	wm.mu.Lock()
-	wm.watchers[1] = &managedWatcher{spec: WatcherSpec{PlanID: 1, Source: "/光鸭云盘/Media"}}
-	wm.mu.Unlock()
-
-	for i := 0; i < 2001; i++ {
-		wm.pushEvent(1, ChangeEvent{Path: fmt.Sprintf("/光鸭云盘/Media/Dir%d/movie.mkv", i)})
+	path := filepath.Join(t.TempDir(), "state.db")
+	wm, err := NewWatcherManager(path)
+	if err != nil {
+		t.Fatal(err)
 	}
-	evs, _ := wm.DrainEvents()
-	list := evs[1]
-	if len(list) != 1 || list[0].Path != "/光鸭云盘/Media" || !list[0].IsDirectory {
-		t.Fatalf("expected overflow to collapse into full source dir rescan, got %+v", list)
+	defer wm.StopAll()
+	_, err = wm.db.Exec(`CREATE TABLE strm_plans(id INTEGER PRIMARY KEY,push_epoch TEXT);
+	INSERT INTO strm_plans VALUES(1,'current');
+	CREATE TABLE strm_push_inbox(id INTEGER PRIMARY KEY,plan_id INTEGER,epoch TEXT,path TEXT,new_path TEXT,directory INTEGER);`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := WatcherSpec{PlanID: 1, Source: "/光鸭云盘/Media", Epoch: "current"}
+	for i := 0; i < maxQueuedEventsPerPlan+3; i++ {
+		if err = wm.pushEvent(context.Background(), sp, ChangeEvent{Path: fmt.Sprintf("%s/%d.mkv", sp.Source, i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wm.Connections()
+	other, err := NewWatcherManager(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.StopAll()
+	var count, roots int
+	err = other.db.QueryRow("SELECT COUNT(*),SUM(directory=1 AND path=?) FROM strm_push_inbox", sp.Source).Scan(&count, &roots)
+	if err != nil || count != maxQueuedEventsPerPlan+1 || roots != 1 {
+		t.Fatalf("overflow: %d %d %v", count, roots, err)
+	}
+	if _, err = other.db.Exec("DELETE FROM strm_push_inbox; UPDATE strm_plans SET push_epoch='new'"); err != nil {
+		t.Fatal(err)
+	}
+	if err = wm.pushEvent(context.Background(), sp, ChangeEvent{Path: "stale"}); err != nil {
+		t.Fatal(err)
+	}
+	if err = other.db.QueryRow("SELECT COUNT(*) FROM strm_push_inbox").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("stale event: %d %v", count, err)
 	}
 }

@@ -124,6 +124,36 @@ class TrafficTests(unittest.TestCase):
             finally:
                 store.db.close()
 
+    def test_resource_audit_separates_plans_with_identical_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(directory)
+            try:
+                path = '/cloud/archive/movie.mkv'
+                for pid in (1, 2):
+                    store.execute('INSERT INTO strm_plans(id,settings) VALUES (?,?)',
+                                  (pid, json.dumps({'profile_id': pid})))
+                    store.execute("""INSERT INTO strm_runs(id,plan_id,trigger,state,started)
+                                  VALUES (?,?,'manual','done',1)""", (pid, pid))
+                    store.execute("""INSERT INTO strm_items(plan_id,source,state,updated)
+                                  VALUES (?,?,'done',10)""", (pid, path))
+                    store.execute("""INSERT INTO strm_onemedia_reads(run_id,cd2_address,source,started,finished,bytes)
+                                  VALUES (?,?,?,1,2,?)""", (pid, f'http://cd2-{pid}', path, pid * 100))
+                    store.execute("""INSERT INTO organizer_files(scope,source,profile_id,file_id,size,modified,
+                                  state,destination,created,updated)
+                                  VALUES (?,'/in/movie.mkv',?,'id',100,'1','done',?,1,?)""",
+                                  (str(pid), pid, path, pid + 5))
+                monitor = OrganizerTraffic(store, None)
+                for page in (1, 2):
+                    audit = monitor.resource_audit(page=page, page_size=1)
+                    self.assertEqual(audit['nova_event_scope'], 'path')
+                    row = audit['items'][0]
+                    self.assertEqual(row['plan_id'], page)
+                    self.assertEqual(row['onemedia_bytes'], page * 100)
+                    self.assertEqual(row['organized_at'], page + 5)
+                    self.assertEqual(row['onemedia_reads'], 1)
+            finally:
+                store.db.close()
+
     def test_resource_audit_combines_organize_onemedia_and_nova_link_events(self):
         from app.cd2_link_cache import CD2LinkCache
         with tempfile.TemporaryDirectory() as directory:
@@ -131,6 +161,9 @@ class TrafficTests(unittest.TestCase):
             try:
                 cache = CD2LinkCache(directory + '/links.sqlite3')
                 now = local(2026, 12, 5, 10, 0)
+                store.execute('INSERT INTO strm_plans(id,settings) VALUES (1,?)', (json.dumps({'profile_id': 1}),))
+                store.execute("""INSERT INTO strm_runs(id,plan_id,trigger,state,started)
+                              VALUES (1,1,'manual','done',1)""")
                 src_zero = '/光鸭云盘/Media/电影/零流量 (2025)/movie.mkv'
                 src_fetched = '/光鸭云盘/Media/剧集/样本 (2025)/S01E01.mkv'
                 store.execute('''INSERT INTO organizer_files(scope,source,profile_id,file_id,size,modified,state,destination,created,updated)

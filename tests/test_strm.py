@@ -405,6 +405,43 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
         self.strm.queue(self.plan, SOURCE, change, 16)
         self.assertEqual(set(self.strm.pending[self.plan]), {change.path, change.newPath})
 
+    async def test_push_work_survives_restart_refire_and_plan_rebinding(self):
+        self.strm.save(self.settings.model_copy(update={'mode': 'push'}), self.plan)
+        path = SOURCE + '/' + FILE
+        self.store.execute("INSERT INTO strm_push_inbox(plan_id,epoch,path,new_path,directory) "
+                           "SELECT id,push_epoch,?,'',0 FROM strm_plans WHERE id=?", (path, self.plan))
+        self.strm.import_push_events(self.strm.plans())
+        reopened = Store(self.root)
+        try:
+            self.assertEqual(reopened.rows('SELECT path FROM strm_push_pending')[0]['path'], path)
+            self.assertFalse(reopened.rows('SELECT * FROM strm_push_inbox'))
+        finally:
+            reopened.db.close()
+        self.strm.defer_path(self.plan, path, 0)
+        stat = self.drive.stat
+
+        async def refire(name):
+            if name == SOURCE:
+                self.strm.defer_path(self.plan, path, 60)
+            return await stat(name)
+
+        self.drive.stat = refire
+        self.strm.start(self.plan, 'push', (path,))
+        await self.strm.running
+        self.assertIn(path, self.strm.pending[self.plan])
+        self.strm.save(self.settings.model_copy(update={'mode': 'manual'}), self.plan)
+        self.assertNotIn(self.plan, self.strm.pending)
+
+    async def test_failed_push_retried_and_acknowledged_after_success(self):
+        self.strm.save(self.settings.model_copy(update={'mode': 'push'}), self.plan)
+        path = SOURCE + '/' + MOVIE
+        for failed in (True, False):
+            self.strm.defer_path(self.plan, path, 0)
+            self.drive.fail_list = failed
+            self.strm.start(self.plan, 'push', (path,))
+            await self.strm.running
+            self.assertEqual(path in self.strm.pending.get(self.plan, {}), failed)
+
     def test_push_rescan_is_off_by_default_for_legacy_plans_and_can_be_enabled(self):
         push = self.settings.model_copy(update={'mode': 'push'})
         self.strm.save(push, self.plan)
@@ -851,6 +888,93 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((self.out / MOVIE / '作品.1080p.zh-CN.ass').exists())
         self.assertFalse((self.out / MOVIE / '作品.1080p.sup').exists())
         self.assertFalse((self.out / MOVIE / '作品.1080p.eng.ssa').exists())
+
+    async def test_replacement_transfers_artifacts_before_prune_even_for_file_push(self):
+        await self.scan()
+        old = SOURCE + '/' + FILE
+        new = old[:-3] + 'mp4'
+        self.drive.records[new] = replace(self.drive.records.pop(old), path=new, id='new')
+        run = await self.scan(paths=(new, old))
+        self.assertEqual((run['generated'], run['removed'], run['issues']), (1, 0, 0))
+        self.assertEqual((self.out / STREAM).read_text(encoding='utf8').strip(), MOUNT + '/' + FILE[:-3] + 'mp4')
+        self.assertTrue((self.out / STREAM).with_suffix('.nfo').is_file())
+        self.assertEqual(self.strm.status()['stats']['total'], 1)
+        self.assertEqual((await self.scan())['unchanged'], 1)
+        # Even if the old pointer was lost, the sidecar must survive pruning.
+        (self.out / STREAM).unlink()
+        self.drive.records[old] = replace(self.drive.records.pop(new), path=old, id='back')
+        run = await self.scan()
+        self.assertEqual((run['generated'], run['removed'], run['issues']), (1, 0, 0))
+        self.assertEqual((self.out / STREAM).read_text(encoding='utf8').strip(), MOUNT + '/' + FILE)
+        self.assertTrue((self.out / STREAM).with_suffix('.nfo').is_file())
+
+    async def test_replacement_protects_live_source_and_user_modified_pointer(self):
+        await self.scan()
+        old = SOURCE + '/' + FILE
+        new = old[:-3] + 'mp4'
+        self.drive.records[new] = replace(self.drive.records[old], path=new, id='new')
+        self.assertEqual((await self.scan())['issues'], 1)
+        self.assertEqual((self.out / STREAM).read_text(encoding='utf8').strip(), MOUNT + '/' + FILE)
+        del self.drive.records[old]
+        (self.out / STREAM).write_bytes(b'custom')
+        self.assertEqual((await self.scan())['issues'], 1)
+        self.assertEqual((self.out / STREAM).read_bytes(), b'custom')
+
+    async def test_token_cannot_follow_disabled_notification_endpoint_change(self):
+        old = self.settings.model_copy(update={
+            'notify_target': 'novaemby', 'emby_url': 'http://old', 'emby_root': '/media',
+            'emby_token': 'test-token', 'emby_notify': True})
+        self.strm.save(old, self.plan)
+        switched = old.model_copy(update={'emby_url': 'http://new', 'emby_token': ''})
+        with self.assertRaisesRegex(ValueError, '服务已切换'):
+            self.strm.save(switched, self.plan)
+        self.strm.save(switched.model_copy(update={'emby_notify': False}), self.plan)
+        self.assertFalse(self.strm.plan(self.plan)['emby_token'])
+        with self.assertRaisesRegex(ValueError, '令牌'):
+            self.strm.save(switched, self.plan)
+
+    async def test_manual_retry_after_transient_probe_error(self):
+        self.strm.save(self.settings.model_copy(update={'probe': True}), self.plan)
+        self.strm.probe = SimpleNamespace(available=lambda: True, read=AsyncMock(side_effect=[
+            {'state': 'link_error', 'bytes': 0},
+            {'state': 'ok', 'bytes': 4096, 'container': {'Name': 'mp4'}, 'ticks': 100_000_000,
+             'tracks': [{'type': 'Video', 'codec': 'h264', 'width': 1920, 'height': 1080}]},
+        ]))
+        self.assertEqual((await self.scan())['generated'], 1)
+        self.assertEqual((await self.scan())['probe_bytes'], 4096)
+        self.assertTrue((self.out / FILE).with_name('作品.1080p-mediainfo.json').is_file())
+        self.assertEqual((await self.scan())['unchanged'], 1)
+        self.assertEqual(self.strm.probe.read.await_count, 2)
+
+    async def test_push_probe_transient_backoff_is_bounded(self):
+        self.strm.save(self.settings.model_copy(update={'probe': True, 'mode': 'push'}), self.plan)
+        self.strm.probe = SimpleNamespace(available=lambda: True,
+                                         read=AsyncMock(return_value={'state': 'timeout', 'bytes': 100}))
+        source = SOURCE + '/' + FILE
+        now = time.time()
+        with patch('app.strm.time.time', side_effect=lambda: now):
+            for count, delay in enumerate((60, 300, 1800, 3600, 7200), 1):
+                self.strm.start(self.plan, 'push', (source,))
+                await self.strm.running
+                self.assertEqual(self.strm.probe.read.await_count, min(count, 4))
+                if count < 4:
+                    self.assertEqual(self.strm.pending[self.plan][source], now + delay)
+                    self.strm.defer_path(self.plan, source, delay=0)
+                self.strm.start(self.plan, 'push', (source,))
+                await self.strm.running
+                self.assertEqual(self.strm.probe.read.await_count, min(count, 4))
+                if count < 4:
+                    self.assertEqual(self.strm.pending[self.plan][source], now + delay)
+                now += delay
+
+    async def test_delete_plan_cancels_python_watcher(self):
+        watcher = asyncio.create_task(asyncio.Event().wait())
+        self.strm.watchers[self.plan] = (watcher, self.strm.plan(self.plan))
+        self.strm.delete(self.plan)
+        await asyncio.gather(watcher, return_exceptions=True)
+        self.assertTrue(watcher.cancelled())
+        self.assertFalse(self.strm.watchers)
+        self.assertFalse(self.strm.plans())
 
     async def test_delete_plan_cleans_records_without_touching_local_files(self):
         await self.scan()

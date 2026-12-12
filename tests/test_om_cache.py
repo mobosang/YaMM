@@ -106,9 +106,14 @@ class OMSearchTests(unittest.TestCase):
         self.assertTrue(cache.put(first, 'v1.strm', {'nfo': NFO, 'mediainfo': MEDIA, 'poster': poster}))
         self.assertEqual(cache.lookup_mediainfo(3, 'A' * 40, 2048), MEDIA)
         self.assertIsNone(cache.lookup_mediainfo(3, 'a' * 40, 1024))
-        shared = cache.lookup_shared(969681)
+        shared = cache.lookup_shared('movie', 969681)
         self.assertEqual(shared, {'poster': poster})
-        self.assertEqual(cache.lookup_shared(999999), {})
+        self.assertEqual(cache.lookup_shared('movie', 999999), {})
+        self.assertEqual(cache.lookup_shared('tv', 969681), {})
+        tv = (3, 'b' * 40, 2048, '["tv",969681,1,[1]]')
+        self.assertTrue(cache.put(tv, 'episode.strm', {'nfo': b'<episodedetails/>', 'poster': b'tv'}))
+        self.assertEqual(cache.lookup_shared('tv', 969681), {'poster': b'tv'})
+        self.assertEqual(cache.lookup_shared('movie', 969681), {'poster': poster})
 
     def test_archive_lookup_enriches_legacy_assets_and_shares_work_metadata(self):
         cache = self.open_cache()
@@ -132,7 +137,7 @@ class OMSearchTests(unittest.TestCase):
         cache.record_archive(other_version, 'new.strm', {'id': 969681})
         self.assertEqual(cache.lookup_resource(*other_version[:3])['archive_metadata'], enriched['archive_metadata'])
         self.assertEqual(cache.lookup_resource(*other_version[:3])['assets'], {})
-        self.assertEqual(cache.lookup_shared(969681), {'poster': b'poster'})
+        self.assertEqual(cache.lookup_shared('movie', 969681), {'poster': b'poster'})
 
     def test_recording_corrected_archive_identity_keeps_file_only_media_data(self):
         cache = self.open_cache()

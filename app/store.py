@@ -77,6 +77,13 @@ class Store(NameMemory):
           before_value TEXT, after_value TEXT, created REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS strm_plans (
           id INTEGER PRIMARY KEY, settings TEXT NOT NULL, source_identity TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS strm_push_inbox (
+          id INTEGER PRIMARY KEY, plan_id INTEGER NOT NULL, epoch TEXT NOT NULL, path TEXT NOT NULL,
+          new_path TEXT NOT NULL, directory INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS strm_inbox_plan ON strm_push_inbox(plan_id);
+        CREATE TABLE IF NOT EXISTS strm_push_pending (
+          plan_id INTEGER NOT NULL, path TEXT NOT NULL, due REAL NOT NULL, revision INTEGER NOT NULL,
+          PRIMARY KEY(plan_id,path)) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS strm_runs (
           id INTEGER PRIMARY KEY, plan_id INTEGER NOT NULL, trigger TEXT NOT NULL, state TEXT NOT NULL,
           started REAL NOT NULL, finished REAL, message TEXT NOT NULL DEFAULT '',
@@ -173,6 +180,28 @@ class Store(NameMemory):
         self.db.execute('CREATE INDEX IF NOT EXISTS directory_clears_retirement ON directory_clears(retirement_run_id)')
         self.db.execute('CREATE INDEX IF NOT EXISTS organizer_profile_history ON organizer_files(profile_id,updated DESC,id DESC)')
         self.db.execute('CREATE INDEX IF NOT EXISTS organizer_profile_state_source ON organizer_files(profile_id,state,source)')
+        self.db.execute("CREATE INDEX IF NOT EXISTS organizer_archive_lookup ON organizer_files(destination,profile_id,file_id,size,id DESC) WHERE state='done'")
+        self.db.execute("CREATE INDEX IF NOT EXISTS strm_audit_recent ON strm_items(updated DESC,source,plan_id) WHERE state!='removed'")
+        self.db.execute("CREATE INDEX IF NOT EXISTS strm_read_source ON strm_onemedia_reads(source,run_id)")
+        if 'push_epoch' not in {r[1] for r in self.db.execute('PRAGMA table_info(strm_plans)')}:
+            self.db.execute("ALTER TABLE strm_plans ADD COLUMN push_epoch TEXT NOT NULL DEFAULT ''")
+        self.db.execute("UPDATE strm_plans SET push_epoch=hex(randomblob(16)) WHERE push_epoch=''")
+        self.db.executescript("""
+            CREATE TRIGGER IF NOT EXISTS strm_plan_insert AFTER INSERT ON strm_plans BEGIN
+                UPDATE strm_plans SET push_epoch=hex(randomblob(16)) WHERE id=NEW.id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS strm_plan_remove AFTER DELETE ON strm_plans BEGIN
+                DELETE FROM strm_push_inbox WHERE plan_id=OLD.id;
+                DELETE FROM strm_push_pending WHERE plan_id=OLD.id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS strm_plan_rebind AFTER UPDATE OF settings ON strm_plans
+            WHEN json_extract(OLD.settings,'$.source','$.mode','$.profile_id','$.output')
+              IS NOT json_extract(NEW.settings,'$.source','$.mode','$.profile_id','$.output') BEGIN
+                UPDATE strm_plans SET push_epoch=hex(randomblob(16)) WHERE id=NEW.id;
+                DELETE FROM strm_push_inbox WHERE plan_id=OLD.id;
+                DELETE FROM strm_push_pending WHERE plan_id=OLD.id;
+            END;
+        """)
         if 'resource_name' not in {row[1] for row in self.db.execute('PRAGMA table_info(jobs)')}:
             self.db.execute("ALTER TABLE jobs ADD COLUMN resource_name TEXT NOT NULL DEFAULT ''")
         columns = {row[1] for row in self.db.execute('PRAGMA table_info(jobs)')}
@@ -417,6 +446,11 @@ class Store(NameMemory):
            bool(self.get('auto_cleanup', False))))
         if result.rowcount:
             return result.lastrowid
+        if message_id and link['code']:
+            # Only the originating post can correct an unsubmitted queued link.
+            self.execute("""UPDATE jobs SET code=?,updated=? WHERE share_id=? AND source_id=? AND message_id=?
+                         AND status='queued' AND attempts=0 AND COALESCE(remote_task,'')='' AND code<>?""",
+                         (link['code'], now, link['share_id'], source['id'], message_id, link['code']))
         self.execute('''INSERT OR IGNORE INTO duplicate_shares(job_id,source_id,message_id,created,title)
             SELECT id,?,?,?,? FROM jobs WHERE share_id=?
             AND NOT (source_id=? AND message_id=? AND ?!=0)''',

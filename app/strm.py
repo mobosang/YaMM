@@ -31,6 +31,7 @@ log = logging.getLogger(__name__)
 MAX_SUBTITLE_BYTES = 64 * 1024 * 1024
 SUBTITLE_HEADERS = {'user-agent', 'referer', 'origin', 'cookie'}
 SECRET_FIELDS = ('push_token', 'emby_token')
+PROBE_RETRY_DELAYS = (60, 300, 1800)
 FLAG_FIELDS = ('EnableRealtimeMonitor', 'EnableChapterImageExtraction', 'ExtractChapterImagesDuringLibraryScan',
                'EnableMarkerDetection', 'EnableMarkerDetectionDuringLibraryScan')
 
@@ -51,6 +52,7 @@ class StrmProgress:
     drive: CD2 | None = None
     run_id: int | None = None
     stop_requested: bool = False
+    manual: bool = False
 
     def set_stage(self, phase, *, directory=None, resource=''):
         self.phase, self.resource = phase, resource
@@ -217,7 +219,7 @@ class Strm:
         self.scan_progress = None
         self.preview_progress = {}
         self.next_full = {}
-        self.pending = {}
+        self._go_watcher_instance = None
         self.watchers = {}
         self.connections = {}
 
@@ -379,13 +381,16 @@ class Strm:
             config['nova_series_index'] = idx_path.as_posix()
         else:
             config['nova_series_index'] = ''
+        if (current.get('emby_token') and not settings.emby_token.strip()
+                and (current.get('notify_target', 'emby'), current.get('emby_url'))
+                != (config['notify_target'], config['emby_url'])):
+            # Do not carry a saved token across endpoints, even while notifications are off.
+            if config['emby_notify']:
+                raise ValueError('媒体库服务已切换，请重新填写 API 令牌')
+            config['emby_token'] = ''
         if config['emby_notify']:
             if not (config['emby_url'] and config['emby_token'] and config['emby_root']):
                 raise ValueError('通知媒体库需要填写服务地址、令牌和容器内 STRM 路径')
-            if (current.get('emby_token') and not settings.emby_token.strip()
-                    and (current.get('notify_target', 'emby'), current.get('emby_url'))
-                    != (config['notify_target'], config['emby_url'])):
-                raise ValueError('媒体库服务已切换，请重新填写 API 令牌')
             if config['notify_target'] == 'novaemby':
                 effective_index = Path(config['nova_series_index']) if config['nova_series_index'] else self.nova_index
                 if effective_index and (effective_index.is_relative_to(output_path)
@@ -411,8 +416,6 @@ class Strm:
         interval = full_scan_interval(config)
         if interval is None or interval != full_scan_interval(current) or config['mode'] != current.get('mode'):
             self.next_full.pop(plan_id, None)
-        if config['mode'] != 'push':
-            self.pending.pop(plan_id, None)
         return plan_id
 
     def next_full_scan(self, plan_id, config):
@@ -433,11 +436,10 @@ class Strm:
         self.plan(plan_id)
         if self.plan_running == plan_id:
             raise ValueError('该 STRM 方案正在生成，请完成后再删除')
-        watcher = self.watchers.pop(plan_id, None)
+        watcher, _ = self.watchers.pop(plan_id, (None, None))
         if watcher is not None and not watcher.done():
             watcher.cancel()
         self.next_full.pop(plan_id, None)
-        self.pending.pop(plan_id, None)
         self.connections.pop(plan_id, None)
         with self.store.db:
             self.store.db.execute('DELETE FROM strm_events WHERE plan_id=?', (plan_id,))
@@ -708,7 +710,8 @@ class Strm:
         run_id = self.store.execute("INSERT INTO strm_runs(plan_id,trigger,state,started) VALUES (?,?,'running',?)",
                                     (plan_id, trigger, time.time())).lastrowid
         self.plan_running = plan_id
-        self.scan_progress = StrmProgress(config['source'], phase='checking_output', run_id=run_id)
+        self.scan_progress = StrmProgress(config['source'], phase='checking_output', run_id=run_id,
+                                          manual=trigger == 'manual')
         self.running = asyncio.create_task(self.scan(plan_id, config, run_id, paths))
         return run_id
 
@@ -767,11 +770,11 @@ class Strm:
             log.warning('Unable to read OM cached mediainfo', exc_info=True)
             return None
 
-    def om_shared(self, tmdb_id):
+    def om_shared(self, kind, tmdb_id):
         if self.om is None:
             return {}
         try:
-            return self.om.lookup_shared(tmdb_id)
+            return self.om.lookup_shared(kind, tmdb_id)
         except (OSError, sqlite3.Error, ValueError, TypeError):
             log.warning('Unable to read OM shared artwork', exc_info=True)
             return {}
@@ -820,6 +823,38 @@ class Strm:
             counts['probe_bytes'] += measured or 0
             counts['probe_unknown'] += int(measured is None)
 
+    @staticmethod
+    def transient_probe(result):
+        return (result.get('state') in ('link_error', 'timeout', 'unavailable')
+                or (result.get('state') == 'failed' and result.get('errorKind') != 'parse_error'))
+
+    def previous_owner(self, plan_id, source, pointer, digest=None):
+        # A.mkv and A.mp4 map to the same STRM. Bound the lookup to siblings
+        # with this exact stem using the (plan_id,source) primary key.
+        stem = str(PurePosixPath(source).with_suffix(''))
+        rows = self.store.rows("""SELECT source,artifacts,subtitle_state FROM strm_items
+            WHERE plan_id=? AND source>=? AND source<? AND source!=? AND state!='removed'""",
+            (plan_id, stem + '.', stem + '/', source))
+        owners = [r for r in rows if str(PurePosixPath(r['source']).with_suffix('')) == stem
+                  and (saved := json.loads(r['artifacts']).get(pointer)) and (digest is None or saved == digest)]
+        return owners[0] if len(owners) == 1 else None
+
+    async def transfer_ownership(self, plan_id, config, drive, previous, source):
+        root = await drive.stat(config['source'])
+        bound = self.store.rows('SELECT source_identity FROM strm_plans WHERE id=?', (plan_id,))[0]
+        if not root or not root.directory or json.dumps([root.id, root.account]) != bound['source_identity']:
+            raise DriveError('CD2 归档目录已变化，本地文件保留')
+        if await drive.stat(previous['source']):
+            raise Review('两个源视频对应同名 STRM，已保留原文件')
+        # Keep the old hashes as write preconditions and prevent subsequent
+        # pruning of the old source from removing the replacement's files.
+        with self.store.db as db:
+            db.execute("""UPDATE strm_items SET state='removed',artifacts='{}',subtitle_state='{}',
+                notice_due=NULL,notice_status='',updated=? WHERE plan_id=? AND source=?""",
+                (time.time(), plan_id, previous['source']))
+            db.execute("UPDATE strm_items SET artifacts=?,subtitle_state=? WHERE plan_id=? AND source=?",
+                       (previous['artifacts'], previous['subtitle_state'], plan_id, source))
+
     async def generate(self, plan_id, config, drive, metadata, exports, entry, counts, run_id, dir_cache=None):
         source = entry.path
         rel = PurePosixPath(source[len(config['source']) + 1:])
@@ -840,6 +875,16 @@ class Strm:
         hash_changed = bool(row['om_hash'] and optical_hash and row['om_hash'] != optical_hash)
         same_probe = not hash_changed and (row['probe_key'] == probe_key or
                       row['probe_status'] == 'ready' and json.loads(row['probe_key'])[0] == list(entry.fingerprint))
+        manual = self.scan_progress is not None and self.scan_progress.manual
+        attempts = 0
+        if same_probe and config['probe'] and self.transient_probe(previous_probe):
+            attempts = 0 if manual else previous_probe.get('attempts', 0)
+            remaining = previous_probe.get('retry_at', 0) - time.time()
+            if manual or (attempts <= len(PROBE_RETRY_DELAYS) and remaining <= 0):
+                same_probe = False
+            elif config['mode'] == 'push' and remaining > 0:
+                # An intervening CD2 event can replace the queued retry with an earlier due time.
+                self.defer_path(plan_id, source, delay=remaining)
         same = row['fingerprint'] == fingerprint and not hash_changed
         try:
             if (row['state'] == 'done' and same and (same_probe or not config['probe'])
@@ -869,12 +914,21 @@ class Strm:
                 return
             # Check name collisions before starting any video reads.
             path = exports.file(pointer)
+            previous = None
             if path.exists():
                 if not path.is_file() or path.stat().st_size > 16384:
                     raise Review('本地同名 STRM 无法核对')
                 old_pointer = path.read_bytes()
-                if old_pointer != (destination + '\n').encode() and hashlib.sha256(old_pointer).hexdigest() != owned.get(pointer):
-                    raise Review('已存在指向其他视频的同名 STRM')
+                digest = hashlib.sha256(old_pointer).hexdigest()
+                if old_pointer != (destination + '\n').encode() and digest != owned.get(pointer):
+                    previous = self.previous_owner(plan_id, source, pointer, digest) if not owned else None
+                    if not previous:
+                        raise Review('已存在指向其他视频的同名 STRM')
+            elif not owned and (path.with_suffix('.nfo').exists() or exports.file(probe_file).exists()):
+                # Missing pointer, but the previous source may still own the shared sidecars.
+                previous = self.previous_owner(plan_id, source, pointer)
+            if previous and await drive.stat(previous['source']):
+                raise Review('两个源视频对应同名 STRM，已保留原文件')
             self.current_resource = rel.as_posix()
             if self.scan_progress is not None:
                 self.scan_progress.set_stage('generating', resource=self.current_resource)
@@ -886,7 +940,7 @@ class Strm:
             cached_probe = cached and 'mediainfo' in assets
             if not cached:
                 video_nfo, show_nfo, artwork = await metadata.describe(rel, catalog)
-                shared = self.om_shared(catalog.tmdb)
+                shared = self.om_shared(catalog.kind, catalog.tmdb)
                 assets = {'nfo': video_nfo}
                 if show_nfo:
                     assets['tvshow'] = show_nfo
@@ -911,6 +965,13 @@ class Strm:
                 else:
                     self.update(plan_id, source, probe_key=probe_key, probe_status='reading', probe_bytes=None, probe_result='')
                     result = await self.read_media(run_id, drive, entry, config['probe_mib'], counts, catalog.kind)
+                    if self.transient_probe(result):
+                        result = {**result, 'attempts': attempts + 1}
+                        if attempts < len(PROBE_RETRY_DELAYS):
+                            delay = PROBE_RETRY_DELAYS[attempts]
+                            result['retry_at'] = time.time() + delay
+                            if config['mode'] == 'push':
+                                self.defer_path(plan_id, source, delay=delay)
                 data = mediainfo(result, entry.size) if result.get('state') == 'ok' else None
                 probe_state = ('ready' if data else 'incomplete') if result.get('state') == 'ok' else result.get('state', 'failed')
                 self.update(plan_id, source, probe_key=probe_key, probe_status=probe_state,
@@ -919,6 +980,11 @@ class Strm:
             if (not check or check.fingerprint != entry.fingerprint
                     or (entry.optical_hash and check.optical_hash and check.optical_hash != entry.optical_hash)):
                 raise Review('CD2 文件在生成期间发生变化')
+            if previous:
+                await self.transfer_ownership(plan_id, config, drive, previous, source)
+                owned = json.loads(previous['artifacts'])
+                prev_subs = json.loads(previous['subtitle_state'])
+                same = False
 
             def write(relname, content):
                 sha = exports.write(relname, content, expected=owned.get(relname))
@@ -978,6 +1044,8 @@ class Strm:
                         generation=(run_id, 'review', output),
                         notice_due=None)
             counts['issues'] += 1
+            if config['mode'] == 'push' and isinstance(error, (DriveError, LookupError, OSError)):
+                self.defer_path(plan_id, source)
         finally:
             self.current_resource = ''
 
@@ -1014,7 +1082,12 @@ class Strm:
         progress = self.scan_progress or StrmProgress(config['source'])
         counts = progress.counts
         state, message = 'done', ''
+        claimed = {}
+        scope = None
         try:
+            # A notification arriving after this snapshot must survive completion of the older scan.
+            claimed = {r['path']: r['revision'] for r in self.store.rows(
+                'SELECT path,revision FROM strm_push_pending WHERE plan_id=? AND due<=?', (plan_id, time.time()))}
             if progress.stop_requested:
                 return
             metadata = StrmMetadata(self.http, self.organizer.recognition_config(), self.store, config['profile_id'],
@@ -1051,6 +1124,8 @@ class Strm:
                                 return
                     progress.set_stage('pruning', directory=scope)
                     await self.prune(plan_id, config, drive, exports, root, scope, seen, counts)
+                    self.finish_paths(plan_id, claimed, scope)
+                    scope = None
         except asyncio.CancelledError:
             state = 'interrupted'
             if not progress.stop_requested:
@@ -1076,12 +1151,49 @@ class Strm:
                                        directory_bytes, run_id))
                 if state == 'failed':
                     self.insert_generation_event(plan_id, run_id, finished, state, message=message)
+            if state != 'done' and claimed:
+                # A bad subtree should not hold up other ready paths on the next tick.
+                self.finish_paths(plan_id, claimed, scope or config['source'], retry=True)
             interval = full_scan_interval(config)
             if not paths and interval is not None:
                 self.next_full[plan_id] = finished + interval
 
-    def queue(self, plan_id, source, change, delay):
-        paths = self.pending.setdefault(plan_id, {})
+    @property
+    def pending(self):
+        result = {}
+        for row in self.store.rows('SELECT plan_id,path,due FROM strm_push_pending'):
+            result.setdefault(row['plan_id'], {})[row['path']] = row['due']
+        return result
+
+    def finish_paths(self, plan_id, claimed, scope, *, retry=False):
+        keys = [(plan_id, p, rev) for p, rev in claimed.items() if under(p, scope)]
+        if not keys:
+            return
+        with self.store.db as db:
+            if retry:
+                db.executemany('UPDATE strm_push_pending SET due=? WHERE plan_id=? AND path=? AND revision=?',
+                               [(time.time() + 60, *key) for key in keys])
+            else:
+                db.executemany('DELETE FROM strm_push_pending WHERE plan_id=? AND path=? AND revision=?', keys)
+        for _, path, _ in keys:
+            claimed.pop(path)
+
+    def _enqueue_paths(self, plan_id, source, paths, due):
+        db = self.store.db
+        db.executemany("""INSERT INTO strm_push_pending VALUES (?,?,?,random())
+                          ON CONFLICT(plan_id,path) DO UPDATE SET due=excluded.due,revision=excluded.revision""",
+                       [(plan_id, path, due) for path in paths])
+        if db.execute('SELECT COUNT(*) FROM strm_push_pending WHERE plan_id=?', (plan_id,)).fetchone()[0] > 500:
+            db.execute('DELETE FROM strm_push_pending WHERE plan_id=?', (plan_id,))
+            db.execute('INSERT INTO strm_push_pending VALUES (?,?,?,random())', (plan_id, source, due))
+
+    def defer_path(self, plan_id, path, delay=60):
+        source = self.plan(plan_id)['source']
+        with self.store.db:
+            self._enqueue_paths(plan_id, source, [path], time.time() + delay)
+
+    @staticmethod
+    def change_paths(source, change):
         for path in (change.path, change.newPath):
             if path and under(path.rstrip('/'), source):
                 try:
@@ -1090,13 +1202,36 @@ class Strm:
                     continue
                 suffix = PurePosixPath(path).suffix.lower()
                 if change.isDirectory or suffix in VIDEO_EXTENSIONS:
-                    paths[path] = time.time() + delay
+                    yield path
                 elif suffix in SUBTITLE_EXTENSIONS:
                     parent = str(PurePosixPath(path).parent)
                     if under(parent, source):
-                        paths[parent] = time.time() + delay
-        if len(paths) > 500:
-            self.pending[plan_id] = {source: time.time() + delay}
+                        yield parent
+
+    def queue(self, plan_id, source, change, delay):
+        with self.store.db:
+            self._enqueue_paths(plan_id, source, self.change_paths(source, change), time.time() + delay)
+
+    def import_push_events(self, plans):
+        # Go appends to the same WAL. Only remove the exact rows transferred to the
+        # persistent work queue; another writer may append while we read.
+        rows = self.store.rows("""SELECT e.* FROM strm_push_inbox e JOIN strm_plans p
+            ON p.id=e.plan_id AND p.push_epoch=e.epoch ORDER BY e.id""")
+        if not rows:
+            return
+        grouped = {}
+        for row in rows:
+            pid = row['plan_id']
+            config = plans.get(pid)
+            if config and config['mode'] == 'push':
+                change = SimpleNamespace(path=row['path'], newPath=row['new_path'], isDirectory=row['directory'])
+                grouped.setdefault(pid, set()).update(self.change_paths(config['source'], change))
+        with self.store.db as db:
+            for pid, paths in grouped.items():
+                config = plans[pid]
+                self._enqueue_paths(pid, config['source'], paths, time.time() + config['push_delay'])
+            db.executemany('DELETE FROM strm_push_inbox WHERE id=? AND epoch=?',
+                           [(row['id'], row['epoch']) for row in rows])
 
     async def listen(self, plan_id, config):
         while True:
@@ -1106,6 +1241,8 @@ class Strm:
                     async for change in cd2.changes():
                         self.connections[plan_id] = 'CD2 消息已接通'
                         if change is not None:
+                            if self.plans().get(plan_id) != config:
+                                return
                             self.queue(plan_id, config['source'], change, config['push_delay'])
                 self.connections[plan_id] = 'CD2 消息已断开，使用定时补扫'
             except (DriveError, ValueError) as error:
@@ -1311,6 +1448,11 @@ class Strm:
 
     def _build_go_watcher_specs(self, plans):
         specs = []
+        instance = getattr(self.dataplane, 'instance_id', None)
+        if instance != self._go_watcher_instance:
+            self._go_watcher_instance = instance
+            self._go_watcher_specs = None
+        epochs = {r['id']: r['push_epoch'] for r in self.store.rows('SELECT id,push_epoch FROM strm_plans')}
         for plan_id, config in sorted(plans.items()):
             if config.get('mode') != 'push':
                 continue
@@ -1322,7 +1464,7 @@ class Strm:
             cd2_url = (base.get('cd2_url') or '').strip()
             if cd2_url and token and config.get('source'):
                 specs.append({
-                    'plan_id': plan_id,
+                    'plan_id': plan_id, 'epoch': epochs[plan_id],
                     'cd2_url': cd2_url,
                     'cd2_token': token,
                     'source': config['source'],
@@ -1351,12 +1493,10 @@ class Strm:
                 continue
             config = plans.get(plan_id)
             if not config or config.get('mode') != 'push':
-                self.pending.pop(plan_id, None)
                 continue
             if snapshot is not None:
                 old = snapshot.get(plan_id)
                 if not old or old.get('source') != config.get('source') or old.get('mode') != 'push':
-                    self.pending.pop(plan_id, None)
                     continue
             for ev in ev_list or ():
                 change = SimpleNamespace(
@@ -1411,28 +1551,31 @@ class Strm:
                 go_push = self.dataplane is not None and self.dataplane.active
                 if go_push:
                     for pid in list(self.watchers):
-                        watcher, _ = self.watchers.pop(pid)
+                        watcher, _ = self.watchers.pop(pid, (None, None))
+                        if watcher is None:
+                            continue
                         watcher.cancel()
                         await asyncio.gather(watcher, return_exceptions=True)
                     await self._async_sync_go_watchers(plans)
                     # Re-read plans after awaiting Go control API so deleted/modified plans are not scheduled.
                     plans = self.plans()
-                for stale_pid in list(self.pending):
-                    if stale_pid not in plans:
-                        self.pending.pop(stale_pid, None)
+                self.import_push_events(plans)
                 for stale_pid in list(self.next_full):
                     if stale_pid not in plans:
                         self.next_full.pop(stale_pid, None)
                 for plan_id, config in list(plans.items()):
                     if not go_push:
                         watcher, old = self.watchers.get(plan_id, (None, None))
-                        if watcher and (config != old or config['mode'] != 'push'):
+                        if watcher and (watcher.done() or config != old or config['mode'] != 'push'):
                             watcher.cancel()
                             await asyncio.gather(watcher, return_exceptions=True)
-                            del self.watchers[plan_id]
+                            self.watchers.pop(plan_id, None)
                             self.connections.pop(plan_id, None)
                             watcher = None
                         if config['mode'] == 'push' and not watcher:
+                            # A prior await can race deletion or replacement of the plan.
+                            if self.plans().get(plan_id) != config:
+                                continue
                             self.watchers[plan_id] = (asyncio.create_task(self.listen(plan_id, config)), config)
                     if self.plan_running is not None and config.get('notify_target') != 'novaemby':
                         continue
@@ -1443,20 +1586,17 @@ class Strm:
                     # Re-verify plan still exists and keeps the same source/mode after await points.
                     live = self.plans().get(plan_id)
                     if not live or live.get('source') != config.get('source') or live.get('mode') != config.get('mode'):
-                        self.pending.pop(plan_id, None)
                         continue
                     if self.plan_running is not None or live['mode'] == 'manual':
                         continue
-                    paths = self.pending.get(plan_id, {})
+                    paths = {r['path']: r['due'] for r in self.store.rows(
+                        'SELECT path,due FROM strm_push_pending WHERE plan_id=?', (plan_id,))}
                     now = time.time()
                     due = self.next_full_scan(plan_id, live)
                     if due is not None and now >= due:
-                        for path in [p for p, due in paths.items() if due <= now]:
-                            del paths[path]
                         try:
                             self.start(plan_id, 'poll')
                         except ValueError:
-                            self.pending.pop(plan_id, None)
                             continue
                     elif live['mode'] == 'push':
                         ready = sorted((p for p, due in paths.items() if due <= now), key=len)
@@ -1468,10 +1608,7 @@ class Strm:
                             try:
                                 self.start(plan_id, 'push', scopes)
                             except ValueError:
-                                self.pending.pop(plan_id, None)
                                 continue
-                            for path in ready:
-                                del paths[path]
                 await asyncio.sleep(1)
         finally:
             tasks = [task for task, _ in self.watchers.values()]

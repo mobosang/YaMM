@@ -1079,7 +1079,20 @@ class Organizer:
         for row in self.store.rows('SELECT id, settings FROM strm_plans'):
             if json.loads(row['settings']).get('profile_id') == profile_id:
                 raise ValueError('仍有 STRM 方案绑定此整理方案，请先删除或修改对应 STRM 方案')
+        # A finished scan can still own an independent, submitted cloud task. Its run
+        # must survive until the receipt is reconciled (SQLite may reuse deleted IDs).
+        if self.store.rows("""SELECT 1 FROM directory_clears c
+            WHERE (c.organizer_run_id IN (SELECT id FROM organizer_runs WHERE profile_id=?)
+                   AND c.state IN ('organizer_empty','organizer_files')
+                   AND EXISTS (SELECT 1 FROM directory_clear_parts p
+                               WHERE p.clear_id=c.id AND p.state!='queued'))
+               OR (c.retirement_run_id IN (SELECT id FROM organizer_retirement_runs WHERE profile_id=?)
+                   AND c.state IN ('queued','running')) LIMIT 1""", (profile_id, profile_id)):
+            raise ValueError('该方案仍有回收任务待核对，请完成后再删除')
         with self.store.db:
+            self.store.db.execute("""UPDATE directory_clears SET state='blocked',error='所属整理方案已删除'
+                WHERE organizer_run_id IN (SELECT id FROM organizer_runs WHERE profile_id=?)
+                  AND state IN ('organizer_empty','organizer_files')""", (profile_id,))
             self.store.db.execute(
                 'DELETE FROM organizer_events WHERE run_id IN (SELECT id FROM organizer_runs WHERE profile_id=?)',
                 (profile_id,),
@@ -1697,9 +1710,11 @@ class Organizer:
             if run:
                 state.stability_due[entry.path] = record['created'] + settle_wait
             return None
+        checked_at = time.time()
         current = entry if fresh else await self.source_snapshot(
             drive, source, entry, refreshed, check_root=replay or bool(settle_wait))
         if current is None:
+            self.close_missing_waiters(scope, [entry.path], checked_at)
             return None
         if current.fingerprint != entry.fingerprint:
             if same_video_revision(entry, current):
@@ -1877,21 +1892,19 @@ class Organizer:
                     if records:
                         errors = []
                         walker = self.walk_targeted(read_drive, source, records, state, failures=errors, report_directory=False)
-                        missing = {path for path, row in records.items() if row['review_action'] == 'reprocess'}
+                        checked_at = time.time()
+                        missing = set(records)
                         async with aclosing(walker):
                             async for entry in walker:
                                 row = records[entry.path]
                                 if row['review_action'] == 'reprocess':
                                     if entry.fingerprint != (row['file_id'], row['size'], row['modified']):
                                         continue
-                                    missing.discard(entry.path)
+                                missing.discard(entry.path)
                                 await enqueue(entry, fresh=True, backlog=True)
                         self.remember_recheck_failures(errors, scope, state, run, retry_delay=None)
                         if not errors:
-                            for path in missing:
-                                self.store.execute("""UPDATE organizer_files SET state='review',message=?,updated=?
-                                    WHERE id=? AND state='waiting' AND review_action='reprocess'""",
-                                                   ('源文件已移动或发生变化，请重新核对', time.time(), records[path]['id']))
+                            self.close_missing_waiters(scope, missing, checked_at)
                     state.backlog_after = max(state.backlog_after, directory)
             except ScanStopped:
                 return
@@ -1977,6 +1990,7 @@ class Organizer:
                     pending.pop(entry.path, None)
 
         async def recheck_paths(paths):
+            checked_at = time.time()
             missing = set(paths)
             errors = []
             walker = self.walk_targeted(read_drive, source, paths, state, failures=errors, report_directory=False)
@@ -1993,6 +2007,7 @@ class Organizer:
             for _, failed_paths, _ in errors:
                 missing.difference_update(failed_paths)
             self.remember_recheck_failures(errors, scope, state, run, retry_delay=5)
+            self.close_missing_waiters(scope, missing, checked_at)
             for path in missing:
                 state.stability_due.pop(path, None)
 
@@ -2132,6 +2147,18 @@ class Organizer:
                 native_source=source if native_empty_folders else None,
             )
             state.touched_folders.clear()
+
+    def close_missing_waiters(self, scope, paths, checked_at):
+        # Only a successful fresh listing can retire a missing candidate. Move its
+        # historical fingerprint aside so the exact same file can return later.
+        if paths:
+            with self.store.db:
+                self.store.db.executemany("""UPDATE organizer_files SET
+                    state=CASE WHEN review_action='reprocess' THEN 'review' ELSE 'skipped' END,
+                    scope=CASE WHEN review_action='reprocess' THEN scope ELSE scope||':missing:'||id END,
+                    message='源文件已移动或发生变化，请重新核对',updated=?
+                    WHERE scope=? AND source=? AND state='waiting' AND updated<=? AND cursor=0 AND plan=''""",
+                    ((time.time(), scope, path, checked_at) for path in paths))
 
     def remember_recheck_failures(self, failures, scope, state, run, *, retry_delay=0):
         for directory, paths, reason in failures:
@@ -2689,13 +2716,14 @@ class Organizer:
             plan['wash_basis'] = {'folder': folder_path, 'videos': archive_video_key(children)}
         if config['wash'] and old:
             quality = rules.quality_rule(config['quality'])
+            plan['wash_rule'] = wash_rule_key(config['quality'], quality)
 
             def reject(reason):
                 destination = self.retirement_target(config, entry.path)
                 move = {'source': entry.path, 'destination': destination}
                 return {**plan, 'destination': destination, 'retired': [move],
                         'steps': [{**move, 'mode': 'recycle' if self.native_recycle(entry.path) else 'move', 'entry': plan['incoming'], 'retire': True}],
-                        'wash_rejection': wash_rule_key(config['quality'], quality),
+                        'wash_rejection': plan['wash_rule'],
                         'message': f'洗版未通过 · {quality.get("name", config["quality"])} · {reason}'}
 
             if not rules.eligible(quality, facts):
@@ -2802,11 +2830,28 @@ class Organizer:
         current, target = await self.applying_entries(drive, step, reused_dirs=fresh_dirs)
         return current, target, fresh_dirs
 
-    def current_wash_rule(self, config, rejection):
-        if not rejection:
+    def current_wash_rule(self, config, plan):
+        if plan.get('manual_remove') or not plan.get('retired'):
             return True
         rule_id = config['quality']
-        return rejection == wash_rule_key(rule_id, self.rules(config).quality.get(rule_id))
+        # Legacy accepted upgrades lack a rule hash. Replan untouched operations,
+        # but never retire an old copy based on an unverifiable partial upgrade.
+        snapshot = plan.get('wash_rule') or plan.get('wash_rejection')
+        return snapshot == wash_rule_key(rule_id, self.rules(config).quality.get(rule_id))
+
+    def memory_conflict(self, plan):
+        hit = plan.get('memory_hit')
+        if hit and (hit.get('mode') != 'exact' or not self.store.rows(
+                """SELECT 1 FROM organizer_name_memory WHERE id=? AND version=?
+                   AND (source_kind='manual' OR verified_count>=2)""", (hit['id'], hit.get('version')))):
+            return True
+        alias = plan.get('identity_alias')
+        if not alias:
+            return False
+        manual = self.store.recall_name_memory([alias], kind_hint=plan.get('kind'),
+                                               year_hint=plan.get('year'), manual_only=True)
+        return bool((manual and manual['tmdb_id'] != plan['tmdb'])
+                    or self.store.rejected(alias, plan.get('kind'), plan.get('tmdb')))
 
     def record_om_archive(self, plan, archive):
         if self.om_cache is None or not archive:
@@ -2886,7 +2931,7 @@ class Organizer:
             latest = self.config(record['profile_id'])
             if (not latest['enabled'] or any(latest[k] != config[k] for k in PLAN_SETTINGS)
                     or owner != self.store.get('cloud_cache_owner') or self.active_deletion(path)
-                    or not self.current_wash_rule(latest, plan.get('wash_rejection'))):
+                    or not self.current_wash_rule(latest, plan) or self.memory_conflict(plan)):
                 raise Review('整理方案、账号或清理状态已变化，未提交回收')
             step.update(clear_id=uuid.uuid4().hex, owner=owner)
             self.update(jid, state='moving', plan=json.dumps(plan, ensure_ascii=False),
@@ -2950,7 +2995,7 @@ class Organizer:
                 cursor = record['cursor']
                 unsubmitted = record['state'] == 'planned' and not cursor
                 if (any(plan['settings'][k] != config[k] for k in PLAN_SETTINGS)
-                        or (unsubmitted and not self.current_wash_rule(config, rejection))):
+                        or (unsubmitted and not self.current_wash_rule(config, plan))):
                     if unsubmitted:
                         self.update(jid, state='review' if manual_remove else 'waiting', plan='', destination='',
                                     message='方案已变化，请重新确认淘汰' if manual_remove else '整理配置有变化，将重新识别')
@@ -2963,24 +3008,10 @@ class Organizer:
                     self.update(jid, state='review' if manual_remove else 'waiting', plan='', destination='',
                                 message='淘汰目录已变化，请重新确认' if manual_remove else '淘汰目录规则已变化，将重新核对')
                     return
-                memory_hit = plan.get('memory_hit', {})
-                alias = plan.get('identity_alias')
-                pending_retirement = any(step['retire'] for step in plan['steps'][cursor:])
-                if (unsubmitted or (pending_retirement and record['state'] == 'planned')) and (alias or memory_hit):
-                    manual = self.store.recall_name_memory([alias], kind_hint=plan.get('kind'),
-                                                           year_hint=plan.get('year'), manual_only=True) if alias else None
-                    stale = memory_hit and (memory_hit.get('mode') != 'exact' or not self.store.rows(
-                        """SELECT 1 FROM organizer_name_memory WHERE id=? AND version=?
-                           AND (source_kind='manual' OR verified_count>=2)""",
-                        (memory_hit['id'], memory_hit.get('version'))))
-                    if (stale or self.store.rejected(alias, plan.get('kind'), plan.get('tmdb'))
-                            or (manual and manual['tmdb_id'] != plan['tmdb'])):
-                        if cursor:
-                            self.update(jid, state='review', message='移动后片名记忆已变化，保留旧版，请核对')
-                        else:
-                            self.update(jid, state='review' if manual and not memory_hit else 'waiting',
-                                        plan='', destination='', message='片名记忆已变化或冲突，请重新核对')
-                        return
+                if unsubmitted and self.memory_conflict(plan):
+                    self.update(jid, state='waiting' if plan.get('memory_hit') else 'review',
+                                plan='', destination='', message='片名记忆已变化或冲突，请重新核对')
+                    return
                 basis = plan.get('wash_basis')
                 if basis and unsubmitted and prepare is None and basis['folder'] not in fresh_dirs:
                     if rejection:
@@ -3002,6 +3033,11 @@ class Organizer:
                     if not latest['enabled'] or any(latest[k] != config[k] for k in PLAN_SETTINGS):
                         return
                     unknown = cursor == record['cursor'] and record['state'] in ('moving', 'uncertain')
+                    # Confirm in-flight operations regardless of newer rules. Once the cursor
+                    # advances, re-check authorization before any further replacement writes.
+                    if not unknown and cursor and any(s['retire'] for s in plan['steps'][cursor:]):
+                        if self.memory_conflict(plan) or not self.current_wash_rule(latest, plan):
+                            raise Review('移动后片名记忆或洗版规则已变化，保留旧版，请核对')
                     source, destination = step['source'], step['destination']
                     if not unknown and (self.active_deletion(source) or self.active_deletion(destination)):
                         self.update(jid, message='相关目录仍有云端转存或清理任务，稍后继续')
@@ -3164,7 +3200,9 @@ class Organizer:
                         latest = self.config(profile_id)
                         if not latest['enabled'] or any(latest[k] != config[k] for k in PLAN_SETTINGS):
                             return
-                        if not self.current_wash_rule(latest, rejection):
+                        if not self.current_wash_rule(latest, plan) and any(s['retire'] for s in plan['steps'][cursor:]):
+                            if cursor:
+                                raise Review('洗版评分规则已变化，保留旧版，请核对')
                             self.update(jid, state='waiting', plan='', destination='', message='洗版评分规则已变化，将重新核对')
                             return
                         action = '移动' if step['mode'] == 'move' else '重命名'
@@ -3175,6 +3213,9 @@ class Organizer:
                             if run:
                                 run.check()
                                 run.set_stage('applying', f'正在提交 CD2 {action}：{destination}', basename(source))
+                            if step['retire'] and (self.memory_conflict(plan)
+                                    or not self.current_wash_rule(self.config(profile_id), plan)):
+                                raise Review('片名记忆或洗版规则已变化，停止淘汰，请核对')
                             self.update(jid, state='moving', message=f'等待 CD2 确认：{destination}')
                             self.suspend_cleanup(step)
 

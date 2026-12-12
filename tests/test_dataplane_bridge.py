@@ -134,6 +134,21 @@ class GoDataplaneBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.store.db.close()
         self.tmp.cleanup()
 
+    async def test_go_cache_clear_requires_valid_receipt(self):
+        from fastapi import HTTPException
+        from unittest.mock import Mock
+
+        dp = FakeGoDataplane()
+        svc = NovaPlayRouterService(self.store, self.strm, dataplane=dp)
+        dp.post = Mock(side_effect=[TimeoutError('sensitive'), {}, {'cleared': 0}])
+        with self.assertRaises(HTTPException) as err:
+            await svc.aclear_cache()
+        self.assertEqual(err.exception.status_code, 503)
+        self.assertNotIn('sensitive', err.exception.detail)
+        with self.assertRaises(HTTPException):
+            svc.clear_cache()
+        self.assertEqual(await svc.aclear_cache(), 0)
+
     async def test_services_delegate_config_status_and_clear_cache_to_go_dataplane(self):
         dp = FakeGoDataplane()
         cd2_svc = NovaCD2CompatService(self.store, self.organizer, None, dataplane=dp)

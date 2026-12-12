@@ -128,6 +128,20 @@ test('StrmPage reads mounts, guards unloaded mount save, and guards stale plan e
   assert.match(src, /id="strm-poll-minutes"[\s\S]*disabled=\{!scheduledScan\}/);
 });
 
+test('STRM can configure media server notifications and read plan-scoped recent items', () => {
+  const src = readSrc('pages/StrmPage.tsx');
+  for (const key of ['notify_target', 'emby_url', 'emby_token', 'emby_root', 'nova_series_index', 'emby_delay']) {
+    assert.ok(src.includes('value={planForm.' + key + '}'), key);
+  }
+  assert.ok(src.includes('s.emby_token_saved'));
+  assert.ok(src.includes('!canReuseToken && !planForm.emby_token.trim()'));
+  assert.ok(src.includes('/api/strm?plan_id=${planId}&page=${page}'));
+  assert.ok(src.includes('fmtBytes(it.probe_bytes)'));
+  assert.ok(src.includes('it.notice_status'));
+  assert.ok(src.includes('it.om_status'));
+  assert.doesNotMatch(src, /data\.items\.slice/);
+});
+
 test('SourcesPage preserves empty-string cloud root target_id instead of coercing to null', () => {
   const src = readSrc('pages/SourcesPage.tsx');
   assert.match(src, /s\.target_id\s*!==\s*null\s*&&\s*s\.target_id\s*!==\s*undefined/);

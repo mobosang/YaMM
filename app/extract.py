@@ -25,8 +25,21 @@ def resource_title(message):
 
 def extract(text, extra_urls=()):
     found = {}
-    text_code = CODE.search(text or '')
-    for url in [*URL.findall(text or ''), *extra_urls]:
+    text = text or ''
+    codes = set(CODE.findall(text))
+    shared = next(iter(codes)) if len(codes) == 1 else ''
+    matches = list(URL.finditer(text))
+    urls = []
+    for i, match in enumerate(matches):
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        line = text[text.rfind('\n', 0, match.start()) + 1:].split('\n', 1)[0]
+        group = set(CODE.findall(line)) if len(URL.findall(line)) == 1 else set()
+        if not group:
+            group = set(CODE.findall(text[match.end():end]))
+        urls.append((match.group(), next(iter(group)) if len(group) == 1 else shared))
+    urls.extend((url, shared) for url in extra_urls)
+    explicit = set()
+    for url, nearby_code in urls:
         url = url.rstrip('。，；、！）)]}›>')
         try:
             parsed = urlparse(url)
@@ -42,6 +55,11 @@ def extract(text, extra_urls=()):
         share = match.group(1)
         query = parse_qs(parsed.query)
         code = next((query[k][0] for k in ('pwd', 'password', 'pass_code', 'code') if query.get(k)), '')
-        code = code or (text_code.group(1) if text_code else '')
+        if code:
+            explicit.add(share)
+        elif share in explicit or (share in found and not nearby_code):
+            continue
+        else:
+            code = nearby_code
         found[share] = {'share_id': share, 'url': f'https://www.guangyapan.com/s/{share}', 'code': unquote(code)}
     return list(found.values())

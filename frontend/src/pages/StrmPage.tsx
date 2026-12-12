@@ -3,7 +3,7 @@ import { Plus, FolderCog, Play, Square, Eye, Trash2, RefreshCw, LoaderCircle, Sc
 import { toast } from "@/components/ui/toaster"
 import { StrmOmCache } from "@/components/StrmOmCache"
 import { TmdbRequestLog } from "@/components/TmdbRequestLog"
-import { api, fmtTime } from "@/lib/api"
+import { api, fmtBytes, fmtTime } from "@/lib/api"
 import { useLiveStatus } from "@/lib/use-live-status"
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
@@ -108,6 +108,96 @@ function StrmGenerationLog({ planId }: { planId: number }) {
   )
 }
 
+type RecentItem = {
+  source: string
+  state: string
+  updated: number
+  probe_status: string
+  probe_bytes: number | null
+  om_status: string
+  notice_status: string
+  message: string
+}
+
+const itemLabels: Record<string, string> = { done: "已生成", review: "待核对", removed: "已移除", waiting: "等待中" }
+const omLabels: Record<string, string> = { hit: "命中", partial: "部分命中", stored: "已缓存", known: "已有缓存", unavailable: "不可用" }
+
+function RecentItems({ plans, activeId }: { plans: PreviewPlan[]; activeId?: number | null }) {
+  const [selection, setSelection] = React.useState<number | null>(null)
+  const planId = plans.find(p => p.id === selection)?.id ?? plans[0]?.id
+  const [page, setPage] = React.useState(1)
+  const [revision, refresh] = React.useReducer(n => n + 1, 0)
+  const [result, setResult] = React.useState<{ items: RecentItem[]; total: number } | null>(null)
+  const [error, setError] = React.useState("")
+  const running = planId === activeId
+
+  React.useEffect(() => {
+    setResult(null)
+    setError("")
+    if (!planId) return
+    const controller = new AbortController()
+    api<{ items: RecentItem[]; total: number }>(`/api/strm?plan_id=${planId}&page=${page}`, { signal: controller.signal })
+      .then(data => {
+        if (controller.signal.aborted) return
+        const last = Math.max(1, Math.ceil(data.total / 25))
+        if (page > last) setPage(last)
+        else setResult(data)
+      })
+      .catch(e => { if (!controller.signal.aborted) setError(e.message) })
+    return () => controller.abort()
+  }, [planId, page, revision, running])
+
+  if (!planId) return null
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>最近生成记录</CardTitle>
+        <div className="flex flex-wrap items-center gap-2">
+          <select className="h-8 max-w-48 rounded-md border border-border bg-background px-2 text-xs"
+            aria-label="生成记录所属方案" value={planId}
+            onChange={e => { setSelection(Number(e.target.value)); setPage(1) }}>
+            {plans.map(p => <option key={p.id} value={p.id}>{p.name || p.id}</option>)}
+          </select>
+          <Button variant="ghost" size="sm" onClick={() => refresh()}><RefreshCw /> 刷新</Button>
+        </div>
+      </CardHeader>
+      {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
+      {!error && !result && <p className="text-xs text-muted-foreground">正在读取生成记录…</p>}
+      {result && !result.total && <p className="text-xs text-muted-foreground">此方案暂无生成记录</p>}
+      {result && result.total > 0 && <>
+        <div className="rounded-lg border border-border overflow-x-auto">
+          <table className="w-full text-xs text-left">
+            <thead className="bg-secondary/60 text-muted-foreground">
+              <tr>{["CD2 文件", "生成结果", "OneMedia 读取", "OM 缓存", "通知状态", "更新时间"].map(label =>
+                <th key={label} className="py-2 px-3 font-medium whitespace-nowrap">{label}</th>)}</tr>
+            </thead>
+            <tbody>
+              {result.items.map(it => (
+                <tr key={it.source} className="border-t border-border">
+                  <td className="py-2 px-3 max-w-xs break-all" title={it.source}>{it.source.split("/").pop()}</td>
+                  <td className="py-2 px-3 max-w-xs break-all">
+                    <Badge variant={it.state === "done" ? "success" : "outline"}>{itemLabels[it.state] ?? it.state}</Badge>
+                    {it.message && <p>{it.message}</p>}
+                  </td>
+                  <td className="py-2 px-3" title={it.probe_status}>{fmtBytes(it.probe_bytes)}</td>
+                  <td className="py-2 px-3">{omLabels[it.om_status] || it.om_status || "—"}</td>
+                  <td className="py-2 px-3 max-w-xs break-all">{it.notice_status || "—"}</td>
+                  <td className="py-2 px-3 whitespace-nowrap">{fmtTime(it.updated)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <div className="flex items-center justify-end gap-2 text-xs">
+          共 {result.total} 条 · 第 {page} 页
+          <Button size="sm" variant="outline" disabled={page <= 1} onClick={() => setPage(page - 1)}>上一页</Button>
+          <Button size="sm" variant="outline" disabled={page * 25 >= result.total} onClick={() => setPage(page + 1)}>下一页</Button>
+        </div>
+      </>}
+    </Card>
+  )
+}
+
 export function StrmPage() {
   const [data, setData] = React.useState<any>({ plans: [], stats: {}, mounts: [], effective_mounts: [], items: [] })
   const [loaded, setLoaded] = React.useState(false)
@@ -125,6 +215,7 @@ export function StrmPage() {
   const editSeqRef = React.useRef(0)
   const previewRequestRef = React.useRef<{ planId: number; controller: AbortController } | null>(null)
 
+  const [savedNotify, setSavedNotify] = React.useState<{ target: string; url: string } | null>(null)
   const [planForm, setPlanForm] = React.useState({
     name: "",
     profile_id: 1,
@@ -218,6 +309,7 @@ export function StrmPage() {
   const openNewPlan = () => {
     editSeqRef.current++
     setEditingPlanId(null)
+    setSavedNotify(null)
     setPlanForm({
       name: "",
       profile_id: data.profiles?.[0]?.id || 1,
@@ -249,6 +341,7 @@ export function StrmPage() {
       if (seq !== editSeqRef.current) return
       const s = detail.settings || p
       setEditingPlanId(Number(p.id))
+      setSavedNotify(s.emby_token_saved ? { target: s.notify_target || "emby", url: s.emby_url } : null)
       setPlanForm({
         name: s.name || "",
         profile_id: Number(s.profile_id || data.profiles?.[0]?.id || 1),
@@ -280,7 +373,22 @@ export function StrmPage() {
 
   const scheduledScan = planForm.mode === "poll" || (planForm.mode === "push" && planForm.push_rescan_enabled)
 
+  const canReuseToken = savedNotify?.target === planForm.notify_target && savedNotify.url === planForm.emby_url.trim()
   const savePlan = async () => {
+    if (planForm.emby_notify) {
+      if (!planForm.emby_url.trim() || !planForm.emby_root.trim() || (!canReuseToken && !planForm.emby_token.trim())) {
+        toast.error("请填写媒体库地址、API 令牌和媒体库根目录，切换服务后需重新填写令牌")
+        return
+      }
+      if (planForm.notify_target === "emby" && !planForm.probe) {
+        toast.error("通知 Emby 需要启用 OneMedia 媒体探测")
+        return
+      }
+      if (!Number.isInteger(planForm.emby_delay) || planForm.emby_delay < 0 || planForm.emby_delay > 600) {
+        toast.error("通知延迟需要填写 0 到 600 之间的整数秒")
+        return
+      }
+    }
     const scanMinutes = Number(planForm.poll_minutes)
     const validPeriod = Number.isInteger(scanMinutes) && scanMinutes >= 1 && scanMinutes <= 1440
     if (scheduledScan && !validPeriod) {
@@ -588,40 +696,7 @@ export function StrmPage() {
         )}
       </Sheet>
 
-      {Array.isArray(data.items) && data.items.length > 0 && (
-        <Card>
-          <CardHeader>
-            <div>
-              <CardTitle>最近生成记录</CardTitle>
-              <CardDescription>最新生成的 STRM、OneMedia 读取与 Emby 通知状态</CardDescription>
-            </div>
-          </CardHeader>
-          <div className="rounded-lg border border-border overflow-x-auto">
-            <table className="w-full text-xs border-collapse">
-              <thead>
-                <tr className="border-b border-border bg-secondary/60 text-muted-foreground">
-                  <th className="py-2 px-3 text-left font-medium">CD2 文件</th>
-                  <th className="py-2 px-3 text-left font-medium">生成结果</th>
-                  <th className="py-2 px-3 text-left font-medium">时间</th>
-                </tr>
-              </thead>
-              <tbody>
-                {data.items.slice(0, 10).map((it: any, i: number) => (
-                  <tr key={i} className="border-b border-border last:border-0">
-                    <td className="py-2 px-3 font-mono truncate max-w-[320px]">{it.source || it.name}</td>
-                    <td className="py-2 px-3">
-                      <Badge variant={it.state === "ok" || it.state === "done" ? "success" : "outline"}>
-                        {it.state || "完成"}
-                      </Badge>
-                    </td>
-                    <td className="py-2 px-3 tabular-nums text-muted-foreground">{fmtTime(it.updated)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </Card>
-      )}
+      <RecentItems plans={data.plans} activeId={progress.data?.plan_id} />
 
       {/* Sheet: Mounts */}
       <Sheet
@@ -717,7 +792,7 @@ export function StrmPage() {
               className="font-mono"
               value={planForm.mount}
               onChange={(e) => setPlanForm((f) => ({ ...f, mount: e.target.value }))}
-              placeholder="留空默认沿用 CD2 原路径"
+              placeholder="例如 /CloudNAS/光鸭云盘/Media"
             />
           </div>
           <div className="flex flex-col gap-1">
@@ -771,10 +846,48 @@ export function StrmPage() {
           <div className="flex items-center justify-between py-1 text-xs">
             <span>生成后通知 Emby / NovaEmby</span>
             <Switch
+              aria-label="生成后通知 Emby / NovaEmby"
               checked={planForm.emby_notify}
               onCheckedChange={(v) => setPlanForm((f) => ({ ...f, emby_notify: v }))}
             />
           </div>
+          {planForm.emby_notify && (
+            <div className="grid gap-3 rounded-lg border border-border p-3 text-xs">
+              <label className="grid gap-1">通知目标
+                <select className="h-8 rounded-md border border-border bg-background px-2"
+                  value={planForm.notify_target}
+                  onChange={e => setPlanForm(f => ({ ...f, notify_target: e.target.value as typeof f.notify_target, emby_token: "" }))}>
+                  <option value="emby">Emby</option>
+                  <option value="novaemby">NovaEmby</option>
+                </select>
+              </label>
+              {planForm.notify_target === "emby" && !planForm.probe &&
+                <p className="text-amber-600">请先开启 OneMedia 媒体探测，Emby 需要有效的媒体流 JSON。</p>}
+              <label className="grid gap-1">媒体库服务地址
+                <Input type="url" placeholder="http://emby:8096" value={planForm.emby_url}
+                  onChange={e => setPlanForm(f => ({ ...f, emby_url: e.target.value, emby_token: "" }))} />
+              </label>
+              <label className="grid gap-1">API 令牌
+                <Input type="password" autoComplete="new-password" value={planForm.emby_token}
+                  placeholder={canReuseToken ? "已保存，留空保持不变" : "请输入该服务的 API 令牌"}
+                  onChange={e => setPlanForm(f => ({ ...f, emby_token: e.target.value }))} />
+              </label>
+              <label className="grid gap-1">媒体库根目录（对应本地 STRM 输出目录）
+                <Input className="font-mono" value={planForm.emby_root} placeholder="/media"
+                  onChange={e => setPlanForm(f => ({ ...f, emby_root: e.target.value }))} />
+              </label>
+              {planForm.notify_target === "novaemby" &&
+                <label className="grid gap-1">NovaEmby 剧名索引目录（可选）
+                  <Input className="font-mono" value={planForm.nova_series_index}
+                    placeholder={data.default_nova_series_index || "/series-index/guangya"}
+                    onChange={e => setPlanForm(f => ({ ...f, nova_series_index: e.target.value }))} />
+                </label>}
+              <label className="grid gap-1">通知延迟（秒）
+                <Input type="number" min={0} max={600} step={1} value={planForm.emby_delay}
+                  onChange={e => setPlanForm(f => ({ ...f, emby_delay: Number(e.target.value) }))} />
+              </label>
+            </div>
+          )}
         </div>
       </Sheet>
     </div>

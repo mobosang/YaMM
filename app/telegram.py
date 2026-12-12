@@ -26,15 +26,16 @@ CHECK_LIMIT = 100
 def message_links(message):
     text = getattr(message, 'raw_text', '') or ''
     entities = getattr(message, 'entities', None) or []
-    urls = [entity.url for entity in entities if getattr(entity, 'url', None)]
-    direct = [entity for entity in entities if isinstance(entity, types.MessageEntityUrl)]
-    if direct:
-        urls.extend(utils.get_inner_text(text, direct))
-        # Telegram offsets count UTF-16 units. Keep the exact URL boundaries beside captions.
+    urls = []
+    # Preserve the position of each visible or hidden link relative to its code.
+    links = [e for e in entities if isinstance(e, types.MessageEntityUrl) or getattr(e, 'url', None)]
+    if links:
         surrogate = helpers.add_surrogate(text)
-        for entity in sorted(direct, key=lambda item: item.offset, reverse=True):
-            start = entity.offset
-            surrogate = surrogate[:start] + ' ' + surrogate[start + entity.length:]
+        for entity in sorted(links, key=lambda item: item.offset, reverse=True):
+            start, end = entity.offset, entity.offset + entity.length
+            url = getattr(entity, 'url', None)
+            value = helpers.add_surrogate(url) if url else surrogate[start:end]
+            surrogate = surrogate[:start] + ' ' + value + ' ' + surrogate[end:]
         text = helpers.del_surrogate(surrogate)
     markup = getattr(message, 'reply_markup', None)
     urls.extend(button.url for row in getattr(markup, 'rows', [])
@@ -229,7 +230,7 @@ class Telegram:
         links = message_links(message)
         key = (chat_id, message.id)
         version = (getattr(message, 'edit_date', None) or message.date).timestamp()
-        signature = (version, tuple(link['share_id'] for link in links))
+        signature = (version, tuple((link['share_id'], link['code']) for link in links))
         previous = self.seen.get(key)
         if previous and (version < previous[0] or signature == previous):
             return

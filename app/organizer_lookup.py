@@ -554,6 +554,8 @@ class TMDB:
         used_ai = False
         reused_folder = False
         verified_season = False
+        season_data = None
+        explicit_id = clues.tmdb
         if self.store is not None and not clues.tmdb and alias:
             memory_hit = self.store.recall_name_memory([alias], kind_hint=kind_hint,
                                                        year_hint=year_hint, manual_only=True)
@@ -564,6 +566,11 @@ class TMDB:
         cached_clues = self.cached_file_clues(cached_resource, clues, memory_hit)
         detail_parts = ARCHIVE_DETAIL_PARTS if archive_cache else None
         cached_series = self.series_cache.get(series_folder) if (can_cache_series and clues.episodes and not clues.tmdb) else None
+        # A folder can contain different adaptations. A season release year is
+        # also valid, but a different year must first get an independent search.
+        if (cached_series and year_hint and year_hint != cached_series['year']
+                and (cached_series['season'] != clues.season or year_hint not in cached_series['years'])):
+            cached_series = None
         if cached_clues is not None:
             clues = cached_clues
             kind, fid = clues.kind, clues.tmdb
@@ -651,8 +658,8 @@ class TMDB:
                     raise Review('已核实剧名，季集尚未识别')
             clues = self.rules.remap(clues)
             fid = clues.tmdb
-            season = await self.request(f'/tv/{fid}/season/{clues.season}', file.name)
-            if not season or not set(clues.episodes) <= {e.get('episode_number') for e in season.get('episodes', [])}:
+            season_data = await self.request(f'/tv/{fid}/season/{clues.season}', file.name)
+            if not season_data or not set(clues.episodes) <= {e.get('episode_number') for e in season_data.get('episodes', [])}:
                 raise Review('季集在 TMDB 上未能核实')
         elif kind != 'tv' and clues.episodes:
             raise Review('文件名包含季集，但识别成了电影')
@@ -672,6 +679,16 @@ class TMDB:
         year = override.get('year') or self.year(detail, kind)
         if not isinstance(title, str) or not title.strip() or not year:
             raise Review('TMDB 详情缺少正式名称或年份')
+        if kind == 'tv':
+            years = {year}
+            if season_data:
+                for item in [season_data, *season_data.get('episodes', [])]:
+                    date = str(item.get('air_date') or '')
+                    if date[:4].isdigit():
+                        years.add(int(date[:4]))
+            if (not explicit_id and cached_clues is None and year_hint and year_hint not in years
+                    and (memory_hit or reused_evidence or reused_folder)):
+                raise Review('剧集年份与片名记忆或同目录作品不符，请核对')
         allowed = ('genres', 'keywords', 'original_language', 'origin_country', 'production_countries', 'status')
         media = {**detail, **{k: override[k] for k in allowed if k in override},
                  'title': title, 'original_title': override.get('original_title') or detail.get(original_key) or title,
@@ -700,7 +717,9 @@ class TMDB:
             if getattr(clues, 'en_title', ''):
                 known_names.add(memory_key(clues.en_title))
             known_names.discard('')
-            self.series_cache[series_folder] = {'tmdb': fid, 'names': known_names}
+            self.series_cache[series_folder] = {
+                'tmdb': fid, 'names': known_names, 'year': year, 'season': clues.season, 'years': years,
+            }
         return clues, media
 
     async def ai(self, filename, parent, ancestor, operation='文件名辅助识别', *, context=None):

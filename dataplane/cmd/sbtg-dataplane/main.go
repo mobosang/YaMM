@@ -39,7 +39,10 @@ func main() {
 	routerSvc := router.NewService(nil)
 	trafficSampler := traffic.NewSampler(*stateDBPath, nil)
 	downloader := strmio.NewDownloader(nil)
-	watchers := strmio.NewWatcherManager()
+	watchers, err := strmio.NewWatcherManager(*stateDBPath)
+	if err != nil {
+		log.Fatal(err)
+	}
 	ctrl := &control.Server{
 		CD2:        cd2Svc,
 		Router:     routerSvc,

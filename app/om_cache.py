@@ -219,13 +219,15 @@ class OMCache:
             return None
         return self.read_blob(manifest.get('mediainfo'))
 
-    def lookup_shared(self, tmdb_id):
+    def lookup_shared(self, kind, tmdb_id):
         """Reuse shared work-level artwork/tvshow.nfo across versions of the same TMDB entry."""
-        if type(tmdb_id) is not int or tmdb_id <= 0:
+        if kind not in ('movie', 'tv') or type(tmdb_id) is not int or tmdb_id <= 0:
             return {}
         row = self.db.execute(
-            """SELECT assets FROM om_entries WHERE tmdb_id=? AND instr(assets, '"nfo"')>0 ORDER BY created DESC LIMIT 1""",
-            (tmdb_id,),
+            """SELECT assets FROM om_entries WHERE tmdb_id=? AND instr(assets, '"nfo"')>0
+               AND CASE WHEN json_valid(identity) THEN json_extract(identity, '$[0]') END = ?
+               ORDER BY created DESC LIMIT 1""",
+            (tmdb_id, kind),
         ).fetchone()
         if not row:
             return {}

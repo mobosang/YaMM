@@ -41,19 +41,32 @@ async def cloud_folder_at(cloud, path, cache):
 class DirectoryClear:
     def __init__(self, store, cloud):
         self.store, self.cloud = store, cloud
+        self.store.execute("""CREATE INDEX IF NOT EXISTS cleanup_by_parent ON jobs(target_id)
+            WHERE status='success' AND cleanup_state IN ('pending','blocked') AND cleanup_task=''""")
         self.reconcile_completed()
 
-    def reconcile_completed(self):
-        """Only a confirmed successful clear receipt can settle overlapping cleanup."""
-        completed = {}
-        for part in self.store.rows("SELECT c.parent_id,p.ids FROM directory_clear_parts p JOIN directory_clears c ON c.id=p.clear_id WHERE p.state='done'"):
-            completed.setdefault(part['parent_id'], set()).update(json.loads(part['ids']))
-        for job in self.store.rows("SELECT * FROM jobs WHERE status='success' AND cleanup_state IN ('pending','blocked') AND cleanup_task=''"):
+    def reconcile_completed(self, parent=None, changed=None):
+        """On receipt, only reconcile affected jobs. On startup repair all interrupted updates."""
+        query = """SELECT id,target_id,cleanup_targets,cleanup_folder FROM jobs
+            WHERE status='success' AND cleanup_state IN ('pending','blocked') AND cleanup_task=''"""
+        if parent is not None:
+            query += ' AND target_id=?'
+        for job in self.store.rows(query, (parent,) if parent is not None else ()):
             try:
                 ids = {x['id'] for x in json.loads(job['cleanup_targets'])} if job['cleanup_targets'] else {job['cleanup_folder']}
             except (ValueError, KeyError, TypeError):
                 continue
-            if ids and '' not in ids and ids <= completed.get(job['target_id'], set()):
+            if not ids or '' in ids or (changed is not None and ids.isdisjoint(changed)):
+                continue
+            # A claim alone does not prove success. Match each ID to its specific completed part,
+            # including parts confirmed by a previous task and other batches in this task.
+            confirmed = self.store.rows("""SELECT DISTINCT claim.file_id FROM json_each(?) wanted
+                JOIN directory_clear_claims claim ON claim.file_id=wanted.value
+                JOIN directory_clears c ON c.id=claim.clear_id
+                JOIN directory_clear_parts p ON p.clear_id=c.id
+                JOIN json_each(p.ids) actual ON actual.value=claim.file_id
+                WHERE c.parent_id=? AND p.state='done'""", (json.dumps(list(ids)), job['target_id']))
+            if len(confirmed) == len(ids):
                 self.store.update_job(job['id'], cleanup_state='done', cleanup_error='已核实资源移入回收站',
                                       cleanup_completed_at=time.time())
 
@@ -154,6 +167,9 @@ class DirectoryClear:
         with self.store.db:
             self.store.db.execute("UPDATE directory_clear_parts SET state='done' WHERE clear_id=?", (token,))
             self.store.db.execute("UPDATE directory_clears SET state='done' WHERE id=?", (token,))
+        receipt, = self.store.rows("""SELECT parent_id,ids FROM directory_clears c
+            JOIN directory_clear_parts p ON p.clear_id=c.id WHERE c.id=?""", (token,))
+        self.reconcile_completed(receipt['parent_id'], json.loads(receipt['ids']))
         self.cloud.history_cache.clear()
         return True
 
@@ -200,6 +216,9 @@ class DirectoryClear:
         return None
 
     def finish_organizer_empty(self, organizer, job, item, state, message, level='warning'):
+        # During read-only preflight a profile can be removed and its run ID reused.
+        if self.store.rows("SELECT 1 FROM directory_clears WHERE id=? AND state='blocked'", (job['id'],)):
+            return
         self.stop(job['id'], state, message if level == 'warning' else '')
         run_id = job['organizer_run_id']
         message = f'{message}：{item["path"]}'
@@ -275,8 +294,9 @@ class DirectoryClear:
             if not self.organizer_empty_config(organizer, job, item):
                 self.finish_organizer_empty(organizer, job, item, 'blocked', '整理方案或光鸭账号已变化，保留原目录')
                 return
-            if not self.store.rows(f'SELECT 1 FROM organizer_runs r WHERE id=? AND {_EMPTY_SCAN_CAN_SUBMIT}',
-                                   (job['organizer_run_id'],)):
+            if not self.store.rows(f"""SELECT 1 FROM organizer_runs r JOIN directory_clears c
+                    ON c.organizer_run_id=r.id WHERE c.id=? AND c.state='organizer_empty'
+                    AND {_EMPTY_SCAN_CAN_SUBMIT}""", (token,)):
                 return
             self.store.execute('UPDATE directory_clears SET parent_id=? WHERE id=?', (parent, token))
             if not await self.submit_part(job, job['part'], [folder_id], organizer_owner=item['owner']):
@@ -299,7 +319,7 @@ class DirectoryClear:
                 self.store.execute('UPDATE directory_clear_parts SET next_at=? WHERE clear_id=?', (time.time()+60, token))
                 return
             self.store.execute("UPDATE directory_clear_parts SET state='done' WHERE clear_id=?", (token,))
-            self.reconcile_completed()
+            self.reconcile_completed(job['parent_id'], [item['id']])
             self.cloud.history_cache.clear()
         config = self.organizer_empty_config(organizer, job, item)
         if config:
@@ -372,7 +392,7 @@ class DirectoryClear:
             try:
                 if await self.cloud.task(part['task']):
                     self.store.execute("UPDATE directory_clear_parts SET state='done' WHERE clear_id=? AND part=?",(token,part['part']))
-                    self.reconcile_completed()
+                    self.reconcile_completed(job['parent_id'], json.loads(part['ids']))
                 else:
                     self.store.execute('UPDATE directory_clear_parts SET next_at=? WHERE clear_id=? AND part=?',(time.time()+60,token,part['part']))
             except TaskFailed:

@@ -117,8 +117,7 @@ func (s *Server) Handler() http.Handler {
 			writeJSON(w, http.StatusOK, map[string]any{"events": map[string]any{}, "connections": map[string]any{}})
 			return
 		}
-		events, conns := s.Watchers.DrainEvents()
-		writeJSON(w, http.StatusOK, map[string]any{"events": events, "connections": conns})
+		writeJSON(w, http.StatusOK, map[string]any{"connections": s.Watchers.Connections()})
 	})
 	return mux
 }

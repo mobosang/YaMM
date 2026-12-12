@@ -37,6 +37,16 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         self.clock = patch('app.telegram.time.time', return_value=1000)
         self.clock.start()
 
+    async def test_each_link_uses_its_own_code_and_queued_edits(self):
+        post = message(20, 950)
+        post.raw_text = '🎬 链接 提取码 AAA1\n密码 BBB2 https://guangyapan.com/s/two'
+        post.entities = [types.MessageEntityTextUrl(3, 2, 'https://guangyapan.com/s/one')]
+        for code in ('AAA1', 'CCC3'):
+            post.raw_text = post.raw_text.replace('AAA1', code)
+            await self.tg.message(SimpleNamespace(chat_id=5, message=post))
+            rows = self.store.rows('SELECT share_id,code FROM jobs ORDER BY share_id')
+            self.assertEqual([(r['share_id'], r['code']) for r in rows], [('one', code), ('two', 'BBB2')])
+
     async def asyncTearDown(self):
         self.clock.stop()
         self.store.db.close()

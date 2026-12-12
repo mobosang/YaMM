@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 import httpx
 import uvicorn
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -616,28 +616,26 @@ class NovaPlayRouterService:
                 self.effective_api_key(cfg),
             )
 
+    def _clear_go_cache(self):
+        try:
+            result = self.dataplane.post('/control/play-router/clear-cache', {})
+            count = result['cleared']
+            if type(count) is not int or count < 0:
+                raise ValueError('invalid cache count')
+            return count
+        except Exception as exc:
+            log.warning('Go router cache clear failed (%s)', type(exc).__name__)
+            raise HTTPException(503, '分流缓存清空未确认，请检查 Go 服务后重试') from None
+
     def clear_cache(self):
         if self.dataplane is not None and self.dataplane.active:
-            try:
-                return int(self.dataplane.post('/control/play-router/clear-cache', {}).get('cleared', 0))
-            except Exception as exc:
-                self.error = f'Go 数据面清缓存失败：{exc}'
-                return 0
-        if self._runtime is None:
-            return 0
-        return self._runtime.clear_cache()
+            return self._clear_go_cache()
+        return self._runtime.clear_cache() if self._runtime is not None else 0
 
     async def aclear_cache(self):
         if self.dataplane is not None and self.dataplane.active:
-            try:
-                res = await asyncio.to_thread(self.dataplane.post, '/control/play-router/clear-cache', {})
-                return int(res.get('cleared', 0))
-            except Exception as exc:
-                self.error = f'Go 数据面清缓存失败：{exc}'
-                return 0
-        if self._runtime is None:
-            return 0
-        return self._runtime.clear_cache()
+            return await asyncio.to_thread(self._clear_go_cache)
+        return self._runtime.clear_cache() if self._runtime is not None else 0
 
     async def apply(self, config=None, *, config_ver=None):
         cfg = config if config is not None else self.config()

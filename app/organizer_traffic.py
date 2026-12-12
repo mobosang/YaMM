@@ -568,7 +568,7 @@ class OrganizerTraffic:
         page = min(page, pages)
         rows = self.store.rows(
             f'''SELECT plan_id, source, state, probe_status, probe_bytes, om_status, notice_status, updated
-                FROM strm_items {where} ORDER BY updated DESC, source LIMIT ? OFFSET ?''',
+                FROM strm_items {where} ORDER BY updated DESC, source, plan_id LIMIT ? OFFSET ?''',
             (*params, page_size, (page - 1) * page_size),
         )
         paths = [row['source'] for row in rows]
@@ -577,18 +577,20 @@ class OrganizerTraffic:
         if paths:
             placeholders = ','.join('?' for _ in paths)
             for rec in self.store.rows(
-                f'''SELECT destination, MAX(updated) AS organized_at FROM organizer_files
-                    WHERE state='done' AND destination IN ({placeholders}) GROUP BY destination''',
-                paths,
+                f"""SELECT f.destination, p.id AS plan_id, MAX(f.updated) AS organized_at
+                    FROM organizer_files f JOIN strm_plans p
+                      ON f.profile_id=json_extract(p.settings,'$.profile_id')
+                    WHERE f.state='done' AND f.destination IN ({placeholders})
+                    GROUP BY p.id,f.destination""", paths,
             ):
-                organized_map[rec['destination']] = rec['organized_at']
+                organized_map[rec['plan_id'], rec['destination']] = rec['organized_at']
             for rec in self.store.rows(
-                f'''SELECT source, COALESCE(SUM(bytes), 0) AS bytes, COUNT(*) AS reads,
-                    COALESCE(SUM(CASE WHEN bytes IS NULL THEN 1 ELSE 0 END), 0) AS unknown
-                    FROM strm_onemedia_reads WHERE source IN ({placeholders}) GROUP BY source''',
-                paths,
+                f"""SELECT r.plan_id, a.source, COALESCE(SUM(a.bytes), 0) AS bytes, COUNT(*) AS reads,
+                    SUM(a.bytes IS NULL) AS unknown
+                    FROM strm_onemedia_reads a JOIN strm_runs r ON r.id=a.run_id
+                    WHERE a.source IN ({placeholders}) GROUP BY r.plan_id,a.source""", paths,
             ):
-                onemedia_map[rec['source']] = rec
+                onemedia_map[rec['plan_id'], rec['source']] = rec
         link_cache_available = link_cache is not None
         link_events = {}
         if link_cache is not None and paths:
@@ -599,7 +601,8 @@ class OrganizerTraffic:
         items = []
         for row in rows:
             source = row['source']
-            om_rec = onemedia_map.get(source)
+            key = row['plan_id'], source
+            om_rec = onemedia_map.get(key)
             if om_rec:
                 onemedia_bytes = int(om_rec['bytes'] or 0)
                 onemedia_reads = int(om_rec['reads'] or 0)
@@ -631,7 +634,8 @@ class OrganizerTraffic:
                 'source': source,
                 'name': source.rsplit('/', 1)[-1],
                 'updated': row['updated'],
-                'organized_at': organized_map.get(source),
+                'plan_id': row['plan_id'],
+                'organized_at': organized_map.get(key),
                 'organize_bytes': 0,
                 'om_status': row['om_status'] or '',
                 'probe_status': row['probe_status'] or '',
@@ -653,6 +657,8 @@ class OrganizerTraffic:
             'page': page,
             'pages': pages,
             'page_size': page_size,
+            # CD2 link events carry a path only and must not be summed across plans.
+            'nova_event_scope': 'path',
             'link_cache_available': link_cache_available,
             'items': items,
         }

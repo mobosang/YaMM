@@ -1639,6 +1639,29 @@ tv:
             self.assertEqual((c2.tmdb, c2.episodes, m2['title']), (95001, (2,), '庆余年'))
             self.assertEqual(tv_searches_after_ep1, tv_searches_after_ep2)
 
+    async def test_series_cache_does_not_reuse_different_release_year(self):
+        def handler(request):
+            if request.url.path in ('/3/tv/241', '/3/tv/242'):
+                fid = int(request.url.path.rsplit('/', 1)[1])
+                year = 2024 if fid == 241 else 1999
+                return httpx.Response(200, json={'id': fid, 'name': '样本剧', 'first_air_date': f'{year}-01-01'})
+            if '/season/' in request.url.path:
+                return httpx.Response(200, json={'air_date': '2025-01-01',
+                                                'episodes': [{'episode_number': 1}, {'episode_number': 2}]})
+            return httpx.Response(200, json={'results': []})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            folder = '/光鸭云盘/待整理/混放目录/样本剧'
+            for fid, first, other in ((241, 2024, 1999), (242, 1999, 2024)):
+                lookup = TMDB(client, {'tmdb_token': 'test-token'}, Rules([RULES], '', ''))
+                await lookup.recognize(Entry(f'{folder} ({first}) S02E01 [tmdbid-{fid}].mkv', 'a', size=100))
+                self.assertTrue(lookup.series_cache)
+                with self.assertRaises(Review):
+                    await lookup.recognize(Entry(f'{folder} ({other}) S02E02.mkv', 'b', size=100))
+                for year, season in ((2025, 2), (first, 1)):
+                    clues, _ = await lookup.recognize(Entry(f'{folder} ({year}) S0{season}E02.mkv', 'c', size=100))
+                    self.assertEqual(clues.tmdb, fid)
+
     async def test_ai_disambiguates_colliding_tmdb_candidates_and_rejects_hallucinated_ids(self):
         ai_reply = {'media_type': 'movie', 'id': 2002}
 

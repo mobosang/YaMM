@@ -2,12 +2,15 @@ package strmio
 
 import (
 	"context"
+	"database/sql"
+
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	_ "modernc.org/sqlite"
 	"net"
 	"net/http"
 	"net/url"
@@ -272,6 +275,7 @@ func (d *Downloader) DownloadToFile(ctx context.Context, req DownloadRequest) (D
 
 // WatcherSpec defines one STRM push plan's CD2 subscription.
 type WatcherSpec struct {
+	Epoch    string `json:"epoch"`
 	PlanID   int    `json:"plan_id"`
 	CD2URL   string `json:"cd2_url"`
 	CD2Token string `json:"cd2_token"`
@@ -405,18 +409,22 @@ type WatcherManager struct {
 	mu          sync.Mutex
 	watchers    map[int]*managedWatcher
 	connections map[int]string
-	events      map[int][]ChangeEvent
-	overflowed  map[int]bool
+	db          *sql.DB
 }
 
-// NewWatcherManager constructs an empty CD2 push watcher manager.
-func NewWatcherManager() *WatcherManager {
+// The Python service owns the schema. Push delivery and consumer acknowledgement
+// use the shared WAL, independent of the lifetime of an HTTP control response.
+func NewWatcherManager(statePath string) (*WatcherManager, error) {
+	db, err := sql.Open("sqlite", statePath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
 	return &WatcherManager{
 		watchers:    make(map[int]*managedWatcher),
 		connections: make(map[int]string),
-		events:      make(map[int][]ChangeEvent),
-		overflowed:  make(map[int]bool),
-	}
+		db:          db,
+	}, nil
 }
 
 // SyncWatchers reconciles running push watchers to match specs.
@@ -438,10 +446,6 @@ func (m *WatcherManager) SyncWatchers(specs []WatcherSpec) {
 			toStop = append(toStop, w)
 			delete(m.watchers, id)
 			delete(m.connections, id)
-			if !ok {
-				delete(m.events, id)
-				delete(m.overflowed, id)
-			}
 		}
 	}
 	for id, sp := range desired {
@@ -475,24 +479,19 @@ func (m *WatcherManager) setConn(planID int, text string) {
 
 const maxQueuedEventsPerPlan = 500
 
-func (m *WatcherManager) pushEvent(planID int, ev ChangeEvent) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	w, ok := m.watchers[planID]
-	if !ok {
-		return
-	}
-	if m.overflowed[planID] {
-		return
-	}
-	q := m.events[planID]
-	if len(q) >= maxQueuedEventsPerPlan {
-		// Collapse burst overflow into a full source directory rescan instead of dropping earlier events.
-		m.overflowed[planID] = true
-		m.events[planID] = []ChangeEvent{{Path: w.spec.Source, IsDirectory: true}}
-		return
-	}
-	m.events[planID] = append(q, ev)
+func (m *WatcherManager) pushEvent(ctx context.Context, sp WatcherSpec, ev ChangeEvent) error {
+	// A single statement serializes overflow checks with the consumer. Once
+	// full, a root event covers subsequent changes until Python takes the batch.
+	_, err := m.db.ExecContext(ctx, `
+		INSERT INTO strm_push_inbox(plan_id,epoch,path,new_path,directory)
+		SELECT ?,?,CASE WHEN n=? THEN ? ELSE ? END,
+			CASE WHEN n=? THEN '' ELSE ? END, CASE WHEN n=? THEN 1 ELSE ? END
+		FROM (SELECT COUNT(*) n FROM strm_push_inbox WHERE plan_id=?)
+		WHERE n<=? AND EXISTS (SELECT 1 FROM strm_plans WHERE id=? AND push_epoch=?)`,
+		sp.PlanID, sp.Epoch, maxQueuedEventsPerPlan, sp.Source, ev.Path,
+		maxQueuedEventsPerPlan, ev.NewPath, maxQueuedEventsPerPlan, ev.IsDirectory,
+		sp.PlanID, maxQueuedEventsPerPlan, sp.PlanID, sp.Epoch)
+	return err
 }
 
 func (m *WatcherManager) runWatcher(ctx context.Context, w *managedWatcher) {
@@ -576,32 +575,37 @@ func (m *WatcherManager) streamOnce(ctx context.Context, sp WatcherSpec) error {
 		}
 		if ev, ok := DecodePushMessage(raw); ok {
 			if underPrefix(ev.Path, sp.Source) || (ev.NewPath != "" && underPrefix(ev.NewPath, sp.Source)) {
-				m.pushEvent(sp.PlanID, ev)
+				retried := false
+				for m.pushEvent(ctx, sp, ev) != nil {
+					retried = true
+					m.setConn(sp.PlanID, "推送写入失败，等待重试（Go）")
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-time.After(time.Second):
+					}
+				}
+				if retried {
+					m.setConn(sp.PlanID, "已监听 CD2 推送（Go）")
+				}
 			}
 		}
 	}
 }
 
-// DrainEvents returns and clears queued events along with current connection labels.
-func (m *WatcherManager) DrainEvents() (map[int][]ChangeEvent, map[int]string) {
+// Connections returns a snapshot without consuming pending notifications.
+func (m *WatcherManager) Connections() map[int]string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	evs := make(map[int][]ChangeEvent, len(m.events))
-	for id, list := range m.events {
-		if len(list) > 0 {
-			evs[id] = list
-			delete(m.events, id)
-		}
-		delete(m.overflowed, id)
-	}
 	conns := make(map[int]string, len(m.connections))
 	for id, c := range m.connections {
 		conns[id] = c
 	}
-	return evs, conns
+	return conns
 }
 
 // StopAll shuts down all active CD2 push watchers.
 func (m *WatcherManager) StopAll() {
 	m.SyncWatchers(nil)
+	_ = m.db.Close()
 }

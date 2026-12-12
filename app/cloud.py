@@ -139,6 +139,7 @@ class Cloud:
         seen = set()
         cursor = None
         cursors = set()
+        expected_total = None
         for page in range(10000):
             paging = ({'cursor': cursor} if cursor else {}) if cursor_mode else {'page': page}
             data = await self.call(path, {**payload, **paging, 'pageSize': 100})
@@ -155,8 +156,8 @@ class Cloud:
                     rows = []
             if not isinstance(rows, list):
                 raise CloudError('文件列表字段无法识别，需核对接口')
-            ids = [str(x.get('id', x.get('fileId', ''))) for x in rows]
-            if any(not x or x in seen for x in ids):
+            ids = [str(x.get('id') or x.get('fileId') or '') for x in rows]
+            if len(set(ids)) != len(ids) or any(not x or x in seen for x in ids):
                 raise CloudError('文件分页返回重复或缺少 ID，已停止以避免漏转存')
             seen.update(ids)
             items.extend(rows)
@@ -167,9 +168,25 @@ class Cloud:
                 if not cursor or cursor in cursors or not rows:
                     raise CloudError('分页游标异常，已停止以避免漏转存')
                 cursors.add(cursor)
-            # A full final page is followed by {"total": N} without a list field.
-            elif len(rows) < 100 or (isinstance(data.get('total'), int) and len(items) == data['total']):
-                return items
+            else:
+                # A short page must not turn a partial tree into a verified empty directory.
+                total = data.get('total')
+                if total is not None:
+                    if isinstance(total, str) and total.isdecimal():
+                        total = int(total)
+                    if type(total) is not int or total < 0 or expected_total not in (None, total):
+                        raise CloudError('目录分页总数异常，无法完整核对')
+                    expected_total = total
+                more = data.get('hasMore')
+                if more is not None and type(more) is not bool:
+                    raise CloudError('目录分页标志异常，无法完整核对')
+                finished = len(rows) < 100 or more is False or len(items) == expected_total
+                if len(rows) > 100 or (expected_total is not None and len(items) > expected_total):
+                    raise CloudError('目录分页数量异常，无法完整核对')
+                if finished:
+                    if more or expected_total not in (None, len(items)):
+                        raise CloudError('目录分页不完整，无法核对全部文件')
+                    return items
         raise CloudError('文件列表超过分页上限')
 
     async def folders(self, parent=''):
