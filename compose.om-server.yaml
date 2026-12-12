@@ -8,8 +8,7 @@ services:
     restart: unless-stopped
     user: "${PUID:-65532}:${PGID:-65532}"
     environment:
-      YAMM_OM_TOKEN: ${YAMM_OM_TOKEN:?set OM read key}
-      YAMM_OM_WRITE_TOKEN: ${YAMM_OM_WRITE_TOKEN:?set OM write key}
+      YAMM_OM_TOKEN: ${YAMM_OM_TOKEN:?set OM API key}
       YAMM_OM_ADMIN_TOKEN: ${YAMM_OM_ADMIN_TOKEN:?set OM admin key}
     volumes:
       - ${YAMM_OM_DATA:-./om-server-data}:/data

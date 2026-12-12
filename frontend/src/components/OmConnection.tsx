@@ -22,13 +22,12 @@ export interface OmStatus {
   progress: null | {
     pending: number
     retrying: number
-    history: null | { started: number; total: number; sent: number; conflicts: number; skipped: number }
   }
 }
 
 type TestResult = { ms: number; writable: boolean; clients: boolean }
 type Mode = OmStatus["mode"] | "environment"
-const modes: [Mode, string][] = [["local", "仅本地"], ["read", "远程只读"], ["write", "远程读写"], ["environment", "环境变量"]]
+const modes: [Mode, string][] = [["local", "仅本地"], ["write", "远程读写"], ["read", "远程只读"], ["environment", "环境变量"]]
 
 export function OmConnection({ status, close, saved }: {
   status: OmStatus; close: () => void; saved: (value: OmStatus) => void
@@ -36,7 +35,6 @@ export function OmConnection({ status, close, saved }: {
   const [mode, setMode] = React.useState<Mode>(status.from_env ? "environment" : status.mode)
   const [url, setUrl] = React.useState(status.url)
   const [token, setToken] = React.useState("")
-  const [writeToken, setWriteToken] = React.useState("")
   const [busy, setBusy] = React.useState<"test" | "settings" | null>(null)
   const [error, setError] = React.useState("")
   const [test, setTest] = React.useState<TestResult | null>(null)
@@ -48,7 +46,7 @@ export function OmConnection({ status, close, saved }: {
     if (busy) return
     resetFeedback()
     setBusy(action)
-    const payload = custom ? { mode, url: url.trim(), token, write_token: mode === "write" ? writeToken : "" } : { mode }
+    const payload = custom ? { mode, url: url.trim(), token } : { mode }
     const options = { method: "POST", body: JSON.stringify(payload) }
     try {
       if (action === "test") {
@@ -84,7 +82,7 @@ export function OmConnection({ status, close, saved }: {
         </div>
         {mode === "local" && <p className="text-muted-foreground">保存后停止远程查询和回填，清除页面保存的连接设置。本地缓存及待回填队列保留。</p>}
         {mode === "environment" && <p className="break-all text-muted-foreground">
-          使用容器中的 YAMM_OM_URL 和令牌。保存后将清除页面设置，改为跟随环境变量。
+          使用容器中的 YAMM_OM_URL 和 YAMM_OM_TOKEN。保存后将清除页面设置，改为跟随环境变量。
           {status.from_env && status.url && <span className="mt-1 block font-mono">{status.url}</span>}
         </p>}
         {custom && <>
@@ -93,17 +91,13 @@ export function OmConnection({ status, close, saved }: {
               value={url} onChange={e => setUrl(e.target.value)} />
             <span className="text-xs text-muted-foreground">无需填写 API 路径。跨主机建议使用 HTTPS。</span>
           </label>
-          <label className="grid gap-1.5">读取令牌
+          <label className="grid gap-1.5">API Key
             <Input type="password" autoComplete="new-password" value={token} onChange={e => setToken(e.target.value)}
-              placeholder={same ? "已配置，留空保持不变" : "输入远程读取令牌"} />
+              placeholder={same ? "已配置，留空保持不变" : "输入服务端签发的 API Key"} />
           </label>
-          {mode === "write" && <label className="grid gap-1.5">写入令牌
-            <Input type="password" autoComplete="new-password" value={writeToken} onChange={e => setWriteToken(e.target.value)}
-              placeholder={same && status.mode === "write" ? "已配置，留空保持不变" : "需与读取令牌不同"} />
-          </label>}
           <p className="text-xs leading-relaxed text-muted-foreground">
-            令牌至少 24 个字符。更换地址需重新输入令牌。
-            {mode === "write" ? "确认归档和生成 STRM 后自动回填新增资料，历史缓存需手动同步。" : "只查询及下载远程素材，停止向远程库上传。"}
+            一把 API Key 用于查询和回填，更换服务地址需重新填写。
+            {mode === "write" ? "本地和远程都没有记录时，整理入库成功后自动上传该条记录和素材。不上传历史库。" : "只查询及下载远程素材，停止向远程库上传。"}
           </p>
         </>}
       </fieldset>
@@ -116,19 +110,19 @@ export function OmConnection({ status, close, saved }: {
 }
 
 type Client = { id: string; name: string; writable: boolean; created: number }
-type Issued = { client: Client; token: string; write_token: string }
+type Issued = { client: Client; token: string }
 
 export function OmClients({ url, close }: { url: string; close: () => void }) {
   const [admin, setAdmin] = React.useState("")
   const [list, setList] = React.useState<Client[] | null>(null)
   const [issued, setIssued] = React.useState<Issued | null>(null)
   const [name, setName] = React.useState("")
-  const [writable, setWritable] = React.useState(false)
+  const [writable, setWritable] = React.useState(true)
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
 
   async function act(action: "list" | "create" | "revoke", client?: Client) {
-    if (busy || (client && !window.confirm(`撤销「${client.name}」的访问权限？该客户端的所有令牌将立即失效。`))) return
+    if (busy || (client && !window.confirm(`撤销「${client.name}」的访问权限？该客户端的 API Key 将立即失效。`))) return
     setBusy(true)
     setError("")
     const payload = { action, url, admin_token: admin.trim(), name: name.trim(), writable, client_id: client?.id }
@@ -139,7 +133,7 @@ export function OmClients({ url, close }: { url: string; close: () => void }) {
         setIssued(result)
         setList(prev => [result.client, ...(prev ?? [])])
         setName("")
-        setWritable(false)
+        setWritable(true)
       } else if (action === "revoke") {
         await api("/api/om-cache/clients", options)
         setList(prev => prev?.filter(item => item.id !== client?.id) ?? [])
@@ -157,7 +151,7 @@ export function OmClients({ url, close }: { url: string; close: () => void }) {
 
   return createPortal(
     <Sheet open title="客户端管理" onOpenChange={v => {
-      if (!v && !busy && (!issued || window.confirm("新令牌只显示一次，确认已保存并关闭？"))) close()
+      if (!v && !busy && (!issued || window.confirm("API Key 只显示一次，确认已保存并关闭？"))) close()
     }}>
       <div className="break-all text-xs text-muted-foreground">远程服务 <span className="font-mono">{url}</span></div>
       {!list ? (
@@ -173,13 +167,11 @@ export function OmClients({ url, close }: { url: string; close: () => void }) {
         </form>
       ) : issued ? (
         <div className="space-y-3 rounded-lg border border-border p-3 text-[13px]">
-          <p className="break-all font-medium">{issued.client.name} 的令牌只显示一次，请立即保存。</p>
-          {([["读取令牌", issued.token], ["写入令牌", issued.write_token]] as const).map(([label, value]) => value && (
-            <label key={label} className="grid gap-1.5">{label}
-              <Input readOnly className="font-mono text-xs" value={value} onFocus={e => e.target.select()} />
-            </label>
-          ))}
-          <Button type="button" onClick={() => setIssued(null)}>已保存令牌</Button>
+          <p className="break-all font-medium">{issued.client.name} 的 API Key 只显示一次，请立即保存。</p>
+          <label className="grid gap-1.5">API Key
+            <Input readOnly className="font-mono text-xs" value={issued.token} onFocus={e => e.target.select()} />
+          </label>
+          <Button type="button" onClick={() => setIssued(null)}>已保存 API Key</Button>
         </div>
       ) : (
         <>
@@ -191,7 +183,7 @@ export function OmClients({ url, close }: { url: string; close: () => void }) {
               <div className="flex items-center gap-2 text-xs">
                 <Switch aria-label="允许写入" checked={writable} disabled={busy} onCheckedChange={setWritable} /> 允许写入
               </div>
-              <Button type="submit" disabled={busy || !name.trim()}><Plus /> 签发令牌</Button>
+              <Button type="submit" disabled={busy || !name.trim()}><Plus /> 签发 API Key</Button>
             </div>
           </form>
           <div className="divide-y divide-border border-t border-border">

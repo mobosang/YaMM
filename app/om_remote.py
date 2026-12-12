@@ -23,6 +23,7 @@ MAX_RECORD = 2 * 1024 * 1024
 DETAIL = frozenset((*ARCHIVE_DETAIL_FIELDS, *ARCHIVE_DETAIL_PARTS))
 REMOTE_ERRORS = (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError, RecursionError, sqlite3.Error)
 DIGEST = re.compile('[0-9a-f]{64}')
+CONTRIBUTION_TTL = 24 * 3600
 
 
 class RateLimited(Exception):
@@ -47,7 +48,7 @@ class InvalidLocalAsset(ValueError):
     """A missing or corrupt source blob cannot be repaired by a network retry."""
 
 
-def validate_peer(url, token, write_token=''):
+def validate_peer(url, token):
     try:
         parsed = urlsplit(url)
         if (parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username is not None
@@ -56,9 +57,12 @@ def validate_peer(url, token, write_token=''):
             raise ValueError
     except (ValueError, httpx.InvalidURL):
         raise ValueError('请填写完整的 HTTP 或 HTTPS 服务根地址，不含凭据、参数和 API 路径') from None
-    if (len(token) < 24 or (write_token and (len(write_token) < 24 or token == write_token))
-            or any(not 33 <= ord(c) <= 126 for c in token + write_token)):
-        raise ValueError('读写令牌需分别使用至少 24 个可见 ASCII 字符，且不能相同')
+    if not 24 <= len(token) <= 1024 or any(not 33 <= ord(c) <= 126 for c in token):
+        raise ValueError('API Key 需包含 24 至 1024 个可见 ASCII 字符')
+
+
+def _identity_key(identity):
+    return identity_key(identity['media_type'], identity['tmdb_id'], identity['season'], identity['episodes'])
 
 
 def checked_record(raw, fingerprint):
@@ -76,8 +80,7 @@ def checked_record(raw, fingerprint):
         raise ValueError('invalid OM fingerprint')
     identity, detail, assets = (record.get(k) for k in ('identity', 'archive_metadata', 'assets'))
     if (not isinstance(identity, dict) or set(identity) != {'media_type', 'tmdb_id', 'season', 'episodes'}
-            or not resource_identity(identity_key(identity['media_type'], identity['tmdb_id'],
-                                                  identity['season'], identity['episodes']))):
+            or not resource_identity(_identity_key(identity))):
         raise ValueError('invalid OM identity')
     if (not isinstance(detail, dict)
             or ('id' in detail and (type(detail['id']) is not int or detail['id'] != identity['tmdb_id']))
@@ -112,12 +115,12 @@ def checked_record(raw, fingerprint):
 
 
 class OMRemote:
-    def __init__(self, cache, url, token, write_token='', *, transport=None, attach=True):
-        validate_peer(url, token, write_token)
+    def __init__(self, cache, url, token, *, writable=True, transport=None, attach=True):
+        validate_peer(url, token)
         self.cache = cache
         self.url = url.rstrip('/')
         self.peer = hashlib.sha256(url.rstrip('/').encode()).hexdigest()
-        self.token, self.write_token = token, write_token
+        self.token, self.writable = token, writable
         self.wake = asyncio.Event()
         self.locks = [asyncio.Lock() for _ in range(16)]
         self.recent = OrderedDict()
@@ -126,26 +129,24 @@ class OMRemote:
         # Keep service-wide and per-operation backoffs separate. A depleted
         # lookup quota must not stop imports or the background publisher.
         self.limited_until = {}
-        self.limit_key = hashlib.sha256((self.peer + ':' + token + ':' + write_token).encode()).hexdigest()
+        self.limit_key = hashlib.sha256((self.peer + ':' + token).encode()).hexdigest()
         cache.db.execute('''CREATE TABLE IF NOT EXISTS om_remote_limits (
             account TEXT NOT NULL, scope TEXT NOT NULL, due REAL NOT NULL,
             PRIMARY KEY(account,scope)) WITHOUT ROWID''')
         for scope, due in cache.db.execute('SELECT scope,due FROM om_remote_limits WHERE account=? AND due>?',
                                            (self.limit_key, time.time())):
             self.limited_until[scope] = time.monotonic() + max(0, due - time.time())
-        if write_token:
-            cache.db.execute('''CREATE TABLE IF NOT EXISTS om_publish_queue (
-                peer TEXT NOT NULL, sha1 TEXT NOT NULL, version INTEGER NOT NULL,
-                due REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, history INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY(peer,sha1)
+        if writable:
+            # The legacy outbox (including history=0) had no proof of an archive
+            # following a miss. Never replay or migrate those uploads.
+            cache.db.execute('''CREATE TABLE IF NOT EXISTS om_contributions (
+                account TEXT NOT NULL, sha1 TEXT NOT NULL, hash_type INTEGER NOT NULL,
+                size INTEGER NOT NULL, identity TEXT NOT NULL, expires REAL NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1, due REAL, attempts INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(account,sha1)
             ) WITHOUT ROWID''')
-            if 'history' not in {r['name'] for r in cache.db.execute('PRAGMA table_info(om_publish_queue)')}:
-                cache.db.execute('ALTER TABLE om_publish_queue ADD COLUMN history INTEGER NOT NULL DEFAULT 0')
-            cache.db.execute('CREATE INDEX IF NOT EXISTS om_publish_due ON om_publish_queue(peer,due)')
-            cache.db.execute('''CREATE TABLE IF NOT EXISTS om_history_runs (
-                peer TEXT PRIMARY KEY, started REAL NOT NULL, total INTEGER NOT NULL,
-                sent INTEGER NOT NULL DEFAULT 0, conflicts INTEGER NOT NULL DEFAULT 0, skipped INTEGER NOT NULL DEFAULT 0
-            ) WITHOUT ROWID''')
+            cache.db.execute('CREATE INDEX IF NOT EXISTS om_contributions_due ON om_contributions(account,due)')
+            cache.db.execute('CREATE INDEX IF NOT EXISTS om_contributions_expiry ON om_contributions(expires)')
         self.client = httpx.AsyncClient(base_url=url.rstrip('/') + '/api/om-cache/', trust_env=False,
                                         follow_redirects=False, timeout=httpx.Timeout(8, connect=1),
                                         transport=transport, headers={'Accept-Encoding': 'identity'})
@@ -203,15 +204,20 @@ class OMRemote:
     async def _request(self, scope, method, path, *, limit=MAX_RECORD, **kwargs):
         if self.client.is_closed:
             raise ValueError('OM connection changed')
-        token = self.token if method == 'GET' else self.write_token
-        async with self.client.stream(method, path, headers={'Authorization': 'Bearer ' + token}, **kwargs) as response:
+        if method == 'PUT' and not self.writable:
+            raise ValueError('read-only OM connection')
+        async with self.client.stream(method, path, headers={'Authorization': 'Bearer ' + self.token}, **kwargs) as response:
             if response.status_code == 429:
                 if response.headers.get('X-OM-Limit-Scope') == 'global':
                     scope = 'global'
                 self._throttle(scope, retry_seconds(response.headers.get('Retry-After')))
                 raise RateLimited
-            if method == 'PUT' and response.status_code in (204, 409):
+            if method == 'PUT' and response.status_code in (204, 409, 412):
                 return response.status_code, None
+            if method == 'PUT' and response.status_code in (400, 401, 403, 413, 415, 422):
+                raise InvalidLocalAsset('OM server rejected the record or asset')
+            if method == 'GET' and response.status_code != 200:
+                raise ValueError('unexpected OM lookup response')
             if not (method == 'PUT' and response.status_code == 428):
                 response.raise_for_status()
             buf = bytearray()
@@ -221,52 +227,65 @@ class OMRemote:
                     raise ValueError('oversized OM reply')
             return response.status_code, bytes(buf)
 
-    async def _lookup(self, typ, sha, size):
+    async def _query(self, typ, sha, size):
+        """Distinguish a successful empty response from an unavailable service."""
         key = typ, sha, size
         async with self.locks[int(sha[0], 16)]:
             saved = self.recent.get(key)
             if saved and saved[0] > time.monotonic():
-                return saved[1]
+                return saved[1], saved[2]
             if time.monotonic() < self.retry_at:
-                return None
+                return None, False
             fp = dict(hash_type=typ, sha1=sha, size=size)
             try:
                 _, data = await self.request('GET', 'lookup', params=fp)
-                record = checked_record(json.loads(data), fp)
+                response = json.loads(data)
+                record = checked_record(response, fp)
+                missing = record is None and response == {'resource': None}
+                if record is None and not missing and not (
+                        set(response) == {'resource', 'writable'} and response['writable'] is False):
+                    raise ValueError('ambiguous OM miss')
             except RateLimited:
-                return None
+                return None, False
             except REMOTE_ERRORS:
                 self.retry_at = time.monotonic() + 15
                 log.warning('OM peer lookup failed, using local recognition (15s cooldown)')
-                return None
+                return None, False
             # Reuse discovery metadata for the STRM handoff, never image bytes.
             if len(data) <= 256 * 1024:
-                self.recent[key] = (time.monotonic() + (60 if record else 5), record)
+                self.recent[key] = (time.monotonic() + (60 if record else 5), record, missing)
                 self.recent.move_to_end(key)
                 if len(self.recent) > 64:
                     self.recent.popitem(last=False)
-            return record
+            return record, missing
+
+    async def _lookup(self, typ, sha, size):
+        record, _ = await self._query(typ, sha, size)
+        return record
 
     async def resolve(self, typ, sha, size, local):
         sha = fingerprint_sha1(typ, sha, size)
         if not sha or (local and local['archive_metadata'].get('id') == local['identity']['tmdb_id']
                        and DETAIL <= local['archive_metadata'].keys()):
-            return local
-        record = await self._lookup(typ, sha, size)
+            return local, None
+        if not local and self.cache.db.execute('SELECT 1 FROM om_entries WHERE sha1=?', (sha,)).fetchone():
+            return None, None
+        record, missing = await self._query(typ, sha, size)
         # An overlapping local archive may have been confirmed during the HTTP call.
         local = self.cache.lookup_resource(typ, sha, size)
-        if not record or self.cache.remote is not self:
-            return local
+        if self.cache.remote is not self:
+            return local, None
         if not local:
-            # A local SHA-1 with a different file size/type must not be reinterpreted.
             if self.cache.db.execute('SELECT 1 FROM om_entries WHERE sha1=?', (sha,)).fetchone():
-                return None
-            return record
-        if local['identity'] != record['identity']:
-            return local
+                return None, None
+            if missing and self.writable:
+                return None, dict(account=self.limit_key, fingerprint=[typ, sha, size], at=time.time())
+            return record, None
+        if not record or local['identity'] != record['identity']:
+            return local, None
         merged = merge_metadata(record['archive_metadata'], local['archive_metadata'])
         return {**local, 'archive_metadata': merged,
-                'assets': {**record['assets'], **local['assets']}}
+                'assets': {**record['assets'], **local['assets']}}, None
 
     def _stamp(self, digest):
         path = self.cache.blobs / digest[:2] / digest
@@ -283,13 +302,17 @@ class OMRemote:
             raise ValueError('corrupt OM asset')
         self.cache.put_blob(data, repair=True)
 
-    async def _asset(self, digest):
+    async def _asset(self, digest, *, download=True):
+        if not isinstance(digest, str) or not DIGEST.fullmatch(digest):
+            return False
         async with self.locks[int(digest[0], 16)]:
             stamp = self._stamp(digest)
             if stamp and self.verified.get(digest) == stamp:
                 self.verified.move_to_end(digest)
-                return
+                return True
             if not stamp or not await asyncio.to_thread(self.cache.read_blob, digest, verify=True):
+                if not download:
+                    return False
                 _, data = await self.request('GET', 'assets/' + digest, limit=MAX_ASSET_BYTES)
                 await asyncio.to_thread(self._install, digest, data)
                 stamp = self._stamp(digest)
@@ -298,6 +321,7 @@ class OMRemote:
             self.verified[digest] = stamp
             if len(self.verified) > 512:
                 self.verified.popitem(last=False)
+            return True
 
     async def fill(self, key, strm_name, *, need_media=False):
         """Fetch only an exact catalog match, after STRM has resolved the archive path."""
@@ -305,21 +329,32 @@ class OMRemote:
         sha = fingerprint_sha1(typ, sha, size)
         if not sha:
             return False
-        record = await self._lookup(typ, sha, size)
-        if not record or self.cache.remote is not self:
+        local = self.cache.lookup_resource(typ, sha, size)
+        if local and identity != _identity_key(local['identity']):
             return False
-        rid = record['identity']
-        manifest = record['assets']
-        if (identity != identity_key(rid['media_type'], rid['tmdb_id'], rid['season'], rid['episodes'])
-                or 'nfo' not in manifest or (need_media and 'mediainfo' not in manifest)):
+        if not local and self.cache.db.execute('SELECT 1 FROM om_entries WHERE sha1=?', (sha,)).fetchone():
             return False
+        previous = local['assets'] if local else {}
+        required = {'nfo', 'mediainfo'} if need_media else {'nfo'}
         try:
+            verified = {role: digest for role, digest in previous.items()
+                        if role in ROLES and await self._asset(digest, download=False)}
+            if required <= verified.keys() and len(verified) == len(previous):
+                return False
+            record = await self._lookup(typ, sha, size)
+            if not record or self.cache.remote is not self or identity != _identity_key(record['identity']):
+                return False
+            # Keep locally generated translations and artwork, even if the server
+            # stores different bytes. Only missing or damaged roles need a download.
+            manifest = {**record['assets'], **verified}
+            if not required <= manifest.keys() or manifest == verified:
+                return False
             async with asyncio.timeout(20):
-                for digest in dict.fromkeys(manifest.values()):
+                for digest in dict.fromkeys(v for k, v in manifest.items() if k not in verified):
                     await self._asset(digest)
                 if self.cache.remote is not self:
                     return False
-                return self.cache.accept_remote(key, strm_name, record)
+                return self.cache.accept_remote(key, strm_name, {**record, 'assets': manifest}, previous)
         except RateLimited:
             return False
         except REMOTE_ERRORS:
@@ -327,44 +362,34 @@ class OMRemote:
             log.warning('OM peer assets unavailable or invalid, falling back to normal STRM generation')
             return False
 
-    def enqueue(self, sha):
-        """Called inside the SQLite transaction that published a confirmed local record."""
-        if not self.write_token:
+    def confirm(self, key, miss):
+        """Only a newly confirmed archive can start a contribution, in the same transaction."""
+        typ, sha, size, identity = key
+        if (not self.writable or self.cache.remote is not self or not isinstance(miss, dict)
+                or miss.get('account') != self.limit_key or miss.get('fingerprint') != [typ, sha, size]
+                or type(miss.get('at')) not in (int, float) or not 0 <= time.time() - miss['at'] < CONTRIBUTION_TTL):
             return
-        self.cache.db.execute('''INSERT INTO om_publish_queue(peer,sha1,version,due) VALUES(?,?,1,0)
-            ON CONFLICT(peer,sha1) DO UPDATE SET version=version+1,due=0,attempts=0''', (self.peer, sha))
+        self.cache.db.execute('''INSERT OR REPLACE INTO om_contributions
+            (account,sha1,hash_type,size,identity,expires,due) VALUES(?,?,?,?,?,?,0)''',
+                              (self.limit_key, sha, typ, size, identity, miss['at'] + CONTRIBUTION_TTL))
         self.wake.set()
 
-    def start_history(self):
-        """Snapshot the current library in the same durable, versioned outbox as new exports."""
-        if not self.write_token or self.cache.remote is not self:
-            raise ValueError('请先启用远程写入')
-        db = self.cache.db
-        with db:
-            db.execute('BEGIN IMMEDIATE')
-            if db.execute('SELECT 1 FROM om_publish_queue WHERE peer=? AND history=1 LIMIT 1',
-                          (self.peer,)).fetchone():
-                raise ValueError('已有历史同步任务在执行')
-            # Give new entries (due=0) precedence. Keep retries and in-flight versions intact.
-            total = db.execute('''INSERT INTO om_publish_queue(peer,sha1,version,due,history)
-                      SELECT ?,sha1,1,1,1 FROM om_entries WHERE 1
-                      ON CONFLICT(peer,sha1) DO UPDATE SET history=1''', (self.peer,)).rowcount
-            if not total:
-                raise ValueError('本地缓存库暂无记录')
-            db.execute('INSERT OR REPLACE INTO om_history_runs(peer,started,total) VALUES(?,?,?)',
-                       (self.peer, time.time(), total))
-        self.wake.set()
-        return total
+    def complete_assets(self, key):
+        """A STRM export may complete an existing archive once, never start an upload."""
+        if not self.writable:
+            return
+        typ, sha, size, identity = key
+        if self.cache.db.execute('''UPDATE om_contributions SET version=2,due=0,attempts=0
+            WHERE account=? AND sha1=? AND hash_type=? AND size=? AND identity=? AND version=1 AND expires>?''',
+                                 (self.limit_key, sha, typ, size, identity, time.time())).rowcount:
+            self.wake.set()
 
     def progress(self):
-        if not self.write_token:
+        if not self.writable:
             return None
-        db = self.cache.db
-        queue = db.execute('''SELECT COUNT(*) pending,COUNT(*) FILTER(WHERE attempts>0) retrying
-                              FROM om_publish_queue WHERE peer=?''', (self.peer,)).fetchone()
-        run = db.execute('SELECT started,total,sent,conflicts,skipped FROM om_history_runs WHERE peer=?',
-                         (self.peer,)).fetchone()
-        return dict(**queue, history=dict(run) if run else None)
+        return dict(self.cache.db.execute('''SELECT COUNT(*) pending,COUNT(*) FILTER(WHERE attempts>0) retrying
+            FROM om_contributions WHERE account=? AND due IS NOT NULL AND expires>?''',
+                                          (self.limit_key, time.time())).fetchone())
 
     async def _send(self, record):
         path = 'resources/' + record['fingerprint']['sha1']
@@ -384,6 +409,8 @@ class OMRemote:
                 if code != 204:
                     raise ValueError('OM asset not accepted')
             status, _ = await self.request('PUT', path, json=record)
+        if status == 412:
+            return 'expired'
         if status == 409:
             log.warning('OM peer identity conflict for %.10s, both records preserved', record['fingerprint']['sha1'])
             return 'conflicts'
@@ -391,68 +418,69 @@ class OMRemote:
             raise ValueError('OM publication not confirmed')
         return 'sent'
 
-    def _already_shared(self, key, record):
-        # A confirmed archive can be a local copy of the very record we just read.
-        # Keep that lookup warm for STRM and avoid echoing it to the publisher.
-        saved = self.recent.get(key)
-        if not saved or saved[0] <= time.monotonic() or not saved[1]:
-            return False
-        remote = saved[1]
-        return (record['identity'] == remote['identity']
-                and record['assets'].items() <= remote['assets'].items()
-                and merge_metadata(remote['archive_metadata'], record['archive_metadata']) == remote['archive_metadata'])
-
     async def publish_next(self):
-        if self.limited_for('publish', 'upload'):
+        if not self.writable or self.cache.remote is not self or self.limited_for('publish', 'upload'):
             return False
         db = self.cache.db
-        row = db.execute('''SELECT q.sha1,q.version,q.attempts,e.hash_type,e.size FROM om_publish_queue q
-            LEFT JOIN om_entries e USING(sha1) WHERE peer=? AND due<=? ORDER BY due,sha1 LIMIT 1''',
-                         (self.peer, time.time())).fetchone()
+        now = time.time()
+        with db:
+            db.execute('DELETE FROM om_contributions WHERE expires<=?', (now,))
+        row = db.execute('''SELECT * FROM om_contributions WHERE account=? AND due<=?
+            ORDER BY due,sha1 LIMIT 1''', (self.limit_key, now)).fetchone()
         if not row:
             return False
-        guard = self.peer, row['sha1'], row['version']
+        guard = self.limit_key, row['sha1'], row['version'], row['expires']
+        where = ' WHERE account=? AND sha1=? AND version=? AND expires=?'
         outcome = 'skipped'
         try:
             key = row['hash_type'], row['sha1'], row['size']
             record = self.cache.lookup_resource(*key)
-            if record:
-                # Do not export local paths, raw release names, or application settings.
+            if record and _identity_key(record['identity']) == row['identity']:
                 try:
                     record = checked_record({'resource': record}, record['fingerprint'])
                 except ValueError as error:
                     raise InvalidLocalAsset from error
-                if self._already_shared(key, record):
-                    outcome = 'sent'
-                else:
-                    async with asyncio.timeout(45):
-                        outcome = await self._send(record)
-                    self.recent.pop(key, None)
+                async with asyncio.timeout(45):
+                    outcome = await self._send(record)
+                    if outcome == 'expired':
+                        # A server restart may have lost the preceding miss. Never
+                        # replace an intervening contribution by another user.
+                        self.recent.pop(key, None)
+                        existing, missing = await self._query(*key)
+                        if existing:
+                            outcome = 'skipped'
+                        elif missing:
+                            outcome = await self._send(record)
+                        elif self.limited_for('lookup'):
+                            raise RateLimited
+                        if outcome == 'expired':
+                            raise ValueError('OM miss not reconfirmed')
+                self.recent.pop(key, None)
         except RateLimited:
-            delay = self.limited_for('publish', 'upload')
+            delay = self.limited_for('publish', 'upload') or self.limited_for('lookup')
             with db:
-                db.execute('''UPDATE om_publish_queue SET attempts=attempts+1,due=?
-                           WHERE peer=? AND sha1=? AND version=?''', (time.time() + delay, *guard))
+                db.execute('UPDATE om_contributions SET attempts=attempts+1,due=?' + where,
+                           (time.time() + delay, *guard))
             return False
         except InvalidLocalAsset:
             log.warning('OM publication skipped, invalid or incomplete local entry %.10s', row['sha1'])
         except REMOTE_ERRORS:
             delay = min(1800, 15 * 2 ** min(row['attempts'], 7))
             with db:
-                db.execute('''UPDATE om_publish_queue SET attempts=attempts+1,due=?
-                           WHERE peer=? AND sha1=? AND version=?''', (time.time() + delay, *guard))
+                db.execute('UPDATE om_contributions SET attempts=attempts+1,due=?' + where,
+                           (time.time() + delay, *guard))
             log.warning('OM publication deferred for %ds', delay)
             return False
         with db:
-            done = db.execute('DELETE FROM om_publish_queue WHERE peer=? AND sha1=? AND version=? RETURNING history',
-                              guard).fetchone()
-            if done and done['history']:
-                db.execute('''UPDATE om_history_runs SET sent=sent+?,conflicts=conflicts+?,skipped=skipped+?
-                              WHERE peer=?''', (outcome == 'sent', outcome == 'conflicts', outcome == 'skipped', self.peer))
+            if row['version'] == 1 and outcome == 'sent':
+                # The first STRM export can add sidecars after the archive receipt.
+                db.execute('UPDATE om_contributions SET due=NULL,attempts=0' + where, guard)
+            else:
+                db.execute('DELETE FROM om_contributions' + where, guard)
         return True
 
     async def run(self):
-        while self.write_token:
+        while self.writable:
             self.wake.clear()
             try:
                 if await self.publish_next():

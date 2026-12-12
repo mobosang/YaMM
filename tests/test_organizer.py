@@ -23,6 +23,7 @@ from app.cleanup import targets_manifest
 from app.cloud import Cloud
 from app.directory_clear import DirectoryClear
 from app.om_cache import OMCache
+from app.om_remote import OMRemote
 from app.organizer import Organizer, ScanProgress, ScanRun, ScanStopped, organizer_scope
 from app.organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB, TMDBRequestPool
 from app.organizer_rules import Review, Rules, filename_quality, name_key, parse_name
@@ -165,6 +166,29 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan.scan()
         self.store.execute("UPDATE organizer_files SET created=0 WHERE state='waiting'")
         await self.scan.scan()
+
+    async def test_om_miss_with_unconfirmed_move_does_not_publish(self):
+        cache = OMCache(Path(self.directory.name) / 'om-cache')
+        self.addCleanup(cache.close)
+        calls = []
+
+        def miss(req):
+            calls.append(req.method)
+            return httpx.Response(200, json={'resource': None})
+
+        peer = OMRemote(cache, 'http://example.invalid', 'k' * 32, transport=httpx.MockTransport(miss))
+        self.addAsyncCleanup(peer.close)
+        self.scan.om_cache = cache
+        self.scan.save({'stable_seconds': 0})
+        path = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) [tmdbid-18289].mkv'
+        self.drive.add(path, 'file-id')
+        self.drive.entries[path] = replace(self.drive.entries[path], optical_hash=(3, 'a' * 40))
+        self.drive.fail_before = path
+        await self.scan.scan()
+        self.assertEqual(self.store.rows('SELECT state FROM organizer_files'), [{'state': 'uncertain'}])
+        self.assertEqual(peer.progress()['pending'], 0)
+        self.assertFalse(await peer.publish_next())
+        self.assertEqual(calls, ['GET'])
 
     async def test_legacy_optical_cache_backfills_known_movie_once_and_then_organizes_without_tmdb(self):
         cache = OMCache(Path(self.directory.name) / 'om-cache')

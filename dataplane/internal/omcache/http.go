@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -32,11 +33,14 @@ func failure(w http.ResponseWriter, err error) {
 }
 
 func queryFingerprint(r *http.Request) (Fingerprint, error) {
-	q := r.URL.Query()
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil || len(q) != 3 || len(q["hash_type"]) != 1 || len(q["size"]) != 1 || len(q["sha1"]) != 1 {
+		return Fingerprint{}, errInvalid
+	}
 	typ, _ := strconv.Atoi(q.Get("hash_type"))
-	size, _ := strconv.ParseInt(q.Get("size"), 10, 64)
+	size, err := strconv.ParseInt(q.Get("size"), 10, 64)
 	fp := Fingerprint{typ, strings.ToLower(q.Get("sha1")), size}
-	if !fp.valid() {
+	if err != nil || !fp.valid() {
 		return Fingerprint{}, errInvalid
 	}
 	return fp, nil
@@ -53,23 +57,46 @@ func (s *Store) lookup(w http.ResponseWriter, r *http.Request) {
 		failure(w, err)
 		return
 	}
+	client := principal(r.Context())
+	if r.Method == http.MethodGet {
+		if found != nil {
+			for _, digest := range found.Assets {
+				s.allow(client.keyID, downloadOp, digest, grant{})
+			}
+		} else if client.Writable {
+			s.allow(client.keyID, publishOp, fp.SHA1, grant{fp: fp})
+		}
+	}
 	if rw, ok := w.(*observedResponse); ok {
 		rw.event.Outcome = "miss"
 		if found != nil {
 			rw.event.Outcome = "hit"
 		}
 	}
-	send(w, 200, map[string]any{"resource": found})
+	reply := map[string]any{"resource": found}
+	if found == nil && !client.Writable {
+		reply["writable"] = false
+	}
+	send(w, 200, reply)
 }
 
 func (s *Store) asset(w http.ResponseWriter, r *http.Request) {
 	digest := r.PathValue("digest")
+	if !digestPattern.MatchString(digest) {
+		failure(w, errInvalid)
+		return
+	}
 	if r.Method == http.MethodPut {
+		allowed, ok := s.permitted(r.Context(), uploadOp, digest)
+		if !ok {
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
 		if r.ContentLength > MaxAsset {
 			failure(w, errInvalid)
 			return
 		}
-		if err := s.putAsset(digest, r.Body); err != nil {
+		if err := s.putAsset(digest, r.Body, allowed); err != nil {
 			failure(w, err)
 			return
 		}
@@ -85,6 +112,10 @@ func (s *Store) asset(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	if _, ok := s.permitted(r.Context(), downloadOp, digest); !ok {
+		w.WriteHeader(http.StatusPreconditionFailed)
+		return
+	}
 	data, err := s.readAsset(digest)
 	if err != nil {
 		failure(w, err)
@@ -98,31 +129,42 @@ func (s *Store) asset(w http.ResponseWriter, r *http.Request) {
 
 func (s *Store) update(w http.ResponseWriter, r *http.Request) {
 	var record Resource
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&record) != nil || decoder.Decode(new(any)) != io.EOF || record.Fingerprint.SHA1 != r.PathValue("sha1") {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
+	if err != nil || !decodeManifest(raw, &record) || record.Fingerprint.SHA1 != r.PathValue("sha1") {
 		failure(w, errInvalid)
 		return
 	}
-	missing, err := s.publish(r.Context(), record)
+	allowed, ok := s.permitted(r.Context(), publishOp, record.Fingerprint.SHA1)
+	if !ok || allowed.fp != record.Fingerprint {
+		w.WriteHeader(http.StatusPreconditionFailed)
+		return
+	}
+	client := principal(r.Context()).ID
+	missing, err := s.publish(r.Context(), record, client)
 	if err != nil {
 		failure(w, err)
 		return
 	}
 	if len(missing) > 0 {
+		for role, digest := range record.Assets {
+			for _, need := range missing {
+				if digest == need {
+					s.allow(principal(r.Context()).keyID, uploadOp, digest, grant{fp: record.Fingerprint, role: role, identity: record.Identity})
+				}
+			}
+		}
 		send(w, http.StatusPreconditionRequired, map[string]any{"missing": missing})
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Store) Handler(readKey, writeKey, adminKey string) http.Handler {
+func (s *Store) Handler(apiKey, adminKey string) http.Handler {
 	// Keep lookups available while bounding memory for large assets and manifests.
 	transfers := make(chan struct{}, 8)
 	mux := http.NewServeMux()
-	manage := s.writable && adminKey != "" && adminKey != readKey && adminKey != writeKey
+	manage := s.writable && adminKey != "" && adminKey != apiKey
 	admin := s.adminMux()
-	type identityKey struct{}
 	register := func(route, op string, handler http.HandlerFunc) {
 		serve := handler
 		if op != lookupOp {
@@ -142,7 +184,7 @@ func (s *Store) Handler(readKey, writeKey, adminKey string) http.Handler {
 				serve(w, r)
 				return
 			}
-			c := r.Context().Value(identityKey{}).(clientInfo)
+			c := principal(r.Context())
 			s.observe(w, r, c, op, serve)
 		})
 	}
@@ -164,6 +206,10 @@ func (s *Store) Handler(readKey, writeKey, adminKey string) http.Handler {
 		if manage && r.Method == http.MethodGet && serveConsole(w, r) {
 			return
 		}
+		if len(r.Header.Values("Authorization")) > 1 {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		auth := []byte(r.Header.Get("Authorization"))
 		if strings.HasPrefix(r.URL.Path, "/api/om-cache/clients") || strings.HasPrefix(r.URL.Path, "/api/om-cache/admin/") {
 			if !manage || subtle.ConstantTimeCompare(auth, []byte("Bearer "+adminKey)) != 1 {
@@ -173,39 +219,31 @@ func (s *Store) Handler(readKey, writeKey, adminKey string) http.Handler {
 			admin.ServeHTTP(w, r)
 			return
 		}
-		canWrite := s.writable && writeKey != "" && writeKey != readKey && subtle.ConstantTimeCompare(auth, []byte("Bearer "+writeKey)) == 1
-		canRead := readKey != "" && subtle.ConstantTimeCompare(auth, []byte("Bearer "+readKey)) == 1
-		c := clientInfo{ID: "system", clientSettings: clientSettings{Name: "服务端预设密钥", Downloads: 8, Uploads: 8}}
-		if manage && !canRead && !canWrite {
-			var role string
+		var c clientInfo
+		if apiKey != "" && subtle.ConstantTimeCompare(auth, []byte("Bearer "+apiKey)) == 1 {
+			c = clientInfo{ID: "system", clientSettings: clientSettings{Name: "服务端预设密钥", Writable: s.writable, Downloads: 8, Uploads: 8}}
+		} else if manage {
 			var err error
-			c, role, err = s.clientAccess(r.Context(), string(auth))
+			c, err = s.clientAccess(r.Context(), string(auth))
 			if err != nil {
 				failure(w, err)
 				return
 			}
-			canRead, canWrite = role == "read", role == "write"
 		}
-		if !canRead && !canWrite {
+		if c.ID == "" {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
 		if r.Method == http.MethodGet && r.URL.Path == "/api/om-cache/access" {
-			role := "read"
-			if canWrite {
-				role = "write"
-			}
-			send(w, 200, map[string]any{"role": role, "version": 1, "clients": manage})
+			send(w, 200, map[string]any{"role": "read", "writable": c.Writable, "version": 1, "clients": manage})
 			return
 		}
-		read := r.Method == http.MethodGet || r.Method == http.MethodHead
-		if (read && !canRead) || (!read && !canWrite) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && !c.Writable {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		if manage {
-			r = r.WithContext(context.WithValue(r.Context(), identityKey{}, c))
-		}
+		c.keyID = keyHash(string(auth))
+		r = r.WithContext(context.WithValue(r.Context(), principalKey{}, c))
 		mux.ServeHTTP(w, r)
 	})
 }

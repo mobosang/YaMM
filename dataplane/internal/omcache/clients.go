@@ -31,6 +31,7 @@ type clientInfo struct {
 	Created  int64  `json:"created"`
 	Used     int    `json:"used"`
 	usageDay int64
+	keyID    string // Request grants do not survive an API key reset.
 	clientSettings
 }
 
@@ -64,7 +65,7 @@ func keyHash(key string) string {
 }
 
 // The join upgrades existing keys in place. No key hash is exposed to the UI.
-const clientSelect = `SELECT c.id,c.created,c.name,c.write_hash IS NOT NULL,
+const clientSelect = `SELECT c.id,c.created,c.name,c.writable,
     p.enabled,p.expires,p.qps,p.write_qps,p.daily_quota,p.downloads,p.uploads,
     CASE WHEN p.day=? THEN p.used ELSE 0 END,p.day`
 const clientJoin = ` FROM om_clients c JOIN om_client_limits p ON c.id=p.id `
@@ -79,23 +80,23 @@ func readClient(row scanner, extra ...any) (clientInfo, error) {
 	return c, err
 }
 
-func (s *Store) clientAccess(ctx context.Context, auth string) (clientInfo, string, error) {
+func (s *Store) clientAccess(ctx context.Context, auth string) (clientInfo, error) {
 	token, ok := strings.CutPrefix(auth, "Bearer ")
 	if !ok || len(token) != 64 {
-		return clientInfo{}, "", nil
+		return clientInfo{}, nil
 	}
-	digest := keyHash(token)
-	var role string
 	now := s.now()
-	c, err := readClient(s.db.QueryRowContext(ctx, clientSelect+`,CASE WHEN c.read_hash=? THEN 'read' ELSE 'write' END`+
-		clientJoin+`WHERE c.read_hash=? OR c.write_hash=?`, dayStart(now), digest, digest, digest), &role)
+	c, err := readClient(s.db.QueryRowContext(ctx, clientSelect+clientJoin+"WHERE c.token_hash=?", dayStart(now), keyHash(token)))
 	if errors.Is(err, sql.ErrNoRows) {
-		return clientInfo{}, "", nil
+		return clientInfo{}, nil
+	}
+	if err != nil {
+		return clientInfo{}, err
 	}
 	if !c.Enabled || (c.Expires > 0 && c.Expires <= now.Unix()) {
-		role = ""
+		return clientInfo{}, nil
 	}
-	return c, role, err
+	return c, nil
 }
 
 func (s *Store) listClients(w http.ResponseWriter, r *http.Request) {
@@ -122,14 +123,13 @@ func (s *Store) listClients(w http.ResponseWriter, r *http.Request) {
 }
 
 // Creation, edits and key rotation share a transaction. Updating permissions never
-// resets usage. Turning writing back on issues a fresh key, not a previously revoked one.
+// resets usage or changes the single API key.
 func (s *Store) saveClient(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	create := id == ""
 	reset := !create && r.Method == http.MethodPost
 	var c clientInfo
-	var readHash string
-	var writeHash sql.NullString
+	var tokenHash string
 	var err error
 	var form map[string]json.RawMessage
 	if !reset {
@@ -162,10 +162,10 @@ func (s *Store) saveClient(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		c = clientInfo{ID: key[:32], Created: now.Unix(), clientSettings: clientSettings{
-			Enabled: true, QPS: 5, WriteQPS: 2, Downloads: 4, Uploads: 2}}
+			Enabled: true, Writable: true, QPS: 5, WriteQPS: 2, Downloads: 4, Uploads: 2}}
 	} else {
-		c, err = readClient(tx.QueryRowContext(ctx, clientSelect+",c.read_hash,c.write_hash"+clientJoin+"WHERE c.id=?",
-			dayStart(now), id), &readHash, &writeHash)
+		c, err = readClient(tx.QueryRowContext(ctx, clientSelect+",c.token_hash"+clientJoin+"WHERE c.id=?",
+			dayStart(now), id), &tokenHash)
 		if errors.Is(err, sql.ErrNoRows) {
 			w.WriteHeader(404)
 			return
@@ -189,26 +189,17 @@ func (s *Store) saveClient(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	var read, write string
+	var token string
 	if create || reset {
-		if read, err = secret(); err != nil {
+		if token, err = secret(); err != nil {
 			failure(w, err)
 			return
 		}
-		readHash = keyHash(read)
+		tokenHash = keyHash(token)
 	}
-	if !c.Writable {
-		writeHash = sql.NullString{}
-	} else if !writeHash.Valid || reset {
-		if write, err = secret(); err != nil {
-			failure(w, err)
-			return
-		}
-		writeHash = sql.NullString{String: keyHash(write), Valid: true}
-	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO om_clients(id,name,read_hash,write_hash,created) VALUES(?,?,?,?,?)
-      ON CONFLICT(id) DO UPDATE SET name=excluded.name,read_hash=excluded.read_hash,write_hash=excluded.write_hash`,
-		c.ID, c.Name, readHash, writeHash, c.Created)
+	_, err = tx.ExecContext(ctx, `INSERT INTO om_clients(id,name,token_hash,writable,created) VALUES(?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET name=excluded.name,token_hash=excluded.token_hash,writable=excluded.writable`,
+		c.ID, c.Name, tokenHash, c.Writable, c.Created)
 	if err == nil {
 		_, err = tx.ExecContext(ctx, `INSERT INTO om_client_limits(id,enabled,expires,qps,write_qps,daily_quota,downloads,uploads)
             VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled,expires=excluded.expires,
@@ -227,7 +218,7 @@ func (s *Store) saveClient(w http.ResponseWriter, r *http.Request) {
 	if create {
 		code = 201
 	}
-	send(w, code, map[string]any{"client": c, "token": read, "write_token": write})
+	send(w, code, map[string]any{"client": c, "token": token})
 }
 
 func (s *Store) revokeClient(w http.ResponseWriter, r *http.Request) {

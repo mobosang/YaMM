@@ -11,8 +11,7 @@ services:
     command: ["/usr/local/bin/yamm-om", "-addr", ":8091", "-dir", "/data"]
     restart: unless-stopped
     environment:
-      YAMM_OM_TOKEN: ${YAMM_OM_TOKEN:?set the OM read token}
-      YAMM_OM_WRITE_TOKEN: ${YAMM_OM_WRITE_TOKEN:?set the separate OM write token}
+      YAMM_OM_TOKEN: ${YAMM_OM_TOKEN:?set the OM API key}
       YAMM_OM_ADMIN_TOKEN: ${YAMM_OM_ADMIN_TOKEN:-}
     volumes:
       - ${YAMM_OM_DATA:-./om-shared}:/data

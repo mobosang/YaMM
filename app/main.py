@@ -12,7 +12,7 @@ from typing import Annotated, Literal
 
 import httpx
 import qrcode
-from fastapi import Body, FastAPI, HTTPException, Request, Response, Query
+from fastapi import FastAPI, HTTPException, Request, Response, Query
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
@@ -474,11 +474,6 @@ async def om_center_settings(value: OMConnection):
 @app.post('/api/om-cache/test')
 async def om_center_test(value: OMConnection):
     return await app.state.om_center.test(value)
-
-
-@app.post('/api/om-cache/sync')
-async def om_center_sync(url: str = Body(..., embed=True, max_length=2048)):
-    return app.state.om_center.sync(url)
 
 
 @app.post('/api/om-cache/clients')

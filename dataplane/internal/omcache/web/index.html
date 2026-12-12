@@ -94,7 +94,7 @@
       <article class="panel"><h2>接入方式</h2>
         <p>在 YaMM 的「OM 缓存中心 → 远程设置」填入下方地址和分配给该用户的 API Key。</p>
         <code id="origin"></code>
-        <p>管理令牌只用于管理台。服务端环境变量中的预设读写密钥仅供自用，不受用户配额限制。请为其他应用单独创建用户。</p>
+        <p>管理令牌只用于管理台。服务端环境变量中的预设 API Key 仅供自用，不受用户配额限制。请为其他应用单独创建用户。</p>
       </article>
     </section>
   </main>
@@ -104,7 +104,7 @@
   <form id="edit" hidden>
     <div class="fields">
       <label class="wide">用户名<input name="name" placeholder="例如 家庭 NAS" maxlength="60" required></label>
-      <label>访问权限<select name="writable"><option value="false">只读</option><option value="true">读写</option></select></label>
+      <label>访问权限<select name="writable"><option value="true">读写</option><option value="false">只读</option></select></label>
       <label>有效期至（北京时间）<input name="expires" type="datetime-local" max="9999-12-31T23:59"></label>
       <label>查询 QPS<input name="qps" type="number" required min="1" max="10000"></label>
       <label>回填 QPS<input name="write_qps" type="number" required min="1" max="10000"></label>

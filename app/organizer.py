@@ -2958,13 +2958,15 @@ class Organizer:
         else:
             fingerprint = _trusted_sha1(entry.optical_hash)
             if self.om_cache is not None and fingerprint and fingerprint_sha1(*fingerprint, entry.size):
-                resource = None
+                resource = miss = None
                 if not refresh_identity:
                     try:
-                        resource = await self.om_cache.resolve(*fingerprint, entry.size)
+                        resource, miss = await self.om_cache.resolve_for_archive(*fingerprint, entry.size)
                     except (sqlite3.Error, ValueError, TypeError):
                         logger.warning('Unable to look up OM archive metadata', exc_info=True)
                 clues, media = await lookup.recognize(entry, cached_resource=resource, archive_cache=True)
+                if miss:
+                    media['om_miss'] = miss
             else:
                 clues, media = await lookup.recognize(entry)
             relative, final_name, category = rules.destination(config['naming'], clues.kind, media, clues, entry.name, facts, config['rename'])
@@ -3006,6 +3008,7 @@ class Organizer:
             plan['om_archive'] = {
                 'identity': identity_key(clues.kind, clues.tmdb, clues.season if clues.kind == 'tv' else None, clues.episodes),
                 'metadata': media['om_archive_metadata'],
+                'miss': media.get('om_miss'),
             }
         if media.get('reused_evidence'):
             plan['reused_evidence'] = media['reused_evidence']
@@ -3182,7 +3185,7 @@ class Organizer:
             try:
                 self.om_cache.record_archive(
                     (*fingerprint, incoming['size'], archive['identity']),
-                    basename(plan['destination']), archive['metadata'],
+                    basename(plan['destination']), archive['metadata'], miss=archive.get('miss'),
                 )
             except (OSError, sqlite3.Error, ValueError, TypeError):
                 logger.warning('Unable to save confirmed OM archive metadata', exc_info=True)

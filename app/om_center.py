@@ -14,10 +14,9 @@ from .om_remote import OMRemote, retry_seconds, validate_peer
 
 
 class Connection(BaseModel, extra='forbid'):
-    mode: Literal['local', 'read', 'write', 'environment']
+    mode: Literal['local', 'read', 'write', 'environment'] = 'write'
     url: str = Field('', max_length=2048)
     token: SecretStr = Field(SecretStr(''), max_length=1024)
-    write_token: SecretStr = Field(SecretStr(''), max_length=1024)
 
 
 class ClientAction(BaseModel, extra='forbid'):
@@ -25,7 +24,7 @@ class ClientAction(BaseModel, extra='forbid'):
     admin_token: SecretStr = Field(min_length=24, max_length=1024)
     action: Literal['list', 'create', 'revoke']
     name: str = Field('', max_length=60)
-    writable: bool = False
+    writable: bool = True
     client_id: str | None = Field(None, pattern='^[0-9a-f]{32}$')
 
 
@@ -33,8 +32,7 @@ def environment():
     url = os.getenv('YAMM_OM_URL', '').strip().rstrip('/')
     if not url:
         return None
-    return dict(url=url, token=os.getenv('YAMM_OM_TOKEN', '').strip(),
-                write_token=os.getenv('YAMM_OM_WRITE_TOKEN', '').strip())
+    return dict(url=url, token=os.getenv('YAMM_OM_TOKEN', '').strip(), writable=True)
 
 
 async def management_request(client, method, path, key, **options):
@@ -80,6 +78,11 @@ class OMCenter:
             config = environment()
         if config:
             try:
+                if 'write_token' in config:
+                    # Preserve explicitly read-only connections. Retire the old write secret.
+                    config = dict(config)
+                    config['writable'] = bool(config.pop('write_token'))
+                    self.store.set('om_connection', config)
                 self._activate(OMRemote(self.cache, **config, attach=False))
             except (ValueError, httpx.InvalidURL, sqlite3.Error):
                 self.issue = '远程配置不可用，正在使用本地缓存'
@@ -87,7 +90,7 @@ class OMCenter:
 
     def _activate(self, peer):
         self.cache.remote = peer
-        self.worker = asyncio.create_task(peer.run()) if peer and peer.write_token else None
+        self.worker = asyncio.create_task(peer.run()) if peer and peer.writable else None
 
     @staticmethod
     async def _stop(peer, worker):
@@ -107,7 +110,7 @@ class OMCenter:
         return dict(available=cache is not None, issue=self.issue,
                     total=cache.db.execute('SELECT COUNT(*) FROM om_entries').fetchone()[0] if cache else 0,
                     lookups=dict(cache.lookups) if cache else dict(local=0, remote=0, miss=0),
-                    mode=('write' if peer.write_token else 'read') if peer else 'local',
+                    mode=('write' if peer.writable else 'read') if peer else 'local',
                     url=peer.url if peer else '',
                     from_env=self.store.get('om_connection') is None and bool(environment()),
                     has_env=bool(environment()), cooling=bool(peer and time.monotonic() < peer.retry_at),
@@ -130,13 +133,8 @@ class OMCenter:
             # Never forward saved credentials to a different URL, even during a test.
             same = peer and peer.url == url
             token = form.token.get_secret_value().strip() or (peer.token if same else '')
-            write = ''
-            if form.mode == 'write':
-                write = form.write_token.get_secret_value().strip() or (peer.write_token if same else '')
-                if not write:
-                    raise ValueError('启用回填需要写入令牌')
-            config = dict(url=url, token=token, write_token=write)
-        validate_peer(**config)
+            config = dict(url=url, token=token, writable=form.mode == 'write')
+        validate_peer(config['url'], config['token'])
         return config
 
     async def save(self, form):
@@ -162,17 +160,12 @@ class OMCenter:
         async with httpx.AsyncClient(base_url=config['url'] + '/api/om-cache/', trust_env=False,
                                     follow_redirects=False, timeout=4) as client:
             started = time.monotonic()
-            for role, token in (('read', config['token']), ('write', config['write_token'])):
-                if not token:
-                    continue
-                try:
-                    result = await management_request(client, 'GET', 'access', token)
-                    if result.get('role') != role or result.get('version') != 1:
-                        raise ValueError('令牌权限或服务版本不匹配')
-                except ValueError as exc:
-                    label = '读取' if role == 'read' else '写入'
-                    raise ValueError(f'{label}验证失败，{exc}') from None
-        return dict(ms=round((time.monotonic() - started) * 1000), writable=bool(config['write_token']),
+            result = await management_request(client, 'GET', 'access', config['token'])
+            if result.get('version') != 1 or result.get('role') != 'read':
+                raise ValueError('API Key 权限或服务版本不匹配')
+            if config['writable'] and result.get('writable') is not True:
+                raise ValueError('当前 API Key 仅可读取，请切换为远程只读或检查服务端权限')
+        return dict(ms=round((time.monotonic() - started) * 1000), writable=config['writable'],
                     clients=result.get('clients') is True)
 
     def _peer(self, url):
@@ -180,10 +173,6 @@ class OMCenter:
         if not peer or peer.url != url:
             raise ValueError('远程连接已更改，请刷新后再试')
         return peer
-
-    def sync(self, url):
-        peer = self._peer(url)
-        return {'queued': peer.start_history()}
 
     async def clients(self, action):
         peer = self._peer(action.url)

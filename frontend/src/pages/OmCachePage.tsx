@@ -1,13 +1,10 @@
 import * as React from "react"
-import { Cloud, CloudUpload, Database, HardDrive, KeyRound, RefreshCw, SearchX, Settings2 } from "lucide-react"
+import { Cloud, Database, HardDrive, KeyRound, RefreshCw, SearchX, Settings2 } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
-import { Progress } from "@/components/ui/progress"
-import { toast } from "@/components/ui/toaster"
 import { OmLibrary } from "@/components/OmLibrary"
 import { OmConnection, OmClients, type OmStatus } from "@/components/OmConnection"
-import { api, fmtTime } from "@/lib/api"
 import { useLiveStatus } from "@/lib/use-live-status"
 
 const number = (value: number) => value.toLocaleString("zh-CN")
@@ -42,31 +39,9 @@ const scopeNames: Record<string, string> = {
   lookup: "指纹查询", publish: "元数据回填", download: "素材下载", upload: "素材上传", global: "全部远程请求",
 }
 
-function Sharing({ data, reload }: { data: OmStatus; reload: () => void }) {
+function Sharing({ data }: { data: OmStatus }) {
   const [clients, setClients] = React.useState(false)
-  const [submitting, setSubmitting] = React.useState(false)
   const queue = data.progress
-  const run = queue?.history
-  const done = run ? run.sent + run.skipped + run.conflicts : 0
-  const running = !!run && done < run.total
-
-  async function sync() {
-    if (submitting || running || !window.confirm(
-      `将本地 ${number(data.total)} 条历史记录的身份、归档资料和可用素材同步到 ${data.url}？\n不会上传视频或 STRM 指针。冲突记录会保留两侧原值。`
-    )) return
-    setSubmitting(true)
-    try {
-      const result = await api<{ queued: number }>("/api/om-cache/sync", {
-        method: "POST", body: JSON.stringify({ url: data.url }),
-      })
-      toast.success(`已加入历史同步队列，共 ${number(result.queued)} 条`)
-    } catch (error: any) {
-      toast.error(error.message)
-    } finally {
-      setSubmitting(false)
-      reload()
-    }
-  }
 
   return (
     <Card>
@@ -91,27 +66,13 @@ function Sharing({ data, reload }: { data: OmStatus; reload: () => void }) {
         {data.url && (
           <div className="flex flex-wrap gap-2">
             <Button variant="outline" size="sm" onClick={() => setClients(true)}><KeyRound /> 客户端管理</Button>
-            {queue && <Button variant="outline" size="sm" onClick={sync} disabled={submitting || running || data.total === 0}>
-              <CloudUpload /> {running ? "历史同步中" : "同步历史缓存"}
-            </Button>}
           </div>
         )}
       </div>
-      {queue && (
-        <div className="space-y-2 border-t border-border pt-3 text-xs text-muted-foreground tabular-nums">
-          <div className="flex flex-wrap justify-between gap-2">
-            <span>全部回填任务 · 待处理 {number(queue.pending)} 条，其中 {number(queue.retrying)} 条等待重试</span>
-            {run && <span>历史同步{running ? "中" : "已结束"} · {fmtTime(run.started)} 开始</span>}
-          </div>
-          {run && <>
-            <Progress value={100 * done / run.total} />
-            <div role="status" className="flex flex-wrap gap-x-4 gap-y-1">
-              <span>历史进度 {number(done)} / {number(run.total)}</span>
-              <span>已确认 {number(run.sent)}</span>
-              <span title="同一 SHA-1 对应不同身份或文件指纹">冲突 {number(run.conflicts)}</span>
-              <span title="本地记录或素材缺失、无效">跳过 {number(run.skipped)}</span>
-            </div>
-          </>}
+      {data.url && (
+        <div className="space-y-1 border-t border-border pt-3 text-xs text-muted-foreground tabular-nums">
+          <p>本地优先，只下载缺少的缓存。{queue ? "两端都未命中且整理入库成功后，自动回填该文件的记录和素材。" : "当前为只读模式，不上传本地记录。"}</p>
+          {queue && <p role="status">入库回填 · 待处理 {number(queue.pending)} 条，其中 {number(queue.retrying)} 条等待重试</p>}
         </div>
       )}
       {clients && <OmClients url={data.url} close={() => setClients(false)} />}
@@ -148,7 +109,7 @@ export function OmCachePage() {
       )}
       {data?.available && <>
         <Summary data={data} />
-        <Sharing key={data.url} data={data} reload={live.refresh} />
+        <Sharing key={data.url} data={data} />
       </>}
       <OmLibrary refresh={refresh} />
       {data && settings && <OmConnection status={data} close={() => setSettings(false)}

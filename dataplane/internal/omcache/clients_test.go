@@ -9,7 +9,7 @@ import (
 
 func TestDelegatedClientKeysAndRevocation(t *testing.T) {
 	db := openTest(t, t.TempDir(), true)
-	handler := db.Handler("read", "write", "admin")
+	handler := db.Handler("read", "admin")
 	call := func(method, path, key, body string, want int) string {
 		t.Helper()
 		req := httptest.NewRequest(method, "/api/om-cache/"+path, strings.NewReader(body))
@@ -28,11 +28,11 @@ func TestDelegatedClientKeysAndRevocation(t *testing.T) {
 	for _, write := range []bool{false, true} {
 		body, _ := json.Marshal(map[string]any{"name": "第三方", "writable": write})
 		var created struct {
-			Client     clientInfo `json:"client"`
-			Token      string     `json:"token"`
-			WriteToken string     `json:"write_token"`
+			Client clientInfo `json:"client"`
+			Token  string     `json:"token"`
 		}
-		if json.Unmarshal([]byte(call("POST", "clients", "admin", string(body), 201)), &created) != nil || len(created.Token) != 64 || (created.WriteToken != "") != write {
+		jsonResponse := call("POST", "clients", "admin", string(body), 201)
+		if json.Unmarshal([]byte(jsonResponse), &created) != nil || len(created.Token) != 64 || created.Client.Writable != write || strings.Contains(string(jsonResponse), "write_token") {
 			t.Fatal("unexpected issued key")
 		}
 		list := call("GET", "clients", "admin", "", 200)
@@ -41,22 +41,17 @@ func TestDelegatedClientKeysAndRevocation(t *testing.T) {
 		}
 		target := "resources/" + strings.Repeat("b", 40)
 		call("GET", "clients", created.Token, "", 403)
-		call("PUT", target, created.Token, "", 403)
+		if !write {
+			call("PUT", target, created.Token, "", 403)
+		}
 		call("GET", "lookup?sha1="+strings.Repeat("a", 40)+"&size=1&hash_type=2", created.Token, "", 200)
 		if !strings.Contains(call("GET", "access", created.Token, "", 200), `"role":"read"`) {
 			t.Fatal("read scope")
 		}
 		if write {
-			if !strings.Contains(call("GET", "access", created.WriteToken, "", 200), `"role":"write"`) {
-				t.Fatal("write scope")
-			}
-			call("GET", "clients", created.WriteToken, "", 403)
-			call("PUT", target, created.WriteToken, "{}", 400)
+			call("PUT", target, created.Token, "{}", 400)
 		}
 		call("DELETE", "clients/"+created.Client.ID, "admin", "", 204)
 		call("GET", "access", created.Token, "", 401)
-		if write {
-			call("GET", "access", created.WriteToken, "", 401)
-		}
 	}
 }

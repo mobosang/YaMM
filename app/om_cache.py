@@ -165,12 +165,17 @@ class OMCache:
         self.db.close()
 
     async def resolve(self, hash_type, sha1, size, *, track=True):
+        record, _ = await self.resolve_for_archive(hash_type, sha1, size, track=track)
+        return record
+
+    async def resolve_for_archive(self, hash_type, sha1, size, *, track=True):
+        """Only the organizer carries a confirmed miss through to its archive receipt."""
         local = self.lookup_resource(hash_type, sha1, size)
         peer = self.remote
-        result = await peer.resolve(hash_type, sha1, size, local) if peer else local
+        result, miss = await peer.resolve(hash_type, sha1, size, local) if peer else (local, None)
         if track:
             self.lookups['local' if local else 'remote' if result else 'miss'] += 1
-        return result
+        return result, miss
 
     def lookup_resource(self, hash_type, sha1, size):
         """Return the portable resource record for a file fingerprint."""
@@ -195,7 +200,7 @@ class OMCache:
             'assets': json_object(row['assets']),
         }
 
-    def record_archive(self, key, strm_name, metadata):
+    def record_archive(self, key, strm_name, metadata, *, miss=None):
         """Publish a confirmed identity and its classification data after archive."""
         hash_type, sha1, size, identity = key
         sha1 = fingerprint_sha1(hash_type, sha1, size)
@@ -229,8 +234,8 @@ class OMCache:
                 self.db.execute('''INSERT INTO om_archive_metadata(kind,tmdb_id,detail) VALUES (?,?,?)
                     ON CONFLICT(kind,tmdb_id) DO UPDATE SET detail=excluded.detail''',
                                 (kind, tmdb_id, json.dumps(merged, ensure_ascii=False, separators=(',', ':'))))
-            if self.remote and (not current or current['identity'] != identity or merged != old):
-                self.remote.enqueue(sha1)
+            if self.remote and miss and not current:
+                self.remote.confirm((hash_type, sha1, size, identity), miss)
         return True
 
     def lookup(self, key):
@@ -396,10 +401,10 @@ class OMCache:
                                       (sha1, hash_type, size, identity, *labels, strm_name,
                                        json.dumps(manifest, separators=(',', ':')), time.time())).rowcount
             if changed and self.remote:
-                self.remote.enqueue(sha1)
+                self.remote.complete_assets((hash_type, sha1, size, identity))
         return bool(changed)
 
-    def accept_remote(self, key, strm_name, resource):
+    def accept_remote(self, key, strm_name, resource, previous):
         """Import only verified, path-independent assets. Never replace a local identity."""
         hash_type, sha1, size, identity = key
         sha1 = fingerprint_sha1(hash_type, sha1, size)
@@ -421,7 +426,7 @@ class OMCache:
                 return False
             if row:
                 manifest.update({k: v for k, v in json_object(row['assets']).items()
-                                 if k in ROLES and self._blob_present(v)})
+                                 if k in ROLES and previous.get(k) != v and self._blob_present(v)})
             nfo = self.read_blob(manifest.get('nfo'), verify=True)
             if not nfo:
                 return False

@@ -386,17 +386,22 @@ test('independent OM center replaces the STRM accordion and keeps search and pag
   const modulePath = html.match(/src="\/static\/([^"]+\.js)"/)[1];
   const bundle = fs.readFileSync(path.join(STATIC_DIR, modulePath), 'utf8');
   for (const fragment of ['OM 缓存中心', '本地缓存库', '/api/om-cache/entries', '/api/om-cache/settings',
-    '/api/om-cache/test', '/api/om-cache/sync', '/api/om-cache/clients']) assert.ok(bundle.includes(fragment), fragment);
+    '/api/om-cache/test', '/api/om-cache/clients']) assert.ok(bundle.includes(fragment), fragment);
   assert.ok(!bundle.includes('/api/strm/om-cache'));
+  assert.doesNotMatch(bundle, /同步历史缓存|\/api\/om-cache\/sync/);
 });
 
-test('OM center separates identity statistics and explicit historical upload from settings', () => {
+test('OM center exposes only automatic contributions after archive success', () => {
   const page = readSrc('pages/OmCachePage.tsx');
   const settings = readSrc('components/OmConnection.tsx');
   assert.match(page, /useLiveStatus<OmStatus>\("\/api\/om-cache\/status"/);
   assert.match(page, /local \+ remote \+ miss/);
-  assert.match(page, /window\.confirm\([\s\S]*?\/api\/om-cache\/sync/);
-  assert.match(page, /run\.sent \+ run\.skipped \+ run\.conflicts/);
+  assert.doesNotMatch(page, /历史同步|同步历史|\/api\/om-cache\/sync/);
+  assert.match(page, /两端都未命中且整理入库成功后/);
+  assert.match(settings, /不上传历史库/);
+  assert.match(settings, /一把 API Key/);
+  assert.doesNotMatch(settings, /write_token|writeToken|写入令牌|读取令牌/);
+  assert.match(settings, /\[writable, setWritable\] = React\.useState\(true\)/);
   assert.match(settings, /type="password" autoComplete="new-password"/);
   assert.equal((settings.match(/<\/Sheet>, document\.body/g) || []).length, 2);
   assert.doesNotMatch(settings, /localStorage|sessionStorage|\/api\/om-cache\/sync/);

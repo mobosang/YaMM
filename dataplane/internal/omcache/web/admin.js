@@ -170,7 +170,7 @@ function showDialog(title,form=false){
 }
 function edit(c){
   editing=c
-  const data=c||{name:'',writable:false,qps:5,write_qps:2,daily_quota:0,downloads:4,uploads:2}
+  const data=c||{name:'',writable:true,qps:5,write_qps:2,daily_quota:0,downloads:4,uploads:2}
   const fields=$('edit').elements
   for(const k of ['name','writable','qps','write_qps','daily_quota','downloads','uploads']) fields[k].value=String(data[k])
   fields.expires.value=data.expires?new Date((data.expires+28800)*1000).toISOString().slice(0,16):''
@@ -182,19 +182,16 @@ function keys(result){
   showDialog('已签发 API Key')
   const host=$('result')
   host.append(el('strong',result.client.name),el('p','新密钥只显示一次，请立即保存。关闭后只能重置密钥。'))
-  for(const [label,key] of [['读取密钥',result.token],['写入密钥',result.write_token]]){
-    if(!key)continue
-    const field=el('label',label),input=el('input')
-    input.readOnly=true
-    input.value=key
-    input.onclick=()=>input.select()
-    field.append(input)
-    host.append(field,button('复制'+label,async e=>{
-      const b=e.currentTarget
-      try{await navigator.clipboard.writeText(key);b.textContent='已复制'}
-      catch{input.select();val('modal-error','已选中密钥，请手动复制。')}
-    }))
-  }
+  const field=el('label','API Key'),input=el('input')
+  input.readOnly=true
+  input.value=result.token
+  input.onclick=()=>input.select()
+  field.append(input)
+  host.append(field,button('复制 API Key',async e=>{
+    const b=e.currentTarget
+    try{await navigator.clipboard.writeText(result.token);b.textContent='已复制'}
+    catch{input.select();val('modal-error','已选中密钥，请手动复制。')}
+  }))
   host.append(button('已保存，关闭',()=>$('modal').close(),'primary'))
 }
 async function mutate(action){
@@ -210,7 +207,7 @@ async function mutate(action){
   await refresh()
 }
 async function change(c,action){
-  const hint=action==='reset'?'重置密钥后旧密钥将失效':action==='delete'?'删除用户将撤销全部密钥，缓存文件会保留':c.enabled?'禁用后密钥将暂停使用':'将恢复该用户的访问权限'
+  const hint=action==='reset'?'重置密钥后旧密钥将失效':action==='delete'?'删除用户会立即停用该用户的 API Key，已上传的缓存会保留':c.enabled?'禁用后密钥将暂停使用':'将恢复该用户的访问权限'
   if(!confirm('「'+c.name+'」'+hint+'。确认继续？'))return
   await mutate(async()=>{
     const path='clients/'+c.id
@@ -226,10 +223,10 @@ $('edit').onsubmit=e=>{
     expires:fields.expires.value?Date.parse(fields.expires.value+':00+08:00')/1000:0}
   for(const k of ['qps','write_qps','daily_quota','downloads','uploads'])data[k]=Number(fields[k].value)
   if(!data.name)return showError('请填写用户名')
-  if(editing?.writable && !data.writable && !confirm('改为只读将立即撤销写入密钥，确认继续？'))return
+  if(editing?.writable && !data.writable && !confirm('改为只读将立即关闭该用户的回填权限，确认继续？'))return
   mutate(async()=>{
     const result=await api(editing?'clients/'+editing.id:'clients',editing?'PATCH':'POST',data)
-    if(result.token||result.write_token)keys(result)
+    if(result.token)keys(result)
     else{$('modal').close();toast('已保存用户设置')}
   })
 }

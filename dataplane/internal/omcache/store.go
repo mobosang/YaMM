@@ -3,10 +3,10 @@
 package omcache
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,7 +23,12 @@ import (
 )
 
 const MaxAsset = 8 << 20
-const schema = `
+const clientsSchema = `CREATE TABLE IF NOT EXISTS om_clients (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
+  writable INTEGER NOT NULL DEFAULT 1, created INTEGER NOT NULL
+) WITHOUT ROWID;`
+
+const schema = clientsSchema + `
 CREATE TABLE IF NOT EXISTS om_entries (
   sha1 TEXT PRIMARY KEY COLLATE NOCASE CHECK(length(sha1)=40 AND lower(sha1) NOT GLOB '*[^0-9a-f]*'),
   hash_type INTEGER NOT NULL, size INTEGER NOT NULL, identity TEXT NOT NULL,
@@ -32,9 +37,8 @@ CREATE TABLE IF NOT EXISTS om_entries (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS om_entries_recent ON om_entries(created DESC);
 CREATE INDEX IF NOT EXISTS om_entries_tmdb ON om_entries(tmdb_id,created DESC);
-CREATE TABLE IF NOT EXISTS om_clients (
-  id TEXT PRIMARY KEY, name TEXT NOT NULL, read_hash TEXT NOT NULL UNIQUE,
-  write_hash TEXT UNIQUE, created INTEGER NOT NULL
+CREATE TABLE IF NOT EXISTS om_contributors (
+  sha1 TEXT PRIMARY KEY COLLATE NOCASE, client TEXT NOT NULL
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS om_client_limits (
   id TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1, expires INTEGER NOT NULL DEFAULT 0,
@@ -83,13 +87,15 @@ func (id Identity) valid() bool {
 	if id.Kind == "movie" {
 		return id.Season == nil && len(id.Episodes) == 0
 	}
-	if id.Kind != "tv" || id.Season == nil || *id.Season < 0 || len(id.Episodes) == 0 {
+	if id.Kind != "tv" || id.Season == nil || *id.Season < 0 || *id.Season > 2147483647 || len(id.Episodes) == 0 || len(id.Episodes) > 1024 {
 		return false
 	}
+	seen := make(map[int]bool)
 	for _, ep := range id.Episodes {
-		if ep <= 0 {
+		if ep <= 0 || ep > 2147483647 || seen[ep] {
 			return false
 		}
+		seen[ep] = true
 	}
 	return true
 }
@@ -134,6 +140,7 @@ func (r Resource) valid() bool {
 }
 
 type Store struct {
+	grants   grantWindow
 	db       *sql.DB
 	blobs    string
 	writable bool
@@ -161,7 +168,7 @@ func Open(dir string, writable bool) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	if writable {
-		if _, err = db.Exec("PRAGMA journal_mode=WAL;" + schema); err != nil {
+		if err = initialize(db); err != nil {
 			db.Close()
 			return nil, err
 		}
@@ -181,6 +188,35 @@ func Open(dir string, writable bool) (*Store, error) {
 		s.meter = newTrafficMeter(limits)
 	}
 	return s, nil
+}
+
+// Keep each existing read key, permissions and usage. The separate write
+// hashes are deliberately retired, including for users who had both keys.
+func initialize(db *sql.DB) error {
+	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var legacy bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('om_clients') WHERE name='write_hash')").Scan(&legacy); err != nil {
+		return err
+	}
+	if legacy {
+		if _, err = tx.Exec("ALTER TABLE om_clients RENAME TO om_old_clients;" + clientsSchema +
+			`INSERT INTO om_clients(id,name,token_hash,writable,created)
+            SELECT id,name,read_hash,write_hash IS NOT NULL,created FROM om_old_clients;
+            DROP TABLE om_old_clients;`); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.Exec(schema); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -264,8 +300,13 @@ func (s *Store) readAsset(digest string) ([]byte, error) {
 	return data, nil
 }
 
-func (s *Store) putAsset(digest string, body io.Reader) error {
-	if !s.writable {
+func (s *Store) putAsset(digest string, body io.Reader, allowed grant) error {
+	if !s.writable || !digestPattern.MatchString(digest) {
+		return errInvalid
+	}
+	data, err := io.ReadAll(io.LimitReader(body, MaxAsset+1))
+	if err != nil || len(data) == 0 || len(data) > MaxAsset || fmt.Sprintf("%x", sha256.Sum256(data)) != digest ||
+		!validAsset(allowed.role, data, allowed.fp, allowed.identity) {
 		return errInvalid
 	}
 	path, err := s.blobPath(digest, true)
@@ -277,8 +318,7 @@ func (s *Store) putAsset(digest string, body io.Reader) error {
 		return err
 	}
 	defer os.Remove(f.Name())
-	sum := sha256.New()
-	n, err := io.Copy(io.MultiWriter(f, sum), io.LimitReader(body, MaxAsset+1))
+	_, err = f.Write(data)
 	closeErr := f.Close()
 	if err != nil {
 		return err
@@ -286,28 +326,26 @@ func (s *Store) putAsset(digest string, body io.Reader) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	if n == 0 || n > MaxAsset || hex.EncodeToString(sum.Sum(nil)) != digest {
-		return errInvalid
-	}
 	return os.Rename(f.Name(), path)
 }
 
 // publish does not expose a partial manifest. A delayed archive-only update
 // cannot erase STRM assets, nor can another client silently relabel a file.
-func (s *Store) publish(ctx context.Context, r Resource) ([]string, error) {
-	if !s.writable || !r.valid() {
+func (s *Store) publish(ctx context.Context, r Resource, client string) ([]string, error) {
+	if !s.writable || client == "" || !r.validUpload() {
 		return nil, errInvalid
 	}
-	checked := map[string]bool{}
 	var missing []string
-	for _, digest := range r.Assets {
-		if checked[digest] {
-			continue
+	checked := map[string]bool{}
+	for role, digest := range r.Assets {
+		// Recheck even an existing blob: a valid poster is not a valid NFO.
+		data, err := s.readAsset(digest)
+		if err != nil && !checked[digest] {
+			missing = append(missing, digest)
+		} else if err == nil && !validAsset(role, data, r.Fingerprint, r.Identity) {
+			return nil, errInvalid
 		}
 		checked[digest] = true
-		if _, err := s.readAsset(digest); err != nil {
-			missing = append(missing, digest)
-		}
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -315,14 +353,24 @@ func (s *Store) publish(ctx context.Context, r Resource) ([]string, error) {
 	}
 	defer tx.Rollback()
 	fp, id := r.Fingerprint, r.Identity
-	var current string
+	var current, oldAssets, owner string
 	var oldType int
 	var oldSize int64
-	err = tx.QueryRowContext(ctx, "SELECT hash_type,size,identity FROM om_entries WHERE sha1=?", fp.SHA1).Scan(&oldType, &oldSize, &current)
+	err = tx.QueryRowContext(ctx, `SELECT hash_type,size,identity,assets,COALESCE(c.client,'')
+	    FROM om_entries LEFT JOIN om_contributors c USING(sha1) WHERE sha1=?`, fp.SHA1).Scan(&oldType, &oldSize, &current, &oldAssets, &owner)
 	if err == nil {
 		prev, e := decodeIdentity(current)
-		if e != nil || oldType != fp.HashType || oldSize != fp.Size || prev.key() != id.key() {
+		if e != nil || owner != client || oldType != fp.HashType || oldSize != fp.Size || prev.key() != id.key() {
 			return nil, errConflict
+		}
+		var prior map[string]string
+		if json.Unmarshal([]byte(oldAssets), &prior) != nil {
+			return nil, errInvalid
+		}
+		for role, digest := range r.Assets {
+			if prior[role] != "" && prior[role] != digest {
+				return nil, errConflict
+			}
 		}
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
@@ -340,7 +388,9 @@ func (s *Store) publish(ctx context.Context, r Resource) ([]string, error) {
 			return nil, errInvalid
 		}
 		for k, v := range old {
-			if raw, found := r.Metadata[k]; !found || string(raw) == "null" {
+			// Metadata is shared by all files of this title. Another contributor
+			// may fill a missing field but cannot overwrite a known value.
+			if _, found := r.Metadata[k]; !found || !bytes.Equal(v, []byte("null")) {
 				r.Metadata[k] = v
 			}
 		}
@@ -358,6 +408,14 @@ func (s *Store) publish(ctx context.Context, r Resource) ([]string, error) {
 	}
 	assets, _ := json.Marshal(r.Assets)
 	metadata, _ := json.Marshal(r.Metadata)
+	if len(metadata) > 2<<20 || !r.validUpload() {
+		return nil, errInvalid
+	}
+	if current == "" {
+		if _, err = tx.ExecContext(ctx, "INSERT INTO om_contributors(sha1,client) VALUES(?,?)", fp.SHA1, client); err != nil {
+			return nil, err
+		}
+	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO om_entries
         (sha1,hash_type,size,identity,tmdb_id,media_name,search_name,strm_name,assets,created)
         VALUES (?,?,?,?,?,?,?,'',?,?)

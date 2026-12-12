@@ -15,11 +15,13 @@ from fastapi.testclient import TestClient
 from app import main
 from app.om_cache import OMCache
 from app.om_remote import OMRemote
-from test_om_remote import ASSETS, BIN, DETAIL, KEY, READ, WRITE
+from app.store import Store
+from test_om_remote import ASSETS, BIN, DETAIL, KEY, READ, confirmed
 
 
 HEADERS = {'X-Sbtg-Client': 'web'}
 ADMIN = 'x' * 32
+OLD_WRITE = 'w' * 32
 BASE = '/api/om-cache/'
 
 
@@ -36,44 +38,31 @@ class CenterQueueTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.cache.close)
 
     def connect(self, handler, cache=None):
-        peer = OMRemote(cache or self.cache, 'http://example.invalid', READ, WRITE, transport=httpx.MockTransport(handler))
+        peer = OMRemote(cache or self.cache, 'http://example.invalid', READ, transport=httpx.MockTransport(handler))
         self.addAsyncCleanup(peer.close)
         return peer
 
-    async def test_history_priority_conflicts_and_late_ack(self):
-        items = []
-        for i in (1, 2, 3):
-            self.cache.record_archive(key(i), 'private.strm', DETAIL)
+    async def test_no_sync_no_old_outbox_or_standalone_strm_uploads(self):
+        calls = []
+        self.cache.record_archive(key(1), 'private.strm', DETAIL)
+        self.cache.db.execute('CREATE TABLE om_publish_queue(peer,sha1,version,due,attempts,history)')
+        peer = self.connect(lambda req: calls.append(req))
+        with self.cache.db as db:
+            for i in (0, 1):
+                db.execute('INSERT INTO om_publish_queue VALUES(?,?,1,0,0,?)', (peer.peer, key(1)[1], i))
+        self.cache.put(key(1), 'private.strm', ASSETS)
+        self.cache.put(key(2), 'new.strm', ASSETS)
+        self.cache.record_archive(key(3), 'new.strm', DETAIL)
+        self.assertFalse(await peer.publish_next())
+        self.assertFalse(hasattr(peer, 'start_history'))
+        self.assertEqual(peer.progress(), {'pending': 0, 'retrying': 0})
+        self.assertEqual(calls, [])
+        self.assertEqual(self.cache.page(1)['total'], 3)
 
-        def answer(req):
-            number = int(req.url.path.split('/')[-1], 16)
-            items.append(number)
-            if number == 1:
-                return httpx.Response(409)
-            if number == 2 and items.count(2) == 1:
-                self.cache.put(key(2), 'new.strm', ASSETS)
-            return httpx.Response(204)
-
-        peer = self.connect(answer)
-        self.assertEqual(peer.start_history(), 3)
-        with self.assertRaises(ValueError):
-            peer.start_history()
-        self.cache.record_archive(key(4), 'new.strm', DETAIL)
-        self.cache.db.execute('DELETE FROM om_entries WHERE sha1=?', (key(3)[1],))
-        self.cache.db.commit()
-        with self.assertLogs('app.om_remote', level='WARNING'):
-            while await peer.publish_next():
-                self.assertLess(len(items), 6)
-        self.assertEqual(items, [4, 1, 2, 2])
-        report = peer.progress()
-        self.assertEqual(report['pending'], 0)
-        run = report['history']
-        self.assertEqual((run['sent'], run['conflicts'], run['skipped'], run['total']), (1, 1, 1, 3))
-
-    async def test_retry_state_and_historical_progress_survive_restart(self):
-        self.cache.record_archive(KEY, 'a.strm', DETAIL)
-        peer = self.connect(lambda request: httpx.Response(503))
-        peer.start_history()
+    async def test_retry_is_bound_to_account_and_restored_on_restart(self):
+        peer = self.connect(lambda req: httpx.Response(200, json={'resource': None})
+                            if req.method == 'GET' else httpx.Response(503))
+        await confirmed(self.cache)
         with self.assertLogs('app.om_remote', level='WARNING'):
             self.assertFalse(await peer.publish_next())
         self.assertEqual(peer.progress()['retrying'], 1)
@@ -81,13 +70,38 @@ class CenterQueueTests(unittest.IsolatedAsyncioTestCase):
         self.cache.close()
         cache = OMCache(self.root)
         self.addCleanup(cache.close)
-        second = self.connect(lambda request: httpx.Response(204), cache)
-        self.assertEqual(second.progress()['history']['sent'], 0)
+        other = OMRemote(cache, 'http://example.invalid', 'z' * 32)
+        self.addAsyncCleanup(other.close)
         with cache.db:
-            cache.db.execute('UPDATE om_publish_queue SET due=0')
+            cache.db.execute('UPDATE om_contributions SET due=0')
+        self.assertFalse(await other.publish_next())
+        second = self.connect(lambda request: httpx.Response(204), cache)
         self.assertTrue(await second.publish_next())
-        self.assertEqual(second.progress()['history']['sent'], 1)
-        self.assertEqual(second.progress()['retrying'], 0)
+        self.assertEqual(second.progress(), {'pending': 0, 'retrying': 0})
+
+    async def test_unconfirmed_misses_and_account_changes_cannot_publish(self):
+        peer = self.connect(lambda req: httpx.Response(200, json={'resource': None}))
+        await self.cache.resolve(*KEY[:3], track=False)
+        self.cache.put(KEY, 'manual.strm', ASSETS)
+        _, miss = await self.cache.resolve_for_archive(*key(1)[:3])
+        self.assertTrue(miss)
+        self.assertFalse(await peer.publish_next())
+        self.cache.record_archive(key(2), 'wrong.strm', DETAIL, miss=miss)
+        self.assertFalse(await peer.publish_next())
+        other = OMRemote(self.cache, peer.url, 'z' * 32)
+        self.addAsyncCleanup(other.close)
+        self.cache.record_archive(key(1), 'different.strm', DETAIL, miss=miss)
+        self.assertFalse(await other.publish_next())
+        self.assertEqual(peer.progress()['pending'], 0)
+
+    async def test_unavailable_is_not_a_remote_miss(self):
+        for code, payload in [(200, {}), (200, {'resource': None, 'error': 'oops'}),
+                              (401, {}), (403, {}), (429, {}), (502, {}), (204, {})]:
+            with self.subTest(status=code):
+                peer = self.connect(lambda req: httpx.Response(code, json=payload, headers={'Retry-After':'10'}))
+                self.assertEqual(await self.cache.resolve_for_archive(*KEY[:3]), (None, None))
+                self.assertEqual(peer.progress()['pending'], 0)
+                await peer.close()
 
     async def test_hit_statistics_count_each_lookup_but_exclude_manual_queries(self):
         self.cache.record_archive(KEY, 'a.strm', DETAIL)
@@ -120,7 +134,7 @@ class CenterAPITests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.enterContext(patch.object(main, 'DATA', self.root))
-        self.enterContext(patch.dict(os.environ, {'YAMM_OM_URL': '', 'YAMM_OM_TOKEN': '', 'YAMM_OM_WRITE_TOKEN': ''}))
+        self.enterContext(patch.dict(os.environ, {'YAMM_OM_URL': '', 'YAMM_OM_TOKEN': ''}))
 
     def test_entries_api_is_paginated_and_preserves_old_route(self):
         with closing(OMCache(self.root / 'om-cache')) as cache:
@@ -135,7 +149,22 @@ class CenterAPITests(unittest.TestCase):
             self.assertEqual((page['pages'], len(page['items'])), (2, 3))
             web.get(BASE + 'lookup', params=dict(hash_type=3, sha1=key(1)[1], size=9000))
             self.assertFalse(sum(web.get(BASE + 'status').json()['lookups'].values()))
-            self.assertEqual(web.post(BASE+'sync', json={'url': ''}).status_code, 400)
+            self.assertEqual(web.post(BASE+'sync', json={'url': ''}).status_code, 404)
+
+    def test_legacy_connection_keeps_one_key_and_preserves_permissions(self):
+        url = 'http://source.invalid'
+        for old_write, mode in [(OLD_WRITE, 'write'), ('', 'read')]:
+            store = Store(self.root)
+            store.set('om_connection', dict(url=url, token=READ, write_token=old_write))
+            store.db.close()
+            with TestClient(main.app, headers=HEADERS) as web:
+                state = web.get(BASE + 'status')
+                self.assertEqual(state.json()['mode'], mode)
+                self.assertNotIn(READ, state.text)
+                self.assertNotIn(OLD_WRITE, state.text)
+            reopened = Store(self.root)
+            with closing(reopened.db):
+                self.assertEqual(reopened.get('om_connection'), dict(url=url, token=READ, writable=bool(old_write)))
 
     def test_configuration_redaction_origin_binding_and_environment_fallback(self):
         url = 'http://source.invalid'
@@ -146,29 +175,29 @@ class CenterAPITests(unittest.TestCase):
                 res = web.post(BASE + action, json={'url': 'http://changed.invalid', 'mode': 'read'})
                 self.assertEqual(res.status_code, 400)
                 self.assertNotIn(READ, res.text)
-            res = web.post(BASE + 'settings', json={'url': url, 'mode': 'write', 'write_token': WRITE})
+            res = web.post(BASE + 'settings', json={'url': url, 'mode': 'write'})
             self.assertEqual(res.json()['mode'], 'write')
-            self.assertNotIn(WRITE, res.text)
+            self.assertNotIn('write_token', res.text)
             self.assertNotIn(READ, res.text)
             res = web.post(BASE + 'settings', json={'url': url, 'token': READ, 'mode': 'invalid'})
             self.assertEqual(res.status_code, 422)
             self.assertNotIn(READ, res.text)
             self.assertNotIn(READ, web.get('/api/state').text)
-            self.assertEqual(web.post(BASE + 'sync', json={'url': 'http://changed.invalid'}).status_code, 400)
+            self.assertEqual(web.post(BASE + 'sync', json={'url': 'http://changed.invalid'}).status_code, 404)
             self.assertEqual(web.post(BASE + 'settings', json={'mode':'local'}).json()['mode'], 'local')
         with TestClient(main.app, headers=HEADERS) as web:
             self.assertEqual(web.get(BASE + 'status').json()['mode'], 'local')
             result = web.post(BASE + 'settings', json={'mode':'environment'}).json()
             self.assertTrue(result['from_env'])
-            self.assertEqual(result['mode'], 'read')
+            self.assertEqual(result['mode'], 'write')
 
     @unittest.skipUnless(BIN, 'build yamm-om and set YAMM_OM_BIN')
-    def test_live_auth_and_client_lifecycle_and_historical_sync(self):
+    def test_live_single_key_and_client_lifecycle_without_history_sync(self):
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             addr = '127.0.0.1:' + str(sock.getsockname()[1])
         proc = subprocess.Popen([BIN, '-dir', str(self.root / 'remote'), '-addr', addr], env={
-            **os.environ, 'YAMM_OM_TOKEN': READ, 'YAMM_OM_WRITE_TOKEN': WRITE, 'YAMM_OM_ADMIN_TOKEN': ADMIN})
+            **os.environ, 'YAMM_OM_TOKEN': READ, 'YAMM_OM_WRITE_TOKEN': OLD_WRITE, 'YAMM_OM_ADMIN_TOKEN': ADMIN})
         self.addCleanup(proc.wait, 5)
         self.addCleanup(proc.terminate)
         url = 'http://' + addr
@@ -182,32 +211,28 @@ class CenterAPITests(unittest.TestCase):
                         break
                 except httpx.ConnectError:
                     time.sleep(.025)
-            form = dict(mode='write', url=url, token=READ, write_token=WRITE)
+            form = dict(url=url, token=READ)
             check = web.post(BASE+'test', json=form).json()
             self.assertTrue(check['writable'] and check['clients'])
             self.assertEqual(web.get(BASE+'status').json()['mode'], 'local')
             self.assertEqual(web.post(BASE+'settings', json=form).json()['progress']['pending'], 0)
-            self.assertEqual(web.post(BASE+'sync', json={'url':url}).json()['queued'], 1)
-            for _ in range(80):
-                report = web.get(BASE+'status').json()['progress']
-                if not report['pending']:
-                    break
-                time.sleep(.025)
-            self.assertEqual(report['history']['sent'], 1)
+            self.assertEqual(web.post(BASE+'sync', json={'url':url}).status_code, 404)
+            self.assertEqual(upstream.get(BASE+'access', headers={'Authorization':'Bearer '+OLD_WRITE}).status_code, 401)
             admin = dict(url=url, admin_token=ADMIN)
-            res = web.post(BASE+'clients',json=dict(admin,action='list',admin_token=WRITE))
+            res = web.post(BASE+'clients',json=dict(admin,action='list',admin_token=OLD_WRITE))
             self.assertEqual(res.status_code,400)
-            self.assertNotIn(WRITE,res.text)
-            client = web.post(BASE+'clients',json=dict(admin,action='create',name='授权客户端',writable=False)).json()
+            self.assertNotIn(OLD_WRITE,res.text)
+            client = web.post(BASE+'clients',json=dict(admin,action='create',name='授权客户端')).json()
             token = client['token']
-            self.assertFalse(client['write_token'])
+            self.assertNotIn('write_token', client)
+            self.assertTrue(client['client']['writable'])
             listing = web.post(BASE+'clients',json=dict(admin,action='list'))
             self.assertNotIn(token, listing.text)
             self.assertEqual(listing.json()['clients'],[client['client']])
             headers = {'Authorization':'Bearer '+token}
             resource = upstream.get(BASE+'lookup',headers=headers,params={'hash_type':3,'sha1':KEY[1],'size':9000})
-            self.assertEqual(set(resource.json()['resource']['assets']),set(ASSETS))
-            self.assertEqual(upstream.put(BASE+'resources/'+KEY[1],headers=headers,json={}).status_code,403)
+            self.assertIsNone(resource.json()['resource'])
+            self.assertEqual(upstream.put(BASE+'resources/'+KEY[1],headers=headers,json={}).status_code,400)
             self.assertEqual(web.post(BASE+'clients',json=dict(admin,action='revoke',client_id=client['client']['id'])).status_code,200)
             self.assertEqual(upstream.get(BASE+'access',headers=headers).status_code,401)
             self.assertNotIn(ADMIN, web.get(BASE+'status').text)

@@ -138,8 +138,8 @@ docker pull jjjjmo/sbtg2cloud:latest
 - OM 缓存为光鸭视频保存 NFO、媒体流 JSON 和 TMDB 图片。索引使用 `/data/om-cache/index.sqlite3` 的 SQLite WAL 数据库，素材在本地按内容去重。生成前使用 CD2 返回的哈希类型、哈希、大小和已确认的 TMDB 季集身份查库。完整命中时复用素材，STRM 里写入本次归档视频的路径。仅有目录资料的条目可复用 NFO 和图片，启用 OneMedia 后再补媒体流 JSON。
 - 内置整理拿到光鸭文件指纹后先查 OM 库。完整命中直接用已确认身份与 TMDB 分类资料计算归档路径，旧条目缺资料时只按已知类型与 ID 补详情。CD2 确认入库后，回填身份以及题材、地区、语言、关键词和演职员等归档资料。未命中时沿用文件名识别流程。
 - 指纹查询使用 `GET /api/om-cache/lookup?hash_type=3&sha1=<SHA-1>&size=<字节数>`。返回 `resource`，未命中时其值为 `null`。命中记录包含 `fingerprint`、`identity`（类型、TMDB ID、季集）、`archive_metadata` 和 `assets`（素材角色与 SHA‑256），可供整理客户端按自己的规则生成归档路径。
-- 在「OM 缓存中心 → 远程设置」可连接 [独立 OM 缓存服务](docs/OM_CACHE.md)，测试权限并切换为远程只读或读写模式。历史上传需另行确认。遇到 429 时，YaMM 按服务端给出的时间退避，本地缓存仍可使用。
-- 用 [独立服务 Compose](compose.om-server.yaml) 部署 `yamm-om` 后，可在服务端 WebUI 管理用户、签发读写 API Key、设置每用户 QPS 和每日查询额度。支持将管理端留在 Tailscale 内，仅通过 HTTPS 对外提供业务 API。
+- 在「OM 缓存中心 → 远程设置」填写[独立 OM 缓存服务](docs/OM_CACHE.md)的根地址和一个 API Key。优先查本地，远程命中只下载缺失素材。两端都未命中且确认入库成功后，自动回填本次记录，可随后补齐 STRM 素材。不提供历史同步。遇到 429 时按服务端给出的时间退避，本地缓存仍可使用。
+- 用 [独立服务 Compose](compose.om-server.yaml) 部署 `yamm-om` 后，管理员可为每位用户签发一个默认读写的 API Key，也可设为只读。查询和回填分别限速，可设每日查询额度。管理端可留在 Tailscale 内，仅通过 HTTPS 对外提供业务 API。
 - Emby 增量通知默认关闭。开启后只传递实际变更的本地 STRM 路径，并检查对应媒体库的实时监控、章节截图、片头检测与视频截图提供器。通知新增或修改的 STRM 还要求同目录有当前文件的有效 OneMedia JSON。Emby 接收通知后仍会依自身配置处理媒体。
 - 选择 NovaEmby 后，电影 STRM 生成完成时只提交对应的本地电影目录，剧集更新本地剧名索引并提交对应剧集目录。目标媒体库须使用只读模式，并关闭扫描修复和片头检测。通知延迟设为 0 秒可在生成后立即入队。
 
