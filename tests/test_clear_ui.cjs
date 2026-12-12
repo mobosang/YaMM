@@ -255,6 +255,16 @@ test('MediaPage defaults to CD2 and exposes opt-in native signing, next episode 
   assert.doesNotMatch(src, /signedURL|directUrl|_native_digest/);
 });
 
+test('MediaPage configures startup acceleration and distinguishes local reads from upstream routing', () => {
+  const src = readSrc('pages/MediaPage.tsx');
+  assert.match(src, /startup_acceleration: r\.startup_acceleration !== false/);
+  assert.match(src, /checked=\{routerForm\.startup_acceleration\}/);
+  assert.match(src, /play_router\.startup\.hits/);
+  assert.match(src, /play_router\.startup\.reads/);
+  assert.match(src, /play_router\.direct_hits/);
+  assert.doesNotMatch(src, /startup_port/);
+});
+
 test('MediaPage separates cd2Loaded/routerLoaded and supports in-place reload; CloudPage serializes mount save', () => {
   const media = readSrc('pages/MediaPage.tsx');
   const cloud = readSrc('pages/CloudPage.tsx');

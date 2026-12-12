@@ -26,6 +26,7 @@ const (
 )
 
 var (
+	itemDetailRe   = regexp.MustCompile(`(?i)^/(?:emby/)?(?:users/[^/]+/)?items/([0-9]+)/?$`)
 	playbackInfoRe = regexp.MustCompile(`(?i)^/(?:emby/)?items/([^/]+)/playbackinfo/?$`)
 	videoStreamRe  = regexp.MustCompile(`(?i)^/(?:emby/)?videos/([^/]+)/(?:original(?:\.[^/]+)?|stream(?:\.[^/]+)?|master\.m3u8|main\.m3u8)$`)
 	authTokenRe    = regexp.MustCompile(`(?i)Token="([^"]+)"`)
@@ -41,21 +42,23 @@ type Config struct {
 	NovaAPIKey      string   `json:"nova_api_key"`
 	DirectPrefixes  []string `json:"direct_prefixes"`
 	ConfigVersion   uint64   `json:"config_version,omitempty"`
+	StartupPort     int      `json:"startup_port,omitempty"`
 }
 
 // Status reports live state and counters back to the control plane.
 type Status struct {
-	Running         bool     `json:"running"`
-	BoundHost       string   `json:"bound_host"`
-	BoundPort       int      `json:"bound_port"`
-	DefaultUpstream string   `json:"default_upstream"`
-	DirectUpstream  string   `json:"direct_upstream"`
-	DirectPrefixes  []string `json:"direct_prefixes"`
-	ConfigVersion   uint64   `json:"config_version"`
-	CacheSize       int      `json:"cache_size"`
-	DirectHits      int64    `json:"direct_hits"`
-	DefaultHits     int64    `json:"default_hits"`
-	Error           string   `json:"error"`
+	Running         bool          `json:"running"`
+	BoundHost       string        `json:"bound_host"`
+	BoundPort       int           `json:"bound_port"`
+	DefaultUpstream string        `json:"default_upstream"`
+	DirectUpstream  string        `json:"direct_upstream"`
+	DirectPrefixes  []string      `json:"direct_prefixes"`
+	ConfigVersion   uint64        `json:"config_version"`
+	CacheSize       int           `json:"cache_size"`
+	DirectHits      int64         `json:"direct_hits"`
+	DefaultHits     int64         `json:"default_hits"`
+	Startup         StartupStatus `json:"startup"`
+	Error           string        `json:"error"`
 }
 
 type cacheKey struct {
@@ -65,10 +68,12 @@ type cacheKey struct {
 
 type cacheEntry struct {
 	direct    bool
+	sourceID  string
 	expiresAt time.Time
 }
 
 type snapshot struct {
+	startup     *startupCache
 	generation  uint64
 	defaultBase string
 	directBase  string
@@ -195,6 +200,8 @@ func pathMatchesPrefixes(candidate string, prefixes []string) bool {
 
 type mediaSourceDTO struct {
 	ID         string `json:"Id"`
+	Container  string `json:"Container"`
+	Size       int64  `json:"Size"`
 	ItemID     string `json:"ItemId"`
 	Path       string `json:"Path"`
 	FilePath   string `json:"FilePath"`
@@ -214,6 +221,7 @@ func (m *mediaSourceDTO) realPath() string {
 
 type itemDTO struct {
 	ID           string           `json:"Id"`
+	Type         string           `json:"Type"`
 	Path         string           `json:"Path"`
 	FilePath     string           `json:"FilePath"`
 	RealPath     string           `json:"RealPath"`
@@ -456,10 +464,9 @@ func (s *Service) lookupVersionRealPath(ctx context.Context, snap snapshot, item
 	return ""
 }
 
-func (s *Service) resolveStreamUpstream(ctx context.Context, itemID string, r *http.Request) (bool, *url.URL, *url.URL) {
-	snap := s.currentSnapshot()
+func (s *Service) resolveStreamUpstream(ctx context.Context, snap snapshot, itemID string, r *http.Request) cacheEntry {
 	if len(snap.prefixes) == 0 || snap.directBase == "" || snap.directURL == nil {
-		return false, snap.directURL, snap.defaultURL
+		return cacheEntry{}
 	}
 	mediaSourceID := ExtractMediaSourceID(r)
 	key := cacheKey{itemID: itemID, mediaSourceID: mediaSourceID}
@@ -469,7 +476,7 @@ func (s *Service) resolveStreamUpstream(ctx context.Context, itemID string, r *h
 	if s.snap.generation == snap.generation {
 		if entry, ok := s.cache[key]; ok && entry.expiresAt.After(now) {
 			s.mu.RUnlock()
-			return entry.direct, snap.directURL, snap.defaultURL
+			return entry
 		}
 	}
 	s.mu.RUnlock()
@@ -485,7 +492,7 @@ func (s *Service) resolveStreamUpstream(ctx context.Context, itemID string, r *h
 	reqURL := fmt.Sprintf("%s/emby/Items?Ids=%s&Fields=Path,MediaSources", snap.directBase, url.QueryEscape(itemID))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
-		return false, snap.directURL, snap.defaultURL
+		return cacheEntry{}
 	}
 	if token != "" {
 		req.Header.Set("X-Emby-Token", token)
@@ -493,13 +500,13 @@ func (s *Service) resolveStreamUpstream(ctx context.Context, itemID string, r *h
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		log.Printf("nova_play_router: item lookup error item_id=%s err=%v", itemID, err)
-		return false, snap.directURL, snap.defaultURL
+		return cacheEntry{}
 	}
 	var payload itemsResponseDTO
 	decErr := json.NewDecoder(resp.Body).Decode(&payload)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || decErr != nil || len(payload.Items) == 0 {
-		return false, snap.directURL, snap.defaultURL
+		return cacheEntry{}
 	}
 
 	itemObj := &payload.Items[0]
@@ -511,41 +518,52 @@ func (s *Service) resolveStreamUpstream(ctx context.Context, itemID string, r *h
 		if versionPath == "" {
 			log.Printf("nova_play_router: multi-version virtual source missing real path instance=%s item_id=%s media_source_id=%s; routing default without caching",
 				snap.directBase, itemID, mediaSourceID)
-			return false, snap.directURL, snap.defaultURL
+			return cacheEntry{}
 		}
 		matched = pathMatchesPrefixes(versionPath, snap.prefixes)
 	} else {
 		matched = classified == classifyDirect
 	}
 
+	entry := cacheEntry{direct: matched, expiresAt: time.Now().Add(s.cacheTTL)}
+	if matched && itemObj.ID == itemID && snap.startup != nil {
+		entry.sourceID = itemObj.startupSource(mediaSourceID, snap.prefixes)
+	}
 	s.mu.Lock()
 	if s.snap.generation == snap.generation {
-		if len(s.cache) >= CacheMaxEntries {
+		if len(s.cache) >= CacheMaxEntries-1 {
 			clear(s.cache)
 		}
-		s.cache[key] = cacheEntry{direct: matched, expiresAt: time.Now().Add(s.cacheTTL)}
+		s.cache[key] = entry
+		if mediaSourceID == "" && entry.sourceID != "" {
+			s.cache[cacheKey{itemID, entry.sourceID}] = entry
+		}
 	}
 	s.mu.Unlock()
-	return matched, snap.directURL, snap.defaultURL
+	return entry
 }
 
 func (s *Service) handleProxy(w http.ResponseWriter, r *http.Request) {
 	snap := s.currentSnapshot()
 	targetURL := snap.defaultURL
+	var entry cacheEntry
+	var itemID string
+	var metadata bool
 	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodPost {
-		itemID := ""
 		if info := playbackInfoRe.FindStringSubmatch(r.URL.Path); info != nil {
 			itemID = info[1]
+			metadata = true
+		} else if detail := itemDetailRe.FindStringSubmatch(r.URL.Path); detail != nil && r.Method == http.MethodGet && snap.startup != nil {
+			itemID, metadata = detail[1], true
 		} else if r.Method != http.MethodPost {
 			itemID = MatchVideoItemID(r.URL.Path)
 		}
 		if itemID != "" {
-			matched, snapDirect, snapDefault := s.resolveStreamUpstream(r.Context(), itemID, r)
-			if matched {
-				targetURL = snapDirect
+			entry = s.resolveStreamUpstream(r.Context(), snap, itemID, r)
+			if entry.direct {
+				targetURL = snap.directURL
 				s.directHits.Add(1)
 			} else {
-				targetURL = snapDefault
 				s.defaultHits.Add(1)
 			}
 		}
@@ -587,6 +605,12 @@ func (s *Service) handleProxy(w http.ResponseWriter, r *http.Request) {
 			http.Error(rw, "Upstream unavailable", http.StatusBadGateway)
 		},
 	}
+	if entry.sourceID != "" && snap.startup != nil && r.Method != http.MethodHead {
+		proxy.ModifyResponse = func(resp *http.Response) error {
+			snap.startup.handle(r, resp, snap.directBase, itemID, entry.sourceID, metadata)
+			return nil
+		}
+	}
 	proxy.ServeHTTP(w, r)
 }
 
@@ -597,11 +621,23 @@ func (s *Service) ClearCache() int {
 	cleared := len(s.cache)
 	clear(s.cache)
 	s.snap.generation++
+	s.resetStartup(s.appliedCfg)
 	return cleared
+}
+
+func (s *Service) resetStartup(cfg Config) {
+	if s.snap.startup != nil {
+		s.snap.startup.close()
+		s.snap.startup = nil
+	}
+	if cfg.Enabled && cfg.StartupPort > 0 && cfg.StartupPort <= 65535 {
+		s.snap.startup = newStartupCache(cfg.StartupPort, s.transport)
+	}
 }
 
 func sameRouterConfig(a, b Config) bool {
 	return a.Enabled == b.Enabled &&
+		a.StartupPort == b.StartupPort &&
 		a.ListenHost == b.ListenHost &&
 		a.ListenPort == b.ListenPort &&
 		a.DefaultUpstream == b.DefaultUpstream &&
@@ -632,6 +668,7 @@ func (s *Service) UpdateConfig(cfg Config) error {
 		}
 	}
 	normCfg := Config{
+		StartupPort:     cfg.StartupPort,
 		Enabled:         cfg.Enabled,
 		ListenHost:      strings.TrimSpace(cfg.ListenHost),
 		ListenPort:      cfg.ListenPort,
@@ -656,11 +693,16 @@ func (s *Service) UpdateConfig(cfg Config) error {
 	if cfg.ConfigVersion > s.appliedVer {
 		s.appliedVer = cfg.ConfigVersion
 	}
+	startupChanged := s.appliedCfg.StartupPort != normCfg.StartupPort || s.appliedCfg.Enabled != normCfg.Enabled
+	reset := !sameRouterConfig(s.appliedCfg, normCfg) || s.snap.startup == nil
 	s.appliedCfg = normCfg
+	if reset {
+		s.resetStartup(normCfg)
+	}
 	s.cfgGen++
 	myGen := s.cfgGen
 	changed := s.snap.directBase != directBase || s.snap.novaAPIKey != cfg.NovaAPIKey || !equalStrings(s.snap.prefixes, prefixes)
-	if changed {
+	if changed || startupChanged {
 		clear(s.cache)
 		s.snap.generation++
 	}
@@ -771,6 +813,7 @@ func (s *Service) UpdateConfig(cfg Config) error {
 // Stop gracefully shuts down the active listener.
 func (s *Service) Stop(ctx context.Context) error {
 	s.mu.Lock()
+	s.resetStartup(Config{})
 	s.cfgGen++
 	srv := s.server
 	s.server = nil
@@ -790,6 +833,7 @@ func (s *Service) Status() Status {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return Status{
+		Startup:         s.snap.startup.status(),
 		Running:         s.server != nil,
 		BoundHost:       s.boundHost,
 		BoundPort:       s.boundPort,

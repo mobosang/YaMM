@@ -16,7 +16,7 @@ import httpx
 from google.protobuf.message import DecodeError
 
 from . import cd2_pb2 as wire
-from .cd2 import CD2, DriveError, wait_guangya_send
+from .cd2 import CD2, DriveError, cd2_read_lane, guangya_request_queue, wait_guangya_send
 from .cd2_link_cache import LINK_CACHE_SECONDS
 from .cloud import CloudError
 from .nova_cd2_service import (
@@ -133,6 +133,16 @@ class _PlaybackHandler(CompatHandler):
         if 'Transfer-Encoding' in self.headers or len(self.headers.get_all('Content-Length', [])) != 1:
             self.send_error(400)
             return
+        if self.path.startswith('/internal/startup/'):
+            action = self.path.removeprefix('/internal/startup/')
+            if action not in ('idle', 'warm', 'stream') or self.headers['Content-Length'] != '0':
+                self.send_error(400)
+                return
+            allowed = self.server.playback.admit_startup(action)
+            self.send_response(204 if allowed else 503)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
         if self.path.startswith('/internal/cd2-slot/'):
             # Loopback only. Keep streaming responses on Go and admit the
             # outbound request here alongside the native and organizer queues.
@@ -209,7 +219,31 @@ class PlaybackLinks:
             log.warning('Playback request interrupted (%s)', type(exc).__name__)
             return 503, {}, b''
 
-    async def pace_proxy(self, method, body):
+    def admit_startup(self, action):
+        if self.closed:
+            return False
+        future = asyncio.run_coroutine_threadsafe(self.startup_slot(action), self.loop)
+        try:
+            return future.result(timeout=4)
+        except Exception:
+            future.cancel()
+            return False
+
+    async def startup_slot(self, action):
+        if self.closed or not self.service.config().get('enabled'):
+            return False
+        if action == 'idle':
+            # A speculative HEAD still goes through NovaEmby authentication
+            # and the normal signing limiter. Never reserve a second slot here.
+            return not self.cloud.busy() and not any(guangya_request_queue().pending.values())
+        try:
+            async with asyncio.timeout(.45 if action == 'warm' else 3):
+                await wait_guangya_send('prefetch' if action == 'warm' else 'playback')
+            return True
+        except (TimeoutError, DriveError):
+            return False
+
+    async def pace_proxy(self, method, body, *, prefetch=False):
         frame = data_frame(body)
         path = ''
         if frame and not frame[1]:
@@ -221,7 +255,11 @@ class PlaybackLinks:
         root = self.store.guangya_mount().rstrip('/')
         if (not path.startswith('/') or path.startswith('//') or '\\' in path
                 or '..' in path.split('/') or path == root or path.startswith(root + '/')):
-            await wait_guangya_send()
+            if prefetch:
+                async with asyncio.timeout(.45):
+                    await wait_guangya_send('prefetch')
+            else:
+                await wait_guangya_send('playback' if method == 'GetDownloadUrlPath' else 'api')
 
     def admit_proxy(self, method, body):
         if self.closed:
@@ -301,8 +339,9 @@ class PlaybackLinks:
             return cached[1]
         try:
             async with CD2(source.upstream, token, guangya_mount=self.store.guangya_mount()) as drive:
-                row = await drive.unary('FindFileByPath', wire.FindFileByPathRequest(path=path),
-                                        wire.CloudDriveFile, timeout=5, paths=(path,), before_send=verify)
+                with cd2_read_lane('playback'):
+                    row = await drive.unary('FindFileByPath', wire.FindFileByPathRequest(path=path),
+                                            wire.CloudDriveFile, timeout=5, paths=(path,), before_send=verify)
         except DriveError as exc:
             if exc.grpc_code in ('UNAUTHENTICATED', 'PERMISSION_DENIED'):
                 raise LinkError('NovaEmby 令牌无 CD2 路径查询权限', 403) from None
@@ -336,9 +375,9 @@ class PlaybackLinks:
             raise LinkError('光鸭签名已到期')
         return (200, DIRECT_HEADERS, reply), ttl
 
-    async def cd2_fetch(self, upstream, body, headers):
+    async def cd2_fetch(self, upstream, body, headers, *, prefetch=False):
         headers = {**headers, 'Accept-Encoding': 'identity', 'Grpc-Accept-Encoding': 'identity'}
-        await self.pace_proxy('GetDownloadUrlPath', body)
+        await self.pace_proxy('GetDownloadUrlPath', body, prefetch=prefetch)
         async with self.http.stream('POST', upstream.rstrip('/') + RPC + 'GetDownloadUrlPath',
                                     headers=headers, content=body) as resp:
             raw = bytearray()
@@ -366,10 +405,11 @@ class PlaybackLinks:
                 return True
             # After a 302 the player talks to the CDN directly. On later reuse
             # check one byte, never follow a redirect or read a full media body.
+            await wait_guangya_send('playback')
             async with self.http.stream('GET', direct_url(reply), headers={'Range': 'bytes=0-0'},
                                         timeout=2) as resp:
                 return resp.status_code in (401, 403, 404, 410)
-        except httpx.HTTPError:
+        except (httpx.HTTPError, DriveError):
             return False
 
     async def wait_prefetch_slot(self):
@@ -465,7 +505,7 @@ class PlaybackLinks:
 
                             response, ttl = await self.native_fetch(identity, verify, prefetch)
                         else:
-                            response, ttl = await self.cd2_fetch(upstream, body, headers)
+                            response, ttl = await self.cd2_fetch(upstream, body, headers, prefetch=prefetch)
                         if not ttl:
                             status = response[1].get('Grpc-Status', '0')
                             if response[0] == 200 and status == '0' and data_frame(response[2]):

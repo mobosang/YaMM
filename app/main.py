@@ -86,7 +86,8 @@ async def lifespan(app):
     app.state.nova_cd2 = NovaCD2CompatService(store, app.state.organizer, app.state.link_cache,
                                             dataplane=app.state.dataplane, cloud=cloud)
     app.state.nova_cd2.apply()
-    app.state.nova_router = NovaPlayRouterService(store, app.state.strm, dataplane=app.state.dataplane)
+    app.state.nova_router = NovaPlayRouterService(store, app.state.strm, dataplane=app.state.dataplane,
+                                                 playback=app.state.nova_cd2.playback)
     await app.state.nova_router.apply()
     async def recover_dataplane():
         await app.state.nova_cd2.aapply()
@@ -391,7 +392,9 @@ async def nova_status():
 
 @app.post('/api/nova/cd2-compat')
 async def nova_cd2_save(value: NovaCD2CompatSettings):
-    return await app.state.nova_cd2.asave(value)
+    result = await app.state.nova_cd2.asave(value)
+    await app.state.nova_router.arefresh_runtime()
+    return result
 
 
 @app.post('/api/nova/play-router')
@@ -712,6 +715,7 @@ async def clear_media_cache():
         cache = link_cache()
         if app.state.nova_cd2.playback:
             app.state.nova_cd2.playback.cancel_prefetch()
+        await app.state.nova_router.aclear_cache()
         return {'cleared': await asyncio.to_thread(cache.clear)}
     except sqlite3.Error:
         raise HTTPException(503, '直链缓存暂不可用') from None

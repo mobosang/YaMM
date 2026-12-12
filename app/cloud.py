@@ -74,11 +74,13 @@ class Cloud:
         return bool(self._next_queue() or self.request_lock.locked() or self.lock.locked()
                     or self.next_request_at > time.monotonic())
 
-    async def raw(self, url, payload, token='', *, before_send=None):
+    async def raw(self, url, payload, token='', *, before_send=None, prefetch=False):
         # One waiter owns the timer. Re-elect at the send slot so a background
         # task waiting out the two seconds cannot reserve the next request.
+        if prefetch and self.busy():
+            raise CloudError('光鸭忙，已跳过预取')
         queue = self._ordinary
-        if url == DOWNLOAD_API:
+        if url == DOWNLOAD_API and not prefetch:
             queue = self._playback
         elif url == API + '/get_task_status':
             queue = self._receipts
@@ -99,7 +101,17 @@ class Cloud:
                         selected.set()
                         continue
                     try:
-                        await wait_guangya_send()
+                        if prefetch:
+                            async with asyncio.timeout(.45):
+                                await wait_guangya_send('prefetch')
+                            if self._playback or self._receipts:
+                                raise CloudError('已有播放或回执等待，已跳过预取')
+                        elif url == DOWNLOAD_API:
+                            await wait_guangya_send('playback')
+                        else:
+                            await wait_guangya_send()
+                    except TimeoutError:
+                        raise CloudError('光鸭忙，已跳过预取') from None
                     except DriveError:
                         raise CloudError('等待光鸭全局请求名额超时', retryable=True) from None
                     if before_send is not None:
@@ -183,6 +195,8 @@ class Cloud:
         if owner and self.store.get('cloud_cache_owner') != owner:
             raise CloudError('光鸭账号已切换，转存已中止' if url != DOWNLOAD_API else '光鸭账号已切换')
         options = {'before_send': before_send} if before_send is not None else {}
+        if prefetch:
+            options['prefetch'] = True
         try:
             body = await self.raw(url, payload, token, **options)
         except CloudError as error:

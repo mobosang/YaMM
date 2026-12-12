@@ -126,6 +126,28 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await http.post(url + 'GetDownloadUrlPath', content=request())).status_code, 503)
         self.assertEqual(self.calls, [])
 
+    async def test_startup_gate_requires_enabled_compat_and_uses_shared_queue(self):
+        url = f'http://127.0.0.1:{self.links.port}/internal/startup/'
+        async with httpx.AsyncClient(trust_env=False) as http:
+            with patch('app.playback.wait_guangya_send', new_callable=AsyncMock) as gate:
+                self.assertEqual((await http.post(url+'idle')).status_code, 204)
+                self.cloud.next_request_at = time.monotonic() + 5
+                self.assertEqual((await http.post(url+'idle')).status_code, 503)
+                gate.assert_not_awaited()
+                self.assertEqual((await http.post(url+'warm')).status_code, 204)
+                gate.assert_awaited_once_with('prefetch')
+                self.assertEqual((await http.post(url+'stream')).status_code, 204)
+                gate.assert_awaited_with('playback')
+                self.assertEqual((await http.post(url+'unknown')).status_code, 400)
+                self.assertEqual((await http.post(url+'stream', content=b'x')).status_code, 400)
+                gate.side_effect = DriveError('timeout')
+                self.assertEqual((await http.post(url+'stream')).status_code, 503)
+                self.store.set('nova_cd2_compat', {'enabled': False})
+                self.assertEqual((await http.post(url+'idle')).status_code, 503)
+                self.assertEqual((await http.post(url+'stream')).status_code, 503)
+                self.assertEqual(gate.await_count, 3)
+        self.assertEqual(self.calls, [])
+
     async def test_loopback_closes_ambiguous_request_framing_before_signing(self):
         for extra in (b'Transfer-Encoding: chunked', b'Content-Length: 1'):
             reader, writer = await asyncio.open_connection('127.0.0.1', self.links.port)
@@ -422,22 +444,33 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
             await self.links.pace_proxy('FindFileByPath', framed(wire.FindFileByPathRequest(path=EP1)))
             starts.append(('compat', clock))
 
+        async def media(action):
+            self.assertTrue(await self.links.startup_slot(action))
+            starts.append((action, clock))
+
         await self.links.http.aclose()
         self.links.http = httpx.AsyncClient(transport=httpx.MockTransport(sign))
         with (patch('app.cd2.monotonic_ns', lambda: clock),
               patch('app.cd2._guangya_send_clock', new_callable=_GuangyaSendClock),
               patch('app.cd2.guangya_request_queue', return_value=queue),
               patch.object(queue, 'wait_for_turn', new=advance), patch.object(self.cloud, '_raw', cloud)):
-            await asyncio.gather(self.cloud.raw(DOWNLOAD_API, {}), self.links.resolve(request(), HEADERS),
-                                 proxy(), *(direct() for _ in range(8)))
-            self.assertEqual(len(starts), 11)
-            self.assertEqual({kind for kind, _ in starts}, {'playback','native','cd2','compat'})
+            await asyncio.gather(media('warm'), *(direct() for _ in range(8)), proxy(),
+                                 self.cloud.raw(DOWNLOAD_API, {}), self.links.resolve(request(), HEADERS),
+                                 media('stream'), media('stream'))
+            self.assertEqual(len(starts), 14)
+            self.assertEqual({kind for kind, _ in starts}, {'playback','native','cd2','compat','stream','warm'})
+            # The CD2 signer can still be in SQLite while these wait at the gate.
+            self.assertEqual([kind for kind, _ in starts[:2]], ['native', 'stream'])
+            self.assertIn(starts[2][0], ('compat', 'cd2'))
+            self.assertEqual(starts[3][0], 'stream')
+            order = [kind for kind, _ in starts]
+            self.assertNotIn('cd2', order[order.index('warm'):])
             self.assertEqual(max(sum(t - 10**9 < s <= t for _, s in starts) for _, t in starts), 5)
             self.assertTrue(all(b-a >= 200_000_000 for (_,a),(_,b) in zip(starts, starts[1:])))
             with patch.object(queue, 'slot', side_effect=AssertionError('unnecessary quota')):
                 await self.links.pace_proxy('GetSubFiles', framed(wire.ListSubFileRequest(path='/115/a')))
                 self.assertEqual((await self.links.resolve(request(), HEADERS))[0], 200)
-            self.assertEqual(len(starts), 11)
+            self.assertEqual(len(starts), 14)
 
     async def test_cd2_and_native_do_not_share_cache_or_fail_over(self):
         self.configure('cd2')

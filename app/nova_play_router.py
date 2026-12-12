@@ -417,6 +417,7 @@ def create_app(
 
 class NovaPlayRouterSettings(BaseModel):
     enabled: bool = Field(default=False, strict=True)
+    startup_acceleration: bool = Field(default=True, strict=True)
     listen_host: str = Field(default='0.0.0.0', max_length=255)
     listen_port: int = Field(default=29991, ge=1024, le=65535, strict=True)
     default_upstream: str = Field(default='', max_length=2048)
@@ -427,10 +428,11 @@ class NovaPlayRouterSettings(BaseModel):
 
 
 class NovaPlayRouterService:
-    def __init__(self, store, strm, dataplane=None):
+    def __init__(self, store, strm, dataplane=None, *, playback=None):
         self.store = store
         self.strm = strm
         self.dataplane = dataplane
+        self.playback = playback
         self._lock = asyncio.Lock()
         self._server = None
         self._task = None
@@ -541,7 +543,12 @@ class NovaPlayRouterService:
 
     def _build_dataplane_payload(self, cfg, *, config_ver=None):
         host, port = self._target_bind(cfg)
+        startup_port = 0
+        if (cfg.get('startup_acceleration', True) and self.playback and self.playback.port
+                and self.playback.service.config().get('enabled')):
+            startup_port = self.playback.port
         return {
+            'startup_port': startup_port,
             'enabled': bool(cfg.get('enabled')),
             'listen_host': host,
             'listen_port': port,
@@ -781,6 +788,7 @@ class NovaPlayRouterService:
                 'cache_size': int(remote.get('cache_size') or 0),
                 'direct_hits': int(remote.get('direct_hits') or 0),
                 'default_hits': int(remote.get('default_hits') or 0),
+                'startup': remote.get('startup') or {},
                 'error': remote.get('error') or self.error,
             }
         running = bool(self._server is not None and self._server.started

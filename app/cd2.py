@@ -178,9 +178,10 @@ class GuangyaRequestQueue:
     """FIFO base quotas, priority receipts, and one shared send clock."""
 
     def __init__(self):
-        self.pending = {lane: deque() for lane in (*GUANGYA_LANES, 'api')}
+        self.pending = {lane: deque() for lane in (*GUANGYA_LANES, 'api', 'playback', 'prefetch')}
         self.active = dict.fromkeys(self.pending, 0)
         self.last_api = False
+        self.playback_streak = 0
         self.next_send = dict.fromkeys((
             *GUANGYA_LANES, 'spare', 'receipt_loan', 'directory_loan', 'checking_boost', 'moving_boost',
         ), 0)
@@ -190,6 +191,25 @@ class GuangyaRequestQueue:
         self.changed = Event()
 
     def next_request(self, now):
+        for lane in ('playback', 'prefetch'):
+            queue = self.pending[lane]
+            while queue and queue[0].turn.cancelled():
+                queue.popleft()
+        play = self.pending['playback']
+        # Limit the foreground burst so a stream of seeks cannot starve
+        # already submitted writes. Speculative reads only take idle turns.
+        if play and self.playback_streak < 2:
+            return _DispatchChoice('playback', play[0]), now
+        choice, due = self.next_regular_request(now)
+        if choice is not None:
+            return choice, due
+        if play:
+            return _DispatchChoice('playback', play[0]), now
+        if self.pending['prefetch']:
+            return _DispatchChoice('prefetch', self.pending['prefetch'][0]), now
+        return None, due
+
+    def next_regular_request(self, now):
         # Native HTTP and compatibility requests share the same send clock,
         # not the organizer's lane quotas. Alternate if both have work ready.
         api = self.pending['api']
@@ -312,7 +332,9 @@ class GuangyaRequestQueue:
                     continue
                 lane, waiter = choice.lane, choice.waiter
                 self.active[lane] += 1
-                self.last_api = lane == 'api'
+                self.playback_streak = min(2, self.playback_streak + 1) if lane == 'playback' else 0
+                if lane not in ('playback', 'prefetch'):
+                    self.last_api = lane == 'api'
                 if lane in GUANGYA_ORDINARY_LANES:
                     self.next_lane = (GUANGYA_ORDINARY_LANES.index(lane) + 1) % len(GUANGYA_ORDINARY_LANES)
                 admitted = get_running_loop().create_future()
@@ -339,7 +361,7 @@ class GuangyaRequestQueue:
     @asynccontextmanager
     async def slot(self, lane, *, borrow_idle=False):
         turn = get_running_loop().create_future()
-        waiter = (_RequestWaiter(turn, False, None, None) if lane == 'api' else
+        waiter = (_RequestWaiter(turn, False, None, None) if lane not in GUANGYA_LANES else
                   _RequestWaiter(turn, borrow_idle, _pipeline_pressure.get(), _request_rate.get()))
         self.pending[lane].append(waiter)
         self.wake()
@@ -383,9 +405,9 @@ def guangya_request_queue(*, create=True):
         return queue
 
 
-async def wait_guangya_send():
+async def wait_guangya_send(lane='api'):
     """Reserve a single outbound start, without holding the lane during network I/O."""
-    async with guangya_request_queue().slot('api'):
+    async with guangya_request_queue().slot(lane):
         pass
 
 

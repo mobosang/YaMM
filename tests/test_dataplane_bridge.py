@@ -103,6 +103,20 @@ class FakeGoDataplane:
 
 
 class GoDataplaneBridgeTests(unittest.IsolatedAsyncioTestCase):
+    def test_startup_requires_managed_playback_and_never_exposes_loopback_port(self):
+        from types import SimpleNamespace
+        compat = {'enabled': True}
+        playback = SimpleNamespace(port=45678, service=SimpleNamespace(config=lambda: compat))
+        router = NovaPlayRouterService(self.store, self.strm, playback=playback)
+        cfg = router.config()
+        self.assertEqual(router._build_dataplane_payload(cfg)['startup_port'], 45678)
+        status = router._format_status(cfg, remote={'startup': {'hits': 5}, 'startup_port': 45678})
+        self.assertEqual(status['startup']['hits'], 5)
+        self.assertNotIn('startup_port', status)
+        self.assertEqual(router._build_dataplane_payload({**cfg,'startup_acceleration':False})['startup_port'], 0)
+        compat['enabled'] = False
+        self.assertEqual(router._build_dataplane_payload(cfg)['startup_port'], 0)
+
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.data = Path(self.tmp.name)

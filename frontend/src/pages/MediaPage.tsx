@@ -27,6 +27,7 @@ export function MediaPage() {
   })
   const [routerForm, setRouterForm] = React.useState({
     enabled: false,
+    startup_acceleration: true,
     listen_host: "0.0.0.0",
     listen_port: 29991,
     default_upstream: "",
@@ -74,6 +75,7 @@ export function MediaPage() {
         const r = st.play_router
         setRouterForm({
           enabled: Boolean(r.enabled),
+          startup_acceleration: r.startup_acceleration !== false,
           listen_host: r.listen_host || "0.0.0.0",
           listen_port: r.listen_port || 29991,
           default_upstream: r.default_upstream || "",
@@ -351,6 +353,33 @@ export function MediaPage() {
                 checked={routerForm.auto_sync_strm_prefixes}
                 onCheckedChange={(v) => setRouterForm((f) => ({ ...f, auto_sync_strm_prefixes: v }))}
               />
+            </div>
+
+            <div className="flex flex-col gap-2 rounded-lg bg-muted/50 p-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium">光鸭起播加速</span>
+                <Switch
+                  aria-label="光鸭起播加速"
+                  checked={routerForm.startup_acceleration}
+                  onCheckedChange={(v) => setRouterForm((f) => ({ ...f, startup_acceleration: v }))}
+                />
+              </div>
+              <p className="text-muted-foreground leading-relaxed">
+                将 SenPlayer 的服务器端口设为 {status?.play_router?.bound_port || routerForm.listen_port}，其他片源仍走默认上游。
+                打开单片详情或播放时，空闲可提前取链并预读文件头和索引。需同时启用 Go 分流和 CD2 兼容服务。
+              </p>
+              {status?.play_router?.running && (
+                <div className="flex flex-wrap gap-x-4 gap-y-1 tabular-nums text-muted-foreground">
+                  <span>直连 {status.play_router.direct_hits ?? 0} 次</span>
+                  <span>默认上游 {status.play_router.default_hits ?? 0} 次</span>
+                  {status.play_router.startup?.active ? <>
+                    <span>提前取链 {status.play_router.startup.links} 次</span>
+                    <span>分段命中 {status.play_router.startup.hits} 次</span>
+                    <span>CDN 读取 {status.play_router.startup.reads} 次</span>
+                    <span>缓存 {(status.play_router.startup.bytes / 1048576).toFixed(1)} / 32 MiB</span>
+                  </> : <span>起播加速未启用</span>}
+                </div>
+              )}
             </div>
 
             <div className="flex items-center justify-between gap-2">
