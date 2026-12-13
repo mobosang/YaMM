@@ -168,6 +168,7 @@ class CenterAPITests(unittest.TestCase):
             response = web.get(BASE+'entries',params=params)
             page = response.json()
             self.assertEqual((page['total'],page['pages'],len(page['items'])), (26,2,1))
+            self.assertEqual(page['local_startup']['capacity'], 2048 * 1024 * 1024)
             part = page['items'][0]['startup']
             self.assertEqual((part['head_bytes'],part['tail_bytes'],part['stored_bytes'],part['segments']), (12,4,16,2))
             self.assertGreater(part['expires_at'],time.time())

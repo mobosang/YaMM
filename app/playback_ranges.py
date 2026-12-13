@@ -13,7 +13,7 @@ from .om_cache import fingerprint_sha1
 log = logging.getLogger(__name__)
 HEAD = 256 * 1024
 TAIL = 16 * 1024 * 1024
-LIMIT = 128 * 1024 * 1024
+LIMIT = 2048 * 1024 * 1024
 TTL = 7 * 86400
 ETAG = re.compile(r'"[!#-~]{1,240}"')
 
