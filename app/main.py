@@ -29,6 +29,7 @@ from .directory_clear import DirectoryClear
 from .cd2 import DriveError
 from .cd2_link_cache import CD2LinkCache
 from .playback_ranges import PlaybackRanges, LIMIT as PLAYBACK_RANGE_LIMIT
+from .startup_backfill import StartupBackfill
 from .dataplane_client import GoDataplaneClient
 from .nova_cd2_service import NovaCD2CompatService, NovaCD2CompatSettings
 from .nova_play_router import NovaPlayRouterService, NovaPlayRouterSettings
@@ -96,6 +97,13 @@ async def lifespan(app):
     app.state.nova_router = NovaPlayRouterService(store, app.state.strm, dataplane=app.state.dataplane,
                                                  playback=app.state.nova_cd2.playback)
     await app.state.nova_router.apply()
+    app.state.startup_backfill = None
+    if app.state.strm.playback_ranges and app.state.om_cache:
+        try:
+            app.state.startup_backfill = StartupBackfill(DATA, app.state.strm, app.state.nova_cd2.playback,
+                                                        app.state.nova_router)
+        except (sqlite3.Error, OSError) as error:
+            log.warning('Startup backfill unavailable (%s)', type(error).__name__)
     async def recover_dataplane():
         await app.state.nova_cd2.aapply()
         await app.state.nova_router.apply()
@@ -200,6 +208,8 @@ async def lifespan(app):
              asyncio.create_task(app.state.dataplane.supervise(recover_dataplane, on_check=reconcile_dataplane))]
     app.state.om_center.start()
     yield
+    if app.state.startup_backfill:
+        await app.state.startup_backfill.close()
     await app.state.om_center.close()
     await app.state.nova_router.stop()
     app.state.nova_cd2.stop()
@@ -502,6 +512,20 @@ async def om_center_clients(action: OMClientAction):
     return await app.state.om_center.clients(action)
 
 
+@app.get('/api/om-cache/startup')
+async def startup_status():
+    worker = app.state.startup_backfill
+    return worker.status() if worker else {'state': 'unavailable'}
+
+
+@app.post('/api/om-cache/startup')
+async def startup_action(action: Literal['start', 'pause', 'resume', 'stop']):
+    worker = app.state.startup_backfill
+    if not worker:
+        raise HTTPException(503, '本机起播缓存不可用')
+    return worker.action(action)
+
+
 @app.get('/api/om-cache/entries')
 @app.get('/api/strm/om-cache')
 async def strm_om_cache(page: int = Query(1, ge=1, le=1_000_000),
@@ -738,6 +762,11 @@ async def organizer_retry(job_id: int, profile_id: int = Query(1, ge=1)):
 async def clear_media_cache():
     try:
         cache = link_cache()
+        worker = app.state.startup_backfill
+        if worker and worker.state in ('running', 'paused'):
+            worker.action('stop')
+            if worker.task:
+                await asyncio.gather(worker.task, return_exceptions=True)
         if app.state.nova_cd2.playback:
             app.state.nova_cd2.playback.cancel_prefetch()
             if app.state.nova_cd2.playback.ranges:

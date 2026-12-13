@@ -164,7 +164,7 @@ class GoDataplaneClient:
             raise RuntimeError('Go dataplane is not active')
         base = self._base_url
         kwargs = {'timeout': timeout} if timeout is not None else {}
-        if path == '/control/strm/files':
+        if path in ('/control/strm/files', '/control/startup/index'):
             kwargs['headers'] = {'X-STRM-Token': self._strm_token}
         resp = self._http.post(f'{base}{path}', json=payload, **kwargs)
         data = resp.json()

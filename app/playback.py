@@ -203,6 +203,7 @@ class PlaybackLinks:
         self.http = httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=httpx.Timeout(12, connect=4))
         self.locks = [asyncio.Lock() for _ in range(128)]
         self.pending = {}
+        self.last_activity = 0.0
         self.ranges = None
         self.external_ids = {}
         self.external_checks = {}
@@ -261,6 +262,7 @@ class PlaybackLinks:
             return False
 
     async def startup_slot(self, action):
+        self.last_activity = time.monotonic()
         if self.closed or not self.service.config().get('enabled'):
             return False
         if action == 'idle':
@@ -479,6 +481,7 @@ class PlaybackLinks:
         return 'hit' if used else 'miss'
 
     async def resolve(self, body, headers, *, prefetch=False, expected_generation=None, expected_file=None):
+        self.last_activity = time.monotonic()
         cfg = self.service.config()
         path = archive_path(body, self.service.effective_source_roots(cfg))
         if not cfg['enabled'] or not path:

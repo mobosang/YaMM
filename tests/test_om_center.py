@@ -180,6 +180,23 @@ class CenterAPITests(unittest.TestCase):
             self.assertEqual((empty['total'],empty['local_startup']['bytes']), (0,0))
             self.assertEqual(web.get(BASE+'entries').json()['total'],28)
 
+    def test_local_backfill_requires_explicit_start_and_saves_pause(self):
+        with TestClient(main.app, headers=HEADERS) as web:
+            url = BASE + 'startup'
+            if web.get(url).json()['state'] == 'unavailable':
+                self.skipTest('Go data plane not installed')
+            self.assertEqual(web.get(url).json()['state'],'idle')
+            self.assertEqual(web.post(url+'?action=resume').status_code,400)
+            t = web.post(url+'?action=start').json()
+            self.assertEqual(t['state'],'running')
+            self.assertEqual(t['until']-t['since'],48*3600)
+            self.assertEqual(web.post(url+'?action=start').status_code,400)
+            self.assertEqual(web.post(url+'?action=pause').json()['state'],'paused')
+        with TestClient(main.app, headers=HEADERS) as web:
+            self.assertEqual(web.get(url).json()['state'],'paused')
+            self.assertEqual(web.post(url+'?action=resume').json()['until'],t['until'])
+            self.assertEqual(web.post(url+'?action=stop').json()['state'],'stopped')
+
     def test_legacy_connection_keeps_one_key_and_preserves_permissions(self):
         url = 'http://source.invalid'
         for old_write, mode in [(OLD_WRITE, 'write'), ('', 'read')]:

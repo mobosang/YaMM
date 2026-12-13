@@ -29,6 +29,21 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "strm_files": filesEnabled})
 	})
+	mux.HandleFunc("POST /control/startup/index", func(w http.ResponseWriter, r *http.Request) {
+		if token == "" || subtle.ConstantTimeCompare([]byte(token), []byte(r.Header.Get("X-STRM-Token"))) != 1 {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		var input struct {
+			Head []byte `json:"head"`
+			Size int64  `json:"size"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 360<<10)).Decode(&input); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]int64{"offset": router.StartupIndex(input.Head, input.Size)})
+	})
 	mux.HandleFunc("POST /control/strm/files", func(w http.ResponseWriter, r *http.Request) {
 		if !filesEnabled || subtle.ConstantTimeCompare([]byte(token), []byte(r.Header.Get("X-STRM-Token"))) != 1 {
 			writeJSON(w, http.StatusForbidden, map[string]string{"detail": "STRM 文件操作未授权"})

@@ -84,7 +84,7 @@ class PlaybackRanges:
                 self.bindings.pop(next(iter(self.bindings)))
             self.bindings[signature] = key, size, native, time.monotonic() + 300
 
-    def put(self, optical_hash, size, spans):
+    def put(self, optical_hash, size, spans, *, fill_only=False):
         key = content_key(optical_hash, size)
         if not key or not spans or len(spans) > 128:
             return
@@ -103,9 +103,15 @@ class PlaybackRanges:
         try:
             with closing(self.connect()) as db, db:
                 db.execute('DELETE FROM spans WHERE created < ?', (now-TTL,))
+                # Check for concurrent STRM writes under the same write lock.
+                # Historical reads must never replace a live entry or evict one.
+                if fill_only and db.execute('SELECT 1 FROM spans WHERE key=?', (key,)).fetchone():
+                    return 'exists'
                 db.execute('DELETE FROM spans WHERE key=?', (key,))
                 overflow = used + db.execute('SELECT coalesce(sum(length(data)),0) FROM spans').fetchone()[0] - LIMIT
                 if overflow > 0:
+                    if fill_only:
+                        return 'full'
                     for victim, amount in db.execute('''SELECT key,sum(length(data)) FROM spans
                             GROUP BY key ORDER BY min(created)''').fetchall():
                         db.execute('DELETE FROM spans WHERE key=?', (victim,))
@@ -113,6 +119,7 @@ class PlaybackRanges:
                         if overflow <= 0:
                             break
                 db.executemany('INSERT INTO spans VALUES (?,?,?,?,?,?)', rows)
+            return 'stored'
         except sqlite3.Error as error:
             log.warning('Local playback cache write skipped (%s)', type(error).__name__)
 

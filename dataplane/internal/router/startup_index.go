@@ -5,6 +5,19 @@ import (
 	"math/bits"
 )
 
+// StartupIndex shares the player's exact tail layout and download budget with
+// the idle worker. The caller supplies a prefix, never a remote URL.
+func StartupIndex(head []byte, total int64) int64 {
+	if len(head) != startupHead {
+		return 0
+	}
+	offset := tailIndex(head, total)
+	if offset > 0 && total-offset <= startupIndex {
+		return offset
+	}
+	return 0
+}
+
 // Only use offsets described by the container. Never search for byte patterns
 // inside encoded frames. Unknown layouts stay on the normal redirect path.
 func tailIndex(head []byte, total int64) int64 {

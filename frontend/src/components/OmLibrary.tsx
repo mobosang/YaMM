@@ -39,7 +39,84 @@ function binarySize(size: number) {
   return Number((size / 1048576).toFixed(2)) + " MiB"
 }
 
+type Backfill = {
+  state: "idle" | "running" | "paused" | "done" | "stopped" | "full" | "unavailable"
+  total: number; stored: number; skipped: number; failed: number; preferred: number
+  message: string; bytes: number; since: number; until: number
+}
+
+function StartupBackfill({ refresh }: { refresh: () => void }) {
+  const [job, setJob] = React.useState<Backfill>()
+  const [error, setError] = React.useState("")
+  const [changing, setChanging] = React.useState(false)
+  const serial = React.useRef(0)
+  const reload = React.useRef(refresh)
+  reload.current = refresh
+  React.useEffect(() => {
+    if (changing) return
+    let timer: ReturnType<typeof setTimeout>
+    const controller = new AbortController()
+    const poll = async () => {
+      const id = ++serial.current
+      try {
+        const next = await api<Backfill>("/api/om-cache/startup", { signal: controller.signal })
+        if (id !== serial.current || controller.signal.aborted) return
+        setJob(next)
+        setError("")
+        if (next.state === "running" || job?.state === "running") reload.current()
+        if (next.state === "running") timer = setTimeout(poll, 5000)
+      } catch (e) {
+        if (!controller.signal.aborted && id === serial.current) {
+          setError(e instanceof Error ? e.message : "读取补缓存进度失败")
+          timer = setTimeout(poll, 10000)
+        }
+      }
+    }
+    void poll()
+    return () => { clearTimeout(timer); controller.abort() }
+  }, [changing, job?.state])
+
+  const change = async (action: "start" | "pause" | "resume" | "stop") => {
+    if (changing) return
+    ++serial.current
+    setChanging(true)
+    try {
+      setJob(await api<Backfill>(`/api/om-cache/startup?action=${action}`, { method: "POST" }))
+      setError("")
+      refresh()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "补缓存操作失败")
+    } finally {
+      setChanging(false)
+    }
+  }
+  if (!job || job.state === "unavailable") return error ? <p role="alert">{error}</p> : null
+  const running = job.state === "running"
+  const paused = job.state === "paused"
+  const state = { running: "进行中", paused: "已暂停", done: "已完成", full: "空间不足", stopped: "已停止", idle: "未启动" }[job.state]
+  return (
+    <section className="space-y-2 rounded-lg border bg-muted/20 px-3 py-3 text-xs text-muted-foreground">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-medium text-foreground">起播片段补缓存 · {state}</span>
+        <div className="flex flex-wrap items-center gap-2">
+          {running || paused ? <>
+            <Button size="sm" variant="outline" disabled={changing} onClick={() => change(running ? "pause" : "resume")}>{running ? "暂停" : "继续"}</Button>
+            <Button size="sm" variant="outline" disabled={changing} onClick={() => change("stop")}>停止补读</Button>
+          </> : <Button size="sm" variant="outline" disabled={changing} onClick={() => change("start")}>补近 48 小时入库</Button>}
+        </div>
+      </div>
+      <p>优先最近播放和追更剧集。仅在空闲时补缺失片段，遇到播放或整理自动让路。只保存在本机。</p>
+      {job.state !== "idle" && <>
+        <p className="tabular-nums">{fmtTime(job.since)} 至 {fmtTime(job.until)} · 已处理 {job.stored + job.skipped + job.failed} / {job.total} · 优先项 {job.preferred} · 已补 {job.stored}（{binarySize(job.bytes)}） · 跳过 {job.skipped} · 失败 {job.failed}</p>
+        {job.message && <p role="status" className="text-foreground">{job.message}</p>}
+      </>}
+      {error && <p role="alert" className="text-destructive">{error}</p>}
+    </section>
+  )
+}
+
 export function OmLibrary({ refresh }: { refresh: number }) {
+  const [progress, setProgress] = React.useState(0)
   const [request, setRequest] = React.useState<CacheQuery>(() => ({ page: 1, filters: new URLSearchParams() }))
   const [result, setResult] = React.useState<CacheResult | null>(null)
   const current = result?.request === request ? result : null
@@ -61,7 +138,7 @@ export function OmLibrary({ refresh }: { refresh: number }) {
         }
       })
     return () => controller.abort()
-  }, [request, refresh])
+  }, [request, refresh, progress])
 
   const load = (nextPage = page, filters = request.filters) => {
     setRequest({ page: nextPage, filters })
@@ -85,6 +162,7 @@ export function OmLibrary({ refresh }: { refresh: number }) {
           本机起播片段 · {data.local_startup.files.toLocaleString("zh-CN")} 个文件 · {binarySize(data.local_startup.bytes)} / {binarySize(data.local_startup.capacity)}
         </span>}
       </div>
+      <StartupBackfill refresh={() => setProgress(n => n + 1)} />
       <form onSubmit={search} onReset={() => load(1, new URLSearchParams())}
         className="grid grid-cols-1 gap-2 sm:grid-cols-3 lg:grid-cols-[minmax(0,5fr)_minmax(0,3fr)_minmax(0,5fr)_auto] lg:items-end">
         <label className="grid gap-1.5 text-xs font-medium">
@@ -109,7 +187,7 @@ export function OmLibrary({ refresh }: { refresh: number }) {
             <input type="checkbox" name="startup_only" value="true" className="accent-primary" />
             仅看有起播片段的资源
           </label>
-          <span className="text-muted-foreground">复用生成 STRM 时 OneMedia 已读的文件头和尾部数据。片段只保存在本机，旧记录不补读。</span>
+          <span className="text-muted-foreground">生成 STRM 时复用 OneMedia 已读的文件头和尾部数据。手动补缓存会跳过本机已有有效片段的资源。</span>
         </div>
       </form>
 
