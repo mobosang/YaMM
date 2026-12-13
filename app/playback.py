@@ -138,6 +138,16 @@ class _PlaybackHandler(CompatHandler):
             if action == 'block' and self.headers['Content-Length'] == '0':
                 self.startup_block()
                 return
+            if action == 'layout' and self.headers['Content-Length'] == '0':
+                cache = self.server.playback.ranges
+                signature = self.headers.get('X-YaMM-Signature', '')
+                stored = (cache and not self.server.playback.closed and re.fullmatch(r'[0-9a-f]{64}', signature)
+                          and cache.remember_layout(signature, self.headers.get('X-YaMM-Layout', ''),
+                                                    self.headers.get('ETag', '')))
+                self.send_response(204 if stored else 400)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
             if action not in ('idle', 'warm', 'stream') or self.headers['Content-Length'] != '0':
                 self.send_error(400)
                 return
@@ -168,12 +178,19 @@ class _PlaybackHandler(CompatHandler):
         cache = self.server.playback.ranges
         signature = self.headers.get('X-YaMM-Signature', '')
         span = re.fullmatch(r'(\d{1,19})-(\d{1,19})', self.headers.get('X-YaMM-Range', ''))
-        block = None
+        block = hint = None
         if cache and span and re.fullmatch(r'[0-9a-f]{64}', signature) and not self.server.playback.closed:
             start, end = map(int, span.groups())
             block = cache.read(signature, start, end-start+1, self.headers.get('If-Match', ''))
+            if not block and start == 0 and 'If-Match' not in self.headers:
+                hint = cache.layout(signature)
         if not block:
             self.send_response(204)
+            if hint:
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('X-YaMM-Layout', hint[0])
+                if hint[1]:
+                    self.send_header('ETag', hint[1])
             self.send_header('Content-Length', '0')
             self.end_headers()
             return

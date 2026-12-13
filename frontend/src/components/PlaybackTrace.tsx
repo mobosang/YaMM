@@ -27,6 +27,7 @@ type PlayEvent = {
   transfer_ms?: number
   om_bytes?: number
   attachment_bytes?: number
+  layout?: "early" | "saved"
   hint?: "first" | "previous" | "single"
   first_byte_ms?: number
   elapsed_ms: number
@@ -136,6 +137,7 @@ export function PlaybackTrace() {
                     {e.upstream_status && e.upstream_status !== e.status ? e.upstream_status + " → " : ""}{e.status ?? "—"}
                   </Badge>
                   {e.result && <span className="ml-2">{decisions[e.result] ?? e.result}</span>}
+                  {e.layout && <Badge variant="success" className="ml-2">{e.layout === "saved" ? "布局命中" : "提前识别"}</Badge>}
                   {!!e.attachment_bytes && <span className="ml-2 text-muted-foreground">MKV 前置附件 {bytes(e.attachment_bytes)}</span>}
                   {e.hint && <span className="ml-2 text-muted-foreground">{hints[e.hint]}</span>}
                   {!!e.om_bytes && <Badge variant="success" className="ml-2">OM 复用 {bytes(e.om_bytes)}</Badge>}

@@ -29,6 +29,60 @@ class PlaybackRangeTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.cache = PlaybackRanges(Path(tmp.name)/'test.sqlite3')
 
+    def test_layout_requires_fresh_native_binding_survives_restart_and_clear(self):
+        c = self.cache
+        hint = f'{SIZE}:57568416:57561512:{SIZE-95000}'
+        self.assertFalse(c.remember_layout(SIG, hint, TAG))
+        c.bind(URL, SHA, SIZE, native=True)
+        self.assertTrue(c.remember_layout(SIG, hint, TAG))
+        self.assertEqual(c.catalog(), {})
+        c = PlaybackRanges(c.path)
+        self.assertIsNone(c.layout(SIG))
+        for kind, size, native in [(SHA, SIZE, False), ((2, SHA[1]), SIZE, True),
+                                    (SHA, SIZE+1, True), ((3,'a'*40), SIZE, True)]:
+            c.bind(URL, kind, size, native=native)
+            self.assertIsNone(c.layout(SIG))
+            if not native:
+                self.assertFalse(c.remember_layout(SIG, hint, TAG))
+        c.bind(URL+'2', SHA, SIZE, native=True)
+        sig2 = hashlib.sha256((URL+'2').encode()).hexdigest()
+        self.assertEqual(c.layout(sig2), (hint, TAG))
+        self.assertIsNone(c.read(sig2,0,20))
+        with patch('app.playback_ranges.time.time', return_value=time.time()+8*86400):
+            self.assertIsNone(c.layout(sig2))
+        c.clear()
+        c.bind(URL, SHA, SIZE, native=True)
+        self.assertIsNone(c.layout(SIG))
+
+    def test_layout_bounds_expiry_and_generation(self):
+        c = self.cache
+        c.bind(URL, SHA, SIZE, native=True)
+        good = f'{SIZE}:57568416:57561512:0'
+        for layout in [good+'1:0', 'bad', f'{SIZE}:10:1:0', f'{SIZE}:57568416:57561512:1',
+                       f'{SIZE+1}:57568416:57561512:0',f'{SIZE}:57568416:57561512:{SIZE}',
+                       f'{SIZE}:58568416:57561512:0', f'{SIZE}:57568416:57561512:{SIZE-2097153}']:
+            self.assertFalse(c.remember_layout(SIG, layout, TAG))
+        self.assertFalse(c.remember_layout(SIG, good, 'W/"weak"'))
+        with patch('app.playback_ranges.time.monotonic', return_value=time.monotonic()+301):
+            self.assertFalse(c.remember_layout(SIG, good, TAG))
+        self.assertTrue(c.remember_layout(SIG, good, ''))
+        self.assertEqual(c.layout(SIG), (good, ''))
+        self.assertIsNone(c.read(SIG,0,10))
+        c.invalidate()
+        self.assertIsNone(c.layout(SIG))
+
+    def test_layout_limit_does_not_evict_media(self):
+        c = self.cache
+        c.put(SHA,SIZE,[(0,b'abc',TAG)])
+        with patch('app.playback_ranges.MAX_LAYOUTS', 1):
+            for size in [SIZE, SIZE+1]:
+                c.bind(URL,SHA,size,native=True)
+                self.assertTrue(c.remember_layout(SIG, f'{size}:57568416:57561512:0',TAG))
+        self.assertIsNotNone(c.layout(SIG))
+        c.bind(URL,SHA,SIZE,native=True)
+        self.assertIsNone(c.layout(SIG))
+        self.assertEqual(c.read(SIG,0,3),(b'abc',SIZE,TAG))
+
     def test_exact_signature_hash_size_and_holes(self):
         c = self.cache
         c.put(SHA, SIZE, [(0, b'abc', TAG), (3, b'def', TAG), (10, b'xx', TAG)])

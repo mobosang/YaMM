@@ -30,6 +30,9 @@ func (c *startupCache) localBlock(ctx context.Context, location string, start, l
 		return nil
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNoContent && start == 0 && validator == "" {
+		return savedLayout(resp.Header)
+	}
 	n := resp.ContentLength
 	if resp.StatusCode != http.StatusPartialContent || n <= 0 || n > length || resp.Header.Get("Content-Encoding") != "" {
 		return nil

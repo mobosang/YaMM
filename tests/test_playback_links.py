@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import sqlite3
@@ -112,11 +113,19 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
 
     @unittest.skipUnless(find_dataplane_binary(), 'packaged Go router required')
     async def test_authorized_go_range_reuses_local_probe_and_counts_transmitted_bytes(self):
+        await self.run_go_range(layout=False)
+
+    @unittest.skipUnless(find_dataplane_binary(), 'packaged Go router required')
+    async def test_authorized_go_redirect_recovers_layout_without_media_bytes(self):
+        await self.run_go_range(layout=True)
+
+    async def run_go_range(self, *, layout):
         cache = self.links.ranges = PlaybackRanges(Path(self.tmp.name)/'ranges.sqlite3')
         digest = (3,'1'*40)
         data = b'abcd' * 65536
         size = 1 << 24
-        cache.put(digest, size, [(0, data, '"v1"')])
+        if not layout:
+            cache.put(digest, size, [(0, data, '"v1"')])
         self.store.execute("UPDATE strm_items SET fingerprint=?,om_hash=? WHERE source=?",
                            (json.dumps(['100',size,'mod']), json.dumps(digest),EP1))
         response = await self.links.resolve(request(), HEADERS)
@@ -152,15 +161,29 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
                 'direct_prefixes':['/gy'],'config_version':1})
         url = f'http://127.0.0.1:{port}/emby/Videos/42/original?MediaSourceId=version1'
         async with httpx.AsyncClient(trust_env=False,follow_redirects=False) as http:
-            for token,expected in [('denied',403), ('ok',206), ('new',302)]:
-                result = await http.get(url,headers={'X-Emby-Token':token,'Range':'bytes=13-32800'})
+            if layout:
+                gate = f'http://127.0.0.1:{self.links.port}/internal/startup/layout'
+                headers = {'X-YaMM-Signature':hashlib.sha256(authorized.encode()).hexdigest(),
+                           'X-YaMM-Layout':f'{size}:9500712:9500000:{size-6000}', 'ETag':'"v1"'}
+                self.assertEqual((await http.post(gate,headers={**headers,'X-YaMM-Signature':'c'*64})).status_code,400)
+                self.assertEqual((await http.post(gate,headers=headers,content=b'x')).status_code,400)
+                self.assertEqual((await http.post(gate,headers=headers)).status_code,204)
+                self.assertEqual(cache.catalog(), {})
+            for token,expected in [('denied',403), ('ok',302 if layout else 206), ('new',302)]:
+                result = await http.get(url,headers={'X-Emby-Token':token,'Range':'bytes=0-' if layout else 'bytes=13-32800'})
                 self.assertEqual(result.status_code,expected)
                 if expected==206:
                     self.assertEqual(result.content,data[13:32801])
+                elif expected==302 and token=='ok':
+                    self.assertEqual(result.headers['location'], authorized)
         events = dp.get('/control/play-router/trace')['events']
-        hit, = [e for e in events if e['status']==206]
-        self.assertEqual(hit['bytes'],32801-13)
-        self.assertEqual(hit['om_bytes'],hit['bytes'])
+        if layout:
+            hit, = [e for e in events if e.get('layout')=='saved']
+            self.assertEqual((hit['status'],hit['result'],hit['attachment_bytes']), (302,'attachment_direct',9500000))
+        else:
+            hit, = [e for e in events if e['status']==206]
+            self.assertEqual(hit['bytes'],32801-13)
+            self.assertEqual(hit['om_bytes'],hit['bytes'])
         self.assertFalse(any(e['route']=='cdn' for e in events))
 
     async def test_loopback_admission_covers_go_forwarding_without_signing(self):

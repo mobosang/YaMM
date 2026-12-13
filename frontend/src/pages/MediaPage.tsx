@@ -368,7 +368,7 @@ export function MediaPage() {
               <p className="text-muted-foreground leading-relaxed">
                 将 SenPlayer 的服务器端口设为 {status?.play_router?.bound_port || routerForm.listen_port}，其他片源仍走默认上游。
                 空闲时提前取链，优先复用本机 OneMedia 已读片段。MKV 前置附件达到 8 MiB 时，大范围读取由播放器直连 CDN，保留原始字幕和字体。
-                需启用 Go 分流和 CD2 兼容服务。清空直链缓存会一并清除本机片段。
+                原生取链会按文件指纹在本机记住大附件位置，复播时可跳过文件头预读。需启用 Go 分流和 CD2 兼容服务。清空直链缓存会一并清除本机片段和布局。
               </p>
               {status?.play_router?.running && (
                 <div className="flex flex-wrap gap-x-4 gap-y-1 tabular-nums text-muted-foreground">

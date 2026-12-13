@@ -301,7 +301,7 @@ func TestColdStartDoesNotWaitForWarmup(t *testing.T) {
 	key := [32]byte{}
 	for _, pending := range []bool{false, true} {
 		if pending {
-			c.loading[blockKey{key, 0}] = make(chan struct{})
+			c.loading[blockKey{key, 0}] = newBlockLoad()
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		resp := redirect()

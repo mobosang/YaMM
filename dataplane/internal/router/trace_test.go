@@ -152,7 +152,7 @@ func TestTraceCDNTimingsAndColdRedirect(t *testing.T) {
 	if c.serveRange(ctx, redirect(), key, testLocation, 0, -1) || parent.Result != "cold" || c.status().Reads != 0 {
 		t.Fatal("probe on cold redirect")
 	}
-	c.loading[blockKey{key, 0}] = make(chan struct{})
+	c.loading[blockKey{key, 0}] = newBlockLoad()
 	if c.serveRange(ctx, redirect(), key, testLocation, 0, -1) || parent.Result != "loading" {
 		t.Fatal("pending warmup not distinguished")
 	}
@@ -180,7 +180,7 @@ func TestTraceCDNTimingsAndColdRedirect(t *testing.T) {
 		}
 	}
 	c.local = roundTripFunc(func(*http.Request) (*http.Response, error) { return jsonResp(429, nil), nil })
-	if b := c.fetchBlock(ctx, testLocation, idx, total-idx, "warm", ""); b != nil || c.status().Reads != 2 {
+	if b := c.fetchBlock(ctx, testLocation, idx, total-idx, "warm", "", nil); b != nil || c.status().Reads != 2 {
 		t.Fatal("read without permit")
 	}
 	if e := s.Trace()[0]; e.FirstByteMS != nil || e.Result != "gate_denied" || e.Range != fmt.Sprintf("%d-%d", idx, total-1) {

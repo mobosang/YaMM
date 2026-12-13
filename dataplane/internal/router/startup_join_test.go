@@ -73,7 +73,7 @@ func TestPlayerJoinsInFlightWarmBlock(t *testing.T) {
 func TestWarmJoinCannotBlockSeekOrUseWrongKey(t *testing.T) {
 	c := allowReads(t, nil, 0)
 	key := [32]byte{1}
-	c.loading[blockKey{key, 0}] = make(chan struct{})
+	c.loading[blockKey{key, 0}] = newBlockLoad()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	for _, test := range []struct {

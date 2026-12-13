@@ -48,6 +48,7 @@ type PlayEvent struct {
 	Hint            string `json:"hint,omitempty"`
 	OMBytes         int64  `json:"om_bytes,omitempty"`
 	AttachmentBytes int64  `json:"attachment_bytes,omitempty"`
+	Layout          string `json:"layout,omitempty"`
 	FirstByteMS     *int64 `json:"first_byte_ms,omitempty"`
 	ElapsedMS       int64  `json:"elapsed_ms"`
 	InfoToPlayMS    *int64 `json:"info_to_play_ms,omitempty"`

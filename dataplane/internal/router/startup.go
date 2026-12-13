@@ -45,7 +45,7 @@ type startupCache struct {
 
 	mu         sync.Mutex
 	entries    map[blockKey]*mediaBlock
-	loading    map[blockKey]chan struct{}
+	loading    map[blockKey]*blockLoad
 	size       int
 	lastWarm   time.Time
 	warming    bool
@@ -63,7 +63,7 @@ func newStartupCache(port int, local http.RoundTripper) *startupCache {
 		gate: fmt.Sprintf("http://127.0.0.1:%d/internal/startup/", port),
 		cdn: &http.Transport{DisableCompression: true, MaxIdleConns: 8,
 			ResponseHeaderTimeout: 3 * time.Second, TLSHandshakeTimeout: 3 * time.Second, IdleConnTimeout: 30 * time.Second},
-		entries: make(map[blockKey]*mediaBlock), loading: make(map[blockKey]chan struct{}),
+		entries: make(map[blockKey]*mediaBlock), loading: make(map[blockKey]*blockLoad),
 		recent:    make(map[[32]byte]time.Time),
 		preferred: make(map[[32]byte]versionPreference),
 	}
@@ -256,8 +256,26 @@ func (c *startupCache) warm(base, item, source, token string, scope [32]byte, tr
 	ctx = trace.context(ctx)
 	c.links.Add(1)
 	key := fileKey(scope, location)
-	head, _ := c.block(ctx, key, location, 0, startupHead, "warm")
-	if head != nil && head.index > 0 && head.total-head.index <= startupIndex {
+	var indexDone chan struct{}
+	warmIndex := func(h *mediaBlock) {
+		if h.index <= h.attachments.end || h.total-h.index > startupIndex {
+			return
+		}
+		// Overlap the rest of the header with the same single paced index
+		// request. A denied or failed warmup is never automatically retried.
+		indexDone = make(chan struct{})
+		go func() {
+			defer close(indexDone)
+			c.block(ctx, key, location, h.index, h.total-h.index, "warm")
+		}()
+	}
+	head, _ := c.loadBlock(ctx, key, location, 0, startupHead, "warm", warmIndex)
+	if head == nil {
+		cancel()
+	}
+	if indexDone != nil {
+		<-indexDone
+	} else if head != nil && head.index > 0 && head.total-head.index <= startupIndex {
 		c.block(ctx, key, location, head.index, head.total-head.index, "warm")
 	}
 	// Warm an existing local media prefix only. A player following the
@@ -271,5 +289,6 @@ func (c *startupCache) warm(base, item, source, token string, scope [32]byte, tr
 		if start < limit {
 			c.block(ctx, key, location, start, min(int64(startupHead), limit-start), "local")
 		}
+		c.saveLayout(ctx, location, head)
 	}
 }

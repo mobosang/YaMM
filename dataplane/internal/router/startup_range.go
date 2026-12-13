@@ -17,16 +17,28 @@ type blockKey struct {
 	start int64
 }
 
+// The early notification can only preserve a 302. Range bytes wait for done.
+type blockLoad struct {
+	done, detected chan struct{}
+	hint           *mediaBlock
+}
+
+func newBlockLoad() *blockLoad {
+	return &blockLoad{done: make(chan struct{}), detected: make(chan struct{})}
+}
+
 type mediaBlock struct {
 	data         []byte
 	total, index int64
 	attachments  attachmentRegion
+	layout       string
 	omBytes      int64
 	mime, etag   string
 	expires      time.Time
 }
 
 var byteRange = regexp.MustCompile(`^bytes=([0-9]+)-([0-9]*)$`)
+var strongTag = regexp.MustCompile(`^"[!#-~]{1,240}"$`)
 
 func singleRange(h http.Header) (int64, int64, bool) {
 	if len(h.Values("Range")) != 1 {
@@ -80,7 +92,7 @@ func (c *startupCache) storeLocked(k blockKey, b *mediaBlock) {
 
 // Only wait on the already scheduled read for this exact signed object.
 // A seek without an index must not queue behind a speculative header.
-func (c *startupCache) readyBlock(ctx context.Context, key blockKey, wait time.Duration) (*mediaBlock, bool) {
+func (c *startupCache) readyBlock(ctx context.Context, key blockKey, wait time.Duration, allowHint bool) (*mediaBlock, bool) {
 	c.mu.Lock()
 	b, pending := c.cachedLocked(key), c.loading[key]
 	c.mu.Unlock()
@@ -102,11 +114,17 @@ func (c *startupCache) readyBlock(ctx context.Context, key blockKey, wait time.D
 	if trace != nil {
 		defer func() { trace.JoinMS = time.Since(start).Milliseconds() }()
 	}
+	var detected <-chan struct{}
+	if allowHint {
+		detected = pending.detected
+	}
 	select {
 	case <-ctx.Done():
 	case <-c.ctx.Done():
 	case <-timer.C:
-	case <-pending:
+	case <-detected:
+		return pending.hint, true
+	case <-pending.done:
 		c.mu.Lock()
 		b = c.cachedLocked(key)
 		c.mu.Unlock()
@@ -116,6 +134,10 @@ func (c *startupCache) readyBlock(ctx context.Context, key blockKey, wait time.D
 
 // Coalesce identical reads. Bound both retained memory and pending allocations.
 func (c *startupCache) block(ctx context.Context, file [32]byte, location string, start, length int64, lane string) (*mediaBlock, bool) {
+	return c.loadBlock(ctx, file, location, start, length, lane, nil)
+}
+
+func (c *startupCache) loadBlock(ctx context.Context, file [32]byte, location string, start, length int64, lane string, onLayout func(*mediaBlock)) (*mediaBlock, bool) {
 	k := blockKey{file, start}
 	c.mu.Lock()
 	if b := c.cachedLocked(k); b != nil {
@@ -134,34 +156,70 @@ func (c *startupCache) block(ctx context.Context, file [32]byte, location string
 		select {
 		case <-ctx.Done():
 			return nil, false
-		case <-ch:
+		case <-ch.done:
 		}
 		c.mu.Lock()
 		b := c.cachedLocked(k)
 		c.mu.Unlock()
 		return b, b != nil
 	}
-	if len(c.loading) >= 4 || length < 1 || length > startupIndex || c.ctx.Err() != nil {
+	if len(c.loading) >= 4 || length < 1 || length > startupIndex || c.ctx.Err() != nil || ctx.Err() != nil {
 		c.mu.Unlock()
 		return nil, false
 	}
 	var validator string
+	var parent *blockLoad
+	headKey := blockKey{file, 0}
 	if start != 0 {
-		if head := c.cachedLocked(blockKey{file, 0}); head != nil {
+		if head := c.cachedLocked(headKey); head != nil {
 			validator = head.etag
+		} else if load := c.loading[headKey]; load != nil && load.hint != nil && load.hint.index == start {
+			parent = load
+			validator = load.hint.etag
+		} else {
+			c.mu.Unlock()
+			return nil, false
 		}
 	}
-	done := make(chan struct{})
-	c.loading[k] = done
+	load := newBlockLoad()
+	c.loading[k] = load
 	c.mu.Unlock()
 
-	b := c.fetchBlock(ctx, location, start, length, lane, validator)
+	var publish func(*mediaBlock)
+	if onLayout != nil {
+		publish = func(h *mediaBlock) {
+			c.mu.Lock()
+			load.hint = h
+			close(load.detected)
+			c.mu.Unlock()
+			onLayout(h)
+		}
+	}
+	b := c.fetchBlock(ctx, location, start, length, lane, validator, publish)
+	// A speculative index may finish first. Don't publish it if the rest
+	// of the head fails validation. The header never waits on the index
+	// until after it closes its own done channel.
+	if b != nil && parent != nil {
+		select {
+		case <-parent.done:
+		case <-ctx.Done():
+			b = nil
+		case <-c.ctx.Done():
+			b = nil
+		}
+	}
 	c.mu.Lock()
+	if b != nil && start != 0 {
+		head := c.cachedLocked(headKey)
+		if head == nil || b.total != head.total || b.etag != head.etag || (parent != nil && head.index != start) {
+			b = nil
+		}
+	}
 	if b != nil && c.ctx.Err() == nil {
 		c.storeLocked(k, b)
 	}
 	delete(c.loading, k)
-	close(done)
+	close(load.done)
 	c.mu.Unlock()
 	return b, false
 }
@@ -221,7 +279,7 @@ func (c *startupCache) cachedProbe(ctx context.Context, key [32]byte, location s
 	return b
 }
 
-func (c *startupCache) fetchBlock(ctx context.Context, location string, start, length int64, lane, validator string) *mediaBlock {
+func (c *startupCache) fetchBlock(ctx context.Context, location string, start, length int64, lane, validator string, publish func(*mediaBlock)) *mediaBlock {
 	local := c.localBlock(ctx, location, start, length, validator)
 	// Once an authorized local prefix identifies a large attachment, filling
 	// the rest of the head would read font bytes only to return a redirect.
@@ -250,7 +308,32 @@ func (c *startupCache) fetchBlock(ctx context.Context, location string, start, l
 		copy(data, local.data)
 	}
 	trace.result("read_error")
-	n, err := io.ReadFull(firstRead{resp.Body, trace}, data[prefix:])
+	var tag string
+	if e := resp.Header.Get("ETag"); len(e) >= 2 && e[0] == '"' && e[len(e)-1] == '"' {
+		tag = e
+	}
+	reader := firstRead{resp.Body, trace}
+	var n int
+	var err error
+	// Inspect the beginning of this same GET. Never add a separate probe or
+	// serve this incomplete buffer as a 206, even if the rest is delayed.
+	const peek = 16 << 10
+	if publish != nil && start == 0 && length >= peek {
+		if prefix < peek {
+			n, err = io.ReadFull(reader, data[prefix:peek])
+		}
+		if err == nil {
+			if front := leadingAttachments(data[:peek], total); front.size > 0 {
+				publish(&mediaBlock{total: total, index: tailIndex(data[:peek], total), etag: tag,
+					attachments: front, layout: "early"})
+			}
+		}
+	}
+	if err == nil {
+		var rest int
+		rest, err = io.ReadFull(reader, data[prefix+int64(n):])
+		n += rest
+	}
 	if trace != nil {
 		count := int64(n)
 		trace.Bytes = &count
@@ -262,10 +345,7 @@ func (c *startupCache) fetchBlock(ctx context.Context, location string, start, l
 	if n, err := resp.Body.Read(extra[:]); n != 0 || err != io.EOF {
 		return nil
 	}
-	b := &mediaBlock{data: data, total: total, omBytes: prefix, mime: resp.Header.Get("Content-Type"), expires: time.Now().Add(startupTTL)}
-	if e := resp.Header.Get("ETag"); len(e) >= 2 && e[0] == '"' && e[len(e)-1] == '"' {
-		b.etag = e
-	}
+	b := &mediaBlock{data: data, total: total, omBytes: prefix, etag: tag, mime: resp.Header.Get("Content-Type"), expires: time.Now().Add(startupTTL)}
 	if start == 0 {
 		b.parseHead()
 	}
@@ -280,7 +360,7 @@ func (c *startupCache) serveRange(ctx context.Context, resp *http.Response, key 
 	if start < startupHead {
 		wait = 400 * time.Millisecond
 	}
-	head, joined := c.readyBlock(ctx, blockKey{key, 0}, wait)
+	head, joined := c.readyBlock(ctx, blockKey{key, 0}, wait, end < 0 || end >= startupHead)
 	if head == nil && wait > 0 && ctx.Err() == nil && c.ctx.Err() == nil {
 		// Playback can arrive without any preceding detail request. A local
 		// lookup must never turn a miss or timeout into a second CDN GET.
@@ -296,6 +376,7 @@ func (c *startupCache) serveRange(ctx context.Context, resp *http.Response, key 
 	if front.size > 0 {
 		if trace != nil {
 			trace.AttachmentBytes = front.size
+			trace.Layout = head.layout
 		}
 		// Keep the authorized 302 intact. Responding with a 206 prefix would
 		// commit us to streaming the entire remaining range, including fonts.
@@ -318,7 +399,7 @@ func (c *startupCache) serveRange(ctx context.Context, resp *http.Response, key 
 	case head.index > 0 && start >= head.index && head.total-head.index <= startupIndex:
 		result = "index_hit"
 		base = head.index
-		b, joined = c.readyBlock(ctx, blockKey{key, base}, 120*time.Millisecond)
+		b, joined = c.readyBlock(ctx, blockKey{key, base}, 120*time.Millisecond, false)
 		if b == nil {
 			b = c.cachedProbe(ctx, key, location, base, head.total-base)
 		}
@@ -329,13 +410,13 @@ func (c *startupCache) serveRange(ctx context.Context, resp *http.Response, key 
 		// A bounded read can use the actual OneMedia Cluster prefix. Never
 		// turn an open-ended post-index seek back into a streaming proxy.
 		base = front.end
-		b, _ = c.readyBlock(ctx, blockKey{key, base}, 0)
+		b, _ = c.readyBlock(ctx, blockKey{key, base}, 0, false)
 		if b == nil || end-base >= int64(len(b.data)) || !bytes.HasPrefix(b.data, []byte{0x1f, 0x43, 0xb6, 0x75}) {
 			trace.result("passthrough")
 			return false
 		}
 		result = "cluster_hit"
-	case head.index > 0 && head.total-head.index > startupIndex && start < head.index &&
+	case len(head.data) >= 8 && head.index > 0 && head.total-head.index > startupIndex && start < head.index &&
 		head.index-start <= 8<<20 && string(head.data[4:8]) == "ftyp":
 		// Large MP4s may have interleaved subtitle samples just before moov.
 		base = start / startupBlock * startupBlock

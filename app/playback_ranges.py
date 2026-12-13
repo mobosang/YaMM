@@ -13,6 +13,8 @@ from .om_cache import fingerprint_sha1, mkv_layout
 log = logging.getLogger(__name__)
 HEAD = 256 * 1024
 LARGE_ATTACHMENT = 8 * 1024 * 1024
+MAX_LAYOUTS = 4096
+LAYOUT = re.compile(r'[0-9]{1,19}(?::[0-9]{1,19}){3}')
 TAIL = 16 * 1024 * 1024
 LIMIT = 2048 * 1024 * 1024
 TTL = 7 * 86400
@@ -29,6 +31,17 @@ def content_key(optical_hash, size):
     return f'{kind}:{digest}:{size}' if digest else None
 
 
+def valid_layout(layout, size, tag):
+    # A hint can only skip the header and preheat a bounded tail on the
+    # already authorized object. It is never a capability to serve bytes.
+    if (not isinstance(layout, str) or not LAYOUT.fullmatch(layout) or
+            not isinstance(tag, str) or (tag and not ETAG.fullmatch(tag))):
+        return False
+    total, end, amount, index = map(int, layout.split(':'))
+    return (total == size and 5 < end-amount <= HEAD and amount >= LARGE_ATTACHMENT
+            and end <= total-5 and (not index or end < index < total and total-index <= 2*1024*1024))
+
+
 class PlaybackRanges:
     def __init__(self, path):
         self.path = Path(path)
@@ -42,6 +55,9 @@ class PlaybackRanges:
                     etag TEXT NOT NULL, created REAL NOT NULL, PRIMARY KEY(key,start));
                 CREATE INDEX IF NOT EXISTS oldest ON spans(created);
                 CREATE INDEX IF NOT EXISTS span_layout ON spans(key, start, length(data), created);
+                CREATE TABLE IF NOT EXISTS mkv_layouts (
+                    key TEXT PRIMARY KEY, layout TEXT NOT NULL, etag TEXT NOT NULL, created REAL NOT NULL);
+                CREATE INDEX IF NOT EXISTS layout_age ON mkv_layouts(created);
                 CREATE VIEW IF NOT EXISTS om_startup_v2 AS
                     SELECT key, count(*) segments, sum(length(data)) stored_bytes,
                         sum(min(max({HEAD}-start,0),length(data))) head_bytes,
@@ -62,6 +78,45 @@ class PlaybackRanges:
         self.invalidate()
         with closing(self.connect()) as db, db:
             db.execute('DELETE FROM spans')
+            db.execute('DELETE FROM mkv_layouts')
+
+    def _native_binding(self, signature):
+        with self.lock:
+            binding = self.bindings.get(signature)
+        if binding and binding[2] and binding[3] > time.monotonic():
+            return binding[:2]
+
+    def remember_layout(self, signature, layout, tag):
+        binding = self._native_binding(signature)
+        if not binding or not valid_layout(layout, binding[1], tag):
+            return False
+        now = time.time()
+        try:
+            with closing(self.connect()) as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                if binding != self._native_binding(signature):
+                    return False
+                db.execute('DELETE FROM mkv_layouts WHERE created<=?', (now-TTL,))
+                db.execute('INSERT OR REPLACE INTO mkv_layouts VALUES(?,?,?,?)', (binding[0], layout, tag, now))
+                db.execute('''DELETE FROM mkv_layouts WHERE rowid IN (
+                    SELECT rowid FROM mkv_layouts ORDER BY created DESC,rowid DESC LIMIT -1 OFFSET ?)''',
+                           (MAX_LAYOUTS,))
+            return True
+        except sqlite3.Error:
+            return False
+
+    def layout(self, signature):
+        binding = self._native_binding(signature)
+        if not binding:
+            return
+        try:
+            with closing(self.connect()) as db:
+                row = db.execute('SELECT layout,etag FROM mkv_layouts WHERE key=? AND created>?',
+                                 (binding[0], time.time()-TTL)).fetchone()
+            if row and valid_layout(row[0], binding[1], row[1]) and binding == self._native_binding(signature):
+                return row
+        except sqlite3.Error:
+            return
 
     def catalog(self):
         # Read offsets and lengths from the covering index. No video BLOBs,
