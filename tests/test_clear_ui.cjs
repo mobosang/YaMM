@@ -422,6 +422,19 @@ test('independent OM center replaces the STRM accordion and keeps search and pag
   assert.doesNotMatch(bundle, /同步历史缓存|\/api\/om-cache\/sync/);
 });
 
+test('local startup storage has independent controls for retention, capacity and clearing', () => {
+  const cache = readSrc('components/OmLibrary.tsx');
+  for (const text of ['起播缓存设置', '永久保留', '不限容量', '清空片段', '清空布局',
+    '/api/om-cache/startup/settings', '/api/om-cache/startup/clear', 'capacity_mib', 'window.confirm']) {
+    assert.ok(cache.includes(text), text);
+  }
+  assert.match(cache, /confirm: excess > 0/);
+  assert.doesNotMatch(cache, /\/api\/media\/cache\/clear/);
+  const media = readSrc('pages/MediaPage.tsx');
+  assert.match(media, /清空直链缓存会保留起播片段和布局/);
+  assert.doesNotMatch(media, /\/api\/om-cache\/startup\/clear/);
+});
+
 test('OM center exposes only automatic contributions after archive success', () => {
   const page = readSrc('pages/OmCachePage.tsx');
   const settings = readSrc('components/OmConnection.tsx');

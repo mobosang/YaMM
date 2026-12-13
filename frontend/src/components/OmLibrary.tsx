@@ -1,18 +1,22 @@
 import * as React from "react"
-import { Search } from "lucide-react"
+import { createPortal } from "react-dom"
+import { Search, Settings2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
+import { Sheet } from "@/components/ui/sheet"
+import { toast } from "@/components/ui/toaster"
 import { api, fmtBytes, fmtTime } from "@/lib/api"
 
 type CacheQuery = { page: number; filters: URLSearchParams }
+type StartupStats = { files: number; bytes: number; capacity: number; layouts: number }
 type CachePage = {
   available?: boolean
   page: number
   pages: number
   total: number
   hits: number
-  local_startup?: { files: number; bytes: number; capacity: number }
+  local_startup?: StartupStats
   items: {
     sha1: string
     hash_type: number
@@ -21,7 +25,7 @@ type CachePage = {
     size: number
     tmdb_id: number | null
     assets: string[]
-    startup?: { head_bytes: number; tail_bytes: number; cluster_bytes?: number; stored_bytes: number; segments: number; expires_at: number } | null
+    startup?: { head_bytes: number; tail_bytes: number; cluster_bytes?: number; stored_bytes: number; segments: number; last_used: number | null; expires_at: number | null } | null
     mkv_layout?: { attachmentOffset?: number; attachmentBytes?: number; clusterOffset?: number } | null
     hits: number
     last_used: number | null
@@ -37,7 +41,79 @@ const assetLabels: Record<string, string> = {
 function binarySize(size: number) {
   if (size < 1024) return size + " B"
   if (size < 1048576) return Number((size / 1024).toFixed(1)) + " KiB"
+  if (size >= 1073741824) return Number((size / 1073741824).toFixed(2)) + " GiB"
   return Number((size / 1048576).toFixed(2)) + " MiB"
+}
+
+function StartupSettings({ initial, close, refresh }: {
+  initial: StartupStats; close: () => void; refresh: (stopped: boolean) => void
+}) {
+  const [stats, setStats] = React.useState(initial)
+  const [capacity, setCapacity] = React.useState(String(initial.capacity / 1048576))
+  const [busy, setBusy] = React.useState(false)
+  const [error, setError] = React.useState("")
+  const mib = Number(capacity)
+  const valid = capacity.trim() !== "" && Number.isSafeInteger(mib) && mib >= 0 && mib < 2 ** 43
+  const excess = valid && mib > 0 ? stats.bytes - mib * 1048576 : 0
+
+  const submit = async (target: "capacity" | "spans" | "layouts") => {
+    const saving = target === "capacity"
+    if (busy || (saving && !valid)) return
+    const question = saving
+      ? excess > 0 && `缩小容量将按最近使用时间移除至少 ${binarySize(excess)} 的起播片段。确认保存？`
+      : target === "spans"
+        ? "确认清空本机起播片段并停止补读？MKV 布局、直链、OM 媒体资料及原片都会保留。"
+        : "确认清空本机 MKV 布局？起播片段、直链和原片都会保留。"
+    if (question && !window.confirm(question)) return
+    setBusy(true)
+    setError("")
+    try {
+      const next = await api<StartupStats & { evicted?: number }>(
+        saving ? "/api/om-cache/startup/settings" : "/api/om-cache/startup/clear", {
+          method: "POST", timeoutMs: 120000,
+          body: JSON.stringify(saving ? { capacity_mib: mib, confirm: excess > 0 } : { target }),
+        })
+      setStats(next)
+      if (saving) setCapacity(String(next.capacity / 1048576))
+      toast.success(saving ? (next.evicted ? `容量已更新，已移除 ${next.evicted} 个文件的片段` : "容量已保存")
+        : target === "spans" ? "已清空本机起播片段" : "已清空本机 MKV 布局")
+      refresh(target === "spans")
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "起播缓存操作失败")
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return createPortal(<Sheet open title="本机起播缓存" onOpenChange={v => { if (!v && !busy) close() }}>
+    <div className="space-y-4 text-[13px]">
+      <form className="space-y-3" onSubmit={e => { e.preventDefault(); void submit("capacity") }}>
+        <p className="tabular-nums">已缓存 {stats.files.toLocaleString("zh-CN")} 个文件，使用 {binarySize(stats.bytes)}</p>
+        <label className="grid gap-1.5">片段容量上限（MiB）
+          <Input type="number" min={0} step={1} required disabled={busy} value={capacity}
+            onChange={e => setCapacity(e.target.value)} />
+        </label>
+        <p className="text-xs leading-relaxed text-muted-foreground">
+          本机片段永久保留。默认 2048 MiB，填 0 不限制容量。写满后，新入库的文件会替换最久未使用的片段，历史补读会停止。
+        </p>
+        {valid && mib === 0 && <p className="text-xs text-amber-600">不限制容量可能占满磁盘，请留意可用空间。</p>}
+        {excess > 0 && <p role="alert" className="text-xs text-amber-600">保存后将按文件移除至少 {binarySize(excess)} 的片段。</p>}
+        <Button type="submit" disabled={busy || !valid || mib * 1048576 === stats.capacity}>保存容量</Button>
+      </form>
+      <div className="space-y-3 border-t pt-4">
+        <div className="flex items-center justify-between gap-2">
+          <span>本机起播片段 · {binarySize(stats.bytes)}</span>
+          <Button variant="outline" size="sm" disabled={busy} onClick={() => submit("spans")}>清空片段</Button>
+        </div>
+        <div className="flex items-center justify-between gap-2">
+          <span>MKV 布局 · {stats.layouts.toLocaleString("zh-CN")} 条</span>
+          <Button variant="outline" size="sm" disabled={busy || !stats.layouts} onClick={() => submit("layouts")}>清空布局</Button>
+        </div>
+        <p className="text-xs text-muted-foreground">布局按文件指纹永久保存，单独计数。上述操作只影响本机起播缓存。</p>
+      </div>
+      {error && <p role="alert" className="text-destructive">{error}</p>}
+    </div>
+  </Sheet>, document.body)
 }
 
 type Backfill = {
@@ -118,6 +194,8 @@ function StartupBackfill({ refresh }: { refresh: () => void }) {
 
 export function OmLibrary({ refresh }: { refresh: number }) {
   const [progress, setProgress] = React.useState(0)
+  const [settings, setSettings] = React.useState<StartupStats>()
+  const [backfillKey, setBackfillKey] = React.useState(0)
   const [request, setRequest] = React.useState<CacheQuery>(() => ({ page: 1, filters: new URLSearchParams() }))
   const [result, setResult] = React.useState<CacheResult | null>(null)
   const current = result?.request === request ? result : null
@@ -159,11 +237,16 @@ export function OmLibrary({ refresh }: { refresh: number }) {
     <Card className="min-w-0">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-sm font-semibold">本地缓存库</h2>
-        {data?.local_startup && <span className="text-xs tabular-nums text-muted-foreground">
-          本机起播片段 · {data.local_startup.files.toLocaleString("zh-CN")} 个文件 · {binarySize(data.local_startup.bytes)} / {binarySize(data.local_startup.capacity)}
-        </span>}
+        {data?.local_startup && <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums text-muted-foreground">
+          <span>本机起播片段 · {data.local_startup.files.toLocaleString("zh-CN")} 个文件 · {binarySize(data.local_startup.bytes)} / {data.local_startup.capacity ? binarySize(data.local_startup.capacity) : "不限容量"}</span>
+          <Button variant="outline" size="sm" onClick={() => setSettings(data.local_startup)}><Settings2 /> 起播缓存设置</Button>
+        </div>}
       </div>
-      <StartupBackfill refresh={() => setProgress(n => n + 1)} />
+      {settings && <StartupSettings initial={settings} close={() => setSettings(undefined)} refresh={stopped => {
+        if (stopped) setBackfillKey(n => n + 1)
+        setProgress(n => n + 1)
+      }} />}
+      <StartupBackfill key={backfillKey} refresh={() => setProgress(n => n + 1)} />
       <form onSubmit={search} onReset={() => load(1, new URLSearchParams())}
         className="grid grid-cols-1 gap-2 sm:grid-cols-3 lg:grid-cols-[minmax(0,5fr)_minmax(0,3fr)_minmax(0,5fr)_auto] lg:items-end">
         <label className="grid gap-1.5 text-xs font-medium">
@@ -232,7 +315,10 @@ export function OmLibrary({ refresh }: { refresh: number }) {
                         文件头 {binarySize(item.startup.head_bytes)} · 尾部 {binarySize(item.startup.tail_bytes)}
                         {!!item.startup.cluster_bytes && <span className="inline-block"> · 首块 {binarySize(item.startup.cluster_bytes)}</span>}
                       </span>
-                      <div className="mt-0.5 text-[11px] text-muted-foreground">有效至 {fmtTime(item.startup.expires_at)}</div>
+                      <div className="mt-0.5 text-[11px] text-muted-foreground">
+                        {item.startup.expires_at ? `有效至 ${fmtTime(item.startup.expires_at)}` : "永久保留"}
+                        {!!item.startup.last_used && ` · 最近使用 ${fmtTime(item.startup.last_used)}`}
+                      </div>
                     </> : <span className="text-muted-foreground">{data.local_startup ? "未缓存片段" : "暂不可用"}</span>}
                     {!!item.mkv_layout?.attachmentBytes && (
                       <div className="mt-1 text-[11px] text-muted-foreground" title={`附件起始偏移 ${item.mkv_layout.attachmentOffset} 字节`}>

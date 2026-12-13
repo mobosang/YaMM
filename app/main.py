@@ -28,7 +28,7 @@ from .cleanup import history_preview, queue_history
 from .directory_clear import DirectoryClear
 from .cd2 import DriveError
 from .cd2_link_cache import CD2LinkCache
-from .playback_ranges import PlaybackRanges, LIMIT as PLAYBACK_RANGE_LIMIT
+from .playback_ranges import MAX_MIB, PlaybackRanges
 from .startup_backfill import StartupBackfill
 from .dataplane_client import GoDataplaneClient
 from .nova_cd2_service import NovaCD2CompatService, NovaCD2CompatSettings
@@ -87,9 +87,13 @@ async def lifespan(app):
         app.state.link_cache = None
     app.state.nova_cd2 = NovaCD2CompatService(store, app.state.organizer, app.state.link_cache,
                                             dataplane=app.state.dataplane, cloud=cloud)
+    startup_connection = None
     if app.state.nova_cd2.playback and app.state.nova_cd2.playback.port:
         try:
             ranges = PlaybackRanges(DATA / 'nova-link-cache' / 'startup.sqlite3')
+            # Keep WAL open across short-lived playback requests. A connection
+            # per worker still owns each query and no transaction stays open.
+            startup_connection = ranges.connect()
             app.state.nova_cd2.playback.ranges = app.state.strm.playback_ranges = ranges
         except (OSError, sqlite3.Error) as error:
             log.warning('Local playback ranges unavailable (%s)', type(error).__name__)
@@ -98,6 +102,7 @@ async def lifespan(app):
                                                  playback=app.state.nova_cd2.playback)
     await app.state.nova_router.apply()
     app.state.startup_backfill = None
+    app.state.startup_control = asyncio.Lock()
     if app.state.strm.playback_ranges and app.state.om_cache:
         try:
             app.state.startup_backfill = StartupBackfill(DATA, app.state.strm, app.state.nova_cd2.playback,
@@ -215,6 +220,8 @@ async def lifespan(app):
     app.state.nova_cd2.stop()
     app.state.dataplane.stop()
     await app.state.nova_cd2.playback.close()
+    if startup_connection:
+        startup_connection.close()
     if app.state.cloud_login_task:
         tasks.append(app.state.cloud_login_task)
     for task in tasks:
@@ -523,7 +530,52 @@ async def startup_action(action: Literal['start', 'pause', 'resume', 'stop']):
     worker = app.state.startup_backfill
     if not worker:
         raise HTTPException(503, '本机起播缓存不可用')
-    return worker.action(action)
+    async with app.state.startup_control:
+        return worker.action(action)
+
+
+class StartupSettings(BaseModel):
+    capacity_mib: int = Field(strict=True, ge=0, le=MAX_MIB)
+    confirm: bool = Field(default=False, strict=True)
+
+
+class StartupClear(BaseModel):
+    target: Literal['spans', 'layouts']
+
+
+def local_ranges():
+    ranges = app.state.strm.playback_ranges
+    if not ranges:
+        raise HTTPException(503, '本机起播缓存不可用')
+    return ranges
+
+
+@app.post('/api/om-cache/startup/settings')
+async def startup_settings(value: StartupSettings):
+    ranges = local_ranges()
+    async with app.state.startup_control:
+        try:
+            removed = await asyncio.to_thread(ranges.configure, value.capacity_mib, confirm=value.confirm)
+            return {**await asyncio.to_thread(ranges.summary), 'evicted': removed}
+        except sqlite3.Error as error:
+            raise HTTPException(503, '本机起播缓存暂不可用，请稍后重试') from error
+
+
+@app.post('/api/om-cache/startup/clear')
+async def clear_startup(value: StartupClear):
+    ranges = local_ranges()
+    async with app.state.startup_control:
+        worker = app.state.startup_backfill
+        if value.target == 'spans' and worker and worker.state in ('running', 'paused'):
+            worker.action('stop')
+            if worker.task:
+                await asyncio.gather(worker.task, return_exceptions=True)
+        try:
+            await asyncio.to_thread(ranges.clear, value.target)
+            await app.state.nova_router.aclear_cache()
+            return await asyncio.to_thread(ranges.summary)
+        except sqlite3.Error as error:
+            raise HTTPException(503, '清理起播缓存失败，请稍后重试') from error
 
 
 @app.get('/api/om-cache/entries')
@@ -536,12 +588,13 @@ async def strm_om_cache(page: int = Query(1, ge=1, le=1_000_000),
     if cache is None:
         return {'total': 0, 'hits': 0, 'items': [], 'page': 1, 'pages': 1, 'available': False}
     ranges = app.state.strm.playback_ranges
-    startup = await asyncio.to_thread(ranges.catalog) if ranges else None
-    result = cache.page(page, tmdb_id=tmdb_id, sha1=sha1, name=name, startup=startup, startup_only=startup_only)
-    if startup is not None:
-        result['local_startup'] = {'files': len(startup), 'capacity': PLAYBACK_RANGE_LIMIT,
-                                   'bytes': sum(e['stored_bytes'] for e in startup.values())}
-    return result
+    filters = dict(tmdb_id=tmdb_id, sha1=sha1, name=name, startup_only=startup_only)
+    if ranges:
+        try:
+            return await asyncio.to_thread(ranges.page, cache, page, **filters)
+        except sqlite3.Error:
+            log.warning('Startup statistics temporarily unavailable')
+    return cache.page(page, **filters)
 
 
 @app.get('/api/om-cache/lookup')
@@ -762,15 +815,8 @@ async def organizer_retry(job_id: int, profile_id: int = Query(1, ge=1)):
 async def clear_media_cache():
     try:
         cache = link_cache()
-        worker = app.state.startup_backfill
-        if worker and worker.state in ('running', 'paused'):
-            worker.action('stop')
-            if worker.task:
-                await asyncio.gather(worker.task, return_exceptions=True)
         if app.state.nova_cd2.playback:
             app.state.nova_cd2.playback.cancel_prefetch()
-            if app.state.nova_cd2.playback.ranges:
-                await asyncio.to_thread(app.state.nova_cd2.playback.ranges.clear)
         await app.state.nova_router.aclear_cache()
         return {'cleared': await asyncio.to_thread(cache.clear)}
     except sqlite3.Error:

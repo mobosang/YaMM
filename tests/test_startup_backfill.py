@@ -234,6 +234,30 @@ class BackfillTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.cache.put((3,'a'*40),SIZE,[(0,b'12',TAG)],fill_only=True),'full')
         self.assertEqual(next(iter(self.cache.catalog().values()))['stored_bytes'],3)
 
+    async def test_permanent_entry_excluded_before_queue_and_full_before_drive(self):
+        self.cache.configure(1)
+        with patch('app.playback_ranges.time.time',return_value=1):
+            self.cache.put(self.entry.optical_hash,SIZE,[(0,b'old',TAG)])
+        await self.job.prepare()
+        self.assertEqual(self.job.status()['total'],0)
+        self.add(2)
+        await self.job.prepare()
+        self.assertEqual(self.job.status()['total'],1)
+        self.assertEqual(self.cache.put((3,'b'*40),1<<20,[(3,bytes((1<<20)-3),TAG)]),'stored')
+        await self.job.step()
+        self.assertEqual(self.job.state,'full')
+        self.assertEqual(self.requests,[])
+        self.cache.configure(0)
+        self.assertEqual(self.cache.backfill_space('new'),-1)
+
+    async def test_entry_added_after_planning_skips_before_drive(self):
+        await self.job.prepare()
+        self.assertEqual(self.job.status()['total'],1)
+        self.cache.put(self.entry.optical_hash,SIZE,[(0,b'current',TAG)])
+        await self.job.step()
+        self.assertEqual(self.job.status()['skipped'],1)
+        self.assertEqual(self.requests,[])
+
     async def test_bad_range_or_cdn_redirect_rejected(self):
         req = dict(Headers={},Url='https://example.guangyacdn.com/1',Size=SIZE)
         for status in (200,206,302):

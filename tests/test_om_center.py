@@ -171,7 +171,7 @@ class CenterAPITests(unittest.TestCase):
             self.assertEqual(page['local_startup']['capacity'], 2048 * 1024 * 1024)
             part = page['items'][0]['startup']
             self.assertEqual((part['head_bytes'],part['tail_bytes'],part['stored_bytes'],part['segments']), (12,4,16,2))
-            self.assertGreater(part['expires_at'],time.time())
+            self.assertIsNone(part['expires_at'])
             self.assertNotIn('private',response.text)
             self.assertNotIn('startup',web.get(BASE+'lookup', params=dict(hash_type=3,sha1=key(1)[1],size=size)).text)
             self.assertIsNone(web.get(BASE+'entries',params={'sha1': key(27)[1]}).json()['items'][0]['startup'])
@@ -179,6 +179,25 @@ class CenterAPITests(unittest.TestCase):
             empty = web.get(BASE+'entries',params=params).json()
             self.assertEqual((empty['total'],empty['local_startup']['bytes']), (0,0))
             self.assertEqual(web.get(BASE+'entries').json()['total'],28)
+
+    def test_startup_capacity_and_clear_are_separate_from_signed_links(self):
+        with TestClient(main.app, headers=HEADERS) as web:
+            c = PlaybackRanges(self.root / 'standalone.sqlite3')
+            main.app.state.strm.playback_ranges = c
+            main.app.state.nova_cd2.playback.ranges = c
+            c.put(KEY[:2],64<<20,[(0,b'data','')])
+            url = BASE + 'startup/settings'
+            for v in (-1, True, 1.5, '0'):
+                self.assertEqual(web.post(url,json={'capacity_mib':v}).status_code,422)
+            self.assertEqual(web.post(url,json={'capacity_mib':0}).json()['capacity'],0)
+            self.assertEqual(web.get(BASE+'entries').json()['local_startup']['capacity'],0)
+            self.assertEqual(web.post('/api/media/cache/clear').status_code,200)
+            self.assertEqual(c.summary()['bytes'],4)
+            clear = BASE + 'startup/clear'
+            self.assertEqual(web.post(clear,json={'target':'other'}).status_code,422)
+            self.assertEqual(web.post(clear,json={'target':'layouts'}).json()['bytes'],4)
+            self.assertEqual(web.post(clear,json={'target':'spans'}).json()['files'],0)
+            self.assertEqual(c.summary()['capacity'],0)
 
     def test_local_backfill_requires_explicit_start_and_saves_pause(self):
         with TestClient(main.app, headers=HEADERS) as web:

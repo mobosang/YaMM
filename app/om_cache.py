@@ -133,7 +133,8 @@ class OMCache:
         self.lookups = dict(local=0, remote=0, miss=0)
         # Small, process-local index across push batches. Never retain image bytes.
         self._shared_files = OrderedDict()
-        self.db = sqlite3.connect(root / 'index.sqlite3')
+        self.path = root / 'index.sqlite3'
+        self.db = sqlite3.connect(self.path)
         self.db.row_factory = sqlite3.Row
         try:
             self.db.execute('PRAGMA journal_mode=WAL')
@@ -550,9 +551,13 @@ class OMCache:
             self.db.execute('''UPDATE om_entries SET hits=hits+1,last_used=?
                 WHERE hash_type=? AND sha1=? AND size=? AND identity=?''', (time.time(), *key))
 
-    def page(self, page, *, tmdb_id=None, sha1='', name='', startup=None, startup_only=False):
+    def page(self, page, *, tmdb_id=None, sha1='', name='', startup=None, startup_only=False, startup_db=None):
+        db = self.db if startup_db is None else startup_db
         terms, values = [], []
-        if startup_only:
+        if startup_only and startup_db is not None:
+            terms.append("""EXISTS (SELECT 1 FROM spans WHERE key =
+                om_entries.hash_type || ':' || om_entries.sha1 || ':' || om_entries.size)""")
+        elif startup_only:
             terms.append("""(sha1,hash_type,size) IN (SELECT json_extract(value,'$[0]'),
                 json_extract(value,'$[1]'),json_extract(value,'$[2]') FROM json_each(?))""")
             values.append(json.dumps(list(startup or {})))
@@ -568,10 +573,10 @@ class OMCache:
             terms.append('instr(search_name,?)>0')
             values.append(name)
         where = ' WHERE ' + ' AND '.join(terms) if terms else ''
-        total, hits = self.db.execute('SELECT COUNT(*),COALESCE(SUM(hits),0) FROM om_entries' + where, values).fetchone()
+        total, hits = db.execute('SELECT COUNT(*),COALESCE(SUM(hits),0) FROM om_entries' + where, values).fetchone()
         pages = max(1, (total + 24) // 25)
         page = min(page, pages)
-        rows = self.db.execute('''SELECT hash_type,sha1,size,tmdb_id,media_name,strm_name,assets,created,last_used,hits,mkv_layout
+        rows = db.execute('''SELECT hash_type,sha1,size,tmdb_id,media_name,strm_name,assets,created,last_used,hits,mkv_layout
             FROM om_entries''' + where + ' ORDER BY created DESC,sha1 LIMIT 25 OFFSET ?', (*values, (page - 1) * 25))
         items = []
         for row in rows:

@@ -1,7 +1,6 @@
 """A user-triggered, restartable pass over two days of local OM entries."""
 import asyncio
 import base64
-from contextlib import closing
 import json
 import logging
 from pathlib import Path
@@ -12,7 +11,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from .cd2 import DriveError, cd2_read_lane, guangya_request_queue, wait_guangya_send
-from .playback_ranges import ETAG, HEAD, LIMIT, TTL, content_key
+from .playback_ranges import ETAG, HEAD, content_key
 from .startup_candidates import Candidate, PRIORITIES, WINDOW, candidates, collect_history, ranked, recent_links
 from .strm_metadata import Probe
 
@@ -284,13 +283,11 @@ class StartupBackfill:
         fingerprint = json.loads(item.fingerprint)
         size = fingerprint[1]
         optical = tuple(json.loads(item.optical))
-        with closing(self.cache.connect()) as db:
-            if db.execute('SELECT 1 FROM spans WHERE key=? AND created>=?', (item.key, time.time()-TTL)).fetchone():
-                return 'skipped', 0
-            occupied = db.execute('SELECT coalesce(sum(length(data)),0) FROM spans WHERE created>=?',
-                                  (time.time()-TTL,)).fetchone()[0]
-            if occupied + HEAD > LIMIT:
-                return 'full', 0
+        space = await asyncio.to_thread(self.cache.backfill_space, item.key)
+        if space is None:
+            return 'skipped', 0
+        if 0 <= space < HEAD:
+            return 'full', 0
 
         async with self.strm.drive(plan) as drive:
             async def verify():
@@ -312,7 +309,7 @@ class StartupBackfill:
             if offset:
                 if not HEAD <= offset < size or size-offset > MAX_INDEX:
                     raise ValueError('索引范围无效')
-                if occupied + HEAD + size-offset > LIMIT:
+                if 0 <= space < HEAD + size-offset:
                     return 'full', 0
                 tail, tail_tag = await self.turn('补片尾索引',
                     lambda: range_read(self.client, req, offset, size-offset, tag), cdn=True)

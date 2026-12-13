@@ -136,6 +136,7 @@ docker pull jjjjmo/sbtg2cloud:latest
 - 示例：把 Unraid 上的 `/mnt/user/appdata/symedia/config/strm` 绑定挂载到 `/app/strm`，并设置 `STRM_OUTPUT_MOUNTS=/app/strm`。页面即可选择 `/app/strm/1`。所有输出只在这些本地目录中生成，CD2 源目录用于读取云盘文件信息。
 - OneMedia 默认关闭。开启后通过 CD2 签发的直链做限量 Range 读取，默认每个视频最多 5 MiB。提取成功会在同目录生成神医格式的 `-mediainfo.json`。媒体流或时长不足时保留 STRM，并在记录里显示原因。各方案记录分别显示 CD2 文件属性和实际视频读取量。封面、背景图和剧照从 TMDB 获取。
 - 从侧栏「自动化流水线 → OM 缓存中心」进入独立页面（`#om-cache`）。可按名称片段、TMDB 号或完整的 40 位 SHA‑1 组合查询本地版本并翻页。「STRM 生成」的方案日志仍显示单个文件的缓存结果。
+- 「本地缓存库 → 起播缓存设置」可调整本机片段容量，默认 2,048 MiB，填 0 不限容量。片段与 MKV 布局永久保留，片段受容量限制，支持分别清空。清空直链不会清除这些数据。详见[起播缓存说明](docs/PLAYBACK.md)。
 - OM 缓存为光鸭视频保存 NFO、媒体流 JSON 和 TMDB 图片。索引使用 `/data/om-cache/index.sqlite3` 的 SQLite WAL 数据库，素材在本地按内容去重。生成前使用 CD2 返回的哈希类型、哈希、大小和已确认的 TMDB 季集身份查库。完整命中时复用素材，STRM 里写入本次归档视频的路径。仅有目录资料的条目可复用 NFO 和图片，启用 OneMedia 后再补媒体流 JSON。
 - 内置整理拿到光鸭文件指纹后先查 OM 库。完整命中直接用已确认身份与 TMDB 分类资料计算归档路径，旧条目缺资料时只按已知类型与 ID 补详情。CD2 确认入库后，回填身份以及题材、地区、语言、关键词和演职员等归档资料。未命中时沿用文件名识别流程。
 - 指纹查询使用 `GET /api/om-cache/lookup?hash_type=3&sha1=<SHA-1>&size=<字节数>`。返回 `resource`，未命中时其值为 `null`。命中记录包含 `fingerprint`、`identity`（类型、TMDB ID、季集）、`archive_metadata` 和 `assets`（素材角色与 SHA‑256），可供整理客户端按自己的规则生成归档路径。

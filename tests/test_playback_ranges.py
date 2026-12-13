@@ -48,8 +48,8 @@ class PlaybackRangeTests(unittest.TestCase):
         sig2 = hashlib.sha256((URL+'2').encode()).hexdigest()
         self.assertEqual(c.layout(sig2), (hint, TAG))
         self.assertIsNone(c.read(sig2,0,20))
-        with patch('app.playback_ranges.time.time', return_value=time.time()+8*86400):
-            self.assertIsNone(c.layout(sig2))
+        with patch('app.playback_ranges.time.time', return_value=time.time()+365*86400):
+            self.assertEqual(c.layout(sig2), (hint, TAG))
         c.clear()
         c.bind(URL, SHA, SIZE, native=True)
         self.assertIsNone(c.layout(SIG))
@@ -71,16 +71,16 @@ class PlaybackRangeTests(unittest.TestCase):
         c.invalidate()
         self.assertIsNone(c.layout(SIG))
 
-    def test_layout_limit_does_not_evict_media(self):
+    def test_layout_is_independent_of_media_capacity(self):
         c = self.cache
         c.put(SHA,SIZE,[(0,b'abc',TAG)])
-        with patch('app.playback_ranges.MAX_LAYOUTS', 1):
+        with patch('app.playback_ranges.LIMIT', 1):
             for size in [SIZE, SIZE+1]:
                 c.bind(URL,SHA,size,native=True)
                 self.assertTrue(c.remember_layout(SIG, f'{size}:57568416:57561512:0',TAG))
         self.assertIsNotNone(c.layout(SIG))
         c.bind(URL,SHA,SIZE,native=True)
-        self.assertIsNone(c.layout(SIG))
+        self.assertEqual(c.layout(SIG), (f'{SIZE}:57568416:57561512:0', TAG))
         self.assertEqual(c.read(SIG,0,3),(b'abc',SIZE,TAG))
 
     def test_exact_signature_hash_size_and_holes(self):
@@ -121,8 +121,70 @@ class PlaybackRangeTests(unittest.TestCase):
             db.execute('UPDATE spans SET data=?',(b'bad!',))
         self.assertIsNone(c.read(SIG,0,4))
         c.put(SHA,SIZE,[(0,b'data',TAG)])
-        with patch('app.playback_ranges.time.time', return_value=time.time()+8*86400):
-            self.assertIsNone(c.read(SIG,0,4))
+        with patch('app.playback_ranges.time.time', return_value=time.time()+365*86400):
+            self.assertEqual(c.read(SIG,0,4), (b'data', SIZE, TAG))
+
+    def test_upgrade_keeps_legacy_spans_and_separates_layout_clear(self):
+        c = self.cache
+        c.put(SHA, SIZE, [(0,b'head',TAG),(SIZE-4,b'tail',TAG)])
+        c.bind(URL, SHA, SIZE, native=True)
+        hint = f'{SIZE}:57568416:57561512:0'
+        self.assertTrue(c.remember_layout(SIG,hint,TAG))
+        with closing(c.connect()) as db, db:
+            db.execute('UPDATE spans SET created=1')
+            db.execute('UPDATE mkv_layouts SET created=1')
+            db.execute('CREATE VIEW IF NOT EXISTS om_startup_v2 AS SELECT 0 AS expires_at')
+        c = PlaybackRanges(c.path)
+        c.bind(URL,SHA,SIZE,native=True)
+        self.assertEqual(c.read(SIG,0,4)[0], b'head')
+        self.assertEqual(c.layout(SIG), (hint, TAG))
+        self.assertEqual(c.summary()['bytes'],8)
+        c.clear('spans')
+        c.bind(URL,SHA,SIZE,native=True)
+        self.assertIsNone(c.read(SIG,0,4))
+        self.assertEqual(c.layout(SIG), (hint,TAG))
+        c.put(SHA,SIZE,[(0,b'new',TAG)])
+        c.clear('layouts')
+        c.bind(URL,SHA,SIZE,native=True)
+        self.assertIsNone(c.layout(SIG))
+        self.assertEqual(c.read(SIG,0,3)[0], b'new')
+
+    def test_lru_on_verified_reads_and_whole_file_eviction(self):
+        c = self.cache
+        b, d = (3,'b'*40), (3,'d'*40)
+        with patch('app.playback_ranges.LIMIT', 8):
+            c.put(SHA,SIZE,[(0,b'ab',TAG),(SIZE-2,b'cd',TAG)])
+            c.put(b,SIZE,[(0,b'BBBB',TAG)])
+            c.bind(URL,SHA,SIZE,native=True)
+            self.assertEqual(c.read(SIG,0,2)[0], b'ab')
+            c.bind(URL,b,SIZE,native=True)
+            self.assertIsNone(c.read(SIG,0,2,'"invalid"'))
+            c = PlaybackRanges(c.path)
+            c.put(d,SIZE,[(0,b'DDDD',TAG)])
+            self.assertEqual({key[0] for key in c.catalog()}, {SHA[1],d[1]})
+            self.assertEqual(c.summary()['bytes'],8)
+            self.assertEqual(c.put(SHA,SIZE,[(0,b'oversized',TAG)]), 'full')
+            self.assertEqual(c.summary()['bytes'],8)
+            c.bind(URL,SHA,SIZE,native=True)
+            self.assertEqual(c.read(SIG,SIZE-2,2)[0],b'cd')
+
+    def test_resize_unlimited_persisted_and_confirm_before_eviction(self):
+        c = self.cache
+        c.configure(0)
+        c = PlaybackRanges(c.path)
+        self.assertEqual(c.summary()['capacity'],0)
+        with patch('app.playback_ranges.LIMIT', 1):
+            for i in (0,1):
+                self.assertEqual(c.put(SHA,SIZE+i,[(0,bytes(256*1024),TAG),
+                                  (SIZE+i-524288,bytes(524288),TAG)],fill_only=True), 'stored')
+        with self.assertRaises(ValueError):
+            c.configure(1)
+        self.assertEqual(c.summary()['files'],2)
+        self.assertEqual(c.summary()['capacity'],0)
+        c.configure(1, confirm=True)
+        self.assertEqual(c.summary()['files'],1)
+        self.assertEqual(next(iter(c.catalog()))[2],SIZE+1)
+        self.assertEqual(PlaybackRanges(c.path).summary()['capacity'],1<<20)
 
 
     def test_cluster_window_requires_known_layout_and_matching_bytes(self):
