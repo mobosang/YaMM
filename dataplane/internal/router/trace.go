@@ -42,6 +42,11 @@ type PlayEvent struct {
 	LookupMS       int64  `json:"lookup_ms,omitempty"`
 	UpstreamMS     int64  `json:"upstream_ms"`
 	GateMS         int64  `json:"gate_ms,omitempty"`
+	JoinMS         int64  `json:"join_ms,omitempty"`
+	Bytes          *int64 `json:"bytes,omitempty"`
+	TransferMS     *int64 `json:"transfer_ms,omitempty"`
+	Hint           string `json:"hint,omitempty"`
+	OMBytes        int64  `json:"om_bytes,omitempty"`
 	FirstByteMS    *int64 `json:"first_byte_ms,omitempty"`
 	ElapsedMS      int64  `json:"elapsed_ms"`
 	InfoToPlayMS   *int64 `json:"info_to_play_ms,omitempty"`
@@ -73,6 +78,37 @@ type traceSpan struct {
 }
 
 type spanKey struct{}
+
+// Keep the header timestamp for startup correlation. An interrupted Range
+// can finish much later, or outlive the original entry in the ring.
+func (s *traceSpan) transfer(n int64) {
+	if s == nil {
+		return
+	}
+	t := s.trace
+	ms := time.Since(s.start).Milliseconds()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for i := range t.ring {
+		if t.ring[i].ID == s.ID {
+			t.ring[i].Bytes = &n
+			t.ring[i].TransferMS = &ms
+			return
+		}
+	}
+}
+
+type streamWriter struct {
+	http.ResponseWriter
+	written int64
+}
+
+func (w *streamWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w *streamWriter) Write(data []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(data)
+	w.written += int64(n)
+	return n, err
+}
 
 func (s *traceSpan) context(ctx context.Context) context.Context {
 	if s == nil {

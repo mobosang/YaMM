@@ -22,6 +22,11 @@ type PlayEvent = {
   lookup_ms?: number
   upstream_ms: number
   gate_ms?: number
+  join_ms?: number
+  bytes?: number
+  transfer_ms?: number
+  om_bytes?: number
+  hint?: "first" | "previous" | "single"
   first_byte_ms?: number
   elapsed_ms: number
   info_to_play_ms?: number
@@ -39,10 +44,18 @@ const decisions: Record<string, string> = {
   canceled: "已取消", no_link: "未取得可预读直链", range_passthrough: "保留原请求",
   loading: "分段预读中", cold: "分段未缓存", no_index: "未找到尾部索引", passthrough: "直连读取",
   head_hit: "文件头命中", index_hit: "索引命中", subtitle_hit: "字幕块命中", subtitle_read: "字幕块回源",
+  detail_pending: "等待确认单片浏览", head_join: "复用在途文件头", index_join: "复用在途索引",
   block_read: "分段已读取", first_data: "收到首字节", invalid_range: "分段校验失败", read_error: "读取中断",
 }
 const routes = { direct: "NovaEmby 直连", default: "默认上游", cdn: "光鸭 CDN" }
 const ms = (n?: number) => n == null ? "—" : n + " ms"
+const hints = { first: "首个版本", previous: "上次播放版本", single: "指定版本" }
+function bytes(n?: number) {
+  if (n == null) return "—"
+  if (n < 1024) return n + " B"
+  if (n < 1048576) return Number((n / 1024).toFixed(1)) + " KiB"
+  return Number((n / 1048576).toFixed(2)) + " MiB"
+}
 function clock(at: number) {
   const date = new Date(at)
   return date.toTimeString().slice(0, 8) + "." + String(date.getMilliseconds()).padStart(3, "0")
@@ -104,7 +117,7 @@ export function PlaybackTrace() {
         <div className="max-h-96 overflow-auto rounded-lg border border-border">
           <table className="w-full whitespace-nowrap text-left text-xs tabular-nums">
             <thead className="sticky top-0 bg-muted text-muted-foreground">
-              <tr>{["开始时间", "影片 / 请求", "阶段", "路径", "响应", "Range（字节）", "分流", "等额度", "上游响应头", "CDN 首字节", "耗时"].map(h =>
+              <tr>{["开始时间", "影片 / 请求", "阶段", "路径", "响应", "Range（字节）", "已传输", "复用等待", "分流", "等额度", "上游响应头", "CDN 首字节", "耗时"].map(h =>
                 <th key={h} className="px-3 py-2 font-medium">{h}</th>)}</tr>
             </thead>
             <tbody>{rows.map(e => (
@@ -121,8 +134,15 @@ export function PlaybackTrace() {
                     {e.upstream_status && e.upstream_status !== e.status ? e.upstream_status + " → " : ""}{e.status ?? "—"}
                   </Badge>
                   {e.result && <span className="ml-2">{decisions[e.result] ?? e.result}</span>}
+                  {e.hint && <span className="ml-2 text-muted-foreground">{hints[e.hint]}</span>}
+                  {!!e.om_bytes && <Badge variant="success" className="ml-2">OM 复用 {bytes(e.om_bytes)}</Badge>}
                 </td>
-                <td>{e.range === "other" ? "其他范围" : e.range ?? "—"}</td>
+                <td>{e.range === "other" ? "其他范围" : e.range ?? "—"}
+                  {e.range && Number(e.range.split("-")[0]) >= 1048576 &&
+                    <span className="ml-2 text-muted-foreground">从 {bytes(Number(e.range.split("-")[0]))} 开始</span>}
+                </td>
+                <td title={e.bytes == null ? undefined : e.bytes + " 字节" + (e.transfer_ms == null ? "" : " · 用时 " + ms(e.transfer_ms))}>{bytes(e.bytes)}</td>
+                <td>{ms(e.join_ms)}</td>
                 <td>{e.route === "cdn" ? "—" : ms(e.lookup_ms ?? 0)}</td>
                 <td>{e.route === "cdn" || e.kind === "warm_head" ? ms(e.gate_ms ?? 0) : "—"}</td>
                 <td>{e.status ? ms(e.upstream_ms) : "—"}</td>
@@ -134,6 +154,7 @@ export function PlaybackTrace() {
         </div>
         <p className="text-xs leading-relaxed text-muted-foreground">
           302 后播放器直连 CDN，后续耗时不可见。CDN 首字节从 YaMM 发出分段请求起算，包含等待响应头的时间。
+          Range 显示请求位置。已传输在请求结束后更新，CDN 行统计读入量，视频请求行统计写出量，两者可能包含同一段数据。
           视频请求计时到决定返回响应，预读计时到分段读完，接续读取计时到首字节。无法关联的区间显示为 —。
         </p>
       </>}

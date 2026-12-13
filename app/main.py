@@ -28,6 +28,7 @@ from .cleanup import history_preview, queue_history
 from .directory_clear import DirectoryClear
 from .cd2 import DriveError
 from .cd2_link_cache import CD2LinkCache
+from .playback_ranges import PlaybackRanges
 from .dataplane_client import GoDataplaneClient
 from .nova_cd2_service import NovaCD2CompatService, NovaCD2CompatSettings
 from .nova_play_router import NovaPlayRouterService, NovaPlayRouterSettings
@@ -85,6 +86,12 @@ async def lifespan(app):
         app.state.link_cache = None
     app.state.nova_cd2 = NovaCD2CompatService(store, app.state.organizer, app.state.link_cache,
                                             dataplane=app.state.dataplane, cloud=cloud)
+    if app.state.nova_cd2.playback and app.state.nova_cd2.playback.port:
+        try:
+            ranges = PlaybackRanges(DATA / 'nova-link-cache' / 'startup.sqlite3')
+            app.state.nova_cd2.playback.ranges = app.state.strm.playback_ranges = ranges
+        except (OSError, sqlite3.Error) as error:
+            log.warning('Local playback ranges unavailable (%s)', type(error).__name__)
     app.state.nova_cd2.apply()
     app.state.nova_router = NovaPlayRouterService(store, app.state.strm, dataplane=app.state.dataplane,
                                                  playback=app.state.nova_cd2.playback)
@@ -726,6 +733,8 @@ async def clear_media_cache():
         cache = link_cache()
         if app.state.nova_cd2.playback:
             app.state.nova_cd2.playback.cancel_prefetch()
+            if app.state.nova_cd2.playback.ranges:
+                await asyncio.to_thread(app.state.nova_cd2.playback.ranges.clear)
         await app.state.nova_router.aclear_cache()
         return {'cleared': await asyncio.to_thread(cache.clear)}
     except sqlite3.Error:

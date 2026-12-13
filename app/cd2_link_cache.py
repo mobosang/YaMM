@@ -103,6 +103,10 @@ class CD2LinkCache:
                 LEFT JOIN links ON request_key=? AND expires_at>? WHERE cache_generation.id=1''', (key, now)).fetchone()
             return dict(row)
 
+    def generation(self):
+        with self.connection() as db:
+            return db.execute('SELECT value FROM cache_generation WHERE id=1').fetchone()[0]
+
     def discard(self, key, created):
         with self.connection() as db:
             db.execute('DELETE FROM links WHERE request_key=? AND created=?', (key, created))

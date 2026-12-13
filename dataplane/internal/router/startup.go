@@ -43,13 +43,17 @@ type startupCache struct {
 	local, cdn                 http.RoundTripper
 	links, hits, reads, bypass atomic.Int64
 
-	mu       sync.Mutex
-	entries  map[blockKey]*mediaBlock
-	loading  map[blockKey]chan struct{}
-	size     int
-	lastWarm time.Time
-	warming  bool
-	recent   map[[32]byte]time.Time
+	mu         sync.Mutex
+	entries    map[blockKey]*mediaBlock
+	loading    map[blockKey]chan struct{}
+	size       int
+	lastWarm   time.Time
+	warming    bool
+	recent     map[[32]byte]time.Time
+	preferred  map[[32]byte]versionPreference
+	detailSeq  uint64
+	detailAt   time.Time
+	detailItem string
 }
 
 func newStartupCache(port int, local http.RoundTripper) *startupCache {
@@ -60,7 +64,8 @@ func newStartupCache(port int, local http.RoundTripper) *startupCache {
 		cdn: &http.Transport{DisableCompression: true, MaxIdleConns: 8,
 			ResponseHeaderTimeout: 3 * time.Second, TLSHandshakeTimeout: 3 * time.Second, IdleConnTimeout: 30 * time.Second},
 		entries: make(map[blockKey]*mediaBlock), loading: make(map[blockKey]chan struct{}),
-		recent: make(map[[32]byte]time.Time),
+		recent:    make(map[[32]byte]time.Time),
+		preferred: make(map[[32]byte]versionPreference),
 	}
 }
 
@@ -80,6 +85,7 @@ func (c *startupCache) close() {
 	c.cancel()
 	c.mu.Lock()
 	clear(c.entries)
+	clear(c.preferred)
 	c.size = 0
 	c.mu.Unlock()
 	if tr, ok := c.cdn.(*http.Transport); ok {
@@ -166,6 +172,7 @@ func (c *startupCache) handle(r *http.Request, resp *http.Response, base, item, 
 	if location == "" {
 		return
 	}
+	c.rememberSource(token, item, source)
 	start, end, ok := singleRange(r.Header)
 	if !ok {
 		trace.result("range_passthrough")
@@ -186,7 +193,7 @@ func (c *startupCache) beginWarm(scope [32]byte) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := time.Now()
-	if c.warming || now.Sub(c.lastWarm) < 2*time.Second || now.Before(c.recent[scope]) {
+	if c.ctx.Err() != nil || c.warming || now.Sub(c.lastWarm) < 2*time.Second || now.Before(c.recent[scope]) {
 		return false
 	}
 	for k, t := range c.recent {

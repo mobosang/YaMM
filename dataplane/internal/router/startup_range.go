@@ -20,6 +20,7 @@ type blockKey struct {
 type mediaBlock struct {
 	data         []byte
 	total, index int64
+	omBytes      int64
 	mime, etag   string
 	expires      time.Time
 }
@@ -76,8 +77,43 @@ func (c *startupCache) storeLocked(k blockKey, b *mediaBlock) {
 	c.entries[k] = b
 }
 
+// Only wait on the already scheduled read for this exact signed object.
+// A seek without an index must not queue behind a speculative header.
+func (c *startupCache) readyBlock(ctx context.Context, key blockKey, wait time.Duration) (*mediaBlock, bool) {
+	c.mu.Lock()
+	b, pending := c.cachedLocked(key), c.loading[key]
+	c.mu.Unlock()
+	if b != nil {
+		return b, false
+	}
+	trace := spanFrom(ctx)
+	if pending == nil {
+		trace.result("cold")
+		return nil, false
+	}
+	trace.result("loading")
+	if wait <= 0 {
+		return nil, false
+	}
+	start := time.Now()
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	if trace != nil {
+		defer func() { trace.JoinMS = time.Since(start).Milliseconds() }()
+	}
+	select {
+	case <-ctx.Done():
+	case <-c.ctx.Done():
+	case <-timer.C:
+	case <-pending:
+		c.mu.Lock()
+		b = c.cachedLocked(key)
+		c.mu.Unlock()
+	}
+	return b, b != nil
+}
+
 // Coalesce identical reads. Bound both retained memory and pending allocations.
-// An empty lane is a cache-only lookup.
 func (c *startupCache) block(ctx context.Context, file [32]byte, location string, start, length int64, lane string) (*mediaBlock, bool) {
 	k := blockKey{file, start}
 	c.mu.Lock()
@@ -86,17 +122,14 @@ func (c *startupCache) block(ctx context.Context, file [32]byte, location string
 		return b, true
 	}
 	if lane == "" {
-		// A cold open must never queue behind speculative I/O.
-		if c.loading[k] != nil {
-			spanFrom(ctx).result("loading")
-		} else {
-			spanFrom(ctx).result("cold")
-		}
 		c.mu.Unlock()
 		return nil, false
 	}
 	if ch := c.loading[k]; ch != nil {
 		c.mu.Unlock()
+		if lane == "local" {
+			return nil, false
+		}
 		select {
 		case <-ctx.Done():
 			return nil, false
@@ -111,11 +144,17 @@ func (c *startupCache) block(ctx context.Context, file [32]byte, location string
 		c.mu.Unlock()
 		return nil, false
 	}
+	var validator string
+	if start != 0 {
+		if head := c.cachedLocked(blockKey{file, 0}); head != nil {
+			validator = head.etag
+		}
+	}
 	done := make(chan struct{})
 	c.loading[k] = done
 	c.mu.Unlock()
 
-	b := c.fetchBlock(ctx, location, start, length, lane)
+	b := c.fetchBlock(ctx, location, start, length, lane, validator)
 	c.mu.Lock()
 	if b != nil && c.ctx.Err() == nil {
 		c.storeLocked(k, b)
@@ -176,30 +215,51 @@ func (c *startupCache) open(ctx context.Context, location string, start, end, to
 	return resp, size
 }
 
-func (c *startupCache) fetchBlock(ctx context.Context, location string, start, length int64, lane string) *mediaBlock {
+func (c *startupCache) cachedProbe(ctx context.Context, key [32]byte, location string, start, length int64) *mediaBlock {
+	b, _ := c.block(ctx, key, location, start, length, "local")
+	return b
+}
+
+func (c *startupCache) fetchBlock(ctx context.Context, location string, start, length int64, lane, validator string) *mediaBlock {
+	local := c.localBlock(ctx, location, start, length, validator)
+	if lane == "local" || local != nil && local.omBytes == length {
+		return local
+	}
+	var prefix, total int64
+	if local != nil {
+		prefix, total, validator = local.omBytes, local.total, local.etag
+	}
 	kind := "cdn_head"
 	if lane == "stream" {
 		kind = "cdn_subtitle"
 	} else if start > 0 {
 		kind = "cdn_index"
 	}
-	trace := cdnTrace(ctx, kind, start, start+length-1)
+	trace := cdnTrace(ctx, kind, start+prefix, start+length-1)
 	defer trace.finish()
-	resp, total := c.open(ctx, location, start, start+length-1, 0, "", lane, trace)
+	resp, total := c.open(ctx, location, start+prefix, start+length-1, total, validator, lane, trace)
 	if resp == nil {
 		return nil
 	}
 	defer resp.Body.Close()
 	data := make([]byte, length)
+	if local != nil {
+		copy(data, local.data)
+	}
 	trace.result("read_error")
-	if _, err := io.ReadFull(firstRead{resp.Body, trace}, data); err != nil {
+	n, err := io.ReadFull(firstRead{resp.Body, trace}, data[prefix:])
+	if trace != nil {
+		count := int64(n)
+		trace.Bytes = &count
+	}
+	if err != nil {
 		return nil
 	}
 	var extra [1]byte
 	if n, err := resp.Body.Read(extra[:]); n != 0 || err != io.EOF {
 		return nil
 	}
-	b := &mediaBlock{data: data, total: total, mime: resp.Header.Get("Content-Type"), expires: time.Now().Add(startupTTL)}
+	b := &mediaBlock{data: data, total: total, omBytes: prefix, mime: resp.Header.Get("Content-Type"), expires: time.Now().Add(startupTTL)}
 	if e := resp.Header.Get("ETag"); len(e) >= 2 && e[0] == '"' && e[len(e)-1] == '"' {
 		b.etag = e
 	}
@@ -211,29 +271,45 @@ func (c *startupCache) fetchBlock(ctx context.Context, location string, start, l
 }
 
 func (c *startupCache) serveRange(ctx context.Context, resp *http.Response, key [32]byte, location string, start, end int64) bool {
-	// If the player beats the warmup, keep the original redirect. Never
-	// serialise a cold open behind a second network read of the header.
 	trace := spanFrom(ctx)
 	trace.result("passthrough")
-	head, hit := c.block(ctx, key, location, 0, startupHead, "")
-	if head == nil || start >= head.total || c.ctx.Err() != nil {
+	var wait time.Duration
+	if start < startupHead {
+		wait = 400 * time.Millisecond
+	}
+	head, joined := c.readyBlock(ctx, blockKey{key, 0}, wait)
+	if head == nil && wait > 0 && ctx.Err() == nil && c.ctx.Err() == nil {
+		// Playback can arrive without any preceding detail request. A local
+		// lookup must never turn a miss or timeout into a second CDN GET.
+		head = c.cachedProbe(ctx, key, location, 0, startupHead)
+	}
+	if head == nil || start >= head.total || c.ctx.Err() != nil || ctx.Err() != nil {
 		return false
 	}
 	if end < 0 || end >= head.total {
 		end = head.total - 1
 	}
 	b, base := head, int64(0)
-	result := "head_hit"
+	hit, result := true, "head_hit"
 	switch {
-	case start < startupHead:
-		if head.index == 0 && end >= startupHead {
+	case start < int64(len(head.data)):
+		if joined {
+			result = "head_join"
+		}
+		if head.index == 0 && end >= int64(len(head.data)) {
 			trace.result("no_index")
 			return false
 		}
 	case head.index > 0 && start >= head.index && head.total-head.index <= startupIndex:
 		result = "index_hit"
 		base = head.index
-		b, hit = c.block(ctx, key, location, base, head.total-base, "")
+		b, joined = c.readyBlock(ctx, blockKey{key, base}, 120*time.Millisecond)
+		if b == nil {
+			b = c.cachedProbe(ctx, key, location, base, head.total-base)
+		}
+		if joined {
+			result = "index_join"
+		}
 	case head.index > 0 && head.total-head.index > startupIndex && start < head.index &&
 		head.index-start <= 8<<20 && string(head.data[4:8]) == "ftyp":
 		// Large MP4s may have interleaved subtitle samples just before moov.
@@ -249,10 +325,13 @@ func (c *startupCache) serveRange(ctx context.Context, resp *http.Response, key 
 	default:
 		return false
 	}
-	if b == nil || b.total != head.total || b.etag != head.etag || start-base >= int64(len(b.data)) || c.ctx.Err() != nil {
+	if b == nil || b.total != head.total || b.etag != head.etag || start-base >= int64(len(b.data)) || c.ctx.Err() != nil || ctx.Err() != nil {
 		return false
 	}
 	prefix := b.data[start-base : min(end-base+1, int64(len(b.data)))]
+	if trace != nil {
+		trace.OMBytes = max(0, min(int64(len(prefix)), b.omBytes-(start-base)))
+	}
 	var body io.ReadCloser = io.NopCloser(bytes.NewReader(prefix))
 	if next := start + int64(len(prefix)); next <= end {
 		rest := &continuation{ctx: ctx, cache: c, location: location, next: next, end: end, total: b.total, etag: b.etag}
@@ -300,6 +379,8 @@ type continuation struct {
 	location, etag   string
 	next, end, total int64
 	body             io.ReadCloser
+	trace            *traceSpan
+	read             int64
 }
 
 func (r *continuation) Read(p []byte) (int, error) {
@@ -308,10 +389,14 @@ func (r *continuation) Read(p []byte) (int, error) {
 	}
 	var trace *traceSpan
 	if r.body == nil {
+		grace := 100 * time.Millisecond
+		if r.next <= startupHead {
+			grace = 25 * time.Millisecond
+		}
 		select {
 		case <-r.ctx.Done():
 			return 0, r.ctx.Err()
-		case <-time.After(100 * time.Millisecond):
+		case <-time.After(grace):
 		}
 		trace = cdnTrace(r.ctx, "cdn_continue", r.next, r.end)
 		resp, _ := r.cache.open(r.ctx, r.location, r.next, r.end, r.total, r.etag, "stream", trace)
@@ -320,6 +405,7 @@ func (r *continuation) Read(p []byte) (int, error) {
 			return 0, io.ErrUnexpectedEOF
 		}
 		r.body = resp.Body
+		r.trace = trace
 	}
 	n, err := r.body.Read(p[:min(int64(len(p)), r.end-r.next+1)])
 	if trace != nil {
@@ -332,6 +418,7 @@ func (r *continuation) Read(p []byte) (int, error) {
 		trace.finish()
 	}
 	r.next += int64(n)
+	r.read += int64(n)
 	if r.next > r.end {
 		return n, io.EOF
 	}
@@ -342,7 +429,10 @@ func (r *continuation) Read(p []byte) (int, error) {
 }
 func (r *continuation) Close() error {
 	if r.body != nil {
-		return r.body.Close()
+		body := r.body
+		r.body = nil
+		r.trace.transfer(r.read)
+		return body.Close()
 	}
 	return nil
 }

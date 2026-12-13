@@ -1,8 +1,10 @@
 import asyncio
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -11,9 +13,11 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 from app import cd2_pb2 as wire
-from app.cd2 import CD2, CD2RequestRate, DriveError, GuangyaRequestQueue, _GuangyaSendClock, cd2_request_rate
+from app.cd2 import CD2, Entry, CD2RequestRate, DriveError, GuangyaRequestQueue, _GuangyaSendClock, cd2_request_rate, _read_context
 from app.cd2_link_cache import CD2LinkCache
 from app.cloud import Cloud, DOWNLOAD_API
+from app.dataplane_client import GoDataplaneClient, _pick_loopback_port, find_dataplane_binary
+from app.playback_ranges import PlaybackRanges
 from app.nova_cd2_service import FRAME, NovaCD2CompatService, NovaCD2CompatSettings, RPC
 from app.playback import direct_url, duration_seconds, framed, link_ttl, next_episode
 from app.store import Store
@@ -105,6 +109,59 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(denied.headers['connection'], 'close')
         self.assertEqual(self.cloud.download_link.await_count, 2)
         self.assertEqual(self.cache.page(1)['items'][0]['hits'], 0)
+
+    @unittest.skipUnless(find_dataplane_binary(), 'packaged Go router required')
+    async def test_authorized_go_range_reuses_local_probe_and_counts_transmitted_bytes(self):
+        cache = self.links.ranges = PlaybackRanges(Path(self.tmp.name)/'ranges.sqlite3')
+        digest = (3,'1'*40)
+        data = b'abcd' * 65536
+        size = 1 << 24
+        cache.put(digest, size, [(0, data, '"v1"')])
+        self.store.execute("UPDATE strm_items SET fingerprint=?,om_hash=? WHERE source=?",
+                           (json.dumps(['100',size,'mod']), json.dumps(digest),EP1))
+        response = await self.links.resolve(request(), HEADERS)
+        authorized = direct_url(response[2])
+
+        class Nova(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path.startswith('/emby/Items?'):
+                    self.send_response(200)
+                    self.end_headers()
+                    item = {'Id':'42', 'Path':'/gy/ok', 'MediaSources':[{'Id':'version1','Size':size}]}
+                    self.wfile.write(json.dumps({'Items':[item]}).encode())
+                    return
+                token = self.headers.get('X-Emby-Token')
+                self.send_response(403 if token=='denied' else 302)
+                self.send_header('Location', authorized if token=='ok' else authorized+'&new=1')
+                self.end_headers()
+
+        nova = ThreadingHTTPServer(('127.0.0.1',0),Nova)
+        threading.Thread(target=nova.serve_forever,daemon=True).start()
+        self.addCleanup(nova.server_close)
+        self.addAsyncCleanup(asyncio.to_thread,nova.shutdown)
+        dp = GoDataplaneClient(self.cache.path)
+        self.addCleanup(dp.stop)
+        self.assertTrue(await asyncio.to_thread(dp.start))
+        port = _pick_loopback_port()
+        base = f'http://127.0.0.1:{nova.server_port}'
+        dp.post('/control/play-router', {'enabled':True, 'listen_host':'127.0.0.1','listen_port':port,
+                'startup_port':self.links.port,'direct_upstream':base,'default_upstream':base,
+                'direct_prefixes':['/gy'],'config_version':1})
+        url = f'http://127.0.0.1:{port}/emby/Videos/42/original?MediaSourceId=version1'
+        async with httpx.AsyncClient(trust_env=False,follow_redirects=False) as http:
+            for token,expected in [('denied',403), ('ok',206), ('new',302)]:
+                result = await http.get(url,headers={'X-Emby-Token':token,'Range':'bytes=13-32800'})
+                self.assertEqual(result.status_code,expected)
+                if expected==206:
+                    self.assertEqual(result.content,data[13:32801])
+        events = dp.get('/control/play-router/trace')['events']
+        hit, = [e for e in events if e['status']==206]
+        self.assertEqual(hit['bytes'],32801-13)
+        self.assertEqual(hit['om_bytes'],hit['bytes'])
+        self.assertFalse(any(e['route']=='cdn' for e in events))
 
     async def test_loopback_admission_covers_go_forwarding_without_signing(self):
         url = f'http://127.0.0.1:{self.links.port}/internal/cd2-slot/'
@@ -369,6 +426,68 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.cache.page(1)['items'][0]['hits'], 3)
         self.assertFalse(self.links.pending)
         self.assertFalse(self.store.rows("SELECT 1 FROM strm_items WHERE source=?", (EXTERNAL_VIDEO,)))
+
+    async def test_external_next_episode_one_idle_listing_and_cached_link(self):
+        self.configure(source_roots=[EXTRA], native_client_token='nova', prefetch_next=True)
+        headers = {**HEADERS, 'Authorization': 'Bearer nova'}
+        one, two, three = [p.replace(ROOT + '/', EXTRA) for p in (EP1, EP2, EP3)]
+        lanes = []
+        async def find(method, req, *args, **kwargs):
+            lanes.append(_read_context.get()[0])
+            return external_file(id='81' if req.path==one else '82', name=Path(req.path).name, fullPathName=req.path)
+        async def listing(parent, **kwargs):
+            self.assertEqual(_read_context.get()[0], 'prefetch')
+            self.assertEqual(parent, one.rsplit('/',1)[0])
+            self.assertFalse(kwargs.get('refresh'))
+            return [Entry(src, str(i), size=12345) for i,src in enumerate((one,two,three),81)]
+        self.cloud.download_link = AsyncMock(side_effect=lambda fid,*_: {'signedURL': URL+'&id='+fid, 'urlDuration':21600})
+        with (patch.object(CD2, 'unary', side_effect=find), patch.object(CD2,'children',side_effect=listing) as ls,
+              patch('app.playback.asyncio.sleep',new_callable=AsyncMock)):
+            self.assertEqual((await self.links.resolve(request(one), headers))[0],200)
+            await asyncio.gather(*list(self.links.pending.values()))
+            await self.links.resolve(request(one), headers)
+            await asyncio.gather(*list(self.links.pending.values()))
+            ls.assert_awaited_once()
+            self.assertEqual(lanes, ['playback','prefetch'])
+            self.assertNotIn(two, self.cache.events_for_paths([two]))
+            self.configure(source_roots=[EXTRA], native_client_token='nova')
+            res=await self.links.resolve(request(two), headers)
+            self.assertEqual(direct_url(res[2]), URL+'&id=82')
+            self.assertEqual(self.cache.page(1)['attempts'][0]['result'], 'hit')
+        self.assertEqual([call.args[0] for call in self.cloud.download_link.await_args_list],['81','82'])
+        self.assertFalse(self.store.rows("SELECT 1 FROM strm_items WHERE source=?", (two,)))
+
+    async def test_external_next_episode_rejects_stale_ambiguous_or_cleared(self):
+        self.configure(source_roots=[EXTRA], native_client_token='nova', prefetch_next=True)
+        headers = {**HEADERS, 'Authorization': 'Bearer nova'}
+        one, two = [p.replace(ROOT + '/', EXTRA) for p in (EP1, EP2)]
+        current = Entry(one,'81',size=12345)
+        other = Entry(two,'82',size=12345)
+        self.cloud.download_link = AsyncMock(return_value={'signedURL':URL})
+        for rows in ([current,Entry(two.replace('1080p','4K'),'4'),Entry(two.replace('1080p','720p'),'7')],
+                     [Entry(one,'wrong',size=12345),other], [current,other]):
+            row = external_file(id='81',name=Path(one).name,fullPathName=one)
+            async def during_delay(seconds):
+                if rows == [current,other] and seconds == 3:
+                    self.cache.clear()
+            with (patch.object(CD2,'unary',return_value=row), patch.object(CD2,'children',return_value=rows) as ls,
+                  patch('app.playback.asyncio.sleep', during_delay)):
+                self.cache.clear()
+                await self.links.resolve(request(one), headers)
+                await asyncio.gather(*list(self.links.pending.values()))
+                self.assertEqual(ls.await_count,int(rows!=[current,other]))
+        self.assertTrue(all(call.args[0]=='81' and not call.args[-1] for call in self.cloud.download_link.await_args_list))
+
+    async def test_external_cd2_only_prefetch_uses_sibling_and_ignores_non_video(self):
+        self.configure('cd2', source_roots=[EXTRA], prefetch_next=True)
+        one, two = [p.replace(ROOT + '/', EXTRA) for p in (EP1, EP2)]
+        rows = [Entry(one, '1', size=100), Entry(two, '2', size=200),
+                Entry(two+'.srt', '3', size=30), Entry(two+' copy.mkv', '4', directory=True)]
+        with (patch.object(CD2, 'children', return_value=rows),
+              patch('app.playback.asyncio.sleep', new_callable=AsyncMock)):
+            await self.links.resolve(request(one), HEADERS)
+            await asyncio.gather(*list(self.links.pending.values()))
+        self.assertEqual(self.calls, [('cd2', request(one)), ('cd2', request(two))])
 
     async def test_external_lookup_distinguishes_managed_paths_and_checks_token_before_cd2(self):
         self.configure(source_roots=[EXTRA, ROOT], native_client_token='client-one')

@@ -135,6 +135,9 @@ class _PlaybackHandler(CompatHandler):
             return
         if self.path.startswith('/internal/startup/'):
             action = self.path.removeprefix('/internal/startup/')
+            if action == 'block' and self.headers['Content-Length'] == '0':
+                self.startup_block()
+                return
             if action not in ('idle', 'warm', 'stream') or self.headers['Content-Length'] != '0':
                 self.send_error(400)
                 return
@@ -161,6 +164,29 @@ class _PlaybackHandler(CompatHandler):
             return
         super().do_POST()
 
+    def startup_block(self):
+        cache = self.server.playback.ranges
+        signature = self.headers.get('X-YaMM-Signature', '')
+        span = re.fullmatch(r'(\d{1,19})-(\d{1,19})', self.headers.get('X-YaMM-Range', ''))
+        block = None
+        if cache and span and re.fullmatch(r'[0-9a-f]{64}', signature) and not self.server.playback.closed:
+            start, end = map(int, span.groups())
+            block = cache.read(signature, start, end-start+1, self.headers.get('If-Match', ''))
+        if not block:
+            self.send_response(204)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        data, total, tag = block
+        self.send_response(206)
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Range', f'bytes {start}-{start+len(data)-1}/{total}')
+        self.send_header('Content-Length', str(len(data)))
+        if tag:
+            self.send_header('ETag', tag)
+        self.end_headers()
+        self.wfile.write(data)
+
 
 class _PlaybackServer(_ReusableThreadingHTTPServer):
     # Go can open several connections while the first request is still signing.
@@ -177,7 +203,9 @@ class PlaybackLinks:
         self.http = httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=httpx.Timeout(12, connect=4))
         self.locks = [asyncio.Lock() for _ in range(128)]
         self.pending = {}
+        self.ranges = None
         self.external_ids = {}
+        self.external_checks = {}
         self.server = None
         self.port = 0
         self.closed = False
@@ -207,6 +235,9 @@ class PlaybackLinks:
             task.cancel()
         self.pending.clear()
         self.external_ids.clear()
+        self.external_checks.clear()
+        if self.ranges:
+            self.ranges.invalidate()
 
     def from_thread(self, body, headers):
         if self.closed:
@@ -274,7 +305,7 @@ class PlaybackLinks:
 
     def indexed(self, path):
         # The primary key (plan_id, source) avoids scanning the STRM library.
-        rows = self.store.rows("""SELECT i.plan_id,i.source,i.fingerprint,i.probe_result,
+        rows = self.store.rows("""SELECT i.plan_id,i.source,i.fingerprint,i.probe_result,i.om_hash,
             json_extract(p.settings,'$.source') AS root,json_extract(p.settings,'$.output') AS output,
             coalesce(json_extract(p.settings,'$.profile_id'),1) AS profile_id
             FROM strm_plans p CROSS JOIN strm_items i
@@ -330,7 +361,7 @@ class PlaybackLinks:
             raise LinkError('STRM 文件 ID 无效', 404) from None
         return owner, file_id, item['fingerprint']
 
-    async def external_identity(self, source, path, token, key, verify):
+    async def external_identity(self, source, path, token, key, verify, *, prefetch=False):
         # Called under the request lock. Share a short burst of player requests
         # without persisting a synthetic STRM record or a plaintext credential.
         verify()
@@ -339,7 +370,7 @@ class PlaybackLinks:
             return cached[1]
         try:
             async with CD2(source.upstream, token, guangya_mount=self.store.guangya_mount()) as drive:
-                with cd2_read_lane('playback'):
+                with cd2_read_lane('prefetch' if prefetch else 'playback'):
                     row = await drive.unary('FindFileByPath', wire.FindFileByPathRequest(path=path),
                                             wire.CloudDriveFile, timeout=5, paths=(path,), before_send=verify)
         except DriveError as exc:
@@ -358,8 +389,23 @@ class PlaybackLinks:
         identity = source.owner, row.id, json.dumps([row.id, row.size, modified])
         if len(self.external_ids) >= MAX_EXTERNAL_IDS:
             self.external_ids.pop(next(iter(self.external_ids)))
-        self.external_ids[key] = time.monotonic() + EXTERNAL_ID_SECONDS, identity
+        self.external_ids[key] = time.monotonic() + EXTERNAL_ID_SECONDS, identity, CD2.entry(row, path).optical_hash
         return identity
+
+    def bind_ranges(self, path, response, identity, external_hash):
+        try:
+            if external_hash:
+                size = json.loads(identity[2])[1]
+                optical_hash = external_hash
+            else:
+                item = self.indexed(path)
+                if not item or not item['om_hash'] or (identity and identity[2] != item['fingerprint']):
+                    return
+                size = json.loads(item['fingerprint'])[1]
+                optical_hash = json.loads(item['om_hash'])
+            self.ranges.bind(direct_url(response[2]), optical_hash, size, native=identity is not None)
+        except (TypeError, ValueError, IndexError, DecodeError, sqlite3.Error):
+            pass  # Optional local cache must never block a verified link.
 
     async def native_fetch(self, identity, before_send, prefetch):
         owner, file_id, _ = identity
@@ -432,7 +478,7 @@ class PlaybackLinks:
                                        hit=(key, row['created']))
         return 'hit' if used else 'miss'
 
-    async def resolve(self, body, headers, *, prefetch=False, expected_generation=None):
+    async def resolve(self, body, headers, *, prefetch=False, expected_generation=None, expected_file=None):
         cfg = self.service.config()
         path = archive_path(body, self.service.effective_source_roots(cfg))
         if not cfg['enabled'] or not path:
@@ -468,8 +514,16 @@ class PlaybackLinks:
                 key = request_key(proof)
                 async with self.locks[int(key[:2], 16) % len(self.locks)]:
                     identity = proof
+                    external_hash = None
                     if isinstance(proof, ExternalSource):
-                        identity = await self.external_identity(proof, path, token, key, verify)
+                        if prefetch and (not expected_file or await asyncio.to_thread(self.cache.generation) != expected_generation):
+                            result = 'skip'
+                            return 409, {}, b''
+                        identity = await self.external_identity(proof, path, token, key, verify, prefetch=prefetch)
+                        external_hash = self.external_ids[key][2]
+                        if prefetch and json.loads(identity[2]) != list(expected_file):
+                            result = 'skip'
+                            return 409, {}, b''
                         key = request_key(identity)
                     cache_state = 'miss'
                     row = None
@@ -515,14 +569,17 @@ class PlaybackLinks:
                             return response
                         result = 'refresh' if cache_state == 'stale' else 'fetch'
                     verify()
+                    if guangya and self.ranges and not prefetch:
+                        self.bind_ranges(path, response, identity, external_hash)
                     if row and result != 'hit':
                         try:
                             await asyncio.to_thread(self.cache.save, key, path, response[2], row['value'], time.time(), ttl)
                         except sqlite3.Error:
                             reason = '缓存写入失败'
-                    if (not prefetch and guangya and not isinstance(proof, ExternalSource)
-                            and cfg['prefetch_next'] and row and episode_parts(path)):
-                        self.schedule(key, path, body, headers, native, version, row['value'])
+                    if not prefetch and guangya and cfg['prefetch_next'] and row and episode_parts(path):
+                        external = isinstance(proof, ExternalSource) or (not native and self.external_video(cfg, path))
+                        self.schedule(key, path, body, headers, native, version, row['value'],
+                                      external=external, identity=identity)
                     return response
         except asyncio.CancelledError:
             result = 'skip'
@@ -548,12 +605,68 @@ class PlaybackLinks:
                 except sqlite3.Error:
                     log.warning('Unable to save link timing')
 
-    def schedule(self, key, path, body, headers, native, version, generation):
+    def schedule(self, key, path, body, headers, native, version, generation, *, external=False, identity=None):
         if key in self.pending or len(self.pending) >= 32:
             return
-        task = asyncio.create_task(self.prefetch(path, body, headers, native, version, generation))
+        if external:
+            stamp = key, version, generation
+            if self.external_checks.get(stamp, 0) > time.monotonic():
+                return
+            work = self.prefetch_external(stamp, path, body, headers, native, identity)
+        else:
+            work = self.prefetch(path, body, headers, native, version, generation)
+        task = asyncio.create_task(work)
         self.pending[key] = task
         task.add_done_callback(lambda done: self.pending.pop(key) if self.pending.get(key) is done else None)
+
+    async def prefetch_external(self, stamp, path, body, headers, native, identity):
+        _, version, generation = stamp
+        token = headers['Authorization'].split()[1]
+        try:
+            await asyncio.sleep(3)
+            if native and not await self.wait_prefetch_slot():
+                return
+            cfg = self.service.config()
+            upstream = self.service.effective_upstream(cfg)
+
+            def current():
+                return (not self.closed and version == self.service._config_ver and cfg['prefetch_next']
+                        and self.external_video(cfg, path)
+                        and (not native or isinstance(self.native_identity(cfg, path, token), ExternalSource)))
+
+            if (not upstream or await asyncio.to_thread(self.cache.generation) != generation or not current()
+                    or (native and self.store.get('cloud_token')['expires_at'] < time.time() + 60)):
+                return
+            # One bounded, cache-friendly listing, shared across player seeks. Never
+            # invent an STRM entry or sign a file ID taken from the listing alone.
+            if len(self.external_checks) >= MAX_EXTERNAL_IDS:
+                self.external_checks.pop(next(iter(self.external_checks)))
+            self.external_checks[stamp] = time.monotonic() + 180
+            async with asyncio.timeout(3), CD2(upstream, token, guangya_mount=self.store.guangya_mount()) as drive:
+                with cd2_read_lane('prefetch'):
+                    entries = await drive.children(path.rpartition('/')[0], limit=2000)
+            videos = [e for e in entries if not e.directory and e.size > 0
+                      and PurePosixPath(e.path).suffix.lower() in VIDEO_EXTENSIONS]
+            playing = [e for e in videos if e.path == path]
+            if len(playing) != 1 or (native and list(playing[0].fingerprint) != json.loads(identity[2])):
+                return
+            target = next_episode(path, (e.path for e in videos))
+            if (not target or await asyncio.to_thread(self.cache.generation) != generation
+                    or not current() or not self.external_video(cfg, target)):
+                return
+            candidate = next(e for e in videos if e.path == target)
+            if candidate.id == playing[0].id or candidate.account != playing[0].account:
+                return
+            await self.prefetch_target(target, body, headers, generation, candidate.fingerprint)
+        except Exception as exc:
+            log.warning('External episode prefetch skipped (%s)', type(exc).__name__)
+
+    async def prefetch_target(self, target, body, headers, generation, fingerprint=None):
+        request = wire.GetDownloadUrlPathRequest.FromString(data_frame(body)[0])
+        request.path = target
+        forward = {k: v for k, v in headers.items() if k.lower() != 'grpc-timeout'}
+        await self.resolve(framed(request), forward, prefetch=True, expected_generation=generation,
+                           expected_file=fingerprint)
 
     async def prefetch(self, path, body, headers, native, version, generation):
         try:
@@ -579,10 +692,6 @@ class PlaybackLinks:
             target = next_episode(path, (r['source'] for r in rows))
             if not target:
                 return
-            request = wire.GetDownloadUrlPathRequest.FromString(data_frame(body)[0])
-            request.path = target
-            # A background request has no dependency on the first player's deadline.
-            forward = {k: v for k, v in headers.items() if k.lower() != 'grpc-timeout'}
-            await self.resolve(framed(request), forward, prefetch=True, expected_generation=generation)
+            await self.prefetch_target(target, body, headers, generation)
         except Exception as exc:
             log.warning('Episode prefetch skipped (%s)', type(exc).__name__)

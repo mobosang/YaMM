@@ -54,6 +54,9 @@ static async Task<string> ProbeOneAsync(HttpClient client, Input input)
     var cacheLock = new object();
     // Sorted non-overlapping cached ranges for this probe session (0 duplicate CDN traffic).
     var cache = new List<CachedChunk>();
+    using var sendLock = new SemaphoreSlim(1);
+    string? validator = null;
+    bool consistent = true;
 
     try
     {
@@ -136,7 +139,7 @@ static async Task<string> ProbeOneAsync(HttpClient client, Input input)
             };
         }).ToArray();
 
-        return JsonSerializer.Serialize(new {
+        var result = JsonSerializer.Serialize(new {
             state = "ok",
             bytes,
             container = media.Format,
@@ -144,6 +147,35 @@ static async Task<string> ProbeOneAsync(HttpClient client, Input input)
             tracks,
             chapters,
         });
+        if (input.ExportRanges && consistent)
+        {
+            // Send only bytes already validated by this probe. Keep binary data
+            // outside the metadata JSON and out of the shared OM service.
+            var output = Console.OpenStandardOutput();
+            int remaining = 2304 * 1024, packets = 0;
+            foreach (var chunk in cache)
+            {
+                if (remaining == 0 || packets >= 128) break;
+                long headEnd = Math.Min(input.Size, 256 * 1024);
+                long tailStart = Math.Max(headEnd, input.Size - 16 * 1024 * 1024);
+                await ExportAsync(chunk, 0, headEnd);
+                await ExportAsync(chunk, tailStart, input.Size);
+            }
+            async Task ExportAsync(CachedChunk chunk, long low, long high)
+            {
+                long start = Math.Max(low, chunk.Start);
+                if (Math.Min(high, chunk.End) <= start) return;
+                int length = (int)Math.Min(remaining, Math.Min(high, chunk.End) - start);
+                if (length <= 0 || packets >= 128) return;
+                Console.WriteLine(JsonSerializer.Serialize(new { packet = "range", start, length, etag = validator }));
+                await Console.Out.FlushAsync();
+                await output.WriteAsync(chunk.Data.AsMemory((int)(start - chunk.Start), length));
+                await output.FlushAsync();
+                remaining -= length;
+                packets++;
+            }
+        }
+        return result;
     }
     catch (Exception error)
     {
@@ -248,7 +280,7 @@ static async Task<string> ProbeOneAsync(HttpClient client, Input input)
             request.Headers.Range = new RangeHeaderValue(start, start + length - 1);
             request.Headers.AcceptEncoding.ParseAdd("identity");
 
-            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+            using var response = await SendAsync(request, ct);
             lastHttpStatus = (int)response.StatusCode;
             if (attempt == 0 && response.StatusCode is HttpStatusCode.BadGateway
                 or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout)
@@ -266,6 +298,12 @@ static async Task<string> ProbeOneAsync(HttpClient client, Input input)
             }
 
             var data = new byte[length];
+            var tag = response.Headers.ETag is { IsWeak: false } etag ? etag.Tag : "";
+            lock (cacheLock)
+            {
+                validator ??= tag;
+                if (tag != validator) consistent = false;
+            }
             await using var stream = await response.Content.ReadAsStreamAsync(ct);
             int delivered = 0;
             while (delivered < length)
@@ -285,6 +323,23 @@ static async Task<string> ProbeOneAsync(HttpClient client, Input input)
         throw new IOException();
     }
 
+    async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+    {
+        if (!input.Pace)
+            return await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        await sendLock.WaitAsync(ct);
+        try
+        {
+            // Each provider attempt, including retries, needs its own shared slot.
+            Console.WriteLine("{\"packet\":\"slot\"}");
+            await Console.Out.FlushAsync();
+            // Consume exactly one acknowledgement, even when the deadline expires.
+            if (await Console.In.ReadLineAsync() != "ok") throw new IOException();
+            return await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        }
+        finally { sendLock.Release(); }
+    }
+
     static void InsertChunk(List<CachedChunk> list, CachedChunk chunk)
     {
         int idx = 0;
@@ -294,7 +349,8 @@ static async Task<string> ProbeOneAsync(HttpClient client, Input input)
     }
 }
 
-sealed record Input(Uri Url, long Size, long Budget, Dictionary<string, string> Headers);
+sealed record Input(Uri Url, long Size, long Budget, Dictionary<string, string> Headers,
+                    bool Pace = false, bool ExportRanges = false);
 sealed record CachedChunk(long Start, byte[] Data)
 {
     public long End => Start + Data.Length;

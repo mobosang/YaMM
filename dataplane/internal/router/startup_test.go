@@ -74,7 +74,7 @@ func TestStartupWarmAndAuthenticatedPlayback(t *testing.T) {
 			if r.Method != "POST" || r.Header.Get("X-Emby-Token") != "" {
 				t.Error("invalid gate request")
 			}
-			if r.URL.Path != "/internal/startup/idle" {
+			if r.URL.Path != "/internal/startup/idle" && r.URL.Path != "/internal/startup/block" {
 				permits.Add(1)
 			}
 			return jsonResp(204, nil), nil

@@ -270,7 +270,8 @@ test('Playback timeline separates warmup from reporting and never infers a CDN t
   const src = readSrc('components/PlaybackTrace.tsx');
   assert.ok(src.includes('/api/nova/play-router/trace'));
   for (const field of ['warm_head', 'playback_info', 'get_to_play_ms', 'info_to_play_ms',
-    'first_byte_ms', 'upstream_status', 'gate_ms', 'parent']) assert.ok(src.includes(field));
+    'first_byte_ms', 'upstream_status', 'gate_ms', 'parent', 'om_bytes', 'join_ms', 'transfer_ms',
+    'head_join', 'index_join', 'bytes(e.bytes)', '从 {bytes', 'OM 复用']) assert.ok(src.includes(field));
   assert.match(src, /302 后播放器直连 CDN/);
   assert.match(src, /ms\(e\.first_byte_ms\)/);
   assert.doesNotMatch(src, /dangerouslySetInnerHTML|api_key|localStorage/);

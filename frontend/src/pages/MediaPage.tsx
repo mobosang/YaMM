@@ -227,7 +227,7 @@ export function MediaPage() {
                 <div className="text-xs font-medium">预取同季下一集</div>
                 <p className="mt-1 text-xs text-muted-foreground">{cd2Form.link_provider === "native"
                   ? "取链成功 3 秒后尝试预取下一集。光鸭繁忙时最多再等 7 秒，退避期间跳过。"
-                  : "按本地时长估算，在片尾前 3 分钟预取。没有时长时跳过。"} 多版本无法区分时跳过。</p>
+                  : "按本地时长估算，在片尾前 3 分钟预取。"} 额外光鸭目录在取链 3 秒后仅查看当前目录，版本无法区分时跳过。</p>
               </div>
               <Switch aria-label="预取同季下一集" checked={cd2Form.prefetch_next}
                 onCheckedChange={(v) => setCd2Form((f) => ({ ...f, prefetch_next: v }))} />
@@ -367,7 +367,7 @@ export function MediaPage() {
               </div>
               <p className="text-muted-foreground leading-relaxed">
                 将 SenPlayer 的服务器端口设为 {status?.play_router?.bound_port || routerForm.listen_port}，其他片源仍走默认上游。
-                打开单片详情或播放时，空闲可提前取链并预读文件头和索引。需同时启用 Go 分流和 CD2 兼容服务。
+                空闲时提前取链，优先复用本机 OneMedia 已读片段。需启用 Go 分流和 CD2 兼容服务。清空直链缓存会一并清除本机片段。
               </p>
               {status?.play_router?.running && (
                 <div className="flex flex-wrap gap-x-4 gap-y-1 tabular-nums text-muted-foreground">

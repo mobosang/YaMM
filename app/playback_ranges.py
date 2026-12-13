@@ -1,0 +1,123 @@
+"""Local-only OneMedia spans. A content hash alone is never a read capability."""
+from contextlib import closing
+import hashlib
+import logging
+from pathlib import Path
+import re
+import sqlite3
+from threading import Lock
+import time
+
+from .om_cache import fingerprint_sha1
+
+log = logging.getLogger(__name__)
+HEAD = 256 * 1024
+TAIL = 16 * 1024 * 1024
+LIMIT = 128 * 1024 * 1024
+TTL = 7 * 86400
+ETAG = re.compile(r'"[!#-~]{1,240}"')
+
+
+def content_key(optical_hash, size):
+    if not isinstance(optical_hash, (tuple, list)) or len(optical_hash) != 2:
+        return None
+    kind, digest = optical_hash
+    digest = fingerprint_sha1(kind, digest, size)
+    return f'{kind}:{digest}:{size}' if digest else None
+
+
+class PlaybackRanges:
+    def __init__(self, path):
+        self.path = Path(path)
+        self.lock = Lock()
+        self.bindings = {}
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with closing(self.connect()) as db:
+            db.executescript('''
+                CREATE TABLE IF NOT EXISTS spans (
+                    key TEXT, start INTEGER, data BLOB NOT NULL, checksum BLOB NOT NULL,
+                    etag TEXT NOT NULL, created REAL NOT NULL, PRIMARY KEY(key,start));
+                CREATE INDEX IF NOT EXISTS oldest ON spans(created);
+            ''')
+
+    def connect(self):
+        return sqlite3.connect(self.path, timeout=.025)
+
+    def invalidate(self):
+        with self.lock:
+            self.bindings.clear()
+
+    def clear(self):
+        self.invalidate()
+        with closing(self.connect()) as db, db:
+            db.execute('DELETE FROM spans')
+
+    def bind(self, location, optical_hash, size, *, native):
+        key = content_key(optical_hash, size)
+        if not key:
+            return
+        signature = hashlib.sha256(location.encode()).hexdigest()
+        with self.lock:
+            if len(self.bindings) >= 1024:
+                self.bindings.pop(next(iter(self.bindings)))
+            self.bindings[signature] = key, size, native, time.monotonic() + 300
+
+    def put(self, optical_hash, size, spans):
+        key = content_key(optical_hash, size)
+        if not key or not spans or len(spans) > 128:
+            return
+        now = time.time()
+        rows, used, end = [], 0, 0
+        tag = spans[0][2] or ''
+        if tag and (not isinstance(tag, str) or not ETAG.fullmatch(tag)):
+            return
+        for start, data, etag in spans:
+            used += len(data)
+            if (start < end or not data or start + len(data) > size or used > 2304 * 1024
+                    or (start + len(data) > HEAD and start < size - TAIL) or (etag or '') != tag):
+                return
+            end = start + len(data)
+            rows.append((key, start, data, hashlib.sha256(data).digest(), tag, now))
+        try:
+            with closing(self.connect()) as db, db:
+                db.execute('DELETE FROM spans WHERE created < ?', (now-TTL,))
+                db.execute('DELETE FROM spans WHERE key=?', (key,))
+                overflow = used + db.execute('SELECT coalesce(sum(length(data)),0) FROM spans').fetchone()[0] - LIMIT
+                if overflow > 0:
+                    for victim, amount in db.execute('''SELECT key,sum(length(data)) FROM spans
+                            GROUP BY key ORDER BY min(created)''').fetchall():
+                        db.execute('DELETE FROM spans WHERE key=?', (victim,))
+                        overflow -= amount
+                        if overflow <= 0:
+                            break
+                db.executemany('INSERT INTO spans VALUES (?,?,?,?,?,?)', rows)
+        except sqlite3.Error as error:
+            log.warning('Local playback cache write skipped (%s)', type(error).__name__)
+
+    def read(self, signature, start, length, validator=''):
+        with self.lock:
+            binding = self.bindings.get(signature)
+        if not binding or binding[3] <= time.monotonic() or start < 0 or not 0 < length <= 2*1024*1024:
+            return
+        key, size, native, _ = binding
+        # Path-only CD2 links require the current CDN's strong ETag as well.
+        if start + length > size or (not native and not validator):
+            return
+        try:
+            with closing(self.connect()) as db:
+                rows = db.execute('''SELECT start,data,checksum,etag FROM spans
+                    WHERE key=? AND created>=? AND start<? AND start+length(data)>? ORDER BY start''',
+                    (key, time.time()-TTL, start+length, start))
+                data = bytearray()
+                for offset, chunk, checksum, tag in rows:
+                    if (offset > start + len(data) or (validator and validator != tag)
+                            or (tag and not ETAG.fullmatch(tag)) or hashlib.sha256(chunk).digest() != checksum):
+                        return
+                    first = start + len(data) - offset
+                    data.extend(chunk[first:first+length-len(data)])
+                    if len(data) == length:
+                        return bytes(data), size, tag
+                if data and tag:
+                    return bytes(data), size, tag
+        except sqlite3.Error:
+            return

@@ -267,6 +267,7 @@ class Strm:
             except (OSError, sqlite3.Error):
                 log.warning('Unable to open OM cache', exc_info=True)
         self.probe = Probe()
+        self.playback_ranges = None
         self.http = httpx.AsyncClient(timeout=15, trust_env=False)
         self.running = None
         self.plan_running = None
@@ -906,6 +907,10 @@ class Strm:
             VALUES (?,?,?,?,?)''', (run_id, drive.address, entry.path, time.time(), media_kind)).lastrowid
         measured = None
         try:
+            if self.playback_ranges:
+                router = self.store.get('nova_play_router', {})
+                self.probe.export_ranges = bool(router.get('enabled') and router.get('startup_acceleration', True)
+                                                and self.store.get('nova_cd2_compat', {}).get('enabled'))
             result = await self.probe.read(drive, entry, limit)
             measured = result.get('bytes')
             return result
@@ -981,6 +986,7 @@ class Strm:
                 self.defer_path(plan_id, source, delay=remaining)
         same = row['fingerprint'] == fingerprint and not hash_changed
         pointer_data = (destination + '\n').encode()
+        startup_ranges = None
         staging = None
         try:
             if (row['state'] == 'done' and same and (same_probe or not config['probe'])
@@ -1076,6 +1082,7 @@ class Strm:
                 else:
                     self.update(plan_id, source, probe_key=probe_key, probe_status='reading', probe_bytes=None, probe_result='')
                     result = await self.read_media(run_id, drive, entry, config['probe_mib'], counts, catalog.kind)
+                    startup_ranges = result.pop('_startup', None)
                     if self.transient_probe(result):
                         result = {**result, 'attempts': attempts + 1}
                         if attempts < len(PROBE_RETRY_DELAYS):
@@ -1100,6 +1107,9 @@ class Strm:
             if (not check or check.fingerprint != entry.fingerprint
                     or (entry.optical_hash and check.optical_hash and check.optical_hash != entry.optical_hash)):
                 raise Review('CD2 文件在生成期间发生变化')
+            if (startup_ranges and self.playback_ranges and entry.optical_hash
+                    and check.optical_hash == entry.optical_hash):
+                await asyncio.to_thread(self.playback_ranges.put, entry.optical_hash, entry.size, startup_ranges)
             if previous:
                 await self.transfer_ownership(plan_id, config, drive, previous, source)
                 owned = json.loads(previous['artifacts'])

@@ -627,8 +627,8 @@ class CD2:
         return Entry(path, file_id, directory, row.size, stamp,
                      row.readOnly or api.readOnly, api.userName, optical_hash)
 
-    async def children(self, path, refresh=False):
-        entries, _ = await self._list_children(path, refresh)
+    async def children(self, path, refresh=False, *, limit=None):
+        entries, _ = await self._list_children(path, refresh, limit=limit)
         return entries
 
     async def empty_directory(self, path):
@@ -639,7 +639,7 @@ class CD2:
         _, has_entries = await self._list_children(path, refresh=True, occupancy_only=True)
         return None if has_entries else directory
 
-    async def _list_children(self, path, refresh, *, occupancy_only=False):
+    async def _list_children(self, path, refresh, *, occupancy_only=False, limit=None):
         request = wire.ListSubFileRequest(path=path, forceRefresh=refresh, checkExpires=True)
         # Count original protobuf bytes without re-encoding the entire page with ByteSize().
         reader = self.method('GetSubFiles', bytes, stream=True)
@@ -666,6 +666,9 @@ class CD2:
                     self.directory_bytes += len(packet)
                     rows = wire.SubFilesReply.FromString(packet).subFiles
                     del packet
+                    if limit is not None and processed + len(rows) > limit:
+                        response_stream.cancel()
+                        raise DriveError('目录过大，跳过预取')
                     has_entries = has_entries or bool(rows)
                     if occupancy_only:
                         # Drain the forced refresh, including errors. Any raw row blocks cleanup.

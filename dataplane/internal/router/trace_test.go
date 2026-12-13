@@ -170,13 +170,17 @@ func TestTraceCDNTimingsAndColdRedirect(t *testing.T) {
 	if len(entries) != 2 || entries[0].Kind != "cdn_continue" || entries[1].Kind != "cdn_head" || c.status().Reads != 2 {
 		t.Fatalf("%+v", entries)
 	}
+	if entries[0].Bytes == nil || *entries[0].Bytes != total-startupHead || entries[0].TransferMS == nil ||
+		entries[1].Bytes == nil || *entries[1].Bytes != startupHead {
+		t.Fatal("missing real range counts")
+	}
 	for _, e := range entries {
 		if e.FirstByteMS == nil || *e.FirstByteMS < e.UpstreamMS || e.Parent != parent.ID || e.Status != 206 || e.Route != "cdn" {
 			t.Errorf("read %+v", e)
 		}
 	}
 	c.local = roundTripFunc(func(*http.Request) (*http.Response, error) { return jsonResp(429, nil), nil })
-	if b := c.fetchBlock(ctx, testLocation, idx, total-idx, "warm"); b != nil || c.status().Reads != 2 {
+	if b := c.fetchBlock(ctx, testLocation, idx, total-idx, "warm", ""); b != nil || c.status().Reads != 2 {
 		t.Fatal("read without permit")
 	}
 	if e := s.Trace()[0]; e.FirstByteMS != nil || e.Result != "gate_denied" || e.Range != fmt.Sprintf("%d-%d", idx, total-1) {

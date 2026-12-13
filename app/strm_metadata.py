@@ -10,7 +10,7 @@ from xml.etree import ElementTree as ET
 
 import httpx
 
-from .cd2 import DriveError
+from .cd2 import DriveError, wait_guangya_send
 from .om_cache import identity_key
 from .organizer_lookup import LookupError, TMDB
 from .organizer_rules import Review, TMDB_TAG, parse_name
@@ -28,6 +28,7 @@ class Probe:
     def __init__(self):
         self._process = None
         self._lock = asyncio.Lock()
+        self.export_ranges = False
 
     @staticmethod
     def available():
@@ -56,7 +57,7 @@ class Probe:
             return self._process
         self._process = await asyncio.create_subprocess_exec(
             DOTNET, str(PROBE_DLL), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL)
+            stderr=asyncio.subprocess.DEVNULL, limit=2*MIB)
         return self._process
 
     @staticmethod
@@ -72,6 +73,35 @@ class Probe:
             headers.setdefault('user-agent', link.userAgent)
         return {'Url': link.directUrl, 'Size': size, 'Budget': budget, 'Headers': headers}
 
+    @staticmethod
+    async def _receive(process, payload):
+        ranges, exported = [], 0
+        while True:
+            result = json.loads(await process.stdout.readline())
+            if not isinstance(result, dict):
+                raise ValueError
+            packet = result.get('packet')
+            if packet == 'slot' and payload['Pace']:
+                await wait_guangya_send()
+                process.stdin.write(b'ok\n')
+                await process.stdin.drain()
+            elif packet == 'range' and payload['ExportRanges']:
+                offset, length = result.get('start'), result.get('length')
+                if (type(offset) is not int or type(length) is not int or offset < 0 or length <= 0
+                        or offset + length > payload['Size'] or len(ranges) >= 128
+                        or exported + length > min(payload['Budget'], 2304*1024)):
+                    raise ValueError
+                ranges.append((offset, await process.stdout.readexactly(length), result.get('etag')))
+                exported += length
+            else:
+                if (packet is not None or type(result.get('bytes')) is not int
+                        or not exported <= result['bytes'] <= payload['Budget']
+                        or result.get('state') not in ('ok', 'failed', 'timeout', 'limit')):
+                    raise ValueError
+                if ranges and result['state'] == 'ok':
+                    result['_startup'] = ranges
+                return result
+
     async def read(self, drive, entry, limit):
         if PurePosixPath(entry.path).suffix.lower() not in MEDIA_SUFFIXES or entry.size <= 0:
             return {'state': 'unsupported', 'bytes': 0}
@@ -80,6 +110,10 @@ class Probe:
         try:
             link = await drive.download_link(entry.path)
             payload = self.request(link, entry.size, limit * MIB)
+            host = urlsplit(link.directUrl).hostname or ''
+            gy = (host in CDN_SUFFIXES[:2] or host.endswith(('.guangyacdn.com', '.guangyapan.com'))
+                  or getattr(drive, 'uses_guangya', lambda p: False)(entry.path))
+            payload.update(Pace=gy, ExportRanges=bool(gy and self.export_ranges and entry.optical_hash))
         except (DriveError, ValueError):
             return {'state': 'link_error', 'bytes': 0}
         async with self._lock:
@@ -90,16 +124,8 @@ class Probe:
             try:
                 process.stdin.write((json.dumps(payload, separators=(',', ':')) + '\n').encode())
                 await asyncio.wait_for(process.stdin.drain(), timeout=5)
-                stdout = await asyncio.wait_for(process.stdout.readline(), timeout=32)
-                if not stdout:
-                    raise ValueError('probe worker exited')
-                result = json.loads(stdout)
-                if (not isinstance(result, dict) or type(result.get('bytes')) is not int
-                        or not 0 <= result['bytes'] <= payload['Budget']
-                        or result.get('state') not in ('ok', 'failed', 'timeout', 'limit')):
-                    raise ValueError
-                return result
-            except (json.JSONDecodeError, ValueError, OSError):
+                return await asyncio.wait_for(self._receive(process, payload), timeout=32)
+            except (ValueError, OSError, EOFError, DriveError):
                 await self.close()
                 return {'state': 'failed', 'bytes': None}
             except (TimeoutError, asyncio.CancelledError) as error:

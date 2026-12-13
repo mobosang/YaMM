@@ -67,6 +67,7 @@ type cacheKey struct {
 type cacheEntry struct {
 	direct    bool
 	sourceID  string
+	hints     []versionHint
 	expiresAt time.Time
 }
 
@@ -429,6 +430,9 @@ func (s *Service) lookupVersionRealPath(ctx context.Context, snap snapshot, item
 		}
 		for i := range payload.Items {
 			vItem := &payload.Items[i]
+			if selected == nil && vItem.ID != itemID && vItem.ID != mediaSourceID {
+				continue
+			}
 			matchedMS := findMediaSource(vItem.MediaSources, mediaSourceID)
 			if matchedMS != nil {
 				if rp := matchedMS.realPath(); rp != "" {
@@ -515,6 +519,9 @@ func (s *Service) resolveStreamUpstream(ctx context.Context, snap snapshot, item
 	entry := cacheEntry{direct: matched, expiresAt: time.Now().Add(s.cacheTTL)}
 	if matched && itemObj.ID == itemID && snap.startup != nil {
 		entry.sourceID = itemObj.startupSource(mediaSourceID, snap.prefixes)
+		if mediaSourceID == "" && len(itemObj.MediaSources) > 1 {
+			entry.hints = itemObj.versionHints(snap.prefixes)
+		}
 	}
 	s.mu.Lock()
 	if s.snap.generation == snap.generation {
@@ -618,7 +625,7 @@ func (s *Service) handleProxy(w http.ResponseWriter, r *http.Request) {
 			http.Error(rw, "Upstream unavailable", http.StatusBadGateway)
 		},
 	}
-	accelerate := entry.sourceID != "" && snap.startup != nil && r.Method != http.MethodHead
+	accelerate := snap.startup != nil && kind != "" && r.Method != http.MethodHead
 	if trace != nil || accelerate {
 		proxy.ModifyResponse = func(resp *http.Response) error {
 			if trace != nil {
@@ -626,7 +633,14 @@ func (s *Service) handleProxy(w http.ResponseWriter, r *http.Request) {
 				trace.UpstreamStatus = resp.StatusCode
 			}
 			if accelerate {
-				snap.startup.handle(r, resp, snap.directBase, itemID, entry.sourceID, kind != "stream", trace)
+				if kind == "detail" && resp.StatusCode == http.StatusOK {
+					s.detailWarm(snap, entry, itemID, ExtractClientToken(r), trace)
+				} else if kind != "detail" {
+					snap.startup.cancelDetail()
+					if entry.sourceID != "" {
+						snap.startup.handle(r, resp, snap.directBase, itemID, entry.sourceID, kind != "stream", trace)
+					}
+				}
 			}
 			if trace != nil {
 				trace.Status = resp.StatusCode
@@ -634,6 +648,15 @@ func (s *Service) handleProxy(w http.ResponseWriter, r *http.Request) {
 			}
 			return nil
 		}
+	}
+	if trace != nil && entry.direct && kind == "stream" && r.Method == http.MethodGet {
+		out := &streamWriter{ResponseWriter: w}
+		defer func() {
+			if trace.Status == http.StatusPartialContent {
+				trace.transfer(out.written)
+			}
+		}()
+		w = out
 	}
 	proxy.ServeHTTP(w, r)
 }
