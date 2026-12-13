@@ -28,7 +28,7 @@ from .cleanup import history_preview, queue_history
 from .directory_clear import DirectoryClear
 from .cd2 import DriveError
 from .cd2_link_cache import CD2LinkCache
-from .playback_ranges import PlaybackRanges
+from .playback_ranges import PlaybackRanges, LIMIT as PLAYBACK_RANGE_LIMIT
 from .dataplane_client import GoDataplaneClient
 from .nova_cd2_service import NovaCD2CompatService, NovaCD2CompatSettings
 from .nova_play_router import NovaPlayRouterService, NovaPlayRouterSettings
@@ -506,11 +506,18 @@ async def om_center_clients(action: OMClientAction):
 @app.get('/api/strm/om-cache')
 async def strm_om_cache(page: int = Query(1, ge=1, le=1_000_000),
                         tmdb_id: int | None = Query(None, ge=1, le=2_147_483_647),
-                        sha1: str = Query('', max_length=80), name: str = Query('', max_length=256)):
+                        sha1: str = Query('', max_length=80), name: str = Query('', max_length=256),
+                        startup_only: bool = False):
     cache = app.state.strm.om
     if cache is None:
         return {'total': 0, 'hits': 0, 'items': [], 'page': 1, 'pages': 1, 'available': False}
-    return cache.page(page, tmdb_id=tmdb_id, sha1=sha1, name=name)
+    ranges = app.state.strm.playback_ranges
+    startup = await asyncio.to_thread(ranges.catalog) if ranges else None
+    result = cache.page(page, tmdb_id=tmdb_id, sha1=sha1, name=name, startup=startup, startup_only=startup_only)
+    if startup is not None:
+        result['local_startup'] = {'files': len(startup), 'capacity': PLAYBACK_RANGE_LIMIT,
+                                   'bytes': sum(e['stored_bytes'] for e in startup.values())}
+    return result
 
 
 @app.get('/api/om-cache/lookup')

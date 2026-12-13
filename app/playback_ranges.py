@@ -33,11 +33,18 @@ class PlaybackRanges:
         self.bindings = {}
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with closing(self.connect()) as db:
-            db.executescript('''
+            db.executescript(f'''
                 CREATE TABLE IF NOT EXISTS spans (
                     key TEXT, start INTEGER, data BLOB NOT NULL, checksum BLOB NOT NULL,
                     etag TEXT NOT NULL, created REAL NOT NULL, PRIMARY KEY(key,start));
                 CREATE INDEX IF NOT EXISTS oldest ON spans(created);
+                CREATE INDEX IF NOT EXISTS span_layout ON spans(key, start, length(data), created);
+                CREATE VIEW IF NOT EXISTS om_startup AS
+                    SELECT key, count(*) segments, sum(length(data)) stored_bytes,
+                        sum(min(max({HEAD}-start,0),length(data))) head_bytes,
+                        sum(length(data)-min(max({HEAD}-start,0),length(data))) tail_bytes,
+                        min(created)+{TTL} expires_at
+                    FROM spans INDEXED BY span_layout GROUP BY key;
             ''')
 
     def connect(self):
@@ -51,6 +58,21 @@ class PlaybackRanges:
         self.invalidate()
         with closing(self.connect()) as db, db:
             db.execute('DELETE FROM spans')
+
+    def catalog(self):
+        # Read offsets and lengths from the covering index. No video BLOBs,
+        # signatures or storage paths are returned to the library page.
+        items = {}
+        try:
+            with closing(self.connect()) as db:
+                db.row_factory = sqlite3.Row
+                for row in db.execute('SELECT * FROM om_startup WHERE expires_at>?', (time.time(),)):
+                    entry = dict(row)
+                    kind, digest, size = entry.pop('key').split(':')
+                    items[digest, int(kind), int(size)] = entry
+            return items
+        except (ValueError, sqlite3.Error):
+            return None
 
     def bind(self, location, optical_hash, size, *, native):
         key = content_key(optical_hash, size)

@@ -399,8 +399,11 @@ test('independent OM center replaces the STRM accordion and keeps search and pag
   assert.match(readSrc('App.tsx'), /page === "om-cache" && <OmCachePage/);
   assert.match(readSrc('pages/OmCachePage.tsx'), /<OmLibrary /);
   assert.doesNotMatch(cache, /<details/);
-  for (const field of ['name', 'tmdb_id', 'sha1']) {
+  for (const field of ['name', 'tmdb_id', 'sha1', 'startup_only']) {
     assert.ok(cache.includes(`name="${field}"`));
+  }
+  for (const field of ['local_startup', 'head_bytes', 'tail_bytes', 'expires_at', '未缓存片段', '本机起播片段']) {
+    assert.ok(cache.includes(field));
   }
   assert.match(cache, /load\(1, filters\)/);
   assert.match(cache, /new URLSearchParams\(request\.filters\)/);

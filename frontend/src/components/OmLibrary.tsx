@@ -12,6 +12,7 @@ type CachePage = {
   pages: number
   total: number
   hits: number
+  local_startup?: { files: number; bytes: number; capacity: number }
   items: {
     sha1: string
     hash_type: number
@@ -20,6 +21,7 @@ type CachePage = {
     size: number
     tmdb_id: number | null
     assets: string[]
+    startup?: { head_bytes: number; tail_bytes: number; stored_bytes: number; segments: number; expires_at: number } | null
     hits: number
     last_used: number | null
   }[]
@@ -29,6 +31,12 @@ type CacheResult = { request: CacheQuery } & ({ data: CachePage; error?: never }
 const assetLabels: Record<string, string> = {
   nfo: "NFO", tvshow: "剧集 NFO", mediainfo: "媒体流 JSON",
   poster: "海报", fanart: "背景图", logo: "标志图", still: "剧照",
+}
+
+function binarySize(size: number) {
+  if (size < 1024) return size + " B"
+  if (size < 1048576) return Number((size / 1024).toFixed(1)) + " KiB"
+  return Number((size / 1048576).toFixed(2)) + " MiB"
 }
 
 export function OmLibrary({ refresh }: { refresh: number }) {
@@ -71,7 +79,12 @@ export function OmLibrary({ refresh }: { refresh: number }) {
 
   return (
     <Card className="min-w-0">
-      <h2 className="text-sm font-semibold">本地缓存库</h2>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold">本地缓存库</h2>
+        {data?.local_startup && <span className="text-xs tabular-nums text-muted-foreground">
+          本机起播片段 · {data.local_startup.files.toLocaleString("zh-CN")} 个文件 · {binarySize(data.local_startup.bytes)} / {binarySize(data.local_startup.capacity)}
+        </span>}
+      </div>
       <form onSubmit={search} onReset={() => load(1, new URLSearchParams())}
         className="grid grid-cols-1 gap-2 sm:grid-cols-3 lg:grid-cols-[minmax(0,5fr)_minmax(0,3fr)_minmax(0,5fr)_auto] lg:items-end">
         <label className="grid gap-1.5 text-xs font-medium">
@@ -91,6 +104,13 @@ export function OmLibrary({ refresh }: { refresh: number }) {
           <Button type="submit"><Search /> 查询</Button>
           <Button type="reset" variant="outline">清除条件</Button>
         </div>
+        <div className="col-span-full flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs">
+          <label className="inline-flex items-center gap-1.5 font-medium">
+            <input type="checkbox" name="startup_only" value="true" className="accent-primary" />
+            仅看有起播片段的资源
+          </label>
+          <span className="text-muted-foreground">复用生成 STRM 时 OneMedia 已读的文件头和尾部数据。片段只保存在本机，旧记录不补读。</span>
+        </div>
       </form>
 
       {current?.error && <p role="alert" className="text-xs text-destructive">{current.error}</p>}
@@ -109,6 +129,7 @@ export function OmLibrary({ refresh }: { refresh: number }) {
                 <th scope="col" className="px-3 py-2.5 text-left font-medium">TMDB 号</th>
                 <th scope="col" className="px-3 py-2.5 text-left font-medium">光鸭文件哈希</th>
                 <th scope="col" className="px-3 py-2.5 text-left font-medium">缓存内容</th>
+                <th scope="col" className="px-3 py-2.5 text-left font-medium">本机起播片段</th>
                 <th scope="col" className="px-3 py-2.5 text-right font-medium">STRM 命中</th>
               </tr>
             </thead>
@@ -120,11 +141,20 @@ export function OmLibrary({ refresh }: { refresh: number }) {
                     <div className="text-xs text-muted-foreground">{item.strm_name} · <span className="whitespace-nowrap">{fmtBytes(item.size)}</span></div>
                   </td>
                   <td className="tabular-nums max-lg:text-xs lg:px-3 lg:py-2.5"><span className="lg:hidden">TMDB 号 </span>{item.tmdb_id ?? "—"}</td>
-                  <td className="lg:whitespace-nowrap lg:px-3 lg:py-2.5">
+                  <td className="lg:w-52 lg:px-3 lg:py-2.5">
                     <span className="select-all break-all font-mono text-xs">{item.sha1}</span>
                     <div className="text-xs text-muted-foreground">{item.hash_type === 3 ? "PikPak SHA-1" : "SHA-1"}</div>
                   </td>
                   <td className="text-xs lg:px-3 lg:py-2.5">{item.assets.map(asset => assetLabels[asset]).filter(Boolean).join("、") || "仅归档资料"}</td>
+                  <td className="whitespace-nowrap text-xs tabular-nums lg:px-3 lg:py-2.5">
+                    <span className="lg:hidden">本机起播片段 · </span>
+                    {item.startup ? <>
+                      <span title={item.startup.segments + " 段，共 " + item.startup.stored_bytes + " 字节"}>
+                        文件头 {binarySize(item.startup.head_bytes)} · 尾部 {binarySize(item.startup.tail_bytes)}
+                      </span>
+                      <div className="mt-0.5 text-[11px] text-muted-foreground">有效至 {fmtTime(item.startup.expires_at)}</div>
+                    </> : <span className="text-muted-foreground">{data.local_startup ? "未缓存片段" : "暂不可用"}</span>}
+                  </td>
                   <td className="tabular-nums max-lg:flex max-lg:items-center max-lg:gap-1 max-lg:text-xs lg:px-3 lg:py-2.5 lg:text-right">
                     <span className="lg:hidden">STRM 命中</span>{item.hits}
                     {!!item.last_used && <div className="whitespace-nowrap text-[11px] text-muted-foreground max-lg:ml-auto">{fmtTime(item.last_used)}</div>}
@@ -132,8 +162,9 @@ export function OmLibrary({ refresh }: { refresh: number }) {
                 </tr>
               )) : (
                 <tr>
-                  <td colSpan={5} className="py-8 text-center text-xs text-muted-foreground">
-                    {request.filters.size ? "没有符合条件的缓存" : "暂无光鸭 OM 缓存，确认归档或生成 STRM 后会在这里显示"}
+                  <td colSpan={6} className="py-8 text-center text-xs text-muted-foreground">
+                    {request.filters.has("startup_only") && !data.local_startup ? "本机起播片段暂不可用" :
+                      request.filters.size ? "没有符合条件的缓存" : "暂无光鸭 OM 缓存，确认归档或生成 STRM 后会在这里显示"}
                   </td>
                 </tr>
               )}

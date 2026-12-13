@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from app import main
 from app.om_cache import OMCache
 from app.om_remote import OMRemote
+from app.playback_ranges import PlaybackRanges
 from app.store import Store
 from test_om_remote import ASSETS, BIN, DETAIL, KEY, READ, confirmed
 
@@ -150,6 +151,33 @@ class CenterAPITests(unittest.TestCase):
             web.get(BASE + 'lookup', params=dict(hash_type=3, sha1=key(1)[1], size=9000))
             self.assertFalse(sum(web.get(BASE + 'status').json()['lookups'].values()))
             self.assertEqual(web.post(BASE+'sync', json={'url': ''}).status_code, 404)
+
+    def test_local_startup_fields_exact_file_only_no_raw_export(self):
+        size = 64 << 20
+        with closing(OMCache(self.root / 'om-cache')) as cache:
+            for n in range(1, 29):
+                cache.record_archive((*key(n)[:2], size, KEY[3]), f'本地{n}.strm', DETAIL)
+        with TestClient(main.app, headers=HEADERS) as web:
+            ranges = PlaybackRanges(self.root / 'startup.sqlite3')
+            main.app.state.strm.playback_ranges = ranges
+            for n in range(1,27):
+                ranges.put(key(n)[:2], size, [(0,b'private-data','"private-tag"'), (size-4,b'tail','"private-tag"')])
+            ranges.put(key(27)[:2],size+1,[(0,b'wrong-size','')])
+            ranges.put((2,key(28)[1]),size,[(0,b'wrong-hash-type','')])
+            params = dict(startup_only=True, name='本地', tmdb_id=18289, page=2)
+            response = web.get(BASE+'entries',params=params)
+            page = response.json()
+            self.assertEqual((page['total'],page['pages'],len(page['items'])), (26,2,1))
+            part = page['items'][0]['startup']
+            self.assertEqual((part['head_bytes'],part['tail_bytes'],part['stored_bytes'],part['segments']), (12,4,16,2))
+            self.assertGreater(part['expires_at'],time.time())
+            self.assertNotIn('private',response.text)
+            self.assertNotIn('startup',web.get(BASE+'lookup', params=dict(hash_type=3,sha1=key(1)[1],size=size)).text)
+            self.assertIsNone(web.get(BASE+'entries',params={'sha1': key(27)[1]}).json()['items'][0]['startup'])
+            ranges.clear()
+            empty = web.get(BASE+'entries',params=params).json()
+            self.assertEqual((empty['total'],empty['local_startup']['bytes']), (0,0))
+            self.assertEqual(web.get(BASE+'entries').json()['total'],28)
 
     def test_legacy_connection_keeps_one_key_and_preserves_permissions(self):
         url = 'http://source.invalid'

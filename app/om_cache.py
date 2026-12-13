@@ -526,8 +526,12 @@ class OMCache:
             self.db.execute('''UPDATE om_entries SET hits=hits+1,last_used=?
                 WHERE hash_type=? AND sha1=? AND size=? AND identity=?''', (time.time(), *key))
 
-    def page(self, page, *, tmdb_id=None, sha1='', name=''):
+    def page(self, page, *, tmdb_id=None, sha1='', name='', startup=None, startup_only=False):
         terms, values = [], []
+        if startup_only:
+            terms.append("""(sha1,hash_type,size) IN (SELECT json_extract(value,'$[0]'),
+                json_extract(value,'$[1]'),json_extract(value,'$[2]') FROM json_each(?))""")
+            values.append(json.dumps(list(startup or {})))
         if tmdb_id is not None:
             terms.append('tmdb_id=?')
             values.append(tmdb_id)
@@ -549,5 +553,7 @@ class OMCache:
         for row in rows:
             item = dict(row)
             item['assets'] = sorted(json.loads(item['assets']))
+            if startup is not None:
+                item['startup'] = startup.get((item['sha1'].lower(), item['hash_type'], item['size']))
             items.append(item)
         return {'total': total, 'hits': hits, 'items': items, 'page': page, 'pages': pages}
