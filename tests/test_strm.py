@@ -1061,6 +1061,26 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
         file.CloudAPI.name = '其他网盘'
         self.assertIsNone(CD2.entry(file, '/其他网盘/样例.mkv').optical_hash)
 
+    async def test_strm_records_verified_mkv_offsets_without_exporting_them_to_emby(self):
+        from app.playback_ranges import PlaybackRanges
+        self.strm.playback_ranges = PlaybackRanges(self.root/'startup-test.sqlite3')
+        first = 57_568_416
+        layout = dict(attachmentOffset=6896, attachmentBytes=57_561_512, attachmentEnd=first, clusterOffset=first)
+        self.strm.probe = SimpleNamespace(available=lambda: True, read=AsyncMock(return_value={
+            'state': 'ok', 'bytes': 32768, 'container': {'Name': 'matroska'}, 'ticks': 100_000_000,
+            'tracks': [{'type': 'Video', 'codec': 'hevc', 'width': 3840, 'height': 2160}],
+            'mkvLayout': layout, '_startup': [(0, b'head', ''), (first, bytes.fromhex('1f43b675'), '')]}))
+        source = SOURCE + '/' + FILE
+        hash_ref = (3, 'c' * 40)
+        self.drive.records[source] = replace(self.drive.records[source], optical_hash=hash_ref, size=88_000_000)
+        self.strm.save(self.settings.model_copy(update={'probe': True}), self.plan)
+        result = await self.scan()
+        self.assertEqual(result['generated'], 1)
+        row, = self.strm.om.page(1, startup=self.strm.playback_ranges.catalog())['items']
+        self.assertEqual(row['mkv_layout'], layout)
+        self.assertEqual(row['startup']['cluster_bytes'], 4)
+        self.assertNotIn(b'clusterOffset', self.strm.om.lookup_mediainfo(*hash_ref, row['size']))
+
     async def test_reuses_cached_mediainfo_after_identity_change_without_probing_cloud(self):
         self.strm.probe = SimpleNamespace(available=lambda: True, read=AsyncMock(return_value={
             'state': 'ok', 'bytes': 32768, 'container': {'Name': 'matroska'}, 'ticks': 100_000_000,

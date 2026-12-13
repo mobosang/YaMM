@@ -66,6 +66,7 @@ static async Task<string> ProbeOneAsync(HttpClient client, Input input)
             throw new IOException();
         HashSet<long> chapterTrackIds = [];
         IReadOnlyList<Chapter> chapterList = [];
+        var layout = new MatroskaProbeMetadata.StartupLayout();
         Dictionary<long, MatroskaProbeMetadata.VideoColour> containerColours = [];
         try
         {
@@ -73,7 +74,7 @@ static async Task<string> ProbeOneAsync(HttpClient client, Input input)
             {
                 containerColours = await MatroskaProbeMetadata.ReadVideoColoursAsync(
                     source, matroska.Entries, input.Budget, deadline.Token);
-                chapterList = await MatroskaProbeMetadata.ReadChaptersAsync(source, input.Budget, deadline.Token);
+                chapterList = await MatroskaProbeMetadata.ReadChaptersAsync(source, input.Budget, layout, deadline.Token);
             }
             else
             {
@@ -146,6 +147,7 @@ static async Task<string> ProbeOneAsync(HttpClient client, Input input)
             ticks = media.Duration?.Ticks,
             tracks,
             chapters,
+            mkvLayout = layout.attachmentOffset.HasValue || layout.clusterOffset.HasValue ? layout : null,
         });
         if (input.ExportRanges && consistent)
         {
@@ -159,6 +161,9 @@ static async Task<string> ProbeOneAsync(HttpClient client, Input input)
                 long headEnd = Math.Min(input.Size, 256 * 1024);
                 long tailStart = Math.Max(headEnd, input.Size - 16 * 1024 * 1024);
                 await ExportAsync(chunk, 0, headEnd);
+                // Preserve an already-read media prefix, never the intervening fonts.
+                if (layout.attachmentBytes >= 8 * 1024 * 1024 && layout.clusterOffset is long first && first < tailStart)
+                    await ExportAsync(chunk, first, first + Math.Min(tailStart - first, 256 * 1024));
                 await ExportAsync(chunk, tailStart, input.Size);
             }
             async Task ExportAsync(CachedChunk chunk, long low, long high)

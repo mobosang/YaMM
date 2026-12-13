@@ -63,8 +63,22 @@ class OMSearchTests(unittest.TestCase):
         self.assertEqual(cache.read(cache.lookup(corrected))['mediainfo'], MEDIA)
         with self.assertRaises(sqlite3.IntegrityError), cache.db:
             cache.db.execute('''INSERT INTO om_entries
+                (sha1,hash_type,size,identity,tmdb_id,media_name,search_name,strm_name,assets,created,last_used,hits)
                 SELECT upper(sha1),hash_type,size,identity,tmdb_id,media_name,search_name,strm_name,assets,created,last_used,hits
                 FROM om_entries''')
+
+    def test_mkv_layout_follows_file_across_identity_changes_and_reopen(self):
+        cache = self.open_cache()
+        key = (3, 'b'*40, 90_000_000, MOVIE)
+        layout = dict(attachmentOffset=6896, attachmentBytes=57_561_512, attachmentEnd=57_568_416,
+                      clusterOffset=57_568_416)
+        self.assertTrue(cache.put(key, 'first.strm', {'nfo': NFO, 'mediainfo': MEDIA}, layout=layout))
+        self.assertTrue(cache.put((*key[:3], OTHER), 'renamed.strm', {'nfo': NFO}))
+        changed_size = (3, key[1], key[2]+1, OTHER)
+        self.assertFalse(cache.put(changed_size, 'different.strm', {'nfo': NFO}, layout={'clusterOffset': 500}))
+        reopened = self.open_cache()
+        self.assertEqual(reopened.page(1)['items'][0]['mkv_layout'], layout)
+        self.assertEqual(reopened.lookup_mediainfo(*key[:3]), MEDIA)
 
     def test_legacy_migration_keeps_complete_payload_and_combines_access_history(self):
         db = sqlite3.connect(self.root / 'index.sqlite3')

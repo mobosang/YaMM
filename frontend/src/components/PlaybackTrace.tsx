@@ -26,6 +26,7 @@ type PlayEvent = {
   bytes?: number
   transfer_ms?: number
   om_bytes?: number
+  attachment_bytes?: number
   hint?: "first" | "previous" | "single"
   first_byte_ms?: number
   elapsed_ms: number
@@ -44,6 +45,7 @@ const decisions: Record<string, string> = {
   canceled: "已取消", no_link: "未取得可预读直链", range_passthrough: "保留原请求",
   loading: "分段预读中", cold: "分段未缓存", no_index: "未找到尾部索引", passthrough: "直连读取",
   head_hit: "文件头命中", index_hit: "索引命中", subtitle_hit: "字幕块命中", subtitle_read: "字幕块回源",
+  attachment_direct: "大附件直连", cluster_hit: "首个音视频块命中",
   detail_pending: "等待确认单片浏览", head_join: "复用在途文件头", index_join: "复用在途索引",
   block_read: "分段已读取", first_data: "收到首字节", invalid_range: "分段校验失败", read_error: "读取中断",
 }
@@ -134,6 +136,7 @@ export function PlaybackTrace() {
                     {e.upstream_status && e.upstream_status !== e.status ? e.upstream_status + " → " : ""}{e.status ?? "—"}
                   </Badge>
                   {e.result && <span className="ml-2">{decisions[e.result] ?? e.result}</span>}
+                  {!!e.attachment_bytes && <span className="ml-2 text-muted-foreground">MKV 前置附件 {bytes(e.attachment_bytes)}</span>}
                   {e.hint && <span className="ml-2 text-muted-foreground">{hints[e.hint]}</span>}
                   {!!e.om_bytes && <Badge variant="success" className="ml-2">OM 复用 {bytes(e.om_bytes)}</Badge>}
                 </td>

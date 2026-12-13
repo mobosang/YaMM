@@ -868,7 +868,7 @@ class Strm:
             log.warning('Unable to read OM shared artwork', exc_info=True)
             return {}
 
-    def cache_exports(self, key, pointer, exports, locations, owned):
+    def cache_exports(self, key, pointer, exports, locations, owned, *, layout=None):
         assets = {}
         shared_paths = {}
         try:
@@ -887,7 +887,7 @@ class Strm:
                 if expected and hashlib.sha256(value).hexdigest() != expected:
                     continue
                 assets[role] = value
-            return self.om.put(key, PurePosixPath(pointer).name, assets, shared_paths=shared_paths)
+            return self.om.put(key, PurePosixPath(pointer).name, assets, shared_paths=shared_paths, layout=layout)
         except (OSError, Review, sqlite3.Error, ValueError):
             log.warning('Unable to save OM cache entry', exc_info=True)
             return False
@@ -987,6 +987,7 @@ class Strm:
         same = row['fingerprint'] == fingerprint and not hash_changed
         pointer_data = (destination + '\n').encode()
         startup_ranges = None
+        layout = None
         staging = None
         try:
             if (row['state'] == 'done' and same and (same_probe or not config['probe'])
@@ -1090,6 +1091,8 @@ class Strm:
                             result['retry_at'] = time.time() + delay
                             if config['mode'] == 'push':
                                 self.defer_path(plan_id, source, delay=delay)
+                if result.get('state') == 'ok':
+                    layout = result.get('mkvLayout')
                 data = mediainfo(result, entry.size) if result.get('state') == 'ok' else None
                 probe_state = ('ready' if data else 'incomplete') if result.get('state') == 'ok' else result.get('state', 'failed')
                 self.update(plan_id, source, probe_key=probe_key, probe_status=probe_state,
@@ -1109,7 +1112,8 @@ class Strm:
                 raise Review('CD2 文件在生成期间发生变化')
             if (startup_ranges and self.playback_ranges and entry.optical_hash
                     and check.optical_hash == entry.optical_hash):
-                await asyncio.to_thread(self.playback_ranges.put, entry.optical_hash, entry.size, startup_ranges)
+                await asyncio.to_thread(self.playback_ranges.put, entry.optical_hash, entry.size, startup_ranges,
+                                        layout=layout)
             if previous:
                 await self.transfer_ownership(plan_id, config, drive, previous, source)
                 owned = json.loads(previous['artifacts'])
@@ -1148,7 +1152,8 @@ class Strm:
                     counts['om_hits'] += 1
                     om_status = 'hit' if cached_probe else 'partial'
                 if not cached or (data and not cached_probe):
-                    saved = self.cache_exports(key, pointer, exports, locations, owned)
+                    saved = self.cache_exports(key, pointer, exports, locations, owned,
+                                               layout=layout if check.optical_hash == entry.optical_hash else None)
                     if not cached:
                         om_status = 'stored' if saved else 'unavailable'
             nova = config.get('notify_target') == 'novaemby'

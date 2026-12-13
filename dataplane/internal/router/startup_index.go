@@ -80,33 +80,96 @@ func tailIndex(head []byte, total int64) int64 {
 	return idx
 }
 
+// Decode the declared length separately from the available bytes. A large
+// Attachments element normally extends well beyond the cached prefix.
+func ebmlHeader(data []byte) (id uint32, length int, size int64) {
+	if len(data) < 2 {
+		return 0, 0, 0
+	}
+	n := bits.LeadingZeros8(data[0]) + 1
+	if n > 4 || n >= len(data) {
+		return 0, 0, 0
+	}
+	for _, v := range data[:n] {
+		id = id<<8 | uint32(v)
+	}
+	width := bits.LeadingZeros8(data[n]) + 1
+	if width > 8 || n+width > len(data) {
+		return 0, 0, 0
+	}
+	size = int64(data[n] & (0xff >> width))
+	for _, v := range data[n+1 : n+width] {
+		size = size<<8 | int64(v)
+	}
+	if size == (int64(1)<<(7*width))-1 {
+		size = -1 // Unknown size is legal for Segment, never for Attachments.
+	}
+	return id, n + width, size
+}
+
 // Read EBML siblings using their declared sizes, including a segment larger
 // than the buffered prefix. Return the payload and its offset within data.
 func element(data []byte, wanted uint32) ([]byte, int) {
 	for pos := 0; pos < len(data); {
-		n := bits.LeadingZeros8(data[pos]) + 1
-		if n > 4 || pos+n >= len(data) {
+		id, n, size := ebmlHeader(data[pos:])
+		if n == 0 {
 			break
 		}
-		var id uint32
-		for _, v := range data[pos : pos+n] {
-			id = id<<8 | uint32(v)
-		}
 		pos += n
-		n = bits.LeadingZeros8(data[pos]) + 1
-		if n > 8 || pos+n > len(data) {
-			break
+		count := len(data) - pos
+		if size >= 0 && size < int64(count) {
+			count = int(size)
 		}
-		size := int64(data[pos] & (0xff >> n))
-		for _, v := range data[pos+1 : pos+n] {
-			size = size<<8 | int64(v)
-		}
-		pos += n
-		count := int(min(size, int64(len(data)-pos)))
 		if id == wanted {
 			return data[pos : pos+count], pos
 		}
 		pos += count
 	}
 	return nil, 0
+}
+
+const largeAttachment = 8 << 20
+
+type attachmentRegion struct {
+	size, end int64
+}
+
+// Only inspect actual Segment children before the first Cluster. Neither a
+// matching byte sequence in codec data nor an untrusted SeekHead is enough.
+func leadingAttachments(head []byte, total int64) attachmentRegion {
+	if len(head) < 8 || binary.BigEndian.Uint32(head) != 0x1a45dfa3 {
+		return attachmentRegion{}
+	}
+	inside := false
+	limit := total
+	for pos, steps := 0, 0; pos < len(head) && steps < 256; steps++ {
+		id, n, size := ebmlHeader(head[pos:])
+		pos += n
+		if n == 0 || int64(pos) > limit || size > limit-int64(pos) {
+			break
+		}
+		if !inside && id == 0x18538067 {
+			inside = true
+			if size >= 0 {
+				limit = int64(pos) + size
+			}
+			continue
+		}
+		if size < 0 || id == 0x1f43b675 {
+			break
+		}
+		if inside && id == 0x1941a469 && size >= largeAttachment && int64(pos)+size <= limit-5 {
+			return attachmentRegion{size: size, end: int64(pos) + size}
+		}
+		if size > int64(len(head)-pos) {
+			break
+		}
+		pos += int(size)
+	}
+	return attachmentRegion{}
+}
+
+func (b *mediaBlock) parseHead() {
+	b.index = tailIndex(b.data, b.total)
+	b.attachments = leadingAttachments(b.data, b.total)
 }

@@ -11,6 +11,7 @@ internal static class MatroskaProbeMetadata
     private const uint SeekId = 0x53AB;
     private const uint SeekPosition = 0x53AC;
     private const uint Cluster = 0x1F43B675;
+    private const uint Attachments = 0x1941A469;
     private const uint Chapters = 0x1043A770;
     private const uint EditionEntry = 0x45B9;
     private const uint EditionFlagHidden = 0x45BD;
@@ -31,7 +32,18 @@ internal static class MatroskaProbeMetadata
     private const uint TransferCharacteristics = 0x55BA;
     private const uint ColourPrimaries = 0x55BB;
 
-    public static async ValueTask<IReadOnlyList<Chapter>> ReadChaptersAsync(IAsyncMediaSource source, long budget, CancellationToken ct)
+    // Observe only top-level Segment headers the chapter walk already visits.
+    // A SeekHead may take us straight to chapters. Never guess the next Cluster.
+    public sealed class StartupLayout
+    {
+        public long? attachmentOffset { get; set; }
+        public long? attachmentBytes { get; set; }
+        public long? attachmentEnd { get; set; }
+        public long? clusterOffset { get; set; }
+    }
+
+    public static async ValueTask<IReadOnlyList<Chapter>> ReadChaptersAsync(
+        IAsyncMediaSource source, long budget, StartupLayout layout, CancellationToken ct)
     {
         for (long offset = 0; offset < source.Length;)
         {
@@ -40,7 +52,7 @@ internal static class MatroskaProbeMetadata
             if (element.Id == Segment)
             {
                 var maxTagSize = Math.Min(budget, MediaLimits.Default.MaxTagBytes);
-                var chapters = await LocateAsync(source, element, maxTagSize, ct);
+                var chapters = await LocateAsync(source, element, maxTagSize, layout, ct);
                 if (chapters is { } location && await ReadPayloadAsync(source, location, maxTagSize, ct) is { } payload)
                     return Parse(payload, ct);
                 break;
@@ -86,13 +98,23 @@ internal static class MatroskaProbeMetadata
             ? (int)value : null;
     }
 
-    private static async ValueTask<Element?> LocateAsync(IAsyncMediaSource source, Element segment, long limit, CancellationToken ct)
+    private static async ValueTask<Element?> LocateAsync(IAsyncMediaSource source, Element segment, long limit,
+        StartupLayout layout, CancellationToken ct)
     {
         var hasSeekHead = false;
         for (long offset = segment.DataOffset; offset < segment.End;)
         {
             if (await ReadElementAsync(source, offset, segment.End, ct) is not { } element)
                 break;
+            if (element.Id == Cluster)
+                layout.clusterOffset ??= offset;
+            if (element.Id == Attachments && !element.UnknownSize && layout.clusterOffset is null
+                && layout.attachmentOffset is null && element.End > element.DataOffset)
+            {
+                layout.attachmentOffset = offset;
+                layout.attachmentBytes = element.End - element.DataOffset;
+                layout.attachmentEnd = element.End;
+            }
             if (element.Id == Chapters)
                 return element;
             if (element.Id == SeekHead)

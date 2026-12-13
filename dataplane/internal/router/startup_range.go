@@ -20,6 +20,7 @@ type blockKey struct {
 type mediaBlock struct {
 	data         []byte
 	total, index int64
+	attachments  attachmentRegion
 	omBytes      int64
 	mime, etag   string
 	expires      time.Time
@@ -222,7 +223,9 @@ func (c *startupCache) cachedProbe(ctx context.Context, key [32]byte, location s
 
 func (c *startupCache) fetchBlock(ctx context.Context, location string, start, length int64, lane, validator string) *mediaBlock {
 	local := c.localBlock(ctx, location, start, length, validator)
-	if lane == "local" || local != nil && local.omBytes == length {
+	// Once an authorized local prefix identifies a large attachment, filling
+	// the rest of the head would read font bytes only to return a redirect.
+	if lane == "local" || local != nil && (local.omBytes == length || local.attachments.size > 0) {
 		return local
 	}
 	var prefix, total int64
@@ -264,7 +267,7 @@ func (c *startupCache) fetchBlock(ctx context.Context, location string, start, l
 		b.etag = e
 	}
 	if start == 0 {
-		b.index = tailIndex(data, total)
+		b.parseHead()
 	}
 	trace.result("block_read")
 	return b
@@ -289,6 +292,18 @@ func (c *startupCache) serveRange(ctx context.Context, resp *http.Response, key 
 	if end < 0 || end >= head.total {
 		end = head.total - 1
 	}
+	front := head.attachments
+	if front.size > 0 {
+		if trace != nil {
+			trace.AttachmentBytes = front.size
+		}
+		// Keep the authorized 302 intact. Responding with a 206 prefix would
+		// commit us to streaming the entire remaining range, including fonts.
+		if start < front.end && end >= int64(len(head.data)) {
+			trace.result("attachment_direct")
+			return false
+		}
+	}
 	b, base := head, int64(0)
 	hit, result := true, "head_hit"
 	switch {
@@ -310,6 +325,16 @@ func (c *startupCache) serveRange(ctx context.Context, resp *http.Response, key 
 		if joined {
 			result = "index_join"
 		}
+	case front.size > 0 && start >= front.end && end-front.end < startupHead:
+		// A bounded read can use the actual OneMedia Cluster prefix. Never
+		// turn an open-ended post-index seek back into a streaming proxy.
+		base = front.end
+		b, _ = c.readyBlock(ctx, blockKey{key, base}, 0)
+		if b == nil || end-base >= int64(len(b.data)) || !bytes.HasPrefix(b.data, []byte{0x1f, 0x43, 0xb6, 0x75}) {
+			trace.result("passthrough")
+			return false
+		}
+		result = "cluster_hit"
 	case head.index > 0 && head.total-head.index > startupIndex && start < head.index &&
 		head.index-start <= 8<<20 && string(head.data[4:8]) == "ftyp":
 		// Large MP4s may have interleaved subtitle samples just before moov.

@@ -21,7 +21,8 @@ type CachePage = {
     size: number
     tmdb_id: number | null
     assets: string[]
-    startup?: { head_bytes: number; tail_bytes: number; stored_bytes: number; segments: number; expires_at: number } | null
+    startup?: { head_bytes: number; tail_bytes: number; cluster_bytes?: number; stored_bytes: number; segments: number; expires_at: number } | null
+    mkv_layout?: { attachmentOffset?: number; attachmentBytes?: number; clusterOffset?: number } | null
     hits: number
     last_used: number | null
   }[]
@@ -187,7 +188,7 @@ export function OmLibrary({ refresh }: { refresh: number }) {
             <input type="checkbox" name="startup_only" value="true" className="accent-primary" />
             仅看有起播片段的资源
           </label>
-          <span className="text-muted-foreground">生成 STRM 时复用 OneMedia 已读的文件头和尾部数据。手动补缓存会跳过本机已有有效片段的资源。</span>
+          <span className="text-muted-foreground">生成 STRM 时复用 OneMedia 已读的文件头、尾部数据和 MKV 大附件后的首个音视频片段。手动补缓存会跳过本机已有有效片段的资源。</span>
         </div>
       </form>
 
@@ -224,14 +225,21 @@ export function OmLibrary({ refresh }: { refresh: number }) {
                     <div className="text-xs text-muted-foreground">{item.hash_type === 3 ? "PikPak SHA-1" : "SHA-1"}</div>
                   </td>
                   <td className="text-xs lg:px-3 lg:py-2.5">{item.assets.map(asset => assetLabels[asset]).filter(Boolean).join("、") || "仅归档资料"}</td>
-                  <td className="whitespace-nowrap text-xs tabular-nums lg:px-3 lg:py-2.5">
+                  <td className="text-xs tabular-nums lg:whitespace-nowrap lg:px-3 lg:py-2.5">
                     <span className="lg:hidden">本机起播片段 · </span>
                     {item.startup ? <>
                       <span title={item.startup.segments + " 段，共 " + item.startup.stored_bytes + " 字节"}>
                         文件头 {binarySize(item.startup.head_bytes)} · 尾部 {binarySize(item.startup.tail_bytes)}
+                        {!!item.startup.cluster_bytes && <span className="inline-block"> · 首块 {binarySize(item.startup.cluster_bytes)}</span>}
                       </span>
                       <div className="mt-0.5 text-[11px] text-muted-foreground">有效至 {fmtTime(item.startup.expires_at)}</div>
                     </> : <span className="text-muted-foreground">{data.local_startup ? "未缓存片段" : "暂不可用"}</span>}
+                    {!!item.mkv_layout?.attachmentBytes && (
+                      <div className="mt-1 text-[11px] text-muted-foreground" title={`附件起始偏移 ${item.mkv_layout.attachmentOffset} 字节`}>
+                        MKV 前置附件 {binarySize(item.mkv_layout.attachmentBytes)}
+                        {item.mkv_layout.clusterOffset != null && <> · 首块位于 {binarySize(item.mkv_layout.clusterOffset)}</>}
+                      </div>
+                    )}
                   </td>
                   <td className="tabular-nums max-lg:flex max-lg:items-center max-lg:gap-1 max-lg:text-xs lg:px-3 lg:py-2.5 lg:text-right">
                     <span className="lg:hidden">STRM 命中</span>{item.hits}

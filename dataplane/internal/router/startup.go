@@ -260,4 +260,16 @@ func (c *startupCache) warm(base, item, source, token string, scope [32]byte, tr
 	if head != nil && head.index > 0 && head.total-head.index <= startupIndex {
 		c.block(ctx, key, location, head.index, head.total-head.index, "warm")
 	}
+	// Warm an existing local media prefix only. A player following the
+	// redirect might never ask us for these bytes. Don't spend a CDN slot.
+	if head != nil && head.attachments.size > 0 {
+		start := head.attachments.end
+		limit := head.index
+		if limit == 0 {
+			limit = head.total
+		}
+		if start < limit {
+			c.block(ctx, key, location, start, min(int64(startupHead), limit-start), "local")
+		}
+	}
 }

@@ -47,7 +47,7 @@ func (c *startupCache) localBlock(ctx context.Context, location string, start, l
 	}
 	b := &mediaBlock{data: data, total: total, etag: tag, omBytes: n, expires: time.Now().Add(startupTTL)}
 	if start == 0 {
-		b.index = tailIndex(data, total)
+		b.parseHead()
 		if len(data) >= 8 && string(data[4:8]) == "ftyp" {
 			b.mime = "video/mp4"
 		}

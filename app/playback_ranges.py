@@ -8,13 +8,16 @@ import sqlite3
 from threading import Lock
 import time
 
-from .om_cache import fingerprint_sha1
+from .om_cache import fingerprint_sha1, mkv_layout
 
 log = logging.getLogger(__name__)
 HEAD = 256 * 1024
+LARGE_ATTACHMENT = 8 * 1024 * 1024
 TAIL = 16 * 1024 * 1024
 LIMIT = 2048 * 1024 * 1024
 TTL = 7 * 86400
+# SQLite substr is 1-based. content_key uses a one-digit kind and a 40-digit SHA-1.
+SIZE_FIELD = len('2:' + '0' * 40 + ':') + 1
 ETAG = re.compile(r'"[!#-~]{1,240}"')
 
 
@@ -39,10 +42,11 @@ class PlaybackRanges:
                     etag TEXT NOT NULL, created REAL NOT NULL, PRIMARY KEY(key,start));
                 CREATE INDEX IF NOT EXISTS oldest ON spans(created);
                 CREATE INDEX IF NOT EXISTS span_layout ON spans(key, start, length(data), created);
-                CREATE VIEW IF NOT EXISTS om_startup AS
+                CREATE VIEW IF NOT EXISTS om_startup_v2 AS
                     SELECT key, count(*) segments, sum(length(data)) stored_bytes,
                         sum(min(max({HEAD}-start,0),length(data))) head_bytes,
-                        sum(length(data)-min(max({HEAD}-start,0),length(data))) tail_bytes,
+                        sum(CASE WHEN start>={HEAD} AND start<cast(substr(key,{SIZE_FIELD}) AS INTEGER)-{TAIL}
+                            THEN length(data) ELSE 0 END) cluster_bytes,
                         min(created)+{TTL} expires_at
                     FROM spans INDEXED BY span_layout GROUP BY key;
             ''')
@@ -66,8 +70,9 @@ class PlaybackRanges:
         try:
             with closing(self.connect()) as db:
                 db.row_factory = sqlite3.Row
-                for row in db.execute('SELECT * FROM om_startup WHERE expires_at>?', (time.time(),)):
+                for row in db.execute('SELECT * FROM om_startup_v2 WHERE expires_at>?', (time.time(),)):
                     entry = dict(row)
+                    entry['tail_bytes'] = entry['stored_bytes'] - entry['head_bytes'] - entry['cluster_bytes']
                     kind, digest, size = entry.pop('key').split(':')
                     items[digest, int(kind), int(size)] = entry
             return items
@@ -84,19 +89,26 @@ class PlaybackRanges:
                 self.bindings.pop(next(iter(self.bindings)))
             self.bindings[signature] = key, size, native, time.monotonic() + 300
 
-    def put(self, optical_hash, size, spans, *, fill_only=False):
+    def put(self, optical_hash, size, spans, *, fill_only=False, layout=None):
         key = content_key(optical_hash, size)
         if not key or not spans or len(spans) > 128:
             return
         now = time.time()
+        layout = mkv_layout(layout, size) or {}
+        cluster = layout.get('clusterOffset') if layout.get('attachmentBytes', 0) >= LARGE_ATTACHMENT else None
         rows, used, end = [], 0, 0
         tag = spans[0][2] or ''
         if tag and (not isinstance(tag, str) or not ETAG.fullmatch(tag)):
             return
         for start, data, etag in spans:
             used += len(data)
+            # Only an observed Cluster can add a third window. A guessed end
+            # of Attachments or an arbitrary gap cannot authorize a media read.
+            middle = (cluster is not None and cluster <= start and
+                      start + len(data) <= min(cluster + HEAD, size - TAIL) and
+                      (start == cluster and data.startswith(b'\x1f\x43\xb6\x75') or start > cluster and start == end))
             if (start < end or not data or start + len(data) > size or used > 2304 * 1024
-                    or (start + len(data) > HEAD and start < size - TAIL) or (etag or '') != tag):
+                    or (start + len(data) > HEAD and start < size - TAIL and not middle) or (etag or '') != tag):
                 return
             end = start + len(data)
             rows.append((key, start, data, hashlib.sha256(data).digest(), tag, now))

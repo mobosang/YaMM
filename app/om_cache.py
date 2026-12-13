@@ -69,6 +69,25 @@ def fingerprint_sha1(hash_type, sha1, size):
     return digest if SHA1.fullmatch(digest) and digest != '0' * 40 else None
 
 
+def mkv_layout(value, size):
+    """File offsets from a local OneMedia walk. Never consume paths or arbitrary ranges."""
+    if not isinstance(value, dict):
+        return None
+    offset, amount, end, cluster = (value.get(k) for k in (
+        'attachmentOffset', 'attachmentBytes', 'attachmentEnd', 'clusterOffset'))
+    result = {}
+    if any(v is not None for v in (offset, amount, end)):
+        if (not all(type(n) is int for n in (offset, amount, end))
+                or not 0 < offset < end <= size or amount <= 0 or not 5 <= end-offset-amount <= 12):
+            return None
+        result.update(attachmentOffset=offset, attachmentBytes=amount, attachmentEnd=end)
+    if cluster is not None:
+        if type(cluster) is not int or not (end or 1) <= cluster <= size-5:
+            return None
+        result['clusterOffset'] = cluster
+    return result or None
+
+
 def json_object(value):
     try:
         data = json.loads(value)
@@ -127,6 +146,8 @@ class OMCache:
                     self.db.execute(ENTRY_SCHEMA)
                 elif [col['name'] for col in columns if col['pk']] != ['sha1']:
                     self.migrate_sha1_index()
+                if not any(r['name'] == 'mkv_layout' for r in self.db.execute('PRAGMA table_info(om_entries)')):
+                    self.db.execute('ALTER TABLE om_entries ADD COLUMN mkv_layout TEXT')
                 self.db.execute('CREATE INDEX IF NOT EXISTS om_entries_recent ON om_entries(created DESC)')
                 self.db.execute('CREATE INDEX IF NOT EXISTS om_entries_tmdb ON om_entries(tmdb_id,created DESC)')
                 self.db.execute('''CREATE TABLE IF NOT EXISTS om_archive_metadata (
@@ -367,7 +388,7 @@ class OMCache:
             self._shared_files.popitem(last=False)
         return digest
 
-    def put(self, key, strm_name, assets, *, shared_paths=None):
+    def put(self, key, strm_name, assets, *, shared_paths=None, layout=None):
         hash_type, sha1, size, identity = key
         sha1 = sha1.strip().lower()
         if not SHA1.fullmatch(sha1):
@@ -400,6 +421,9 @@ class OMCache:
                 WHERE om_entries.hash_type=excluded.hash_type AND om_entries.size=excluded.size''',
                                       (sha1, hash_type, size, identity, *labels, strm_name,
                                        json.dumps(manifest, separators=(',', ':')), time.time())).rowcount
+            if changed and (verified := mkv_layout(layout, size)):
+                self.db.execute('UPDATE om_entries SET mkv_layout=? WHERE sha1=? AND hash_type=? AND size=?',
+                                (json.dumps(verified, separators=(',', ':')), sha1, hash_type, size))
             if changed and self.remote:
                 self.remote.complete_assets((hash_type, sha1, size, identity))
         return bool(changed)
@@ -547,11 +571,13 @@ class OMCache:
         total, hits = self.db.execute('SELECT COUNT(*),COALESCE(SUM(hits),0) FROM om_entries' + where, values).fetchone()
         pages = max(1, (total + 24) // 25)
         page = min(page, pages)
-        rows = self.db.execute('''SELECT hash_type,sha1,size,tmdb_id,media_name,strm_name,assets,created,last_used,hits
+        rows = self.db.execute('''SELECT hash_type,sha1,size,tmdb_id,media_name,strm_name,assets,created,last_used,hits,mkv_layout
             FROM om_entries''' + where + ' ORDER BY created DESC,sha1 LIMIT 25 OFFSET ?', (*values, (page - 1) * 25))
         items = []
         for row in rows:
             item = dict(row)
+            if item['mkv_layout'] is not None:
+                item['mkv_layout'] = mkv_layout(json_object(item['mkv_layout']), item['size'])
             item['assets'] = sorted(json.loads(item['assets']))
             if startup is not None:
                 item['startup'] = startup.get((item['sha1'].lower(), item['hash_type'], item['size']))

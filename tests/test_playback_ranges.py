@@ -71,6 +71,26 @@ class PlaybackRangeTests(unittest.TestCase):
             self.assertIsNone(c.read(SIG,0,4))
 
 
+    def test_cluster_window_requires_known_layout_and_matching_bytes(self):
+        start = 57_568_416
+        layout = dict(attachmentOffset=6896, attachmentBytes=57_561_512, attachmentEnd=start, clusterOffset=start)
+        cluster = b'\x1f\x43\xb6\x75' + bytes(512)
+        spans = [(0, b'head', TAG), (start, cluster, TAG), (SIZE-8, bytes(8), TAG)]
+        c = self.cache
+        c.bind(URL, SHA, SIZE, native=True)
+        for bad in (None, {**layout, 'clusterOffset': start+1}, {**layout, 'attachmentBytes': 11},
+                    {**layout, 'clusterOffset': True}, {**layout, 'attachmentOffset': -1}):
+            c.put(SHA, SIZE, spans, layout=bad)
+            self.assertIsNone(c.read(SIG, start, 4))
+        c.put(SHA, SIZE, [(start, b'not a cluster', TAG)], layout=layout)
+        self.assertIsNone(c.read(SIG, start, 4))
+        c.put(SHA, SIZE, spans, layout=layout)
+        self.assertEqual(c.read(SIG, start, 4), (cluster[:4], SIZE, TAG))
+        self.assertIsNone(c.read(SIG, start-1, 10))
+        row = c.catalog()[SHA[1], SHA[0], SIZE]
+        self.assertEqual((row['head_bytes'], row['cluster_bytes'], row['tail_bytes']), (4, len(cluster), 8))
+
+
 def tiny_mp4():
     # One audio sample with a tail moov, built locally for an offline HTTP Range test.
     def atom(kind, data):
@@ -95,10 +115,38 @@ def tiny_mp4():
     return ftyp+mdat+atom('moov',mvhd+trak)
 
 
+class SparseMKV:
+    """Serve the headers of an 80 MiB MKV without allocating the attachment body."""
+    def __init__(self):
+        def el(tag, payload):
+            return bytes.fromhex(tag) + struct.pack('>I', 0x10000000 | len(payload)) + payload
+        ebml = el('1a45dfa3', el('4282', b'matroska') + el('4287', b'\x04') + el('4285', b'\x02'))
+        info = el('1549a966', el('2ad7b1', bytes.fromhex('0f4240')) + el('4489', struct.pack('>d', 90000)))
+        track = el('d7', b'\x01') + el('73c5', b'\x01') + el('83', b'\x01') + el('86', b'V_VP9')
+        video = el('b0', bytes.fromhex('0780')) + el('ba', bytes.fromhex('0438'))
+        tracks = el('1654ae6b', el('ae', track + el('e0', video)))
+        head = ebml + bytes.fromhex('1853806701ffffffffffffff') + el('114d9b74', b'') + info + tracks
+        attachment = bytes.fromhex('1941a469') + struct.pack('>I', 0x10000000 | 57_561_512)
+        cluster = bytes.fromhex('1f43b67501ffffffffffffff') + el('e7', b'\0')
+        self.offset = len(head)
+        self.first = len(head) + len(attachment) + 57_561_512
+        self.chunks = [(0, head + attachment), (self.first, cluster)]
+
+    def __len__(self):
+        return SIZE
+
+    def __getitem__(self, span):
+        data = bytearray(span.stop - span.start)
+        for pos, chunk in self.chunks:
+            lo, hi = max(span.start, pos), min(span.stop, pos+len(chunk))
+            if lo < hi:
+                data[lo-span.start:hi-span.start] = chunk[lo-pos:hi-pos]
+        return data
+
+
+@unittest.skipUnless(Probe.available(), 'packaged OneMedia worker required')
 class ProbeProtocolTests(unittest.IsolatedAsyncioTestCase):
-    @unittest.skipUnless(Probe.available(), 'packaged OneMedia worker required')
-    async def test_real_probe_two_jobs_raw_bytes_and_shared_slots(self):
-        data = tiny_mp4()
+    async def probe_server(self, data, suffix):
         requests = []
 
         class Handler(BaseHTTPRequestHandler):
@@ -125,8 +173,29 @@ class ProbeProtocolTests(unittest.IsolatedAsyncioTestCase):
         probe = Probe()
         self.addAsyncCleanup(probe.close)
         process = await probe._ensure_worker()
-        payload = {'Url':f'http://127.0.0.1:{server.server_port}/fixture.mp4','Size':len(data),'Budget':len(data),
+        payload = {'Url':f'http://127.0.0.1:{server.server_port}/fixture.{suffix}','Size':len(data),'Budget':len(data),
                    'Headers':{}, 'Pace':True, 'ExportRanges':True}
+        return requests, process, payload
+
+    async def test_real_mkv_probe_skips_attachment_and_exports_first_cluster(self):
+        data = SparseMKV()
+        reads, process, payload = await self.probe_server(data, 'mkv')
+        payload['Budget'] = 256*1024
+        with patch('app.strm_metadata.wait_guangya_send') as gate:
+            process.stdin.write((json.dumps(payload)+'\n').encode())
+            await process.stdin.drain()
+            result = await asyncio.wait_for(Probe._receive(process, payload), 10)
+        self.assertEqual(result['state'], 'ok', result.get('errorKind'))
+        self.assertEqual(gate.await_count, len(reads))
+        self.assertEqual(result['mkvLayout'], dict(attachmentOffset=data.offset, attachmentEnd=data.first,
+                                                  attachmentBytes=57_561_512, clusterOffset=data.first))
+        self.assertTrue(all(end < 256*1024 or start >= data.first for start, end in reads))
+        self.assertTrue(any(start == data.first and segment.startswith(data.chunks[1][1])
+                            for start, segment, _ in result['_startup']))
+
+    async def test_real_probe_two_jobs_raw_bytes_and_shared_slots(self):
+        data = tiny_mp4()
+        requests, process, payload = await self.probe_server(data, 'mp4')
         with patch('app.strm_metadata.wait_guangya_send') as gate:
             for _ in range(2):
                 process.stdin.write((json.dumps(payload)+'\n').encode())
