@@ -1063,13 +1063,16 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_strm_records_verified_mkv_offsets_without_exporting_them_to_emby(self):
         from app.playback_ranges import PlaybackRanges
+        from app.mkv_p2 import Analysis
         self.strm.playback_ranges = PlaybackRanges(self.root/'startup-test.sqlite3')
         first = 57_568_416
         layout = dict(attachmentOffset=6896, attachmentBytes=57_561_512, attachmentEnd=first, clusterOffset=first)
+        analysis = dict(layout, format='MKV', state='unverified', reason='dependencies')
         self.strm.probe = SimpleNamespace(available=lambda: True, read=AsyncMock(return_value={
             'state': 'ok', 'bytes': 32768, 'container': {'Name': 'matroska'}, 'ticks': 100_000_000,
             'tracks': [{'type': 'Video', 'codec': 'hevc', 'width': 3840, 'height': 2160}],
-            'mkvLayout': layout, '_startup': [(0, b'head', ''), (first, bytes.fromhex('1f43b675'), '')]}))
+            'mkvLayout': layout, '_analysis': Analysis(analysis),
+            '_startup': [(0, b'head', ''), (first, bytes.fromhex('1f43b675'), '')]}))
         source = SOURCE + '/' + FILE
         hash_ref = (3, 'c' * 40)
         self.drive.records[source] = replace(self.drive.records[source], optical_hash=hash_ref, size=88_000_000)
@@ -1079,6 +1082,9 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
         row, = self.strm.om.page(1, startup=self.strm.playback_ranges.catalog())['items']
         self.assertEqual(row['mkv_layout'], layout)
         self.assertEqual(row['startup']['cluster_bytes'], 4)
+        item, = self.strm.playback_ranges.page(self.strm.om, 1, startup_only=True)['items']
+        self.assertEqual(item['analysis'], analysis)
+        self.assertNotIn('analysis', row)
         self.assertNotIn(b'clusterOffset', self.strm.om.lookup_mediainfo(*hash_ref, row['size']))
 
     async def test_reuses_cached_mediainfo_after_identity_change_without_probing_cloud(self):

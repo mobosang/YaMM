@@ -287,7 +287,11 @@ func (c *startupCache) warm(base, item, source, token string, scope [32]byte, tr
 			limit = head.total
 		}
 		if start < limit {
-			c.block(ctx, key, location, start, min(int64(startupHead), limit-start), "local")
+			length := int64(startupHead)
+			if head.p2 && limit-start >= p2Cluster {
+				length = p2Cluster
+			}
+			c.block(ctx, key, location, start, min(length, limit-start), "local")
 		}
 		c.saveLayout(ctx, location, head)
 	}

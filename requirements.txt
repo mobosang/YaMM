@@ -8,3 +8,4 @@ pillow==11.2.1
 grpcio==1.78.2
 protobuf==6.33.6
 PyYAML==6.0.3
+fonttools==4.69.1

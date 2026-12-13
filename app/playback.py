@@ -181,6 +181,17 @@ class _PlaybackHandler(CompatHandler):
         block = hint = None
         if cache and span and re.fullmatch(r'[0-9a-f]{64}', signature) and not self.server.playback.closed:
             start, end = map(int, span.groups())
+            if (start == 0 and 'If-Match' not in self.headers and self.headers.get('X-YaMM-P2') == '1'
+                    and (plan := cache.p2(signature))):
+                prefix, cluster, total, digest = plan
+                # Private protocol. This is an overlay, not a Range of the signed file.
+                self.send_response(200)
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('X-YaMM-P2', f'{total}:{cluster}:{digest}')
+                self.send_header('Content-Length', str(len(prefix)))
+                self.end_headers()
+                self.wfile.write(prefix)
+                return
             block = cache.read(signature, start, end-start+1, self.headers.get('If-Match', ''))
             if not block and start == 0 and 'If-Match' not in self.headers:
                 hint = cache.layout(signature)

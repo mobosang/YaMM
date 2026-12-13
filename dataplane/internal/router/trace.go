@@ -94,6 +94,8 @@ func (s *traceSpan) transfer(n int64) {
 	for i := range t.ring {
 		if t.ring[i].ID == s.ID {
 			t.ring[i].Bytes = &n
+			// An open Range may be cancelled partway through the cached prefix.
+			t.ring[i].OMBytes = min(t.ring[i].OMBytes, n)
 			t.ring[i].TransferMS = &ms
 			return
 		}

@@ -406,7 +406,8 @@ test('independent OM center replaces the STRM accordion and keeps search and pag
   assert.match(cache, /\/api\/om-cache\/startup\?action=/);
   assert.match(cache, /change\(running \? "pause" : "resume"\)/);
   assert.ok(cache.includes('停止补读'));
-  for (const field of ['local_startup', 'head_bytes', 'tail_bytes', 'expires_at', '未缓存片段', '本机起播片段']) {
+  for (const field of ['local_startup', 'head_bytes', 'tail_bytes', 'expires_at', '未缓存片段', '本机起播片段',
+    'item.analysis', 'requiredFonts', 'skippedRanges', 'P2 可用', '保留原片', '未能确认完整的字幕和字体依赖']) {
     assert.ok(cache.includes(field));
   }
   assert.match(cache, /load\(1, filters\)/);

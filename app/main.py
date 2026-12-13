@@ -88,13 +88,18 @@ async def lifespan(app):
     app.state.nova_cd2 = NovaCD2CompatService(store, app.state.organizer, app.state.link_cache,
                                             dataplane=app.state.dataplane, cloud=cloud)
     startup_connection = None
-    if app.state.nova_cd2.playback and app.state.nova_cd2.playback.port:
+    playback = app.state.nova_cd2.playback
+    # Layout observations belong to the local OM library even when the
+    # playback worker is unavailable. Only a live signer can serve bytes.
+    if app.state.om_cache or (playback and playback.port):
         try:
             ranges = PlaybackRanges(DATA / 'nova-link-cache' / 'startup.sqlite3')
             # Keep WAL open across short-lived playback requests. A connection
             # per worker still owns each query and no transaction stays open.
             startup_connection = ranges.connect()
-            app.state.nova_cd2.playback.ranges = app.state.strm.playback_ranges = ranges
+            app.state.strm.playback_ranges = ranges
+            if playback and playback.port:
+                playback.ranges = ranges
         except (OSError, sqlite3.Error) as error:
             log.warning('Local playback ranges unavailable (%s)', type(error).__name__)
     app.state.nova_cd2.apply()
@@ -103,7 +108,7 @@ async def lifespan(app):
     await app.state.nova_router.apply()
     app.state.startup_backfill = None
     app.state.startup_control = asyncio.Lock()
-    if app.state.strm.playback_ranges and app.state.om_cache:
+    if app.state.strm.playback_ranges and app.state.om_cache and playback and playback.port:
         try:
             app.state.startup_backfill = StartupBackfill(DATA, app.state.strm, app.state.nova_cd2.playback,
                                                         app.state.nova_router)

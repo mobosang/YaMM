@@ -32,9 +32,26 @@ type mediaBlock struct {
 	total, index int64
 	attachments  attachmentRegion
 	layout       string
+	p2           bool
 	omBytes      int64
 	mime, etag   string
 	expires      time.Time
+	// The P2 probe is scoped to a single playback. Protected by startupCache.mu.
+	probeUntil   time.Time
+	probeSession string
+}
+
+// Callers already key both blocks by the exact signed redirect. P2 has no
+// source ETag of its own. Only bytes at or after the unchanged first Cluster
+// may use the original object's validator for a continuation.
+func (b *mediaBlock) matchesHead(head *mediaBlock, start int64) bool {
+	if head == nil || b == nil || b.total != head.total {
+		return false
+	}
+	if head.p2 {
+		return start >= head.attachments.end
+	}
+	return b.etag == head.etag
 }
 
 var byteRange = regexp.MustCompile(`^bytes=([0-9]+)-([0-9]*)$`)
@@ -211,7 +228,7 @@ func (c *startupCache) loadBlock(ctx context.Context, file [32]byte, location st
 	c.mu.Lock()
 	if b != nil && start != 0 {
 		head := c.cachedLocked(headKey)
-		if head == nil || b.total != head.total || b.etag != head.etag || (parent != nil && head.index != start) {
+		if !b.matchesHead(head, start) || (parent != nil && head.index != start) {
 			b = nil
 		}
 	}
@@ -369,10 +386,14 @@ func (c *startupCache) serveRange(ctx context.Context, resp *http.Response, key 
 	if head == nil || start >= head.total || c.ctx.Err() != nil || ctx.Err() != nil {
 		return false
 	}
+	probe := head.p2 && c.p2Probe(head, start, end, trace)
 	if end < 0 || end >= head.total {
 		end = head.total - 1
 	}
 	front := head.attachments
+	if head.p2 && start < front.end {
+		return c.serveP2(ctx, resp, location, head, start, end)
+	}
 	if front.size > 0 {
 		if trace != nil {
 			trace.AttachmentBytes = front.size
@@ -406,12 +427,27 @@ func (c *startupCache) serveRange(ctx context.Context, resp *http.Response, key 
 		if joined {
 			result = "index_join"
 		}
-	case front.size > 0 && start >= front.end && end-front.end < startupHead:
-		// A bounded read can use the actual OneMedia Cluster prefix. Never
-		// turn an open-ended post-index seek back into a streaming proxy.
+	case probe || front.size > 0 && start >= front.end && end-front.end < startupHead:
 		base = front.end
-		b, _ = c.readyBlock(ctx, blockKey{key, base}, 0, false)
-		if b == nil || end-base >= int64(len(b.data)) || !bytes.HasPrefix(b.data, []byte{0x1f, 0x43, 0xb6, 0x75}) {
+		if probe {
+			// A cold start may have skipped the detail warmup. Both lookups
+			// are local only. Never prefetch a Cluster from the CDN.
+			b = c.cachedProbe(ctx, key, location, base, p2Cluster)
+			if b == nil || b.omBytes != p2Cluster || len(b.data) != p2Cluster {
+				return false
+			}
+			idx := c.cachedProbe(ctx, key, location, head.index, head.total-head.index)
+			if !idx.matchesHead(head, head.index) || int64(len(idx.data)) != head.total-head.index ||
+				!bytes.HasPrefix(idx.data, []byte{0x1c, 0x53, 0xbb, 0x6b}) {
+				return false
+			}
+		} else {
+			b, _ = c.readyBlock(ctx, blockKey{key, base}, 0, false)
+			if b == nil || end-base >= int64(len(b.data)) {
+				return false
+			}
+		}
+		if !bytes.HasPrefix(b.data, []byte{0x1f, 0x43, 0xb6, 0x75}) {
 			trace.result("passthrough")
 			return false
 		}
@@ -431,21 +467,34 @@ func (c *startupCache) serveRange(ctx context.Context, resp *http.Response, key 
 	default:
 		return false
 	}
-	if b == nil || b.total != head.total || b.etag != head.etag || start-base >= int64(len(b.data)) || c.ctx.Err() != nil || ctx.Err() != nil {
+	if !b.matchesHead(head, base) || start-base >= int64(len(b.data)) || c.ctx.Err() != nil || ctx.Err() != nil {
 		return false
 	}
 	prefix := b.data[start-base : min(end-base+1, int64(len(b.data)))]
 	if trace != nil {
 		trace.OMBytes = max(0, min(int64(len(prefix)), b.omBytes-(start-base)))
 	}
-	var body io.ReadCloser = io.NopCloser(bytes.NewReader(prefix))
+	var lead io.Reader = bytes.NewReader(prefix)
+	if probe {
+		lead = io.MultiReader(bytes.NewReader(prefix[:startupHead]),
+			&probeReader{ctx: ctx, src: bytes.NewReader(prefix[startupHead:])})
+	}
+	var body io.ReadCloser = io.NopCloser(lead)
 	if next := start + int64(len(prefix)); next <= end {
 		rest := &continuation{ctx: ctx, cache: c, location: location, next: next, end: end, total: b.total, etag: b.etag}
 		body = struct {
 			io.Reader
 			io.Closer
-		}{io.MultiReader(bytes.NewReader(prefix), rest), rest}
+		}{io.MultiReader(lead, rest), rest}
 	}
+	if head.p2 {
+		// Preserve b.etag for CDN If-Match above, never send it to the player.
+		b = head
+	}
+	return c.respondRange(resp, b, body, start, end, hit, result, trace)
+}
+
+func (c *startupCache) respondRange(resp *http.Response, b *mediaBlock, body io.ReadCloser, start, end int64, hit bool, result string, trace *traceSpan) bool {
 	resp.Body.Close()
 	resp.Body = body
 	resp.StatusCode = http.StatusPartialContent

@@ -22,6 +22,9 @@ func (c *startupCache) localBlock(ctx context.Context, location string, start, l
 	}
 	req.Header.Set("X-YaMM-Signature", fmt.Sprintf("%x", sha256.Sum256([]byte(location))))
 	req.Header.Set("X-YaMM-Range", fmt.Sprintf("%d-%d", start, start+length-1))
+	if start == 0 && validator == "" {
+		req.Header.Set("X-YaMM-P2", "1")
+	}
 	if validator != "" {
 		req.Header.Set("If-Match", validator)
 	}
@@ -30,6 +33,9 @@ func (c *startupCache) localBlock(ctx context.Context, location string, start, l
 		return nil
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusOK && start == 0 && validator == "" {
+		return verifiedP2(resp)
+	}
 	if resp.StatusCode == http.StatusNoContent && start == 0 && validator == "" {
 		return savedLayout(resp.Header)
 	}

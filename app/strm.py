@@ -987,6 +987,7 @@ class Strm:
         same = row['fingerprint'] == fingerprint and not hash_changed
         pointer_data = (destination + '\n').encode()
         startup_ranges = None
+        analysis = None
         layout = None
         staging = None
         try:
@@ -1084,6 +1085,7 @@ class Strm:
                     self.update(plan_id, source, probe_key=probe_key, probe_status='reading', probe_bytes=None, probe_result='')
                     result = await self.read_media(run_id, drive, entry, config['probe_mib'], counts, catalog.kind)
                     startup_ranges = result.pop('_startup', None)
+                    analysis = result.pop('_analysis', None)
                     if self.transient_probe(result):
                         result = {**result, 'attempts': attempts + 1}
                         if attempts < len(PROBE_RETRY_DELAYS):
@@ -1112,8 +1114,16 @@ class Strm:
                 raise Review('CD2 文件在生成期间发生变化')
             if (startup_ranges and self.playback_ranges and entry.optical_hash
                     and check.optical_hash == entry.optical_hash):
-                await asyncio.to_thread(self.playback_ranges.put, entry.optical_hash, entry.size, startup_ranges,
-                                        layout=layout)
+                observation = analysis.info if analysis and analysis.prefix is None else None
+                stored = await asyncio.to_thread(self.playback_ranges.put, entry.optical_hash, entry.size,
+                                                 startup_ranges, layout=layout, observation=observation)
+                if stored == 'stored' and observation:
+                    analysis = None
+            if (analysis and self.playback_ranges and entry.optical_hash
+                    and check.optical_hash == entry.optical_hash and check.size == entry.size):
+                with suppress(sqlite3.Error, OSError):
+                    await asyncio.to_thread(self.playback_ranges.record_analysis, entry.optical_hash,
+                                            entry.size, analysis)
             if previous:
                 await self.transfer_ownership(plan_id, config, drive, previous, source)
                 owned = json.loads(previous['artifacts'])

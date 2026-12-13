@@ -232,8 +232,8 @@ def tiny_mp4():
 
 
 class SparseMKV:
-    """Serve the headers of an 80 MiB MKV without allocating the attachment body."""
-    def __init__(self):
+    """Serve MKV headers without allocating the attachment body."""
+    def __init__(self, attachment_bytes=57_561_512):
         def el(tag, payload):
             return bytes.fromhex(tag) + struct.pack('>I', 0x10000000 | len(payload)) + payload
         ebml = el('1a45dfa3', el('4282', b'matroska') + el('4287', b'\x04') + el('4285', b'\x02'))
@@ -242,14 +242,14 @@ class SparseMKV:
         video = el('b0', bytes.fromhex('0780')) + el('ba', bytes.fromhex('0438'))
         tracks = el('1654ae6b', el('ae', track + el('e0', video)))
         head = ebml + bytes.fromhex('1853806701ffffffffffffff') + el('114d9b74', b'') + info + tracks
-        attachment = bytes.fromhex('1941a469') + struct.pack('>I', 0x10000000 | 57_561_512)
+        attachment = bytes.fromhex('1941a469') + struct.pack('>I', 0x10000000 | attachment_bytes)
         cluster = bytes.fromhex('1f43b67501ffffffffffffff') + el('e7', b'\0')
         self.offset = len(head)
-        self.first = len(head) + len(attachment) + 57_561_512
+        self.first = len(head) + len(attachment) + attachment_bytes
         self.chunks = [(0, head + attachment), (self.first, cluster)]
 
     def __len__(self):
-        return SIZE
+        return max(SIZE, self.first + (24 << 20))
 
     def __getitem__(self, span):
         data = bytearray(span.stop - span.start)
@@ -308,6 +308,42 @@ class ProbeProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(end < 256*1024 or start >= data.first for start, end in reads))
         self.assertTrue(any(start == data.first and segment.startswith(data.chunks[1][1])
                             for start, segment, _ in result['_startup']))
+
+    async def test_large_mkv_layout_reuses_identical_onemedia_requests(self):
+        for size in (60 << 20, 100 << 20, (100 << 20)+1, 128 << 20):
+            data = SparseMKV(size)
+            reads, process, payload = await self.probe_server(data, 'mkv')
+            payload['Budget'] = 256 * 1024
+            runs = []
+            for analyze in (False, True):
+                reads.clear()
+                payload['AnalyzeLayout'] = analyze
+                with patch('app.strm_metadata.wait_guangya_send') as gate:
+                    process.stdin.write((json.dumps(payload)+'\n').encode())
+                    await process.stdin.drain()
+                    result = await asyncio.wait_for(Probe._receive(process, payload), 10)
+                self.assertEqual(result['state'], 'ok')
+                self.assertEqual(gate.await_count, len(reads))
+                self.assertTrue(all(end < 256*1024 or start >= data.first for start,end in reads))
+                runs.append((list(reads), result['bytes']))
+            self.assertEqual(runs[0], runs[1])
+            analysis = result['_analysis']
+            self.assertEqual(analysis.info['attachmentBytes'], size)
+            self.assertEqual(analysis.info['clusterOffset'], data.first)
+            self.assertEqual(analysis.info['state'], 'unverified')
+            self.assertIsNone(analysis.prefix)
+
+    async def test_non_mkv_layout_without_startup_export(self):
+        reads, process, payload = await self.probe_server(tiny_mp4(), 'mp4')
+        payload.update(ExportRanges=False, AnalyzeLayout=True)
+        with patch('app.strm_metadata.wait_guangya_send') as gate:
+            process.stdin.write((json.dumps(payload)+'\n').encode())
+            await process.stdin.drain()
+            result = await asyncio.wait_for(Probe._receive(process, payload), 10)
+        self.assertEqual(gate.await_count, len(reads))
+        self.assertEqual(result['_analysis'].info['format'], 'ISO BMFF')
+        self.assertIsNone(result['_analysis'].prefix)
+        self.assertNotIn('_startup', result)
 
     async def test_real_probe_two_jobs_raw_bytes_and_shared_slots(self):
         data = tiny_mp4()

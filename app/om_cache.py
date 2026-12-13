@@ -556,6 +556,8 @@ class OMCache:
         terms, values = [], []
         if startup_only and startup_db is not None:
             terms.append("""EXISTS (SELECT 1 FROM spans WHERE key =
+                om_entries.hash_type || ':' || om_entries.sha1 || ':' || om_entries.size
+                UNION ALL SELECT 1 FROM p2_plans WHERE key =
                 om_entries.hash_type || ':' || om_entries.sha1 || ':' || om_entries.size)""")
         elif startup_only:
             terms.append("""(sha1,hash_type,size) IN (SELECT json_extract(value,'$[0]'),

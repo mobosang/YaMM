@@ -149,11 +149,24 @@ static async Task<string> ProbeOneAsync(HttpClient client, Input input)
             chapters,
             mkvLayout = layout.attachmentOffset.HasValue || layout.clusterOffset.HasValue ? layout : null,
         });
-        if (input.ExportRanges && consistent)
+        if ((input.ExportRanges || input.AnalyzeLayout) && consistent)
         {
             // Send only bytes already validated by this probe. Keep binary data
             // outside the metadata JSON and out of the shared OM service.
             var output = Console.OpenStandardOutput();
+            // A whole-file proof is optional. Never call ReadRange to fill a
+            // gap. The receiver rechecks the optical hash before using it.
+            if (input.AnalyzeLayout && input.ExportRanges && bytes == input.Size
+                && input.Size is >= (2 << 20) and <= (128 << 20)
+                && media.AsyncDemuxer is MatroskaAsyncDemuxer && cache.Count > 0 && cache[0].Start == 0
+                && cache[^1].End == input.Size)
+            {
+                Console.WriteLine(JsonSerializer.Serialize(new { packet = "complete", length = input.Size }));
+                await Console.Out.FlushAsync();
+                foreach (var chunk in cache)
+                    await output.WriteAsync(chunk.Data);
+                await output.FlushAsync();
+            }
             int remaining = 2304 * 1024, packets = 0;
             foreach (var chunk in cache)
             {
@@ -161,6 +174,7 @@ static async Task<string> ProbeOneAsync(HttpClient client, Input input)
                 long headEnd = Math.Min(input.Size, 256 * 1024);
                 long tailStart = Math.Max(headEnd, input.Size - 16 * 1024 * 1024);
                 await ExportAsync(chunk, 0, headEnd);
+                if (!input.ExportRanges) continue;
                 // Preserve an already-read media prefix, never the intervening fonts.
                 if (layout.attachmentBytes >= 8 * 1024 * 1024 && layout.clusterOffset is long first && first < tailStart)
                     await ExportAsync(chunk, first, first + Math.Min(tailStart - first, 256 * 1024));
@@ -355,7 +369,7 @@ static async Task<string> ProbeOneAsync(HttpClient client, Input input)
 }
 
 sealed record Input(Uri Url, long Size, long Budget, Dictionary<string, string> Headers,
-                    bool Pace = false, bool ExportRanges = false);
+                    bool Pace = false, bool ExportRanges = false, bool AnalyzeLayout = false);
 sealed record CachedChunk(long Start, byte[] Data)
 {
     public long End => Start + Data.Length;

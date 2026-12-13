@@ -119,12 +119,25 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
     async def test_authorized_go_redirect_recovers_layout_without_media_bytes(self):
         await self.run_go_range(layout=True)
 
-    async def run_go_range(self, *, layout):
+    @unittest.skipUnless(find_dataplane_binary(), 'packaged Go router required')
+    async def test_authorized_go_p2_uses_verified_font_subset_only_for_exact_link(self):
+        from tests.test_p2 import movie
+        await self.run_go_range(layout=False, original=movie())
+
+    async def run_go_range(self, *, layout, original=None):
         cache = self.links.ranges = PlaybackRanges(Path(self.tmp.name)/'ranges.sqlite3')
         digest = (3,'1'*40)
         data = b'abcd' * 65536
         size = 1 << 24
-        if not layout:
+        if original:
+            from app.mkv_p2 import verify
+            size = len(original)
+            digest = (2, hashlib.sha1(original).hexdigest())
+            proof = verify(original)
+            self.assertIsNotNone(proof.prefix)
+            data = proof.prefix
+            cache.record_analysis(digest, size, proof)
+        elif not layout:
             cache.put(digest, size, [(0, data, '"v1"')])
         self.store.execute("UPDATE strm_items SET fingerprint=?,om_hash=? WHERE source=?",
                            (json.dumps(['100',size,'mod']), json.dumps(digest),EP1))
@@ -170,9 +183,17 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await http.post(gate,headers=headers)).status_code,204)
                 self.assertEqual(cache.catalog(), {})
             for token,expected in [('denied',403), ('ok',302 if layout else 206), ('new',302)]:
-                result = await http.get(url,headers={'X-Emby-Token':token,'Range':'bytes=0-' if layout else 'bytes=13-32800'})
+                interval = 'bytes=0-' if layout else 'bytes=13-32800'
+                if original:
+                    interval = f'bytes=0-{len(data)-1}'
+                result = await http.get(url,headers={'X-Emby-Token':token,'Range':interval})
                 self.assertEqual(result.status_code,expected)
-                if expected==206:
+                if original and expected == 206:
+                    self.assertEqual(result.content, data)
+                    self.assertIn(b'Used.ttf', data)
+                    self.assertNotIn(b'Free.ttf', data)
+                    self.assertEqual(result.headers['content-range'], f'bytes 0-{len(data)-1}/{size}')
+                elif expected==206:
                     self.assertEqual(result.content,data[13:32801])
                 elif expected==302 and token=='ok':
                     self.assertEqual(result.headers['location'], authorized)
@@ -182,7 +203,10 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((hit['status'],hit['result'],hit['attachment_bytes']), (302,'attachment_direct',9500000))
         else:
             hit, = [e for e in events if e['status']==206]
-            self.assertEqual(hit['bytes'],32801-13)
+            if original:
+                self.assertEqual((hit['bytes'], hit['result']), (len(data), 'p2_hit'))
+            else:
+                self.assertEqual(hit['bytes'],32801-13)
             self.assertEqual(hit['om_bytes'],hit['bytes'])
         self.assertFalse(any(e['route']=='cdn' for e in events))
 

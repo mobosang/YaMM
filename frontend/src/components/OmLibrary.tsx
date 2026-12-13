@@ -1,6 +1,6 @@
 import * as React from "react"
 import { createPortal } from "react-dom"
-import { Search, Settings2 } from "lucide-react"
+import { ChevronDown, Search, Settings2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
@@ -10,6 +10,18 @@ import { api, fmtBytes, fmtTime } from "@/lib/api"
 
 type CacheQuery = { page: number; filters: URLSearchParams }
 type StartupStats = { files: number; bytes: number; capacity: number; layouts: number }
+type LayoutAnalysis = {
+  format: string
+  state: "ready" | "original" | "unverified"
+  reason: string
+  attachmentBytes?: number
+  attachmentOffset?: number
+  clusterOffset?: number
+  savedBytes?: number
+  requiredFonts?: string[]
+  skippedRanges?: [number, number][]
+  attachments?: { name?: string; mime?: string; size?: number; sha256?: string; offset: number }[]
+}
 type CachePage = {
   available?: boolean
   page: number
@@ -27,6 +39,7 @@ type CachePage = {
     assets: string[]
     startup?: { head_bytes: number; tail_bytes: number; cluster_bytes?: number; stored_bytes: number; segments: number; last_used: number | null; expires_at: number | null } | null
     mkv_layout?: { attachmentOffset?: number; attachmentBytes?: number; clusterOffset?: number } | null
+    analysis?: LayoutAnalysis
     hits: number
     last_used: number | null
   }[]
@@ -43,6 +56,47 @@ function binarySize(size: number) {
   if (size < 1048576) return Number((size / 1024).toFixed(1)) + " KiB"
   if (size >= 1073741824) return Number((size / 1073741824).toFixed(2)) + " GiB"
   return Number((size / 1048576).toFixed(2)) + " MiB"
+}
+
+const originalReasons: Record<string, string> = {
+  other_format: "无需处理 MKV 附件", partial_header: "文件头信息不完整",
+  dependencies: "未能确认完整的字幕和字体依赖", no_front: "首个音视频块之前没有附件",
+  fingerprint: "读取内容与光鸭文件指纹不一致，未保存片段",
+  small: "前置附件小于 2 MiB", low_gain: "预计可跳过的数据不足 2 MiB",
+  large_prefix: "保留字体后文件头仍超过 2 MiB", capacity: "本机缓存空间不足",
+  evicted: "本机 P2 片段已移除",
+}
+
+function LayoutDetails({ info }: { info: LayoutAnalysis }) {
+  const [expanded, setExpanded] = React.useState(false)
+  const ready = info.state === "ready"
+  const format = info.format === "other" ? "其他格式" : info.format
+  const skipped = new Set(info.skippedRanges?.map(([offset]) => offset))
+  return (
+    <div className="mt-1 text-xs text-muted-foreground">
+      <button type="button" className="flex items-center gap-1 py-1 text-left hover:text-foreground"
+        aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        <span>{format}{!!info.attachmentBytes && <> 前置附件 {binarySize(info.attachmentBytes)}</>} ·{" "}
+          {ready ? <span className="font-medium text-emerald-600">P2 可用</span> : "保留原片"}</span>
+        <ChevronDown className={expanded ? "size-3 shrink-0 rotate-180" : "size-3 shrink-0"} />
+      </button>
+      {expanded && <div className="grid gap-1.5 pb-1 pl-3 [overflow-wrap:anywhere]">
+        {ready ? <>
+          <span>可跳过 {binarySize(info.savedBytes ?? 0)} · 保留 {info.requiredFonts?.length} 个字体</span>
+          <span>仅光鸭原生取链可用，实际读取量取决于播放器。</span>
+        </> : <span>{originalReasons[info.reason] ?? "无法确认附件依赖"}</span>}
+        {!!info.attachmentOffset && <span>附件起点 {info.attachmentOffset.toLocaleString()} 字节</span>}
+        {!!info.clusterOffset && <span>首块位于 {binarySize(info.clusterOffset)}</span>}
+        {!!info.attachments?.length && <div className="max-h-48 space-y-1 overflow-auto">
+          {!ready && <span>以下仅列出已读取的附件</span>}
+          {info.attachments.map(file => <div key={file.offset} title={file.sha256}>
+            {ready && <span>{skipped.has(file.offset) ? "跳过" : "保留"} · </span>}
+            {file.name || "未读取名称"}{file.size != null && <> · {binarySize(file.size)}</>}
+          </div>)}
+        </div>}
+      </div>}
+    </div>
+  )
 }
 
 function StartupSettings({ initial, close, refresh }: {
@@ -62,8 +116,8 @@ function StartupSettings({ initial, close, refresh }: {
     const question = saving
       ? excess > 0 && `缩小容量将按最近使用时间移除至少 ${binarySize(excess)} 的起播片段。确认保存？`
       : target === "spans"
-        ? "确认清空本机起播片段并停止补读？MKV 布局、直链、OM 媒体资料及原片都会保留。"
-        : "确认清空本机 MKV 布局？起播片段、直链和原片都会保留。"
+        ? "确认清空本机起播片段（含 P2）并停止补读？附件分析、直链、OM 媒体资料及原片都会保留。"
+        : "确认清空本机布局、附件分析及对应的 P2 片段？普通起播片段、直链和原片都会保留。"
     if (question && !window.confirm(question)) return
     setBusy(true)
     setError("")
@@ -106,7 +160,7 @@ function StartupSettings({ initial, close, refresh }: {
           <Button variant="outline" size="sm" disabled={busy} onClick={() => submit("spans")}>清空片段</Button>
         </div>
         <div className="flex items-center justify-between gap-2">
-          <span>MKV 布局 · {stats.layouts.toLocaleString("zh-CN")} 条</span>
+          <span>布局与附件分析 · {stats.layouts.toLocaleString("zh-CN")} 条</span>
           <Button variant="outline" size="sm" disabled={busy || !stats.layouts} onClick={() => submit("layouts")}>清空布局</Button>
         </div>
         <p className="text-xs text-muted-foreground">布局按文件指纹永久保存，单独计数。上述操作只影响本机起播缓存。</p>
@@ -319,8 +373,9 @@ export function OmLibrary({ refresh }: { refresh: number }) {
                         {item.startup.expires_at ? `有效至 ${fmtTime(item.startup.expires_at)}` : "永久保留"}
                         {!!item.startup.last_used && ` · 最近使用 ${fmtTime(item.startup.last_used)}`}
                       </div>
-                    </> : <span className="text-muted-foreground">{data.local_startup ? "未缓存片段" : "暂不可用"}</span>}
-                    {!!item.mkv_layout?.attachmentBytes && (
+                    </> : item.analysis?.state === "ready" ? <span>已缓存 P2 片段</span> :
+                      <span className="text-muted-foreground">{data.local_startup ? "未缓存片段" : "暂不可用"}</span>}
+                    {item.analysis ? <LayoutDetails info={item.analysis} /> : !!item.mkv_layout?.attachmentBytes && (
                       <div className="mt-1 text-[11px] text-muted-foreground" title={`附件起始偏移 ${item.mkv_layout.attachmentOffset} 字节`}>
                         MKV 前置附件 {binarySize(item.mkv_layout.attachmentBytes)}
                         {item.mkv_layout.clusterOffset != null && <> · 首块位于 {binarySize(item.mkv_layout.clusterOffset)}</>}

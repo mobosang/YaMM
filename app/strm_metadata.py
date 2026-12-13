@@ -11,7 +11,9 @@ from xml.etree import ElementTree as ET
 import httpx
 
 from .cd2 import DriveError, wait_guangya_send
-from .om_cache import identity_key
+from .attachment_layout import inspect_layout, prefix_of
+from .mkv_p2 import Analysis, fingerprints, verify
+from .om_cache import identity_key, mkv_layout
 from .organizer_lookup import LookupError, TMDB
 from .organizer_rules import Review, TMDB_TAG, parse_name
 
@@ -74,8 +76,9 @@ class Probe:
         return {'Url': link.directUrl, 'Size': size, 'Budget': budget, 'Headers': headers}
 
     @staticmethod
-    async def _receive(process, payload):
+    async def _receive(process, payload, optical_hash=None):
         ranges, exported = [], 0
+        complete = None
         while True:
             result = json.loads(await process.stdout.readline())
             if not isinstance(result, dict):
@@ -85,7 +88,13 @@ class Probe:
                 await wait_guangya_send()
                 process.stdin.write(b'ok\n')
                 await process.stdin.drain()
-            elif packet == 'range' and payload['ExportRanges']:
+            elif packet == 'complete' and payload.get('AnalyzeLayout'):
+                length = result.get('length')
+                if (complete is not None or type(length) is not int or length != payload['Size']
+                        or not 2*MIB <= length <= min(payload['Budget'], 128*MIB)):
+                    raise ValueError
+                complete = await process.stdout.readexactly(length)
+            elif packet == 'range' and (payload['ExportRanges'] or payload.get('AnalyzeLayout')):
                 offset, length = result.get('start'), result.get('length')
                 if (type(offset) is not int or type(length) is not int or offset < 0 or length <= 0
                         or offset + length > payload['Size'] or len(ranges) >= 128
@@ -99,7 +108,28 @@ class Probe:
                         or result.get('state') not in ('ok', 'failed', 'timeout', 'limit')):
                     raise ValueError
                 if ranges and result['state'] == 'ok':
-                    result['_startup'] = ranges
+                    if payload['ExportRanges']:
+                        result['_startup'] = ranges
+                    if payload.get('AnalyzeLayout'):
+                        hint = mkv_layout(result.get('mkvLayout'), payload['Size'])
+                        info = inspect_layout(prefix_of(ranges), payload['Size'], hint)
+                        # Chapters can be indexed before Attachments. Fill gaps
+                        # from the actual prefix without repeating a CDN read.
+                        if info.get('attachmentBytes'):
+                            result['mkvLayout'] = {k: info[k] for k in (
+                                'attachmentOffset', 'attachmentBytes', 'attachmentEnd', 'clusterOffset') if k in info}
+                        result['_analysis'] = Analysis(info)
+                        if (complete is not None and optical_hash and result['bytes'] == len(complete)
+                                and info.get('attachmentBytes', 0) >= 2*MIB):
+                            kind, digest = optical_hash
+                            if (await asyncio.to_thread(fingerprints, complete)).get(kind) == digest:
+                                result['_analysis'] = await asyncio.to_thread(verify, complete)
+                            else:
+                                # No part of this object belongs under the requested hash.
+                                result.pop('_startup', None)
+                                result.pop('mkvLayout', None)
+                                result['_analysis'] = Analysis(dict(format='MKV', state='original',
+                                                                    reason='fingerprint'))
                 return result
 
     async def read(self, drive, entry, limit):
@@ -113,7 +143,8 @@ class Probe:
             host = urlsplit(link.directUrl).hostname or ''
             gy = (host in CDN_SUFFIXES[:2] or host.endswith(('.guangyacdn.com', '.guangyapan.com'))
                   or getattr(drive, 'uses_guangya', lambda p: False)(entry.path))
-            payload.update(Pace=gy, ExportRanges=bool(gy and self.export_ranges and entry.optical_hash))
+            payload.update(Pace=gy, ExportRanges=bool(gy and self.export_ranges and entry.optical_hash),
+                           AnalyzeLayout=True)
         except (DriveError, ValueError):
             return {'state': 'link_error', 'bytes': 0}
         async with self._lock:
@@ -124,7 +155,7 @@ class Probe:
             try:
                 process.stdin.write((json.dumps(payload, separators=(',', ':')) + '\n').encode())
                 await asyncio.wait_for(process.stdin.drain(), timeout=5)
-                return await asyncio.wait_for(self._receive(process, payload), timeout=32)
+                return await asyncio.wait_for(self._receive(process, payload, entry.optical_hash), timeout=32)
             except (ValueError, OSError, EOFError, DriveError):
                 await self.close()
                 return {'state': 'failed', 'bytes': None}
