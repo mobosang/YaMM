@@ -34,11 +34,12 @@ func verifiedP2(resp *http.Response) *mediaBlock {
 	inside := false
 	for pos, step := 0, 0; pos < len(data) && step < 256; step++ {
 		id, l, size := ebmlHeader(data[pos:])
-		if l == 0 || (step == 0 && id != 0x1a45dfa3) || id == 0x1f43b675 {
+		if l == 0 || (step == 0 && id != ebmlHeaderID) || id == mkvCluster {
 			return nil
 		}
+		elementStart := pos
 		pos += l
-		if id == 0x18538067 && !inside {
+		if id == mkvSegment && !inside {
 			if size >= 0 && size != total-int64(pos) {
 				return nil
 			}
@@ -48,13 +49,13 @@ func verifiedP2(resp *http.Response) *mediaBlock {
 		if size < 0 || size > n-int64(pos) {
 			return nil
 		}
-		if inside && id == 0x1941a469 {
+		if inside && id == mkvAttachments {
 			end := pos + int(size)
-			if pos > startupHead || size == 0 || end >= len(data) {
+			if elementStart > startupHead || size == 0 || end >= len(data) {
 				return nil
 			}
 			void, width, padding := ebmlHeader(data[end:])
-			if void != 0xec || end+width != len(data) || padding != first-n {
+			if void != ebmlVoidID || end+width != len(data) || padding != first-n {
 				return nil
 			}
 			return &mediaBlock{data: data, total: total, index: tailIndex(data, total), omBytes: n,
@@ -67,6 +68,23 @@ func verifiedP2(resp *http.Response) *mediaBlock {
 }
 
 const p2Cluster = 1 << 20
+
+// An open-ended P2 seek needs both windows. A cold cache must never turn
+// either local lookup into a CDN read.
+func (c *startupCache) localP2Cluster(ctx context.Context, key [32]byte, location string, head *mediaBlock) *mediaBlock {
+	first := head.attachments.end
+	cluster := c.cachedProbe(ctx, key, location, first, p2Cluster)
+	if !cluster.matchesHead(head, first) || cluster.omBytes != p2Cluster ||
+		len(cluster.data) != p2Cluster || !hasElementID32(cluster.data, mkvCluster) {
+		return nil
+	}
+	length := head.total - head.index
+	index := c.cachedProbe(ctx, key, location, head.index, length)
+	if !index.matchesHead(head, head.index) || int64(len(index.data)) != length || !hasElementID32(index.data, mkvCues) {
+		return nil
+	}
+	return cluster
+}
 
 // SenPlayer can keep a read outstanding past its 256 KiB logical seek.
 // Keep supplying small chunks while the player decides to seek. An idle
@@ -142,13 +160,13 @@ func (c *startupCache) serveP2(ctx context.Context, resp *http.Response, locatio
 		io.Closer
 	}{io.MultiReader(readers...), closer}
 	// Don't advertise the original ETag on the alternate representation.
-	return c.respondRange(resp, b, body, start, end, true, "p2_hit", trace)
+	return c.respondRange(resp, b, body, start, end, rangeOutcome{hit: true, result: "p2_hit", trace: trace})
 }
 
 // Only the first open seek following a P2 header can be the player's media
 // probe. The head belongs to this exact token, item, version and signed URL.
 // Consume on ANY subsequent range so a later seek cannot become a proxy.
-func (c *startupCache) p2Probe(head *mediaBlock, start, end int64, trace *traceSpan) bool {
+func (c *startupCache) advanceP2Probe(head *mediaBlock, start, end int64, trace *traceSpan) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := time.Now()

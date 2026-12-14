@@ -24,7 +24,7 @@ from app.organizer import Organizer
 from app.organizer_lookup import ARCHIVE_DETAIL_FIELDS, ARCHIVE_DETAIL_PARTS
 from app.store import Store
 from app.strm import Strm, StrmSettings
-from app.strm_metadata import mediainfo, nfo
+from app.strm_metadata import ProbeResult, mediainfo, nfo
 from test_organizer import ARCHIVE, FakeDrive, RETIRED, RULES, SOURCE
 
 
@@ -218,6 +218,67 @@ class OMRemoteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[0]['assets'], {})
         self.assertEqual(set(calls[1]['assets']), set(ASSETS))
         self.assertNotIn('private-', json.dumps(calls))
+
+    async def test_artwork_repair_cannot_complete_or_drop_partial_media(self):
+        self.cache.put(KEY, 'local.strm', ASSETS, incomplete=True)
+        record = self.cache.lookup_resource(*KEY[:3], for_upload=True)
+        poster = record['assets']['poster']
+        (self.cache.blobs / poster[:2] / poster).unlink()
+        paths = []
+
+        def respond(request):
+            paths.append(request.url.path)
+            if request.url.path.endswith('/lookup'):
+                return httpx.Response(200, json={'resource': record})
+            return httpx.Response(200, content=ASSETS['poster'])
+
+        peer = self.connect(respond)
+        self.assertFalse(await peer.fill(KEY, 'local.strm', need_media=True))
+        self.assertTrue(await peer.fill(KEY, 'local.strm'))
+        self.assertEqual(paths, ['/api/om-cache/lookup', '/api/om-cache/assets/' + poster])
+        self.assertEqual(self.cache.media_with_state(*KEY[:3]), (ASSETS['mediainfo'], True))
+        self.assertEqual(self.cache.read(self.cache.lookup(KEY)), ASSETS)
+
+    async def test_local_completion_during_remote_fill_wins_even_if_digest_unchanged(self):
+        self.cache.put(KEY, 'local.strm', ASSETS, incomplete=True)
+        record = self.cache.lookup_resource(*KEY[:3])
+        original = record['assets']['mediainfo']
+        data = b'[{"MediaSourceInfo":{},"Chapters":[]}]'
+        record['assets']['mediainfo'] = hashlib.sha256(data).hexdigest()
+
+        def respond(request):
+            if request.url.path.endswith('/lookup'):
+                return httpx.Response(200, json={'resource': record})
+            self.assertTrue(self.cache.complete_media(KEY, ASSETS['mediainfo'], original))
+            return httpx.Response(200, content=data)
+
+        peer = self.connect(respond)
+        self.assertTrue(await peer.fill(KEY, 'local.strm', need_media=True))
+        self.assertEqual(self.cache.media_with_state(*KEY[:3]), (ASSETS['mediainfo'], False))
+        self.assertFalse(await peer.fill(KEY, 'local.strm', need_media=True))
+
+    async def test_partial_probe_stays_local_until_completion_even_with_identical_bytes(self):
+        calls = []
+
+        def publish(request):
+            if request.method == 'GET':
+                return httpx.Response(200, json={'resource': None})
+            calls.append(json.loads(request.content))
+            return httpx.Response(204)
+
+        peer = self.connect(publish, writer=True)
+        await confirmed(self.cache)
+        self.cache.put(KEY, 'file.strm', ASSETS, incomplete=True)
+        self.assertTrue(await peer.publish_next())
+        self.assertEqual(set(calls[0]['assets']), {'nfo', 'poster'})
+        self.assertNotIn('partial_mediainfo', calls[0])
+        self.assertEqual(self.cache.lookup_mediainfo(*KEY[:3]), ASSETS['mediainfo'])
+        self.assertFalse(await peer.publish_next())
+        digest = self.cache.lookup(KEY)['mediainfo']
+        self.assertTrue(self.cache.complete_media(KEY, ASSETS['mediainfo'], digest))
+        self.assertTrue(await peer.publish_next())
+        self.assertEqual(calls[1]['assets']['mediainfo'], digest)
+        self.assertFalse(await peer.publish_next())
 
     async def test_confirmed_remote_hit_never_echoes_even_later_assets(self):
         remote = OMCache(self.root / 'peer')
@@ -415,10 +476,14 @@ class OMRemoteTests(unittest.IsolatedAsyncioTestCase):
         for _ in range(2):
             self.assertEqual(await self.cache.resolve_for_archive(3, 'b' * 40, 9000), (None, None))
         self.assertEqual(default_writer.retry_at, 0)
-        self.cache.put(KEY, 'private.strm', ASSETS)
+        self.cache.put(KEY, 'private.strm', ASSETS, incomplete=True)
         async with httpx.AsyncClient(base_url=url, trust_env=False) as client:
             client.headers['Authorization'] = 'Bearer ' + READ
             params = dict(hash_type=KEY[0], sha1=KEY[1], size=KEY[2])
+            reply = await client.get('/api/om-cache/lookup', params=params)
+            self.assertEqual(set(reply.json()['resource']['assets']), {'nfo', 'poster'})
+            self.assertEqual(reply.json(), {'resource': self.cache.lookup_resource(*KEY[:3], for_upload=True)})
+            self.assertTrue(self.cache.complete_media(KEY, ASSETS['mediainfo'], self.cache.lookup(KEY)['mediainfo']))
             reply = await client.get('/api/om-cache/lookup', params=params)
             self.assertEqual(reply.json(), {'resource': self.cache.lookup_resource(*KEY[:3])})
             self.assertNotIn('private.strm', reply.text)
@@ -474,8 +539,8 @@ class OMRemoteTests(unittest.IsolatedAsyncioTestCase):
             strm.http, strm.om = http, self.cache
             strm.drive = lambda *_: drive
             strm.probe.available = lambda: True
-            strm.probe.read = AsyncMock(return_value=dict(state='ok', bytes=2048, container='mkv', ticks=123000,
-                tracks=[dict(type='Video', codec='hevc', width=1920, height=1080)]))
+            strm.probe.read = AsyncMock(return_value=ProbeResult(dict(state='ok', bytes=2048, container='mkv', ticks=123000,
+                tracks=[dict(type='Video', codec='hevc', width=1920, height=1080)])))
             plan = strm.save(StrmSettings(name='A', source=ARCHIVE, mount='/library', output='test', probe=True))
             strm.start(plan)
             await strm.running

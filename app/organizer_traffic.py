@@ -585,10 +585,10 @@ class OrganizerTraffic:
             ):
                 organized_map[rec['plan_id'], rec['destination']] = rec['organized_at']
             for rec in self.store.rows(
-                f"""SELECT r.plan_id, a.source, COALESCE(SUM(a.bytes), 0) AS bytes, COUNT(*) AS reads,
+                f"""SELECT COALESCE(a.plan_id,r.plan_id) AS plan_id, a.source, COALESCE(SUM(a.bytes), 0) AS bytes, COUNT(*) AS reads,
                     SUM(a.bytes IS NULL) AS unknown
-                    FROM strm_onemedia_reads a JOIN strm_runs r ON r.id=a.run_id
-                    WHERE a.source IN ({placeholders}) GROUP BY r.plan_id,a.source""", paths,
+                    FROM strm_onemedia_reads a LEFT JOIN strm_runs r ON r.id=a.run_id
+                    WHERE a.source IN ({placeholders}) GROUP BY COALESCE(a.plan_id,r.plan_id),a.source""", paths,
             ):
                 onemedia_map[rec['plan_id'], rec['source']] = rec
         link_cache_available = link_cache is not None

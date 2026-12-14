@@ -1,29 +1,58 @@
 """Local-only OneMedia spans. A content hash alone is never a read capability."""
 from contextlib import closing
 import hashlib
-import json
 import logging
 from pathlib import Path
 import re
 import sqlite3
 from threading import Lock
 import time
+from typing import NamedTuple
 
-from .om_cache import fingerprint_sha1, mkv_layout
-from .attachment_layout import inspect_layout, prefix_of
+from .om_cache import fingerprint_sha1, json_object, mkv_layout
+from .attachment_layout import (CLUSTER_ID, HEAD, LARGE_ATTACHMENT, MAX_SPANS, MIB,
+                                SPAN_LIMIT, TAIL, inspect_layout, prefix_of)
+from . import playback_plans
 
 log = logging.getLogger(__name__)
-HEAD = 256 * 1024
-LARGE_ATTACHMENT = 8 * 1024 * 1024
 LAYOUT = re.compile(r'[0-9]{1,19}(?::[0-9]{1,19}){3}')
-TAIL = 16 * 1024 * 1024
-LIMIT = 2048 * 1024 * 1024
-MIB = 1024 * 1024
-SPAN_LIMIT = HEAD + 2*MIB
+LIMIT = 2048 * MIB
 MAX_MIB = (2**63 - 1) // MIB
 # SQLite substr is 1-based. content_key uses a one-digit kind and a 40-digit SHA-1.
 SIZE_FIELD = len('2:' + '0' * 40 + ':') + 1
 ETAG = re.compile(r'"[!#-~]{1,240}"')
+
+
+class ByteSpan(NamedTuple):
+    """Original bytes and their optional strong validator at a file offset."""
+    offset: int
+    data: bytes
+    etag: str | None = ''
+
+
+class ProbeSource(NamedTuple):
+    """Keep the exact serialized STRM values for later identity checks."""
+    plan_id: int
+    path: str
+    fingerprint: str
+    om_hash: str
+
+    @classmethod
+    def from_item(cls, item):
+        return cls(item['plan_id'], item['source'], item['fingerprint'], item['om_hash'])
+
+
+class LinkBinding(NamedTuple):
+    key: str
+    size: int
+    native: bool
+    expires: float
+    source: ProbeSource | None
+
+
+def startup_enabled(router):
+    """Check the router settings. Each caller also guards its own service prerequisites."""
+    return bool(router.get('enabled') and router.get('startup_acceleration', True))
 
 
 def content_key(optical_hash, size):
@@ -32,6 +61,24 @@ def content_key(optical_hash, size):
     kind, digest = optical_hash
     digest = fingerprint_sha1(kind, digest, size)
     return f'{kind}:{digest}:{size}' if digest else None
+
+
+def span_etag(spans, *, for_probe=False):
+    """Return the common strong validator, '' for untagged bytes, or None for conflicts.
+
+    Only the local probe may mix checksummed untagged bytes with a strong tag.
+    """
+    tag = None
+    for _, _, value in spans:
+        value = value or ''
+        if for_probe and not value:
+            continue
+        if value and (not isinstance(value, str) or not ETAG.fullmatch(value)):
+            return None
+        if tag is not None and value != tag:
+            return None
+        tag = value
+    return tag or ''
 
 
 def valid_layout(layout, size, tag):
@@ -43,6 +90,78 @@ def valid_layout(layout, size, tag):
     total, end, amount, index = map(int, layout.split(':'))
     return (total == size and 5 < end-amount <= HEAD and amount >= LARGE_ATTACHMENT
             and end <= total-5 and (not index or end < index < total and total-index <= 2*1024*1024))
+
+
+class _PlaybackCatalog:
+    """Project one SQLite snapshot into OM library rows, without live playback bindings."""
+
+    def __init__(self, db):
+        self.db = db
+
+    def annotate(self, items):
+        keys = [content_key((row['hash_type'], row['sha1']), row['size']) for row in items]
+        entries = self.entries(keys)
+        analyses = playback_plans.analyses(self.db, keys)
+        for row, key in zip(items, keys):
+            row['startup'] = entries.get((row['sha1'].lower(), row['hash_type'], row['size']))
+            analysis = analyses.get(key) or self._legacy_analysis(key, row)
+            if analysis:
+                row['analysis'] = analysis
+
+    def entries(self, keys=None):
+        # Read offsets and lengths from the covering index. No video BLOBs,
+        # signatures or storage paths are returned to the library page.
+        # On short videos even the first Cluster can be in the last 16 MiB.
+        # A verified offset supersedes the normal head/tail heuristic.
+        sql = f'''WITH media AS (
+                     SELECT key,segments,stored_bytes,head_bytes,cluster_bytes FROM om_startup_v3
+                     UNION ALL
+                     SELECT key,0,0,0,0 FROM p2_plans plan
+                     WHERE NOT EXISTS (SELECT 1 FROM spans WHERE key=plan.key)
+                 )
+                 SELECT key,segments,stored_bytes,head_bytes,
+                 coalesce(length(p.header)+length(pack.data),0) p2_bytes,
+                 CASE WHEN p.cluster IS NULL THEN cluster_bytes ELSE (
+                     SELECT coalesce(sum(min(s.start+length(s.data),p.cluster+{MIB})
+                                         - max(s.start,p.cluster)),0)
+                     FROM spans s INDEXED BY span_layout
+                     WHERE s.key=p.key AND s.start<p.cluster+{MIB} AND s.start+length(s.data)>p.cluster
+                 ) END cluster_bytes, last_used, NULL expires_at
+                 FROM media LEFT JOIN startup_access USING(key)
+                 LEFT JOIN p2_plans p USING(key) LEFT JOIN p2_packs pack ON pack.digest=p.pack'''
+        if keys is not None:
+            if not keys:
+                return {}
+            sql += ' WHERE key IN (' + ','.join('?' * len(keys)) + ')'
+        items = {}
+        for row in self.db.execute(sql, keys or ()):
+            entry = dict(row)
+            entry['tail_bytes'] = entry['stored_bytes'] - entry['head_bytes'] - entry['cluster_bytes']
+            # Each version can serve its full prefix. Only the physical capacity
+            # summary deduplicates the shared font pack across versions.
+            if entry['p2_bytes']:
+                entry['stored_bytes'] += entry['p2_bytes']
+                entry['segments'] += 1
+            kind, digest, size = entry.pop('key').split(':')
+            items[digest, int(kind), int(size)] = entry
+        return items
+
+    def _legacy_analysis(self, key, row):
+        """Reconstruct pre-upgrade hints from this page's local data only."""
+        hint = row.get('mkv_layout')
+        if row['startup'] and row['startup']['head_bytes']:
+            first = self.db.execute('SELECT substr(data,1,?) FROM spans WHERE key=? AND start=0',
+                                    (HEAD, key)).fetchone()
+            if first:
+                return inspect_layout(first[0], row['size'], hint)
+        if not hint:
+            layout = self.db.execute('SELECT layout,etag FROM mkv_layouts WHERE key=?', (key,)).fetchone()
+            if layout and valid_layout(layout[0], row['size'], layout[1]):
+                _, end, length, _ = map(int, layout[0].split(':'))
+                hint = dict(attachmentBytes=length, attachmentEnd=end)
+        if hint:
+            return dict(hint, format='MKV', state='unverified',
+                        reason='dependencies' if hint.get('attachmentBytes') else 'partial_header')
 
 
 class PlaybackRanges:
@@ -79,6 +198,10 @@ class PlaybackRanges:
                     id INTEGER PRIMARY KEY CHECK(id=1), capacity INTEGER NOT NULL CHECK(capacity>=0));
                 CREATE TABLE IF NOT EXISTS startup_access (
                     key TEXT PRIMARY KEY, last_used REAL NOT NULL) WITHOUT ROWID;
+                -- Older P2 admissions copied the exact creation timestamp here.
+                -- Keep independent access times recorded by playback.
+                DELETE FROM startup_access WHERE key IN (
+                    SELECT key FROM p2_plans JOIN startup_access USING(key) WHERE last_used=created);
                 DROP VIEW IF EXISTS om_startup_v2;
                 CREATE VIEW IF NOT EXISTS om_startup_v3 AS
                     SELECT key, count(*) segments, sum(length(data)) stored_bytes,
@@ -131,7 +254,7 @@ class PlaybackRanges:
             return max(0, capacity-self._occupied(db)) if capacity else -1
 
     @staticmethod
-    def _evict(db, overflow):
+    def _evict(db, overflow, *, protect=None):
         # One LRU entry per resource, including every stored range of that file.
         if overflow <= 0:
             return 0
@@ -140,7 +263,9 @@ class PlaybackRanges:
                 SELECT key,stored_bytes,created,first_row FROM om_startup_v3 UNION ALL
                 SELECT key,length(header),created,rowid FROM p2_plans)
                 SELECT key,sum(stored_bytes) FROM media LEFT JOIN startup_access USING(key)
-                GROUP BY key ORDER BY coalesce(last_used,min(created)),min(created),min(first_row)''').fetchall()
+                WHERE key IS NOT ?
+                GROUP BY key ORDER BY coalesce(last_used,min(created)),min(created),min(first_row)''',
+                          (protect,)).fetchall()
         for key, amount in rows:
             freed = db.execute('''SELECT length(data) FROM p2_packs WHERE digest =
                 (SELECT pack FROM p2_plans WHERE key=?) AND
@@ -183,118 +308,81 @@ class PlaybackRanges:
                 db.execute('DELETE FROM startup_access')
             if target in ('layouts', 'all'):
                 db.execute('DELETE FROM p2_plans')
+                db.execute('DELETE FROM startup_access WHERE NOT EXISTS '
+                           '(SELECT 1 FROM spans WHERE key=startup_access.key)')
                 db.execute('DELETE FROM media_analysis')
                 db.execute('DELETE FROM mkv_layouts')
 
-    def _native_binding(self, signature):
+    def _binding(self, signature):
         with self.lock:
             binding = self.bindings.get(signature)
-        if binding and binding[2] and binding[3] > time.monotonic():
-            return binding[:2]
+        if binding and binding.expires > time.monotonic():
+            return binding
 
-    @staticmethod
-    def _fill_p2_spans(db, key, size, result, remaining, now):
-        """Keep the first player read and tail together, without replacing OneMedia spans."""
-        cluster = result.info['clusterOffset']
-        cues = size - len(result.cues)
-        if (len(result.cluster) != MIB or not result.cluster.startswith(b'\x1f\x43\xb6\x75')
-                or not result.cues.startswith(b'\x1c\x53\xbb\x6b') or len(result.cues) > 2*MIB
-                or cues != result.info.get('cuesOffset') or cues < cluster + MIB):
-            return
-        existing = db.execute('SELECT start,length(data) FROM spans WHERE key=? ORDER BY start',
-                              (key,)).fetchall()
-        budget = min(remaining, SPAN_LIMIT - sum(n for _, n in existing))
-        missing = []
-        for start, data in ((cluster, result.cluster), (cues, result.cues)):
-            pos, end = start, start + len(data)
-            for offset, length in existing:
-                if offset >= end or pos >= end:
-                    break
-                if offset > pos:
-                    missing.append((pos, data[pos-start:offset-start]))
-                pos = max(pos, offset + length)
-            if pos < end:
-                missing.append((pos, data[pos-start:]))
-        if len(missing) + len(existing) > 128 or sum(len(v) for _, v in missing) > budget:
-            return
-        # These bytes are bound to the verified hash, never to a CDN ETag.
-        db.executemany('INSERT INTO spans VALUES(?,?,?,?,?,?)',
-                       ((key, offset, block, hashlib.sha256(block).digest(), '', now) for offset, block in missing))
+    def _native_binding(self, signature):
+        binding = self._binding(signature)
+        if binding and binding.native:
+            return binding
 
-    def record_analysis(self, optical_hash, size, result):
-        """A partial observation never supersedes a full, local file proof."""
+    def store_probe(self, optical_hash, size, analysis, spans, layout):
+        """Keep a complete P2 proof and its optional raw ranges in one admission."""
+        if analysis and analysis.prefix is not None:
+            return self.record_analysis(optical_hash, size, analysis, spans=spans)
+        if spans:
+            stored = self.put(optical_hash, size, spans, layout=layout,
+                              observation=analysis.info if analysis else None)
+            if stored == 'stored':
+                return
+        if analysis:
+            self.record_analysis(optical_hash, size, analysis)
+
+    def record_analysis(self, optical_hash, size, result, *, spans=()):
         key = content_key(optical_hash, size)
         if not key:
             return
-        info, prefix = result.info, result.prefix
+        optional = self.validated_spans(size, spans, result.info) if spans else ()
         with closing(self.connect(timeout=1)) as db, db:
             db.execute('BEGIN IMMEDIATE')
-            if prefix is None:
-                self._observe(db, key, info)
-                return info
-            off, cluster = info['attachmentOffset'], info['clusterOffset']
-            if not (info.get('format') == 'MKV' and info.get('state') == 'ready'
-                    and 0 < off <= HEAD and off < len(prefix) <= 2*MIB and len(prefix)+2*MIB <= cluster < size):
-                return
-            pack = prefix[off:]
-            digest = hashlib.sha256(pack).hexdigest()
-            checksum = hashlib.sha256(prefix).hexdigest()
             cap = self._capacity(db)
-            db.execute('DELETE FROM p2_plans WHERE key=?', (key,))
-            shared = db.execute('SELECT 1 FROM p2_packs WHERE digest=?', (digest,)).fetchone()
-            remaining = cap - self._occupied(db) - (off if shared else len(prefix)) if cap else SPAN_LIMIT
-            if remaining < 0:
-                info = dict(info, state='original', reason='capacity')
-            else:
-                db.execute('INSERT OR IGNORE INTO p2_packs VALUES(?,?)', (digest, pack))
-                now = time.time()
-                db.execute('INSERT INTO p2_plans VALUES(?,?,?,?,?,?)',
-                           (key, prefix[:off], digest, cluster, checksum, now))
-                self._fill_p2_spans(db, key, size, result, remaining, now)
-                db.execute('INSERT OR REPLACE INTO startup_access VALUES(?,?)', (key, now))
-            db.execute('INSERT OR REPLACE INTO media_analysis VALUES(?,?)',
-                       (key, json.dumps(info, separators=(',', ':'))))
+            info = playback_plans.save(db, key, size, result, cap, optional=optional or ())
+            # Install the reference before evicting. Shared packs count once,
+            # and only release space when the last reference disappears.
+            if cap and info and info.get('state') == 'ready' and result.prefix is not None:
+                self._evict(db, self._occupied(db) - cap, protect=key)
             return info
 
     @staticmethod
-    def _observe(db, key, info):
-        db.execute("""INSERT INTO media_analysis VALUES(?,?) ON CONFLICT(key) DO UPDATE SET
-            document=excluded.document WHERE json_extract(document,'$.state')!='ready'
-            AND (json_extract(document,'$.attachmentBytes') IS NULL OR
-                 json_array_length(excluded.document,'$.attachments') >
-                 json_array_length(document,'$.attachments'))""", (key, json.dumps(info)))
+    def _touch(db, key, plan_checksum=None):
+        # Hits must not wait on a writer or resurrect a concurrently removed entry.
+        try:
+            db.execute('PRAGMA busy_timeout=0')
+            if plan_checksum is not None:
+                db.execute('''INSERT OR REPLACE INTO startup_access
+                    SELECT key,? FROM p2_plans WHERE key=? AND checksum=?''',
+                           (time.time(), key, plan_checksum))
+            else:
+                db.execute('''INSERT OR REPLACE INTO startup_access
+                    SELECT key,? FROM spans WHERE key=? LIMIT 1''', (time.time(), key))
+            db.commit()
+        except sqlite3.Error:
+            pass
 
     def p2(self, signature):
         binding = self._native_binding(signature)
         if not binding:
             return
-        key, size = binding
         try:
             with closing(self.connect()) as db:
-                row = db.execute('''SELECT header,data,cluster,checksum FROM p2_plans
-                    JOIN p2_packs ON digest=pack WHERE key=? AND length(header)+length(data)<=?''',
-                    (key, 2*MIB)).fetchone()
-                if not row:
-                    return
-                header, pack, cluster, checksum = row
-                prefix = header+pack
-                if (hashlib.sha256(prefix).hexdigest() != checksum or not len(prefix)+2*MIB <= cluster < size
-                        or prefix[-5] != 0xec or int.from_bytes(prefix[-4:], 'big') != (1<<28)+cluster-len(prefix)
-                        or binding != self._native_binding(signature)):
-                    return
-                try:
-                    db.execute('PRAGMA busy_timeout=0')
-                    db.execute('UPDATE startup_access SET last_used=? WHERE key=?', (time.time(), key))
-                    db.commit()
-                except sqlite3.Error:
-                    pass
-                return prefix, cluster, size, checksum
+                plan = playback_plans.load(db, binding.key, binding.size)
+                if plan and binding == self._native_binding(signature):
+                    self._touch(db, binding.key, plan.checksum)
+                    return plan
         except (sqlite3.Error, ValueError, TypeError, IndexError):
             return
 
     def remember_layout(self, signature, layout, tag):
         binding = self._native_binding(signature)
-        if not binding or not valid_layout(layout, binding[1], tag):
+        if not binding or not valid_layout(layout, binding.size, tag):
             return False
         now = time.time()
         try:
@@ -302,7 +390,7 @@ class PlaybackRanges:
                 db.execute('BEGIN IMMEDIATE')
                 if binding != self._native_binding(signature):
                     return False
-                db.execute('INSERT OR REPLACE INTO mkv_layouts VALUES(?,?,?,?)', (binding[0], layout, tag, now))
+                db.execute('INSERT OR REPLACE INTO mkv_layouts VALUES(?,?,?,?)', (binding.key, layout, tag, now))
             return True
         except sqlite3.Error:
             return False
@@ -313,29 +401,11 @@ class PlaybackRanges:
             return
         try:
             with closing(self.connect()) as db:
-                row = db.execute('SELECT layout,etag FROM mkv_layouts WHERE key=?', (binding[0],)).fetchone()
-            if row and valid_layout(row[0], binding[1], row[1]) and binding == self._native_binding(signature):
+                row = db.execute('SELECT layout,etag FROM mkv_layouts WHERE key=?', (binding.key,)).fetchone()
+            if row and valid_layout(row[0], binding.size, row[1]) and binding == self._native_binding(signature):
                 return row
         except sqlite3.Error:
             return
-
-    @staticmethod
-    def _catalog(db, keys=None):
-        # Read offsets and lengths from the covering index. No video BLOBs,
-        # signatures or storage paths are returned to the library page.
-        sql = '''SELECT key,segments,stored_bytes,head_bytes,cluster_bytes,
-                 last_used, NULL expires_at FROM om_startup_v3 LEFT JOIN startup_access USING(key)'''
-        if keys is not None:
-            if not keys:
-                return {}
-            sql += ' WHERE key IN (' + ','.join('?' * len(keys)) + ')'
-        items = {}
-        for row in db.execute(sql, keys or ()):
-            entry = dict(row)
-            entry['tail_bytes'] = entry['stored_bytes'] - entry['head_bytes'] - entry['cluster_bytes']
-            kind, digest, size = entry.pop('key').split(':')
-            items[digest, int(kind), int(size)] = entry
-        return items
 
     def page(self, om, page, **filters):
         # Use a worker-local read connection so a large library never blocks
@@ -346,39 +416,7 @@ class PlaybackRanges:
             db.execute('PRAGMA query_only=ON')
             db.execute('BEGIN')
             result = om.page(page, startup_db=db, **filters)
-            keys = [(row['sha1'].lower(),row['hash_type'],row['size']) for row in result['items']]
-            entries = self._catalog(db, [f'{kind}:{sha}:{size}' for sha,kind,size in keys])
-            for row, key in zip(result['items'], keys):
-                row['startup'] = entries.get(key)
-                token = f'{key[1]}:{key[0]}:{key[2]}'
-                saved = db.execute('''SELECT document, p.key FROM media_analysis
-                    LEFT JOIN p2_plans p USING(key) WHERE media_analysis.key=?''', (token,)).fetchone()
-                if saved:
-                    try:
-                        observed = json.loads(saved[0])
-                    except (ValueError, TypeError):
-                        continue
-                    if not isinstance(observed, dict):
-                        continue
-                    if observed.get('state') == 'ready' and not saved[1]:
-                        observed.update(state='original', reason='evicted')
-                    row['analysis'] = observed
-                elif row['startup'] and row['startup']['head_bytes']:
-                    # Pre-upgrade entries. Only inspect this page, with no cloud I/O.
-                    first = db.execute('SELECT substr(data,1,?) FROM spans WHERE key=? AND start=0',
-                                       (HEAD, token)).fetchone()
-                    if first:
-                        row['analysis'] = inspect_layout(first[0], key[2], row.get('mkv_layout'))
-                if 'analysis' not in row:
-                    hint = row.get('mkv_layout')
-                    if not hint:
-                        layout = db.execute('SELECT layout,etag FROM mkv_layouts WHERE key=?', (token,)).fetchone()
-                        if layout and valid_layout(layout[0], key[2], layout[1]):
-                            _, end, length, _ = map(int, layout[0].split(':'))
-                            hint = dict(attachmentBytes=length, attachmentEnd=end)
-                    if hint:
-                        row['analysis'] = dict(hint, format='MKV', state='unverified',
-                                               reason='dependencies' if hint.get('attachmentBytes') else 'partial_header')
+            _PlaybackCatalog(db).annotate(result['items'])
             result['local_startup'] = self._summary(db)
             return result
 
@@ -386,11 +424,11 @@ class PlaybackRanges:
         try:
             with closing(self.connect()) as db:
                 db.row_factory = sqlite3.Row
-                return self._catalog(db)
+                return _PlaybackCatalog(db).entries()
         except (ValueError, sqlite3.Error):
             return None
 
-    def bind(self, location, optical_hash, size, *, native):
+    def bind(self, location, optical_hash, size, *, native, source: ProbeSource | None = None):
         key = content_key(optical_hash, size)
         if not key:
             return
@@ -398,31 +436,102 @@ class PlaybackRanges:
         with self.lock:
             if len(self.bindings) >= 1024:
                 self.bindings.pop(next(iter(self.bindings)))
-            self.bindings[signature] = key, size, native, time.monotonic() + 300
+            self.bindings[signature] = LinkBinding(key, size, native, time.monotonic() + 300, source)
 
-    def put(self, optical_hash, size, spans, *, fill_only=False, layout=None, observation=None):
+    def probe_binding(self, signature):
+        binding = self._binding(signature)
+        if binding and binding.source:
+            return binding
+
+    def probe_spans(self, optical_hash, size, live=()) -> list[ByteSpan]:
+        """Only checksummed original bytes, never a virtual P2 prefix or Void."""
         key = content_key(optical_hash, size)
-        if not key or not spans or len(spans) > 128:
+        if not key:
+            return []
+        live = self.validated_spans(size, live) or []
+        spans = []
+        layout = None
+        plan_cluster = None
+        with closing(self.connect()) as db:
+            # Only the original bytes in spans can seed a probe. A P2 plan
+            # authorizes an offset, never the contents of its virtual prefix.
+            row = db.execute('''SELECT a.document,p.cluster FROM media_analysis a
+                                LEFT JOIN p2_plans p USING(key) WHERE a.key=?''', (key,)).fetchone()
+            if row:
+                layout = mkv_layout(json_object(row[0]), size)
+                if layout and row[1] == layout.get('clusterOffset'):
+                    plan_cluster = row[1]
+            for offset, data, checksum, tag in db.execute(
+                    'SELECT start,data,checksum,etag FROM spans WHERE key=? ORDER BY start LIMIT ?',
+                    (key, MAX_SPANS + 1)):
+                if hashlib.sha256(data).digest() != checksum:
+                    return live
+                if offset + len(data) <= HEAD or offset >= size - TAIL or layout:
+                    spans.append(ByteSpan(offset, data, tag))
+        saved = self.validated_spans(size, spans, layout, for_probe=True, plan_cluster=plan_cluster) or []
+        if not live or not saved:
+            return live or saved
+        # A checked P2 window may lack a CDN validator. Never mix two
+        # different strong validators, even if only one survives the merge.
+        if span_etag(live + saved, for_probe=True) is None:
+            return live
+        merged = []
+        for start, data, tag in sorted(live + saved, key=lambda span: span.offset):
+            if merged:
+                pos, prior, prior_tag = merged[-1]
+                overlap = pos + len(prior) - start
+                if overlap >= 0:
+                    if prior[start-pos:start-pos+len(data)] != data[:overlap]:
+                        return live
+                    if prior_tag == tag:
+                        merged[-1] = ByteSpan(pos, prior + data[overlap:], tag)
+                        continue
+                    # Keep tag boundaries intact for partially covered windows.
+                    if overlap >= len(data):
+                        continue
+                    start, data = start + overlap, data[overlap:]
+            merged.append(ByteSpan(start, data, tag))
+        return self.validated_spans(size, merged, layout, for_probe=True, plan_cluster=plan_cluster) or live
+
+    @staticmethod
+    def validated_spans(size, spans, layout=None, *, for_probe=False, plan_cluster=None) -> list[ByteSpan] | None:
+        """Writes and live handoffs require a uniform validator. Only a local
+        probe may combine verified untagged bytes and one strong validator."""
+        if not spans or len(spans) > MAX_SPANS or span_etag(spans, for_probe=for_probe) is None:
             return
-        now = time.time()
         layout = mkv_layout(layout, size) or {}
-        cluster = layout.get('clusterOffset') if layout.get('attachmentBytes', 0) >= LARGE_ATTACHMENT else None
+        cluster = layout.get('clusterOffset')
+        verified = for_probe and cluster is not None and cluster == plan_cluster
+        if not verified and layout.get('attachmentBytes', 0) < LARGE_ATTACHMENT:
+            cluster = None
+        if cluster is not None:
+            cluster_end = cluster + MIB if verified else min(cluster + HEAD, size - TAIL)
         rows, used, end = [], 0, 0
-        tag = spans[0][2] or ''
-        if tag and (not isinstance(tag, str) or not ETAG.fullmatch(tag)):
-            return
         for start, data, etag in spans:
+            etag = etag or ''
             used += len(data)
             # Only an observed Cluster can add a third window. A guessed end
             # of Attachments or an arbitrary gap cannot authorize a media read.
             middle = (cluster is not None and cluster <= start and
-                      start + len(data) <= min(cluster + HEAD, size - TAIL) and
-                      (start == cluster and data.startswith(b'\x1f\x43\xb6\x75') or start > cluster and start == end))
+                       start + len(data) <= cluster_end and
+                      (start == cluster and data.startswith(CLUSTER_ID) or start > cluster and start == end))
             if (start < end or not data or start + len(data) > size or used > SPAN_LIMIT
-                    or (start + len(data) > HEAD and start < size - TAIL and not middle) or (etag or '') != tag):
+                    or (start + len(data) > HEAD and start < size - TAIL and not middle)):
                 return
             end = start + len(data)
-            rows.append((key, start, data, hashlib.sha256(data).digest(), tag, now))
+            rows.append(ByteSpan(start, data, etag))
+        return rows
+
+    def put(self, optical_hash, size, spans, *, fill_only=False, layout=None, observation=None):
+        key = content_key(optical_hash, size)
+        if not key:
+            return
+        spans = self.validated_spans(size, spans, layout)
+        if not spans:
+            return
+        now = time.time()
+        used = sum(len(data) for _, data, _ in spans)
+        rows = [(key, start, data, hashlib.sha256(data).digest(), tag, now) for start, data, tag in spans]
         if observation is None and (head := prefix_of(spans)):
             observation = inspect_layout(head, size, layout)
         try:
@@ -430,33 +539,35 @@ class PlaybackRanges:
                 db.execute('BEGIN IMMEDIATE')
                 # Check for concurrent STRM writes under the same write lock.
                 # Historical reads must never replace a live entry or evict one.
-                if fill_only and db.execute('SELECT 1 FROM spans WHERE key=?', (key,)).fetchone():
+                plan = db.execute('''SELECT length(header)+length(data),cluster FROM p2_plans
+                    JOIN p2_packs ON digest=pack WHERE key=?''', (key,)).fetchone()
+                if fill_only and (plan or db.execute('SELECT 1 FROM spans WHERE key=?', (key,)).fetchone()):
+                    return 'exists'
+                if plan and playback_plans.has_cached_pair(db, key, plan[1], size):
                     return 'exists'
                 capacity = self._capacity(db)
-                if capacity and used > capacity:
+                if capacity and used + (plan[0] if plan else 0) > capacity:
                     return 'full'
                 db.execute('DELETE FROM spans WHERE key=?', (key,))
                 if capacity:
                     overflow = used + self._occupied(db) - capacity
                     if overflow > 0 and fill_only:
                         return 'full'
-                    self._evict(db, overflow)
-                db.execute('DELETE FROM startup_access WHERE key=?', (key,))
+                    self._evict(db, overflow, protect=key)
                 db.executemany('INSERT INTO spans VALUES (?,?,?,?,?,?)', rows)
                 if observation:
-                    self._observe(db, key, observation)
+                    playback_plans.observe(db, key, observation)
             return 'stored'
         except sqlite3.Error as error:
             log.warning('Local playback cache write skipped (%s)', type(error).__name__)
 
     def read(self, signature, start, length, validator=''):
-        with self.lock:
-            binding = self.bindings.get(signature)
-        if not binding or binding[3] <= time.monotonic() or start < 0 or not 0 < length <= 2*1024*1024:
+        binding = self._binding(signature)
+        if not binding or start < 0 or not 0 < length <= SPAN_LIMIT - HEAD:
             return
-        key, size, native, _ = binding
+        key, size = binding.key, binding.size
         # Path-only CD2 links require the current CDN's strong ETag as well.
-        if start + length > size or (not native and not validator):
+        if start + length > size or (not binding.native and not validator):
             return
         try:
             with closing(self.connect()) as db:
@@ -474,18 +585,9 @@ class PlaybackRanges:
                         break
                 rows.close()
                 if data and (len(data) == length or tag):
-                    with self.lock:
-                        if self.bindings.get(signature) != binding or binding[3] <= time.monotonic():
-                            return
-                    # Recording a validated hit must never wait for a concurrent writer.
-                    try:
-                        db.execute('PRAGMA busy_timeout=0')
-                        db.execute('''INSERT OR REPLACE INTO startup_access
-                            SELECT ?,? WHERE EXISTS (SELECT 1 FROM spans WHERE key=?)''',
-                                   (key, time.time(), key))
-                        db.commit()
-                    except sqlite3.Error:
-                        pass
+                    if self._binding(signature) != binding:
+                        return
+                    self._touch(db, key)
                     return bytes(data), size, tag
         except sqlite3.Error:
             return

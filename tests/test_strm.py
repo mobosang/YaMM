@@ -17,11 +17,13 @@ import httpx
 from app import cd2_pb2 as cd2_wire
 from app.cd2 import CD2, DirectoryPhase, DriveError, Entry
 from app.dataplane_client import GoDataplaneClient
+from app.mkv_p2 import Analysis
 from app.organizer_lookup import TMDBRequestPool
 from app.organizer_rules import Review
 from app.store import Store
 from app.strm import FLAG_FIELDS, Exports, Strm, StrmSettings
-from app.strm_metadata import MIB, Probe, StrmMetadata, mediainfo
+from app.strm_metadata import MIB, Probe, ProbeResult, StrmMetadata, mediainfo
+from app.playback_ranges import ByteSpan, PlaybackRanges
 
 
 SOURCE = '/光鸭云盘/Media'
@@ -57,7 +59,7 @@ class FakeDrive:
         return [entry for entry in self.records.values() if dirname(entry.path) == path]
 
 
-class StrmTests(unittest.IsolatedAsyncioTestCase):
+class StrmTestCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -119,6 +121,8 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
         await self.strm.running
         return self.store.rows('SELECT * FROM strm_runs WHERE id=?', (run_id,))[0]
 
+
+class StrmTests(StrmTestCase):
     async def start_file_worker(self):
         client = GoDataplaneClient(self.root / 'links.sqlite3', state_db_path=self.root / 'state.sqlite3')
         self.addCleanup(client.stop)
@@ -659,10 +663,10 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sidecar.read_bytes(), b'user changes')
 
     async def test_notify_is_targeted_and_waits_for_verified_json_and_library_settings(self):
-        self.strm.probe = SimpleNamespace(available=lambda: True, read=AsyncMock(return_value={
+        self.strm.probe = SimpleNamespace(available=lambda: True, read=AsyncMock(return_value=ProbeResult({
             'state': 'ok', 'bytes': 32768, 'container': {'Name': 'matroska'}, 'ticks': 100_000_000,
             'tracks': [{'type': 'Video', 'codec': 'h265', 'width': 1920, 'height': 1080},
-                       {'type': 'Audio', 'codec': 'aac', 'channels': 2}]}))
+                       {'type': 'Audio', 'codec': 'aac', 'channels': 2}]})))
         config = self.settings.model_copy(update={'probe': True, 'emby_notify': True, 'emby_delay': 0,
                                                   'emby_url': 'http://emby:8096', 'emby_token': 'test-key', 'emby_root': '/new'})
         self.strm.save(config, self.plan)
@@ -1012,10 +1016,10 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
             Probe.request(link, 123, 5 * MIB)
 
     async def test_om_warms_from_existing_artifacts_and_reuses_a_renamed_optical_file(self):
-        self.strm.probe = SimpleNamespace(available=lambda: True, read=AsyncMock(return_value={
+        self.strm.probe = SimpleNamespace(available=lambda: True, read=AsyncMock(return_value=ProbeResult({
             'state': 'ok', 'bytes': 32768, 'container': {'Name': 'matroska'}, 'ticks': 100_000_000,
             'tracks': [{'type': 'Video', 'codec': 'h264', 'width': 1920, 'height': 1080},
-                       {'type': 'Audio', 'codec': 'aac', 'channels': 2}]}))
+                       {'type': 'Audio', 'codec': 'aac', 'channels': 2}]})))
         self.strm.save(self.settings.model_copy(update={'probe': True}), self.plan)
         initial = await self.scan()
         self.assertEqual(initial['probe_bytes'], 32768)
@@ -1061,18 +1065,50 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
         file.CloudAPI.name = '其他网盘'
         self.assertIsNone(CD2.entry(file, '/其他网盘/样例.mkv').optical_hash)
 
+    async def test_complete_probe_fits_p2_before_optional_raw_head(self):
+        from app.playback_ranges import HEAD, PlaybackRanges
+        from app.strm_metadata import complete_probe
+        from tests.test_p2 import el, font, movie
+
+        data = movie(padding=3*MIB, first=font()+bytes(1840*1024),
+                     extra=el('ec', bytes(MIB)) + el('1c53bb6b', bytes(4096)))
+        key = (2, hashlib.sha1(data).hexdigest())
+        proof, spans = complete_probe(data, key, '"v1"', None)
+        self.assertEqual(spans, [(0, data[:HEAD], '"v1"')])
+        self.assertLess(2*MIB-HEAD, len(proof.prefix))
+        self.assertLessEqual(len(proof.prefix), 2*MIB)
+        cache = self.strm.playback_ranges = PlaybackRanges(self.root/'startup-test.sqlite3')
+        cache.configure(2)
+        self.store.set('nova_play_router', {'enabled': True})
+        self.store.set('nova_cd2_compat', {'enabled': True})
+        self.strm.probe = SimpleNamespace(available=lambda: True, read=AsyncMock(return_value=ProbeResult({
+            'state': 'ok', 'bytes': len(data), 'container': {'Name': 'matroska'}, 'ticks': 100_000_000,
+            'tracks': [{'type': 'Video', 'codec': 'hevc', 'width': 3840, 'height': 2160}]}, tuple(spans), proof)))
+        source = SOURCE + '/' + FILE
+        self.drive.records[source] = replace(self.drive.records[source], optical_hash=key, size=len(data))
+        self.strm.save(self.settings.model_copy(update={'probe': True}), self.plan)
+        self.assertEqual((await self.scan())['generated'], 1)
+        self.strm.probe.read.assert_awaited_once()
+        item, = cache.page(self.strm.om, 1, startup_only=True)['items']
+        self.assertEqual(item['analysis']['reason'], 'verified')
+        self.assertEqual(cache.summary()['bytes'], len(proof.prefix))
+        cache.bind('movie', key, len(data), native=True)
+        signature = hashlib.sha256(b'movie').hexdigest()
+        self.assertEqual(cache.p2(signature).prefix, proof.prefix)
+        self.assertIsNone(cache.read(signature, 0, 1))
+
     async def test_strm_records_verified_mkv_offsets_without_exporting_them_to_emby(self):
-        from app.playback_ranges import PlaybackRanges
+        from app.playback_ranges import ByteSpan, PlaybackRanges
         from app.mkv_p2 import Analysis
         self.strm.playback_ranges = PlaybackRanges(self.root/'startup-test.sqlite3')
         first = 57_568_416
         layout = dict(attachmentOffset=6896, attachmentBytes=57_561_512, attachmentEnd=first, clusterOffset=first)
         analysis = dict(layout, format='MKV', state='unverified', reason='dependencies')
-        self.strm.probe = SimpleNamespace(available=lambda: True, read=AsyncMock(return_value={
+        self.strm.probe = SimpleNamespace(available=lambda: True, read=AsyncMock(return_value=ProbeResult({
             'state': 'ok', 'bytes': 32768, 'container': {'Name': 'matroska'}, 'ticks': 100_000_000,
             'tracks': [{'type': 'Video', 'codec': 'hevc', 'width': 3840, 'height': 2160}],
-            'mkvLayout': layout, '_analysis': Analysis(analysis),
-            '_startup': [(0, b'head', ''), (first, bytes.fromhex('1f43b675'), '')]}))
+            'mkvLayout': layout},
+            (ByteSpan(0, b'head', ''), ByteSpan(first, bytes.fromhex('1f43b675'), '')), Analysis(analysis))))
         source = SOURCE + '/' + FILE
         hash_ref = (3, 'c' * 40)
         self.drive.records[source] = replace(self.drive.records[source], optical_hash=hash_ref, size=88_000_000)
@@ -1088,10 +1124,10 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(b'clusterOffset', self.strm.om.lookup_mediainfo(*hash_ref, row['size']))
 
     async def test_reuses_cached_mediainfo_after_identity_change_without_probing_cloud(self):
-        self.strm.probe = SimpleNamespace(available=lambda: True, read=AsyncMock(return_value={
+        self.strm.probe = SimpleNamespace(available=lambda: True, read=AsyncMock(return_value=ProbeResult({
             'state': 'ok', 'bytes': 32768, 'container': {'Name': 'matroska'}, 'ticks': 100_000_000,
             'tracks': [{'type': 'Video', 'codec': 'hevc', 'width': 3840, 'height': 2160, 'bitDepth': 10},
-                       {'type': 'Audio', 'codec': 'aac', 'channels': 6}]}))
+                       {'type': 'Audio', 'codec': 'aac', 'channels': 6}]})))
         source = SOURCE + '/' + FILE
         hash_ref = (3, 'c' * 40)
         self.drive.records[source] = replace(self.drive.records[source], optical_hash=hash_ref)
@@ -1368,9 +1404,9 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
     async def test_manual_retry_after_transient_probe_error(self):
         self.strm.save(self.settings.model_copy(update={'probe': True}), self.plan)
         self.strm.probe = SimpleNamespace(available=lambda: True, read=AsyncMock(side_effect=[
-            {'state': 'link_error', 'bytes': 0},
-            {'state': 'ok', 'bytes': 4096, 'container': {'Name': 'mp4'}, 'ticks': 100_000_000,
-             'tracks': [{'type': 'Video', 'codec': 'h264', 'width': 1920, 'height': 1080}]},
+            ProbeResult({'state': 'link_error', 'bytes': 0}),
+            ProbeResult({'state': 'ok', 'bytes': 4096, 'container': {'Name': 'mp4'}, 'ticks': 100_000_000,
+             'tracks': [{'type': 'Video', 'codec': 'h264', 'width': 1920, 'height': 1080}]}),
         ]))
         self.assertEqual((await self.scan())['generated'], 1)
         self.assertEqual((await self.scan())['probe_bytes'], 4096)
@@ -1381,7 +1417,7 @@ class StrmTests(unittest.IsolatedAsyncioTestCase):
     async def test_push_probe_transient_backoff_is_bounded(self):
         self.strm.save(self.settings.model_copy(update={'probe': True, 'mode': 'push'}), self.plan)
         self.strm.probe = SimpleNamespace(available=lambda: True,
-                                         read=AsyncMock(return_value={'state': 'timeout', 'bytes': 100}))
+                                         read=AsyncMock(return_value=ProbeResult({'state': 'timeout', 'bytes': 100})))
         source = SOURCE + '/' + FILE
         now = time.time()
         with patch('app.strm.time.time', side_effect=lambda: now):

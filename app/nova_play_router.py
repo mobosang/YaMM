@@ -549,6 +549,7 @@ class NovaPlayRouterService:
             startup_port = self.playback.port
         return {
             'startup_port': startup_port,
+            'probe_token': getattr(self.playback, 'probe_token', '') if startup_port else '',
             'enabled': bool(cfg.get('enabled')),
             'listen_host': host,
             'listen_port': port,

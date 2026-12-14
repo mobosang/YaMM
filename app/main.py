@@ -29,7 +29,8 @@ from .directory_clear import DirectoryClear
 from .cd2 import DriveError
 from .cd2_link_cache import CD2LinkCache
 from .playback_ranges import MAX_MIB, PlaybackRanges
-from .startup_backfill import StartupBackfill
+from .playback_probes import PlaybackProbes
+from .startup_backfill import BackfillScope, StartupBackfill
 from .dataplane_client import GoDataplaneClient
 from .nova_cd2_service import NovaCD2CompatService, NovaCD2CompatSettings
 from .nova_play_router import NovaPlayRouterService, NovaPlayRouterSettings
@@ -109,6 +110,7 @@ async def lifespan(app):
     app.state.startup_backfill = None
     app.state.startup_control = asyncio.Lock()
     if app.state.strm.playback_ranges and app.state.om_cache and playback and playback.port:
+        playback.probes = PlaybackProbes(app.state.strm, playback, app.state.nova_router)
         try:
             app.state.startup_backfill = StartupBackfill(DATA, app.state.strm, app.state.nova_cd2.playback,
                                                         app.state.nova_router)
@@ -218,6 +220,8 @@ async def lifespan(app):
              asyncio.create_task(app.state.dataplane.supervise(recover_dataplane, on_check=reconcile_dataplane))]
     app.state.om_center.start()
     yield
+    if playback and playback.probes:
+        await playback.probes.close()
     if app.state.startup_backfill:
         await app.state.startup_backfill.close()
     await app.state.om_center.close()
@@ -524,19 +528,27 @@ async def om_center_clients(action: OMClientAction):
     return await app.state.om_center.clients(action)
 
 
+def playback_probes():
+    return getattr(app.state.nova_cd2.playback, 'probes', None)
+
+
 @app.get('/api/om-cache/startup')
 async def startup_status():
     worker = app.state.startup_backfill
-    return worker.status() if worker else {'state': 'unavailable'}
+    status = worker.status() if worker else {'state': 'unavailable'}
+    probes = playback_probes()
+    if probes:
+        status['playback_probes'] = probes.status()
+    return status
 
 
 @app.post('/api/om-cache/startup')
-async def startup_action(action: Literal['start', 'pause', 'resume', 'stop']):
+async def startup_action(action: Literal['start', 'pause', 'resume', 'stop'], scope: BackfillScope | None = None):
     worker = app.state.startup_backfill
     if not worker:
         raise HTTPException(503, '本机起播缓存不可用')
     async with app.state.startup_control:
-        return worker.action(action)
+        return worker.action(action, scope=scope)
 
 
 class StartupSettings(BaseModel):
@@ -570,11 +582,15 @@ async def startup_settings(value: StartupSettings):
 async def clear_startup(value: StartupClear):
     ranges = local_ranges()
     async with app.state.startup_control:
+        probes = playback_probes()
+        if probes:
+            await probes.reset()
         worker = app.state.startup_backfill
-        if value.target == 'spans' and worker and worker.state in ('running', 'paused'):
-            worker.action('stop')
+        if value.target == 'spans' and worker:
+            if worker.state in ('running', 'paused'):
+                worker.action('stop')
             if worker.task:
-                await asyncio.gather(worker.task, return_exceptions=True)
+                await asyncio.shield(asyncio.gather(worker.task, return_exceptions=True))
         try:
             await asyncio.to_thread(ranges.clear, value.target)
             await app.state.nova_router.aclear_cache()

@@ -22,6 +22,7 @@ from app.playback_ranges import PlaybackRanges
 from app.nova_cd2_service import FRAME, NovaCD2CompatService, NovaCD2CompatSettings, RPC
 from app.playback import direct_url, duration_seconds, framed, link_ttl, next_episode
 from app.store import Store
+from app.strm_metadata import Probe
 
 ROOT = '/光鸭云盘/已整理'
 EP1 = ROOT + '/剧名/Season 01/剧名 - S01E01 - 1080p.mkv'
@@ -126,6 +127,8 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
 
     async def run_go_range(self, *, layout, original=None):
         cache = self.links.ranges = PlaybackRanges(Path(self.tmp.name)/'ranges.sqlite3')
+        offered = []
+        self.links.probes = SimpleNamespace(offer=lambda *args: offered.append(args), cancel_next=lambda: None)
         digest = (3,'1'*40)
         data = b'abcd' * 65536
         size = 1 << 24
@@ -148,6 +151,11 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
             def log_message(self, *args):
                 pass
 
+            def do_POST(self):
+                self.rfile.read(int(self.headers['Content-Length']))
+                self.send_response(204)
+                self.end_headers()
+
             def do_GET(self):
                 if self.path.startswith('/emby/Items?'):
                     self.send_response(200)
@@ -160,6 +168,8 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
                 self.send_header('Location', authorized if token=='ok' else authorized+'&new=1')
                 self.end_headers()
 
+            do_HEAD = do_GET
+
         nova = ThreadingHTTPServer(('127.0.0.1',0),Nova)
         threading.Thread(target=nova.serve_forever,daemon=True).start()
         self.addCleanup(nova.server_close)
@@ -170,7 +180,8 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         port = _pick_loopback_port()
         base = f'http://127.0.0.1:{nova.server_port}'
         dp.post('/control/play-router', {'enabled':True, 'listen_host':'127.0.0.1','listen_port':port,
-                'startup_port':self.links.port,'direct_upstream':base,'default_upstream':base,
+                'startup_port':self.links.port,'probe_token':self.links.probe_token,
+                'direct_upstream':base,'default_upstream':base,
                 'direct_prefixes':['/gy'],'config_version':1})
         url = f'http://127.0.0.1:{port}/emby/Videos/42/original?MediaSourceId=version1'
         async with httpx.AsyncClient(trust_env=False,follow_redirects=False) as http:
@@ -197,7 +208,26 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result.content,data[13:32801])
                 elif expected==302 and token=='ok':
                     self.assertEqual(result.headers['location'], authorized)
+            if not layout:
+                # SenPlayer can ask for headers again after an authorized GET.
+                head = await http.head(url, headers={'X-Emby-Token':'ok'})
+                self.assertEqual(head.status_code, 302)
+                gate = f'http://127.0.0.1:{self.links.port}/internal/startup/probe'
+                self.assertEqual((await http.post(gate)).status_code, 400)
+                session = f'http://127.0.0.1:{port}/emby/Sessions/Playing'
+                report = {'ItemId':'42', 'MediaSourceId':'version1', 'PositionTicks':10000000}
+                for suffix in ('', '/Progress', '/Progress'):
+                    ack = await http.post(session + suffix, headers={'X-Emby-Token':'ok'}, json=report)
+                    self.assertEqual(ack.status_code, 204)
+                for _ in range(100):
+                    if offered:
+                        break
+                    await asyncio.sleep(.01)
+                (event, source, spans, signature), = offered
+                self.assertEqual((event, source.path, signature), ('progress',EP1,hashlib.sha256(authorized.encode()).hexdigest()))
+                self.assertEqual(spans, [] if original else [(0, data, '"v1"')])
         events = dp.get('/control/play-router/trace')['events']
+        self.assertNotIn(self.links.probe_token, json.dumps(events))
         if layout:
             hit, = [e for e in events if e.get('layout')=='saved']
             self.assertEqual((hit['status'],hit['result'],hit['attachment_bytes']), (302,'attachment_direct',9500000))
@@ -209,6 +239,47 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(hit['bytes'],32801-13)
             self.assertEqual(hit['om_bytes'],hit['bytes'])
         self.assertFalse(any(e['route']=='cdn' for e in events))
+
+    async def test_startup_probe_rejects_missing_or_ambiguous_content_length(self):
+        self.links.probes = SimpleNamespace(offer=self.fail, cancel_next=lambda: None)
+        # Use raw HTTP so a client library cannot add Content-Length: 0.
+        for length in ('', 'Content-Length: 0\r\nContent-Length: 0\r\n',
+                       'Content-Length: bad\r\n', 'Content-Length: 2359297\r\n'):
+            with self.subTest(length=length):
+                reader, writer = await asyncio.open_connection('127.0.0.1', self.links.port)
+                try:
+                    writer.write(('POST /internal/startup/probe HTTP/1.1\r\nHost: localhost\r\n'
+                                  f'X-YaMM-Probe: {self.links.probe_token}\r\nX-YaMM-Event: progress\r\n'
+                                  f'X-YaMM-Signature: {"a"*64}\r\n{length}Connection: close\r\n\r\n').encode())
+                    await writer.drain()
+                    response = await asyncio.wait_for(reader.read(), 2)
+                    self.assertIn(b' 400 ', response.split(b'\r\n')[0])
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
+    async def test_rejected_startup_probe_closes_keepalive_with_unread_body(self):
+        self.links.probes = SimpleNamespace(offer=self.fail, cancel_next=lambda: None)
+        self.links.ranges = PlaybackRanges(Path(self.tmp.name) / 'ranges.sqlite3')
+        for token, event, status in (('invalid', 'progress', 400), (self.links.probe_token, 'next', 400),
+                                     (self.links.probe_token, 'progress', 404)):
+            with self.subTest(event=event, status=status):
+                reader, writer = await asyncio.open_connection('127.0.0.1', self.links.port)
+                try:
+                    body = b'cached bytes\r\n' * 32
+                    writer.write((f'POST /internal/startup/probe HTTP/1.1\r\nHost: localhost\r\n'
+                                  f'X-YaMM-Probe: {token}\r\nX-YaMM-Event: {event}\r\n'
+                                  f'X-YaMM-Signature: {"a"*64}\r\nContent-Length: {len(body)}\r\n'
+                                  'Connection: keep-alive\r\n\r\n').encode() + body)
+                    await writer.drain()
+                    response = await asyncio.wait_for(reader.read(), 2)
+                    self.assertTrue(response.startswith(f'HTTP/1.1 {status} '.encode()))
+                    self.assertIn(b'\r\nconnection: close\r\n', response.lower())
+                    self.assertEqual(response.count(b'HTTP/1.1 '), 1)
+                    self.assertTrue(reader.at_eof())
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
 
     async def test_loopback_admission_covers_go_forwarding_without_signing(self):
         url = f'http://127.0.0.1:{self.links.port}/internal/cd2-slot/'
@@ -614,6 +685,13 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await self.links.startup_slot(action))
             starts.append((action, clock))
 
+        async def supplement():
+            packets = asyncio.StreamReader()
+            packets.feed_data(b'{"packet":"slot"}\n' * 3 + b'{"state":"ok","bytes":1}\n')
+            stdin = SimpleNamespace(write=lambda _: starts.append(('probe', clock)), drain=AsyncMock())
+            await Probe._receive(SimpleNamespace(stdout=packets, stdin=stdin), {'Pace':True,'Budget':1},
+                                 background=True)
+
         await self.links.http.aclose()
         self.links.http = httpx.AsyncClient(transport=httpx.MockTransport(sign))
         with (patch('app.cd2.monotonic_ns', lambda: clock),
@@ -622,21 +700,22 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
               patch.object(queue, 'wait_for_turn', new=advance), patch.object(self.cloud, '_raw', cloud)):
             await asyncio.gather(media('warm'), *(direct() for _ in range(8)), proxy(),
                                  self.cloud.raw(DOWNLOAD_API, {}), self.links.resolve(request(), HEADERS),
-                                 media('stream'), media('stream'))
-            self.assertEqual(len(starts), 14)
-            self.assertEqual({kind for kind, _ in starts}, {'playback','native','cd2','compat','stream','warm'})
+                                 media('stream'), media('stream'), supplement())
+            self.assertEqual(len(starts), 17)
+            self.assertEqual({kind for kind, _ in starts}, {'playback','native','cd2','compat','stream','warm','probe'})
             # The CD2 signer can still be in SQLite while these wait at the gate.
             self.assertEqual([kind for kind, _ in starts[:2]], ['native', 'stream'])
             self.assertIn(starts[2][0], ('compat', 'cd2'))
             self.assertEqual(starts[3][0], 'stream')
             order = [kind for kind, _ in starts]
             self.assertNotIn('cd2', order[order.index('warm'):])
+            self.assertNotIn('stream', order[order.index('probe'):])
             self.assertEqual(max(sum(t - 10**9 < s <= t for _, s in starts) for _, t in starts), 5)
             self.assertTrue(all(b-a >= 200_000_000 for (_,a),(_,b) in zip(starts, starts[1:])))
             with patch.object(queue, 'slot', side_effect=AssertionError('unnecessary quota')):
                 await self.links.pace_proxy('GetSubFiles', framed(wire.ListSubFileRequest(path='/115/a')))
                 self.assertEqual((await self.links.resolve(request(), HEADERS))[0], 200)
-            self.assertEqual(len(starts), 14)
+            self.assertEqual([kind for kind, _ in starts], order)
 
     async def test_cd2_and_native_do_not_share_cache_or_fail_over(self):
         self.configure('cd2')
@@ -682,9 +761,37 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.cloud.download_link.await_count, 2)
         self.assertEqual(self.cache.page(1)['attempts'][0]['result'], 'hit')
 
+    async def test_next_probe_requires_a_verified_link_or_cache_hit(self):
+        self.configure('cd2', prefetch_next=True)
+        offers = []
+        self.links.probes = SimpleNamespace(offer=lambda *args: offers.append(args), cancel_next=lambda: None)
+        generation = self.cache.generation()
+
+        async def prefetch():
+            await self.links.prefetch_target(EP2, request(), HEADERS, generation)
+
+        # A failed gRPC call can have HTTP status 200 and even a protobuf frame.
+        ok = framed(wire.DownloadUrlPathInfo(directUrl=URL))
+        trailer = b'grpc-status: 7\r\n'
+        for headers, body in (({'Grpc-Status': '7'}, b''), ({}, ok + FRAME.pack(0x80, len(trailer)) + trailer)):
+            response = httpx.Response(200, headers={'Content-Type': HEADERS['Content-Type'], **headers},
+                                      content=body)
+            async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
+                with patch.object(self.links, 'http', client):
+                    await prefetch()
+            self.assertEqual(offers, [])
+        await prefetch()
+        await prefetch()
+        self.assertEqual([(kind, source.path) for kind, source in offers], [('next', EP2)] * 2)
+        self.assertEqual(self.calls, [('cd2', request(EP2))])
+
     async def test_cd2_prefetch_near_end_and_clear_during_delay(self):
         self.configure('cd2', prefetch_next=True)
-        with patch('app.playback.asyncio.sleep', new_callable=AsyncMock) as wait:
+        async def enrich_while_playing(delay):
+            if delay == 1020:
+                self.store.execute('UPDATE strm_items SET probe_result=? WHERE source=?',
+                                   (json.dumps({'ticks': 12000000000, 'tracks': []}), EP1))
+        with patch('app.playback.asyncio.sleep', side_effect=enrich_while_playing) as wait:
             await self.links.resolve(request(), HEADERS)
             await asyncio.gather(*list(self.links.pending.values()))
             wait.assert_any_await(1020)

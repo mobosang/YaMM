@@ -41,6 +41,7 @@ type Config struct {
 	DirectPrefixes  []string `json:"direct_prefixes"`
 	ConfigVersion   uint64   `json:"config_version,omitempty"`
 	StartupPort     int      `json:"startup_port,omitempty"`
+	ProbeToken      string   `json:"probe_token,omitempty"`
 }
 
 // Status reports live state and counters back to the control plane.
@@ -558,18 +559,24 @@ func (s *Service) handleProxy(w http.ResponseWriter, r *http.Request) {
 			if len(snap.prefixes) > 0 && snap.directURL != nil {
 				source = ExtractMediaSourceID(r)
 			}
-			entry = s.resolveStreamUpstream(r.Context(), snap, itemID, source, r)
-			if entry.direct {
-				targetURL = snap.directURL
-				s.directHits.Add(1)
-			} else {
-				s.defaultHits.Add(1)
-			}
 		}
 	}
+	// Reserve the arrival sequence before a slow lookup can reorder two GETs.
 	trace := snap.trace.request(r, kind, itemID, source, start)
+	if itemID != "" {
+		entry = s.resolveStreamUpstream(r.Context(), snap, itemID, source, r)
+		if entry.direct {
+			targetURL = snap.directURL
+			s.directHits.Add(1)
+		} else {
+			s.defaultHits.Add(1)
+		}
+	}
 	if trace != nil {
 		trace.LookupMS = time.Since(start).Milliseconds()
+		if kind == "stream" && trace.Variant == "" && entry.sourceID != "" {
+			trace.Variant = snap.trace.tag(entry.sourceID)
+		}
 		if entry.direct {
 			trace.Route = "direct"
 		}
@@ -644,7 +651,9 @@ func (s *Service) handleProxy(w http.ResponseWriter, r *http.Request) {
 			}
 			if trace != nil {
 				trace.Status = resp.StatusCode
-				trace.finish()
+				if ref := trace.finish(); ref != nil && snap.startup != nil {
+					snap.startup.offerProbe("progress", *ref)
+				}
 			}
 			return nil
 		}
@@ -680,12 +689,14 @@ func (s *Service) resetStartup(cfg Config) {
 	}
 	if cfg.Enabled && cfg.StartupPort > 0 && cfg.StartupPort <= 65535 {
 		s.snap.startup = newStartupCache(cfg.StartupPort, s.transport)
+		s.snap.startup.probeToken = cfg.ProbeToken
 	}
 }
 
 func sameRouterConfig(a, b Config) bool {
 	return a.Enabled == b.Enabled &&
 		a.StartupPort == b.StartupPort &&
+		a.ProbeToken == b.ProbeToken &&
 		a.ListenHost == b.ListenHost &&
 		a.ListenPort == b.ListenPort &&
 		a.DefaultUpstream == b.DefaultUpstream &&
@@ -717,6 +728,7 @@ func (s *Service) UpdateConfig(cfg Config) error {
 	}
 	normCfg := Config{
 		StartupPort:     cfg.StartupPort,
+		ProbeToken:      cfg.ProbeToken,
 		Enabled:         cfg.Enabled,
 		ListenHost:      strings.TrimSpace(cfg.ListenHost),
 		ListenPort:      cfg.ListenPort,
@@ -741,7 +753,8 @@ func (s *Service) UpdateConfig(cfg Config) error {
 	if cfg.ConfigVersion > s.appliedVer {
 		s.appliedVer = cfg.ConfigVersion
 	}
-	startupChanged := s.appliedCfg.StartupPort != normCfg.StartupPort || s.appliedCfg.Enabled != normCfg.Enabled
+	startupChanged := s.appliedCfg.StartupPort != normCfg.StartupPort || s.appliedCfg.Enabled != normCfg.Enabled ||
+		s.appliedCfg.ProbeToken != normCfg.ProbeToken
 	changedConfig := !sameRouterConfig(s.appliedCfg, normCfg)
 	if changedConfig || s.snap.trace == nil {
 		s.snap.trace = newPlayTrace()

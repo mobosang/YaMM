@@ -43,7 +43,7 @@ internal static class MatroskaProbeMetadata
     }
 
     public static async ValueTask<IReadOnlyList<Chapter>> ReadChaptersAsync(
-        IAsyncMediaSource source, long budget, StartupLayout layout, CancellationToken ct)
+        IAsyncMediaSource source, StartupLayout layout, CancellationToken ct)
     {
         for (long offset = 0; offset < source.Length;)
         {
@@ -51,10 +51,16 @@ internal static class MatroskaProbeMetadata
                 break;
             if (element.Id == Segment)
             {
-                var maxTagSize = Math.Min(budget, MediaLimits.Default.MaxTagBytes);
+                // ProbeRanges enforces the network budget only for missing bytes.
+                // Parsing locally available tags still has its own allocation limit.
+                var maxTagSize = MediaLimits.Default.MaxTagBytes;
                 var chapters = await LocateAsync(source, element, maxTagSize, layout, ct);
-                if (chapters is { } location && await ReadPayloadAsync(source, location, maxTagSize, ct) is { } payload)
+                if (chapters is { } location)
+                {
+                    var payload = await ReadPayloadAsync(source, location, maxTagSize, ct)
+                        ?? throw new InvalidDataException();
                     return Parse(payload, ct);
+                }
                 break;
             }
             offset = element.End;
@@ -63,10 +69,10 @@ internal static class MatroskaProbeMetadata
     }
 
     public static async ValueTask<Dictionary<long, VideoColour>> ReadVideoColoursAsync(
-        IAsyncMediaSource source, IReadOnlyList<MatroskaTrackEntry> tracks, long budget, CancellationToken ct)
+        IAsyncMediaSource source, IReadOnlyList<MatroskaTrackEntry> tracks, CancellationToken ct)
     {
         Dictionary<long, VideoColour> colours = [];
-        long maxSize = Math.Min(budget, MediaLimits.Default.MaxTagBytes);
+        long maxSize = MediaLimits.Default.MaxTagBytes;
         foreach (var track in tracks)
         {
             // The demuxer already read these TrackEntry bytes. Some codecs,

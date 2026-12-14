@@ -4,16 +4,17 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import sqlite3
 import struct
 import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
-from app.playback_ranges import PlaybackRanges
-from app.strm_metadata import Probe
+from app.playback_ranges import ByteSpan, PlaybackRanges
+from app.strm_metadata import Probe, complete_probe
 
 
 SHA = (3, 'c' * 40)
@@ -104,6 +105,49 @@ class PlaybackRangeTests(unittest.TestCase):
         c.clear()
         c.bind(URL, SHA, SIZE, native=True)
         self.assertIsNone(c.read(SIG, 0, 5))
+
+    def test_only_checked_original_ranges_are_probe_seeds(self):
+        c = self.cache
+        spans = [(0, b'head', TAG), (SIZE-4, b'tail', TAG)]
+        c.put(SHA, SIZE, spans)
+        self.assertEqual(c.probe_spans(SHA, SIZE), spans)
+        tail = c.probe_spans(SHA, SIZE)[1]
+        self.assertIsInstance(tail, ByteSpan)
+        self.assertEqual((tail.offset, tail.data, tail.etag), spans[1])
+        live = [(0, b'header', TAG)]
+        self.assertEqual(c.probe_spans(SHA, SIZE, live), [*live, spans[1]])
+        for other in ([(0, b'head', '"different"')], [(0, b'edit', TAG)]):
+            self.assertEqual(c.probe_spans(SHA, SIZE, other), other)
+        self.assertEqual(c.probe_spans(SHA, SIZE+1), [])
+        with closing(c.connect()) as db, db:
+            db.execute("UPDATE spans SET data=? WHERE start=0", (b'fake',))
+        self.assertEqual(c.probe_spans(SHA, SIZE), [])
+        self.assertEqual(c.probe_spans(SHA, SIZE, live), live)
+
+    def test_probe_spans_detects_overflow_instead_of_returning_a_truncated_set(self):
+        spans = [ByteSpan(i, b'x', TAG) for i in range(128)]
+        self.assertEqual(self.cache.put(SHA, SIZE, spans), 'stored')
+        self.assertEqual(self.cache.probe_spans(SHA, SIZE), spans)
+        with closing(self.cache.connect()) as db, db:
+            db.execute('''INSERT INTO spans SELECT key,128,data,checksum,etag,created
+                          FROM spans WHERE start=0''')
+        self.assertEqual(self.cache.probe_spans(SHA, SIZE), [])
+        live = [ByteSpan(0, b'live', TAG)]
+        self.assertEqual(self.cache.probe_spans(SHA, SIZE, live), live)
+
+    def test_mixed_validators_only_allowed_for_local_probe_seeds(self):
+        untagged = (0, b'head', '')
+        spans = [untagged, (SIZE-4, b'tail', TAG)]
+        self.assertIsNone(self.cache.put(SHA, SIZE, spans))
+        self.assertIsNone(self.cache.validated_spans(SIZE, spans))
+        self.assertEqual(json.loads(Probe._encode({}, spans))['SeedTag'], TAG)
+        conflicting = [(0, b'head', '"other"'), (SIZE-8, b'abcd', ''), spans[-1]]
+        self.assertIsNone(self.cache.validated_spans(SIZE, conflicting, for_probe=True))
+        with self.assertRaises(ValueError):
+            Probe._encode({}, conflicting)
+        self.cache.put(SHA, SIZE, [untagged])
+        live = [(0, b'he', TAG)]
+        self.assertEqual(self.cache.probe_spans(SHA, SIZE, live), [*live, (2, b'ad', '')])
 
     def test_corruption_stale_eviction_and_no_invalid_ranges(self):
         c = self.cache
@@ -260,9 +304,37 @@ class SparseMKV:
         return data
 
 
+class ProbePacketTests(unittest.IsolatedAsyncioTestCase):
+    async def receive(self, count, **extra):
+        stream = asyncio.StreamReader()
+        for i in range(count):
+            packet = {'packet': 'range', 'start': i, 'length': 1}
+            stream.feed_data(json.dumps(packet).encode() + b'\nx')
+        stream.feed_data(json.dumps(dict(state='ok', bytes=count, **extra)).encode() + b'\n')
+        stream.feed_eof()
+        return await Probe._receive(SimpleNamespace(stdout=stream),
+                                    dict(Size=SIZE, Budget=256, ExportRanges=True, AnalyzeLayout=True))
+
+    async def test_span_count_boundary_and_local_payload_separation(self):
+        result = await self.receive(128)
+        self.assertIsNotNone(result.analysis)
+        self.assertEqual(json.loads(json.dumps(result.metadata)), {'state': 'ok', 'bytes': 128})
+        self.assertEqual(len(result.spans), 128)
+        self.assertEqual(PlaybackRanges.validated_spans(SIZE, result.spans),
+                         [ByteSpan(i, b'x', '') for i in range(128)])
+        self.assertIsNone(PlaybackRanges.validated_spans(SIZE, (*result.spans, ByteSpan(128, b'x', ''))))
+        with self.assertRaises(ValueError):
+            await self.receive(129)
+
+    async def test_metadata_cannot_supply_private_fields(self):
+        for name in ('_startup', '_analysis'):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                await self.receive(0, **{name: 'local'})
+
+
 @unittest.skipUnless(Probe.available(), 'packaged OneMedia worker required')
 class ProbeProtocolTests(unittest.IsolatedAsyncioTestCase):
-    async def probe_server(self, data, suffix):
+    async def probe_server(self, data, suffix, *, etag_for=None):
         requests = []
 
         class Handler(BaseHTTPRequestHandler):
@@ -278,7 +350,7 @@ class ProbeProtocolTests(unittest.IsolatedAsyncioTestCase):
                 self.send_response(206)
                 self.send_header('Content-Range',f'bytes {start}-{end}/{len(data)}')
                 self.send_header('Content-Length', str(end-start+1))
-                self.send_header('ETag',TAG)
+                self.send_header('ETag', etag_for(start) if etag_for else TAG)
                 self.end_headers()
                 self.wfile.write(data[start:end+1])
 
@@ -293,6 +365,147 @@ class ProbeProtocolTests(unittest.IsolatedAsyncioTestCase):
                    'Headers':{}, 'Pace':True, 'ExportRanges':True}
         return requests, process, payload
 
+    @staticmethod
+    def chapter_sample(*, padding_before=False):
+        from tests.test_p2 import el
+        sample = SparseMKV()
+        padding = bytes(2 << 20)
+        chapter = el('b6', el('73c4', b'\x01') + el('91', b'\0') +
+                     el('80', el('85', b'Intro') + el('437c', b'eng')))
+        lead = el('1941a469', padding) if padding_before else b''
+        chapters = el('1043a770', el('45b9', chapter) + (b'' if padding_before else el('ec', padding)))
+        return sample.chunks[0][1][:sample.offset] + lead + chapters + sample.chunks[1][1]
+
+    async def test_untagged_seed_rejects_changed_strong_etag_across_downloads(self):
+        data = self.chapter_sample(padding_before=True)
+        requests, process, link = await self.probe_server(
+            data, 'mkv', etag_for=lambda start: TAG if start < 1 << 20 else '"object-2"')
+        payload = dict(link, Url=None, AnalyzeLayout=True)
+        seed = data[:16384]
+        with patch('app.strm_metadata.wait_guangya_send') as gate:
+            process.stdin.write(Probe._encode(payload, [(0, seed, '')]))
+            await process.stdin.drain()
+            result = await asyncio.wait_for(Probe._receive(
+                process, payload, resolve=AsyncMock(return_value=link), seeded=len(seed)), 10)
+        self.assertEqual(gate.await_count, len(requests))
+        self.assertGreater(requests[-1][0], 1 << 20)
+        self.assertEqual(result.metadata['state'], 'failed')
+        self.assertEqual(result.metadata['errorKind'], 'changed')
+        self.assertEqual(result.metadata['bytes'], 16384)
+        self.assertNotIn('chapters', result.metadata)
+        self.assertFalse(result.spans)
+
+    async def test_local_chapters_are_independent_of_download_budget(self):
+        data = self.chapter_sample()
+        key = (2, hashlib.sha1(data).hexdigest())
+        requests, process, link = await self.probe_server(data, 'mkv')
+        for budget in (1, 5):
+            payload = dict(link, Url=None, AnalyzeLayout=True, Budget=budget << 20)
+            process.stdin.write(Probe._encode(payload, [(0, data, TAG)]))
+            await process.stdin.drain()
+            result = await asyncio.wait_for(Probe._receive(process, payload, key, seeded=len(data)), 10)
+            self.assertEqual(result.metadata['bytes'], 0)
+            self.assertEqual(result.metadata['chapters'], [{'startTicks': 0, 'title': 'Intro'}])
+            self.assertFalse(result.metadata['metadataIncomplete'])
+        self.assertEqual(requests, [])
+
+    async def test_complete_worker_sends_one_copy_and_preserves_fallback_ranges(self):
+        # A large Chapters element makes the real demuxer cover the entire
+        # object under its normal budget. No fonts means no P2 rewrite.
+        sample = SparseMKV()
+        chapter = bytes.fromhex('1043a77010200000') + bytes(2 << 20)
+        data = sample.chunks[0][1][:sample.offset] + chapter + sample.chunks[1][1]
+        reads, process, payload = await self.probe_server(data, 'mkv')
+        key = (2, hashlib.sha1(data).hexdigest())
+        original = process.stdout.readline
+        packets = []
+
+        async def record_packet():
+            line = await original()
+            packet = json.loads(line).get('packet')
+            if packet in ('complete', 'range'):
+                packets.append(packet)
+            return line
+
+        runs = []
+        for analyze in (False, True):
+            reads.clear()
+            packets.clear()
+            payload['AnalyzeLayout'] = analyze
+            with patch('app.strm_metadata.wait_guangya_send') as gate, patch.object(process.stdout, 'readline', record_packet):
+                process.stdin.write((json.dumps(payload)+'\n').encode())
+                await process.stdin.drain()
+                result = await asyncio.wait_for(Probe._receive(process, payload, key), 10)
+            self.assertEqual(result.metadata['state'], 'ok')
+            self.assertEqual(gate.await_count, len(reads))
+            self.assertEqual(result.metadata['bytes'], len(data))
+            self.assertTrue(all(tag == TAG for _, _, tag in result.spans))
+            self.assertEqual(b''.join(block for _, block, _ in result.spans), data)
+            runs.append(reads.copy())
+        self.assertEqual(runs[0], runs[1])
+        self.assertEqual(packets, ['complete'])
+        self.assertIsNone(result.analysis.prefix)
+
+    async def test_worker_verifies_complete_mkv_when_seeds_cover_bytes_beyond_budget(self):
+        from tests.test_p2 import movie
+
+        # One referenced font and a large unreferenced font. The whole MKV fits
+        # in the local seed allowance, but exceeds each download budget below.
+        data = movie(padding=(2 << 20) + 8192)
+        reads, process, link = await self.probe_server(data, 'mkv')
+        key = (2, hashlib.sha1(data).hexdigest())
+        for gap, budget in ((16 << 10, 16 << 10), (16 << 10, 1 << 20), (0, 1 << 20)):
+            with self.subTest(gap=gap, budget=budget):
+                reads.clear()
+                payload = dict(link, Url=None, Budget=budget, AnalyzeLayout=True)
+                resolve = AsyncMock(return_value=link)
+                with patch('app.strm_metadata.wait_guangya_send') as gate:
+                    process.stdin.write(Probe._encode(payload, [(gap, data[gap:], TAG)]))
+                    await process.stdin.drain()
+                    result = await asyncio.wait_for(Probe._receive(
+                        process, payload, key, resolve=resolve, seeded=len(data) - gap), 10)
+                self.assertEqual(result.metadata['state'], 'ok')
+                self.assertEqual(result.metadata['bytes'], gap)
+                # The loopback fixture deliberately returns a 503 on the first request.
+                self.assertEqual(reads, [(0, gap - 1)] * 2 if gap else [])
+                self.assertEqual(gate.await_count, len(reads))
+                self.assertEqual(resolve.await_count, int(gap > 0))
+                self.assertEqual(result.analysis.info['reason'], 'verified')
+                self.assertTrue(result.analysis.prefix)
+
+    async def test_worker_prefers_actual_end_when_export_exceeds_budget(self):
+        sample = SparseMKV()
+        # A skipped Void creates a hole before Chapters in the sparse variant.
+        chapter = bytes.fromhex('1043a77010300000') + bytes(3 << 20)
+        end = sample.chunks[1][1] + bytes.fromhex('1c53bb6b10000004') + b'demo'
+        for gap in (b'', bytes.fromhex('ec10100000') + bytes(1 << 20)):
+            with self.subTest(sparse=bool(gap)):
+                data = sample.chunks[0][1][:sample.offset] + gap + chapter + end
+                key = (2, hashlib.sha1(data).hexdigest())
+                reads, process, payload = await self.probe_server(data, 'mkv')
+                runs = []
+                for analyze in (False, True):
+                    reads.clear()
+                    payload['AnalyzeLayout'] = analyze
+                    with patch('app.strm_metadata.wait_guangya_send') as gate:
+                        process.stdin.write((json.dumps(payload)+'\n').encode())
+                        await process.stdin.drain()
+                        result = await asyncio.wait_for(Probe._receive(process, payload, key), 10)
+                    self.assertEqual(result.metadata['state'], 'ok')
+                    self.assertEqual(gate.await_count, len(reads))
+                    self.assertEqual(result.metadata['bytes'] < len(data), bool(gap))
+                    spans = result.spans
+                    self.assertEqual(sum(len(block) for _, block, _ in spans), 2304 << 10)
+                    self.assertEqual(spans[-1][0]+len(spans[-1][1]), len(data))
+                    self.assertTrue(b''.join(block for _, block, _ in spans).endswith(end))
+                    last = 0
+                    for start, block, tag in spans:
+                        self.assertGreaterEqual(start, last)
+                        last = start + len(block)
+                        self.assertEqual((block, tag), (data[start:last], TAG))
+                    runs.append((reads.copy(), b''.join(block for _, block, _ in spans)))
+                self.assertEqual(runs[0], runs[1])
+
     async def test_real_mkv_probe_skips_attachment_and_exports_first_cluster(self):
         data = SparseMKV()
         reads, process, payload = await self.probe_server(data, 'mkv')
@@ -301,13 +514,13 @@ class ProbeProtocolTests(unittest.IsolatedAsyncioTestCase):
             process.stdin.write((json.dumps(payload)+'\n').encode())
             await process.stdin.drain()
             result = await asyncio.wait_for(Probe._receive(process, payload), 10)
-        self.assertEqual(result['state'], 'ok', result.get('errorKind'))
+        self.assertEqual(result.metadata['state'], 'ok', result.metadata.get('errorKind'))
         self.assertEqual(gate.await_count, len(reads))
-        self.assertEqual(result['mkvLayout'], dict(attachmentOffset=data.offset, attachmentEnd=data.first,
+        self.assertEqual(result.metadata['mkvLayout'], dict(attachmentOffset=data.offset, attachmentEnd=data.first,
                                                   attachmentBytes=57_561_512, clusterOffset=data.first))
         self.assertTrue(all(end < 256*1024 or start >= data.first for start, end in reads))
         self.assertTrue(any(start == data.first and segment.startswith(data.chunks[1][1])
-                            for start, segment, _ in result['_startup']))
+                            for start, segment, _ in result.spans))
 
     async def test_large_mkv_layout_reuses_identical_onemedia_requests(self):
         for size in (60 << 20, 100 << 20, (100 << 20)+1, 128 << 20):
@@ -322,12 +535,12 @@ class ProbeProtocolTests(unittest.IsolatedAsyncioTestCase):
                     process.stdin.write((json.dumps(payload)+'\n').encode())
                     await process.stdin.drain()
                     result = await asyncio.wait_for(Probe._receive(process, payload), 10)
-                self.assertEqual(result['state'], 'ok')
+                self.assertEqual(result.metadata['state'], 'ok')
                 self.assertEqual(gate.await_count, len(reads))
                 self.assertTrue(all(end < 256*1024 or start >= data.first for start,end in reads))
-                runs.append((list(reads), result['bytes']))
+                runs.append((list(reads), result.metadata['bytes']))
             self.assertEqual(runs[0], runs[1])
-            analysis = result['_analysis']
+            analysis = result.analysis
             self.assertEqual(analysis.info['attachmentBytes'], size)
             self.assertEqual(analysis.info['clusterOffset'], data.first)
             self.assertEqual(analysis.info['state'], 'unverified')
@@ -341,9 +554,9 @@ class ProbeProtocolTests(unittest.IsolatedAsyncioTestCase):
             await process.stdin.drain()
             result = await asyncio.wait_for(Probe._receive(process, payload), 10)
         self.assertEqual(gate.await_count, len(reads))
-        self.assertEqual(result['_analysis'].info['format'], 'ISO BMFF')
-        self.assertIsNone(result['_analysis'].prefix)
-        self.assertNotIn('_startup', result)
+        self.assertEqual(result.analysis.info['format'], 'ISO BMFF')
+        self.assertIsNone(result.analysis.prefix)
+        self.assertFalse(result.spans)
 
     async def test_real_probe_two_jobs_raw_bytes_and_shared_slots(self):
         data = tiny_mp4()
@@ -353,12 +566,107 @@ class ProbeProtocolTests(unittest.IsolatedAsyncioTestCase):
                 process.stdin.write((json.dumps(payload)+'\n').encode())
                 await process.stdin.drain()
                 out = await asyncio.wait_for(Probe._receive(process,payload),10)
-                self.assertEqual(out['state'],'ok',out.get('errorKind'))
-                self.assertTrue(out['tracks'])
-                self.assertTrue(out['_startup'])
-                self.assertEqual(out['bytes'],sum(len(d) for _,d,_ in out['_startup']))
-                for start,chunk,etag in out['_startup']:
+                self.assertEqual(out.metadata['state'],'ok',out.metadata.get('errorKind'))
+                self.assertTrue(out.metadata['tracks'])
+                self.assertTrue(out.spans)
+                self.assertEqual(out.metadata['bytes'],sum(len(d) for _,d,_ in out.spans))
+                for start,chunk,etag in out.spans:
                     self.assertEqual(chunk,data[start:start+len(chunk)])
                     self.assertEqual(etag,TAG)
             self.assertEqual(gate.await_count,len(requests))
             self.assertGreater(len(requests),2)
+
+    async def test_local_cluster_outside_tail_avoids_signing_and_download(self):
+        data = SparseMKV()
+        layout = dict(attachmentOffset=data.offset, attachmentEnd=data.first,
+                      attachmentBytes=57_561_512, clusterOffset=data.first)
+        parts = [ByteSpan(0, bytes(data[0:262144]), TAG),
+                 ByteSpan(data.first, bytes(data[data.first:data.first+32768]), TAG)]
+        with tempfile.TemporaryDirectory() as root:
+            cache = PlaybackRanges(Path(root) / 'cache.db')
+            self.assertEqual(cache.put(SHA, len(data), parts, layout=layout), 'stored')
+            spans = cache.probe_spans(SHA, len(data), parts[:1])
+            self.assertEqual(spans, parts)
+            cache.clear('layouts')
+            self.assertEqual(cache.probe_spans(SHA, len(data)), parts[:1])
+        requests, process, link = await self.probe_server(data, 'mkv')
+        probe = Probe()
+        probe._ensure_worker = AsyncMock(return_value=process)
+        drive = SimpleNamespace(uses_guangya=lambda path: True, download_link=AsyncMock())
+        entry = SimpleNamespace(path='/test.mkv', size=len(data), optical_hash=SHA)
+        with patch('app.strm_metadata.wait_guangya_send') as gate, patch.object(probe, 'request', return_value=link):
+            result = await probe.read(drive, entry, 1, spans=spans, export_ranges=True)
+        self.assertEqual((result.metadata['state'], result.metadata['bytes'], requests), ('ok', 0, []))
+        drive.download_link.assert_not_awaited()
+        gate.assert_not_awaited()
+
+    async def test_real_probe_reuses_p2_windows_without_downloading_or_signing(self):
+        from tests.test_p2 import el, movie
+
+        # The original Cluster is outside the normal 16 MiB tail window.
+        data = movie(padding=3 << 20, extra=el('ec', bytes(18 << 20)) + el('1c53bb6b', bytes(4096)))
+        key = (2, hashlib.sha1(data).hexdigest())
+        proof, head = complete_probe(data, key, TAG, None)
+        with tempfile.TemporaryDirectory() as root:
+            cache = PlaybackRanges(Path(root) / 'cache.db')
+            cache.store_probe(key, len(data), proof, head, None)
+            spans = cache.probe_spans(key, len(data))
+        self.assertEqual({tag for _, _, tag in spans}, {TAG, ''})
+        requests, process, link = await self.probe_server(data, 'mkv')
+        probe = Probe()
+        probe._ensure_worker = AsyncMock(return_value=process)
+        drive = SimpleNamespace(uses_guangya=lambda path: True, download_link=AsyncMock())
+        entry = SimpleNamespace(path='/test.mkv', size=len(data), optical_hash=key)
+        with patch('app.strm_metadata.wait_guangya_send') as gate, patch.object(probe, 'request', return_value=link):
+            cold = await probe.read(drive, entry, 5, export_ranges=True)
+            self.assertEqual(cold.metadata['state'], 'ok')
+            self.assertGreater(cold.metadata['bytes'], 0)
+            self.assertTrue(requests)
+            requests.clear()
+            drive.download_link.reset_mock()
+            gate.reset_mock()
+            warm = await probe.read(drive, entry, 5, spans=spans, export_ranges=True)
+            self.assertEqual((warm.metadata['state'], requests, warm.metadata['bytes']), ('ok', [], 0))
+            drive.download_link.assert_not_awaited()
+            gate.assert_not_awaited()
+        self.assertTrue(warm.metadata['tracks'])
+        for field in ('container', 'ticks', 'tracks', 'chapters'):
+            self.assertEqual(warm.metadata.get(field), cold.metadata.get(field), field)
+
+    async def test_real_probe_preserves_untagged_seed_on_export(self):
+        data = tiny_mp4()
+        requests, process, _ = await self.probe_server(data, 'mp4')
+        probe = Probe()
+        probe._ensure_worker = AsyncMock(return_value=process)
+        drive = SimpleNamespace(uses_guangya=lambda path: True, download_link=AsyncMock())
+        entry = SimpleNamespace(path='/test.mp4', size=len(data), optical_hash=SHA)
+        spans = [(0, data[:256 << 10], TAG), (len(data)-16384, data[-16384:], '')]
+        result = await probe.read(drive, entry, 5, spans=spans, export_ranges=True)
+        self.assertEqual((requests, result.metadata['bytes']), ([], 0))
+        drive.download_link.assert_not_awaited()
+        self.assertEqual([tag for _, _, tag in result.spans], [TAG, ''])
+
+    async def test_real_probe_local_then_lazy_gap_with_paced_retries(self):
+        data = tiny_mp4()
+        requests, process, link = await self.probe_server(data, 'mp4')
+        payload = dict(link, Url=None, AnalyzeLayout=True)
+        head = (0, data[:256 << 10], TAG)
+        tail = (len(data)-16384, data[-16384:], TAG)
+        resolve = AsyncMock(return_value=link)
+        results = []
+        with patch('app.strm_metadata.wait_guangya_send') as gate:
+            for spans in ((head, tail), (head,)):
+                process.stdin.write(Probe._encode(payload, spans))
+                await process.stdin.drain()
+                result = await asyncio.wait_for(Probe._receive(
+                    process, payload, resolve=resolve, background=True, seeded=sum(len(x[1]) for x in spans)), 10)
+                self.assertEqual(result.metadata['state'], 'ok')
+                results.append(result)
+                if len(spans) == 2:
+                    self.assertEqual((requests, result.metadata['bytes'], gate.await_count, resolve.await_count), ([], 0, 0, 0))
+            self.assertEqual(results[0].metadata['tracks'], results[1].metadata['tracks'])
+            self.assertGreaterEqual(len(requests), 2)
+            self.assertTrue(all(start >= len(head[1]) for start, _ in requests))
+            self.assertEqual(gate.await_count, len(requests))
+            self.assertTrue(all(c.args == ('prefetch',) for c in gate.await_args_list))
+            resolve.assert_awaited_once()

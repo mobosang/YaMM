@@ -386,7 +386,7 @@ func (c *startupCache) serveRange(ctx context.Context, resp *http.Response, key 
 	if head == nil || start >= head.total || c.ctx.Err() != nil || ctx.Err() != nil {
 		return false
 	}
-	probe := head.p2 && c.p2Probe(head, start, end, trace)
+	probe := head.p2 && c.advanceP2Probe(head, start, end, trace)
 	if end < 0 || end >= head.total {
 		end = head.total - 1
 	}
@@ -407,62 +407,51 @@ func (c *startupCache) serveRange(ctx context.Context, resp *http.Response, key 
 		}
 	}
 	b, base := head, int64(0)
-	hit, result := true, "head_hit"
+	outcome := rangeOutcome{hit: true, result: "head_hit", trace: trace}
 	switch {
 	case start < int64(len(head.data)):
 		if joined {
-			result = "head_join"
+			outcome.result = "head_join"
 		}
 		if head.index == 0 && end >= int64(len(head.data)) {
 			trace.result("no_index")
 			return false
 		}
 	case head.index > 0 && start >= head.index && head.total-head.index <= startupIndex:
-		result = "index_hit"
+		outcome.result = "index_hit"
 		base = head.index
 		b, joined = c.readyBlock(ctx, blockKey{key, base}, 120*time.Millisecond, false)
 		if b == nil {
 			b = c.cachedProbe(ctx, key, location, base, head.total-base)
 		}
 		if joined {
-			result = "index_join"
+			outcome.result = "index_join"
 		}
 	case probe || front.size > 0 && start >= front.end && end-front.end < startupHead:
 		base = front.end
 		if probe {
-			// A cold start may have skipped the detail warmup. Both lookups
-			// are local only. Never prefetch a Cluster from the CDN.
-			b = c.cachedProbe(ctx, key, location, base, p2Cluster)
-			if b == nil || b.omBytes != p2Cluster || len(b.data) != p2Cluster {
-				return false
-			}
-			idx := c.cachedProbe(ctx, key, location, head.index, head.total-head.index)
-			if !idx.matchesHead(head, head.index) || int64(len(idx.data)) != head.total-head.index ||
-				!bytes.HasPrefix(idx.data, []byte{0x1c, 0x53, 0xbb, 0x6b}) {
+			b = c.localP2Cluster(ctx, key, location, head)
+			if b == nil {
 				return false
 			}
 		} else {
 			b, _ = c.readyBlock(ctx, blockKey{key, base}, 0, false)
-			if b == nil || end-base >= int64(len(b.data)) {
+			if b == nil || end-base >= int64(len(b.data)) || !hasElementID32(b.data, mkvCluster) {
 				return false
 			}
 		}
-		if !bytes.HasPrefix(b.data, []byte{0x1f, 0x43, 0xb6, 0x75}) {
-			trace.result("passthrough")
-			return false
-		}
-		result = "cluster_hit"
+		outcome.result = "cluster_hit"
 	case len(head.data) >= 8 && head.index > 0 && head.total-head.index > startupIndex && start < head.index &&
 		head.index-start <= 8<<20 && string(head.data[4:8]) == "ftyp":
 		// Large MP4s may have interleaved subtitle samples just before moov.
 		base = start / startupBlock * startupBlock
 		lookup, cancel := context.WithTimeout(ctx, 350*time.Millisecond)
 		defer cancel()
-		b, hit = c.block(lookup, key, location, base, min(startupBlock, head.total-base), "stream")
-		if hit {
-			result = "subtitle_hit"
+		b, outcome.hit = c.block(lookup, key, location, base, min(startupBlock, head.total-base), "stream")
+		if outcome.hit {
+			outcome.result = "subtitle_hit"
 		} else {
-			result = "subtitle_read"
+			outcome.result = "subtitle_read"
 		}
 	default:
 		return false
@@ -491,10 +480,16 @@ func (c *startupCache) serveRange(ctx context.Context, resp *http.Response, key 
 		// Preserve b.etag for CDN If-Match above, never send it to the player.
 		b = head
 	}
-	return c.respondRange(resp, b, body, start, end, hit, result, trace)
+	return c.respondRange(resp, b, body, start, end, outcome)
 }
 
-func (c *startupCache) respondRange(resp *http.Response, b *mediaBlock, body io.ReadCloser, start, end int64, hit bool, result string, trace *traceSpan) bool {
+type rangeOutcome struct {
+	hit    bool
+	result string
+	trace  *traceSpan
+}
+
+func (c *startupCache) respondRange(resp *http.Response, b *mediaBlock, body io.ReadCloser, start, end int64, outcome rangeOutcome) bool {
 	resp.Body.Close()
 	resp.Body = body
 	resp.StatusCode = http.StatusPartialContent
@@ -518,10 +513,10 @@ func (c *startupCache) respondRange(resp *http.Response, b *mediaBlock, body io.
 	if b.etag != "" {
 		resp.Header.Set("ETag", b.etag)
 	}
-	if hit {
+	if outcome.hit {
 		c.hits.Add(1)
 	}
-	trace.result(result)
+	outcome.trace.result(outcome.result)
 	return true
 }
 

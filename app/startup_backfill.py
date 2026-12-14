@@ -1,4 +1,4 @@
-"""A user-triggered, restartable pass over two days of local OM entries."""
+"""A user-triggered, restartable pass over a fixed selection of local OM entries."""
 import asyncio
 import base64
 import json
@@ -6,13 +6,15 @@ import logging
 from pathlib import Path
 import sqlite3
 import time
+from typing import Literal
 from urllib.parse import urlsplit
 
 import httpx
 
 from .cd2 import DriveError, cd2_read_lane, guangya_request_queue, wait_guangya_send
-from .playback_ranges import ETAG, HEAD, content_key
-from .startup_candidates import Candidate, PRIORITIES, WINDOW, candidates, collect_history, ranked, recent_links
+from .playback_ranges import ByteSpan, ETAG, HEAD, content_key, startup_enabled
+from .startup_candidates import (Candidate, PRIORITIES, WINDOWS, candidates, collect_history,
+                                 ranked, recent_links, window_start)
 from .strm_metadata import Probe
 
 log = logging.getLogger(__name__)
@@ -20,6 +22,8 @@ MAX_INDEX = 2 << 20
 IDLE_SECONDS = 30
 REQUEST_GAP = 1.0
 RETRY = (60, 300)
+QUEUE_BATCH = 256
+BackfillScope = Literal['1d', '7d', '30d', 'all']
 
 
 class YieldWork(Exception):
@@ -61,15 +65,19 @@ class StartupBackfill:
         self.db.executescript("""
             PRAGMA journal_mode=WAL;
             PRAGMA synchronous=NORMAL;
-            CREATE TABLE IF NOT EXISTS job (state TEXT, until REAL, planned INTEGER, message TEXT);
+            CREATE TABLE IF NOT EXISTS job (state TEXT, until REAL, planned INTEGER, message TEXT,
+                scope TEXT NOT NULL DEFAULT '48h');
             CREATE TABLE IF NOT EXISTS queue (
                 id INTEGER PRIMARY KEY, payload TEXT NOT NULL, priority INTEGER NOT NULL,
                 attempts INTEGER DEFAULT 0, due REAL DEFAULT 0, result TEXT DEFAULT '', bytes INTEGER DEFAULT 0);
             CREATE INDEX IF NOT EXISTS next_job ON queue(result,id);
             CREATE INDEX IF NOT EXISTS progress ON queue(result,priority,bytes);
         """)
+        if 'scope' not in {r['name'] for r in self.db.execute('PRAGMA table_info(job)')}:
+            self.db.execute("ALTER TABLE job ADD COLUMN scope TEXT NOT NULL DEFAULT '48h'")
         row = self.db.execute('SELECT * FROM job').fetchone()
         self.state = row['state'] if row else 'idle'
+        self.scope = row['scope'] if row else '48h'
         self.until = row['until'] if row else 0
         self.planned = bool(row and row['planned'])
         self.message = row['message'] if row else ''
@@ -86,27 +94,33 @@ class StartupBackfill:
         row = self.db.execute("""SELECT count(*) total, coalesce(sum(result='stored'),0) stored,
             coalesce(sum(result='skipped'),0) skipped, coalesce(sum(result='failed'),0) failed,
             coalesce(sum(bytes),0) bytes, coalesce(sum(priority<3),0) preferred FROM queue""").fetchone()
-        return dict(row, state=self.state, message=self.message, until=self.until, since=self.until-WINDOW)
+        return dict(row, state=self.state, message=self.message, scope=self.scope,
+                    until=self.until, since=window_start(self.until, self.scope))
 
     def save(self, state, message=''):
         self.state, self.message = state, message
         self.db.execute('DELETE FROM job')
-        self.db.execute('INSERT INTO job VALUES (?,?,?,?)', (state, self.until, self.planned, message))
+        self.db.execute('INSERT INTO job(state,until,planned,message,scope) VALUES (?,?,?,?,?)',
+                        (state, self.until, self.planned, message, self.scope))
         self.db.commit()
 
     async def close(self):
         if self.task:
-            self.task.cancel()
+            if not self.task.cancelling():
+                self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
         await self.client.aclose()
         self.db.close()
 
-    def action(self, action):
+    # The HTTP API exposes BackfillScope only. Keep the legacy window internal.
+    def action(self, action, *, scope: BackfillScope | Literal['48h'] | None = None):
+        if scope is not None and (action != 'start' or scope not in WINDOWS):
+            raise ValueError('仅新建补缓存任务时可以选择入库范围')
         if action in ('pause', 'stop'):
             if self.state != 'running' and not (action == 'stop' and self.state == 'paused'):
                 raise ValueError('没有可暂停或停止的补缓存任务')
             self.save('paused' if action == 'pause' else 'stopped')
-            if self.task:
+            if self.task and not self.task.cancelling():
                 self.task.cancel()
         elif action in ('start', 'resume'):
             if self.state == 'running' or self.task and not self.task.done():
@@ -115,6 +129,7 @@ class StartupBackfill:
                 raise ValueError('任务状态已变化，请刷新')
             if action == 'start':
                 self.db.execute('DELETE FROM queue')
+                self.scope = scope or '48h'
                 self.until, self.planned = time.time(), False
             self.fails = self.session_until = 0
             self.save('running', '正在检查空闲状态')
@@ -144,7 +159,7 @@ class StartupBackfill:
             raise YieldWork(reason)
         cfg = self.router.config()
         service = self.play.service
-        if (self.play.closed or not cfg['enabled'] or not cfg.get('startup_acceleration', True)
+        if (self.play.closed or not startup_enabled(cfg)
                 or not service.config()['enabled'] or not service.is_dataplane_ready()
                 or not self.router.is_dataplane_ready(cfg)):
             raise YieldWork('等待光鸭起播加速服务可用')
@@ -207,10 +222,10 @@ class StartupBackfill:
         return played, upcoming
 
     async def prepare(self):
-        self.message = '核对近 48 小时入库记录和本机缓存'
+        self.message = '核对所选范围的入库记录和本机缓存'
         s = self.strm
         items = await asyncio.to_thread(candidates, self.data/'state.sqlite3', s.om.blobs.parent/'index.sqlite3',
-                                        s.plans(), s.store.guangya_mount(), s.nova_index, self.until)
+                                        s.plans(), s.store.guangya_mount(), s.nova_index, self.until, self.scope)
         present = await asyncio.to_thread(self.cache.catalog)
         if present is None:
             raise YieldWork('等待本机缓存库可用')
@@ -224,9 +239,16 @@ class StartupBackfill:
                     for i, rank in ranked(items, played, upcoming, links) if i.key not in known]
         queue = await asyncio.to_thread(build)
         self.guard()
+        # Yield between batches on large libraries. A partial queue is never
+        # consumed: until planned is committed, resume rebuilds the same window.
         with self.db:
             self.db.execute('DELETE FROM queue')
-            self.db.executemany('INSERT INTO queue(payload,priority) VALUES (?,?)', queue)
+        for offset in range(0, len(queue), QUEUE_BATCH):
+            if offset:
+                await asyncio.sleep(0)
+            with self.db:
+                self.db.executemany('INSERT INTO queue(payload,priority) VALUES (?,?)', queue[offset:offset+QUEUE_BATCH])
+        with self.db:
             self.db.execute('UPDATE job SET planned=1')
         self.planned = True
 
@@ -302,7 +324,7 @@ class StartupBackfill:
             if not any(host == d or host.endswith('.'+d) for d in ('guangyacdn.com', 'guangyapan.com')):
                 raise Changed()
             head, tag = await self.turn('补文件头', lambda: range_read(self.client, req, 0, HEAD), cdn=True)
-            spans = [(0, head, tag)]
+            spans = [ByteSpan(0, head, tag)]
             layout = await asyncio.to_thread(self.strm.dataplane.post, '/control/startup/index',
                                             {'head': base64.b64encode(head).decode('ascii'), 'size': size})
             offset = layout['offset']
@@ -315,10 +337,17 @@ class StartupBackfill:
                     lambda: range_read(self.client, req, offset, size-offset, tag), cdn=True)
                 if tag != tail_tag:
                     raise Changed()
-                spans.append((offset, tail, tag))
+                spans.append(ByteSpan(offset, tail, tag))
             await verify()
         self.guard()
-        result = await asyncio.to_thread(self.cache.put, optical, size, spans, fill_only=True)
+        # A cancelled coroutine cannot stop an SQLite write in a worker thread.
+        # Keep this job joinable until that write finishes, including on stop.
+        write = asyncio.create_task(asyncio.to_thread(self.cache.put, optical, size, spans, fill_only=True))
+        try:
+            result = await asyncio.shield(write)
+        except asyncio.CancelledError:
+            await asyncio.gather(write, return_exceptions=True)
+            raise
         if result == 'exists':
             return 'skipped', 0
         if result == 'full':

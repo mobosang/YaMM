@@ -73,6 +73,29 @@ func TestTraceSeparatesReportsAndPreservesProxyBodies(t *testing.T) {
 	}
 }
 
+func TestTraceReservesArrivalIDBeforePathLookup(t *testing.T) {
+	var tr *playTrace
+	var duringLookup uint64
+	s := NewService(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/emby/Items" {
+			duringLookup = tr.sequence.Load()
+			return jsonResp(200, map[string]any{"Items": []any{}}), nil
+		}
+		return redirect(), nil
+	}))
+	if err := s.UpdateConfig(Config{DefaultUpstream: "http://other", DirectUpstream: "http://nova",
+		DirectPrefixes: []string{"/gy"}}); err != nil {
+		t.Fatal(err)
+	}
+	tr = s.currentSnapshot().trace
+	r := httptest.NewRequest("GET", "/Videos/42/original?MediaSourceId=A", nil)
+	s.Handler().ServeHTTP(httptest.NewRecorder(), r)
+	events := s.Trace()
+	if len(events) != 1 || duringLookup == 0 || events[0].ID != duringLookup {
+		t.Fatalf("lookup saw sequence %d, events %+v", duringLookup, events)
+	}
+}
+
 func TestTraceMatchesFirstPlayerGetWithoutDetailOrAdjacentSessions(t *testing.T) {
 	tr := newPlayTrace()
 	add := func(i int, kind string, at int64) {
@@ -105,6 +128,118 @@ func TestTraceMatchesFirstPlayerGetWithoutDetailOrAdjacentSessions(t *testing.T)
 		if r.GetToPlayMS != nil || r.InfoToPlayMS != nil {
 			t.Fatal("unsafe match")
 		}
+	}
+}
+
+func TestReplayDoesNotInheritStoppedStream(t *testing.T) {
+	// A player may omit PlaySessionId on GET while including it on reports.
+	// A dash means there was no GET at all in the second session.
+	for _, tc := range []struct {
+		name, oldSession, newSession string
+		newInfo, skipOldProgress     bool
+	}{
+		{"tagged old GET", "A", "-", false, false},
+		{"untagged old GET", "", "-", false, false},
+		{"new info without GET", "", "-", true, false},
+		{"tagged new GET", "", "B", false, false},
+		{"new info with tagged GET", "", "B", true, false},
+		{"both GETs untagged", "", "", false, false},
+		{"new info with untagged GET", "", "", true, false},
+		{"both GETs tagged", "A", "B", false, false},
+		{"no progress before stopping", "", "-", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := newPlayTrace()
+			old, fresh := &probeRef{file: [32]byte{1}}, &probeRef{file: [32]byte{2}}
+			report := func(suffix, session string, at int64) (*traceSpan, *probeRef) {
+				body := fmt.Sprintf("{\"ItemId\":\"42\",\"MediaSourceId\":\"v\",\"PlaySessionId\":\"%s\",\"PositionTicks\":1234567}", session)
+				req := httptest.NewRequest("POST", "/emby/Sessions/Playing"+suffix, strings.NewReader(body))
+				req.Header.Set("X-Emby-Token", "same-client")
+				span := tr.request(req, "", "", "", time.UnixMilli(at))
+				span.Status = http.StatusNoContent
+				ref := span.finish()
+				return span, ref
+			}
+			get := func(kind, session string, at int64, ref *probeRef) {
+				req := httptest.NewRequest("GET", "/emby/Videos/42/stream.mkv?PlaySessionId="+session, nil)
+				req.Header.Set("X-Emby-Token", "same-client")
+				span := tr.request(req, kind, "42", "v", time.UnixMilli(at))
+				span.Status, span.probe = http.StatusOK, ref
+				span.finish()
+			}
+			get("stream", tc.oldSession, 100, old)
+			report("", "A", 200)
+			if !tc.skipOldProgress {
+				if _, ref := report("/Progress", "A", 1000); ref != old {
+					t.Fatal("session A did not match its own stream")
+				}
+			}
+			report("/Stopped", "A", 2000)
+			if tc.newInfo {
+				get("playback_info", "B", 3000, nil)
+			}
+			if tc.newSession != "-" {
+				get("stream", tc.newSession, 3000, fresh)
+			}
+			play, _ := report("", "B", 3200)
+			_, ref := report("/Progress", "B", 4100)
+			if tc.newSession == "-" {
+				if play.GetToPlayMS != nil || ref != nil {
+					t.Fatal("session B inherited timing or a probe from session A")
+				}
+			} else if play.GetToPlayMS == nil || *play.GetToPlayMS != 200 || ref != fresh {
+				t.Fatal("expected only session B's GET and a 200 ms interval")
+			}
+		})
+	}
+}
+
+func TestStopOnlyFencesAmbiguousStreams(t *testing.T) {
+	for _, tc := range []struct {
+		name, getSession, stopClient, stopVariant string
+	}{
+		{"overlapping named sessions", "B", "u", "v"},
+		{"other client", "", "other", "v"},
+		{"other variant", "", "u", "other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := newPlayTrace()
+			ref := &probeRef{}
+			tr.ring[0] = PlayEvent{Kind: "stream", Method: "GET", Item: "42", Client: "u", Variant: "v", Session: tc.getSession, At: 10, Status: 206}
+			tr.probes[0] = ref
+			tr.ring[1] = PlayEvent{Kind: "stopped", Item: "42", Client: tc.stopClient, Variant: tc.stopVariant, Session: "A", At: 20, Status: 204}
+			tr.next = 2
+			play := traceSpan{trace: tr, start: time.Now(), PlayEvent: PlayEvent{Kind: "playing", Item: "42", Client: "u", Variant: "v", Session: "B", At: 30, Status: 204}}
+			play.finish()
+			progress := traceSpan{trace: tr, start: time.Now(), PlayEvent: PlayEvent{Kind: "progress", Item: "42", Client: "u", Variant: "v", Session: "B", At: 40, Status: 204}}
+			if play.GetToPlayMS == nil || *play.GetToPlayMS != 20 || progress.finish() != ref {
+				t.Fatal("unrelated stop invalidated a live stream")
+			}
+		})
+	}
+}
+
+func BenchmarkTraceReportFullRing(b *testing.B) {
+	for _, kind := range []string{"playing", "progress"} {
+		b.Run(kind, func(b *testing.B) {
+			tr := newPlayTrace()
+			for i := range tr.ring {
+				tr.ring[i] = PlayEvent{Kind: "stream", Item: "40", Client: "u", Method: "GET", Status: 206, At: 10}
+			}
+			tr.ring[0].Item = "42"
+			tr.probes[0] = &probeRef{}
+			if kind == "progress" {
+				tr.ring[1] = PlayEvent{Kind: "playing", Item: "42", Client: "u", Status: 204, At: 20}
+			}
+			span := traceSpan{trace: tr, start: time.Now(), PlayEvent: PlayEvent{Kind: kind, Item: "42", Client: "u", At: 30, Status: 204}}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				tr.next = traceCapacity - 1
+				tr.ring[tr.next] = tr.ring[2]
+				span.finish()
+			}
+		})
 	}
 }
 

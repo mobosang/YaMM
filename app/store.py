@@ -3,11 +3,14 @@ import json
 import secrets
 import sqlite3
 import time
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from posixpath import dirname
 
 from .name_memory import NameMemory
+from .om_cache import fingerprint_sha1
 
 
 BYTES_PER_GB = 1_000_000_000
@@ -16,11 +19,42 @@ DEFAULT_GUANGYA_MOUNT = '/光鸭云盘'
 TRANSFER_DAY_TIMEZONE = timezone(timedelta(hours=8))
 
 
+@dataclass(frozen=True)
+class _StrmRecords:
+    """STRM writes on the connection and schema selected by Store. The caller owns the transaction."""
+    db: sqlite3.Connection
+    schema: str
+
+    def _update(self, values, where, params):
+        assignments = ','.join(k + '=?' for k in values)
+        return self.db.execute(f'UPDATE {self.schema}.strm_items SET {assignments} WHERE {where}',
+                               (*values.values(), *params)).rowcount
+
+    def update(self, plan_id, source, values):
+        self._update(values, 'plan_id=? AND source=?', (plan_id, source))
+
+    def update_playback(self, item, values) -> bool:
+        """A playback export must still own the exact item seen before writing the sidecar."""
+        if self.schema != 'main' and not self.db.in_transaction:
+            raise sqlite3.OperationalError('Expected an active OM transaction')
+        where = """plan_id=? AND source=? AND state='done'
+            AND fingerprint=? AND om_hash=? AND updated=? AND artifacts=?"""
+        params = (item['plan_id'], item['source'], item['fingerprint'], item['om_hash'],
+                  item['updated'], item['artifacts'])
+        return self._update(values, where, params) == 1
+
+    def insert_event(self, plan_id, run_id, created, state, source='', output='', message=''):
+        self.db.execute(f'''INSERT INTO {self.schema}.strm_events(plan_id,run_id,created,state,source,output,message)
+            VALUES (?,?,?,?,?,?,?)''', (plan_id, run_id, created, state, source, output, message))
+
+
 class Store(NameMemory):
     def __init__(self, directory):
         Path(directory).mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(Path(directory) / 'state.sqlite3')
+        self.path = (Path(directory) / 'state.sqlite3').resolve()
+        self.db = sqlite3.connect(self.path)
         self.db.row_factory = sqlite3.Row
+        self.strm_records = _StrmRecords(self.db, 'main')
         self.db.executescript('''
         PRAGMA journal_mode=WAL;
         PRAGMA synchronous=NORMAL;
@@ -116,7 +150,7 @@ class Store(NameMemory):
         CREATE INDEX IF NOT EXISTS strm_event_history ON strm_events(plan_id,id DESC);
         CREATE TABLE IF NOT EXISTS strm_onemedia_reads (
           id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, cd2_address TEXT NOT NULL, source TEXT NOT NULL,
-          started REAL NOT NULL, finished REAL, bytes INTEGER, media_kind TEXT NOT NULL DEFAULT '');
+          started REAL NOT NULL, finished REAL, bytes INTEGER, media_kind TEXT NOT NULL DEFAULT '', plan_id INTEGER);
         CREATE INDEX IF NOT EXISTS strm_onemedia_period ON strm_onemedia_reads(cd2_address,finished);
         CREATE INDEX IF NOT EXISTS strm_onemedia_run ON strm_onemedia_reads(run_id);
         CREATE TABLE IF NOT EXISTS strm_items (
@@ -186,6 +220,8 @@ class Store(NameMemory):
                 self.db.execute(f"ALTER TABLE strm_items ADD COLUMN {name} TEXT NOT NULL DEFAULT {default}")
         if 'media_kind' not in {row[1] for row in self.db.execute('PRAGMA table_info(strm_onemedia_reads)')}:
             self.db.execute("ALTER TABLE strm_onemedia_reads ADD COLUMN media_kind TEXT NOT NULL DEFAULT ''")
+        if 'plan_id' not in {row[1] for row in self.db.execute('PRAGMA table_info(strm_onemedia_reads)')}:
+            self.db.execute('ALTER TABLE strm_onemedia_reads ADD COLUMN plan_id INTEGER')
         clear_columns = {row[1] for row in self.db.execute('PRAGMA table_info(directory_clears)')}
         for column in ('retirement_run_id', 'organizer_run_id'):
             if column not in clear_columns:
@@ -282,6 +318,38 @@ class Store(NameMemory):
         self.db.execute('PRAGMA analysis_limit=1000')
         self.db.execute('PRAGMA optimize=0x10002')
         self.db.execute('PRAGMA analysis_limit=0')
+
+    def partial_strm_media(self):
+        """Recover only known incomplete, managed sidecars during the OM schema upgrade."""
+        rows = self.db.execute('''SELECT om_hash,fingerprint,artifacts FROM strm_items
+            WHERE probe_status='ready' AND om_hash!=''
+            AND CASE WHEN json_valid(probe_result)
+                     THEN json_extract(probe_result,'$.metadataIncomplete')=1 END''')
+        for row in rows:
+            try:
+                typ, sha = json.loads(row['om_hash'])
+                _, size, _ = json.loads(row['fingerprint'])
+                owned = json.loads(row['artifacts'])
+            except (ValueError, TypeError):
+                continue
+            sha = fingerprint_sha1(typ, sha.strip() if isinstance(sha, str) else None, size)
+            if not sha or not isinstance(owned, dict):
+                continue
+            for name, digest in owned.items():
+                if name.endswith('-mediainfo.json') and isinstance(digest, str):
+                    yield typ, sha, size, digest
+
+    @contextmanager
+    def attached_to(self, db):
+        """Expose the STRM tables to one synchronous OM transaction."""
+        if self.db.in_transaction or db.in_transaction:
+            raise sqlite3.OperationalError('Cannot attach STRM state during another transaction')
+        records = _StrmRecords(db, 'yamm_state')
+        db.execute(f'ATTACH DATABASE ? AS {records.schema}', (str(self.path),))
+        try:
+            yield records
+        finally:
+            db.execute(f'DETACH DATABASE {records.schema}')
 
     def get(self, key, default=None):
         row = self.db.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()

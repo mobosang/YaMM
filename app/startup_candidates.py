@@ -11,7 +11,8 @@ from .playback import episode_parts
 from .playback_ranges import HEAD, content_key
 from .strm_metadata import MEDIA_SUFFIXES
 
-WINDOW = 48 * 3600
+WINDOW = 48 * 3600  # Existing jobs and clients which did not specify a scope.
+WINDOWS = {'1d': 86400, '7d': 7 * 86400, '30d': 30 * 86400, 'all': None, '48h': WINDOW}
 RECENT = 30 * 86400
 PRIORITIES = ('最近播放', '追剧下一集', '正在追的剧集', '近期取链', '新近入库')
 
@@ -47,9 +48,15 @@ def media_paths(plan, index, path, notice):
     return str(folder), tuple(aliases)
 
 
-def candidates(state_path, om_index, plans, mount, index, until):
+def window_start(until, scope):
+    duration = WINDOWS[scope]
+    return until - duration if duration is not None else None
+
+
+def candidates(state_path, om_index, plans, mount, index, until, scope='48h'):
     # Use the organizer's actual completed move, never a metadata refresh or
     # an STRM timestamp alone. Read through independent, read-only WAL handles.
+    since = window_start(until, scope)
     items = []
     with closing(sqlite3.connect(Path(state_path).as_uri() + '?mode=ro', uri=True)) as db:
         db.execute('ATTACH DATABASE ? AS om', (Path(om_index).as_uri() + '?mode=ro',))
@@ -67,7 +74,7 @@ def candidates(state_path, om_index, plans, mount, index, until):
                   AND json_valid(i.om_hash) AND json_valid(i.fingerprint)
                   AND f.file_id=json_extract(i.fingerprint,'$[0]')
                   AND f.size=json_extract(i.fingerprint,'$[1]') AND f.size>?
-                """, (plan_id, plan['profile_id'], until-WINDOW, until, HEAD))
+                """, (plan_id, plan['profile_id'], since if since is not None else 0, until, HEAD))
             for path, fingerprint, optical, entered, notice in rows:
                 if (not path.startswith(root) or PurePosixPath(path).suffix.lower() not in MEDIA_SUFFIXES
                         or any(p in ('', '.', '..') for p in path[1:].split('/'))):

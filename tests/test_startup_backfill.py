@@ -5,10 +5,11 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 
@@ -16,7 +17,7 @@ from app import cd2
 from app.cd2 import Entry
 from app.om_cache import OMCache
 from app.playback_ranges import HEAD, PlaybackRanges
-from app.startup_backfill import StartupBackfill, YieldWork, range_read
+from app.startup_backfill import QUEUE_BATCH, StartupBackfill, YieldWork, range_read
 from app.startup_candidates import WINDOW, candidates, ranked, collect_history
 from app.store import Store
 
@@ -121,6 +122,68 @@ class BackfillTests(unittest.IsolatedAsyncioTestCase):
         return httpx.Response(206,headers={'Content-Range':f'bytes {start}-{end}/{SIZE}','ETag':TAG},
                               stream=Content(b'x'*(end-start+1)))
 
+    async def test_selected_scope_uses_completed_moves_and_keeps_end_fixed(self):
+        day = 86400
+        for i, age in enumerate((day, day+1, 7*day, 7*day+1, 30*day, 30*day+1, 400*day, -1), 2):
+            self.add(i, age=age)
+        self.add(10, age=390*day, status='review')
+        self.add(11, age=380*day, same_file=False)
+        self.add(12, age=370*day, duplicate=1)
+        self.job.action('stop')
+        for scope, days, count in [('1d', 1, 2), ('7d', 7, 4), ('30d', 30, 6), ('all', None, 8)]:
+            with self.subTest(scope=scope):
+                with patch('app.startup_backfill.time.time', return_value=self.now):
+                    status = self.job.action('start', scope=scope)
+                self.job.task.cancel()
+                await asyncio.gather(self.job.task, return_exceptions=True)
+                self.assertEqual(status['scope'], scope)
+                self.assertEqual(status['since'], self.now-days*day if days else None)
+                await self.job.prepare()
+                self.assertEqual(self.job.status()['total'], count)
+                self.job.action('stop')
+        self.assertFalse(self.requests)
+
+    async def test_full_library_pause_between_batches_rebuilds_exactly_once(self):
+        sample = self.list_local()[0]
+        items = [replace(sample, optical=json.dumps([3, f'{i:040x}']), path=f'{ROOT}/{i}.mkv')
+                 for i in range(1, 2*QUEUE_BATCH+2)]
+        job = self.job
+        job.action('stop')
+
+        async def wait_until(check):
+            async with asyncio.timeout(3):
+                while not check():
+                    await asyncio.sleep(0)
+
+        with patch('app.startup_backfill.candidates', return_value=items), \
+                patch.object(job, 'fill', side_effect=YieldWork('hold')) as fill:
+            initial = job.action('start', scope='all')
+            await wait_until(lambda: job.status()['total'] > 0)
+            paused = job.action('pause')
+            await asyncio.gather(job.task, return_exceptions=True)
+            self.assertLess(paused['total'], len(items))
+            self.assertFalse(job.planned)
+            fill.assert_not_awaited()
+            resumed = job.action('resume')
+            self.assertEqual((resumed['scope'], resumed['until']), ('all', initial['until']))
+            await wait_until(lambda: job.planned)
+            self.assertEqual(job.action('stop')['total'], len(items))
+            self.assertEqual(job.db.execute('SELECT count(DISTINCT payload) FROM queue').fetchone()[0], len(items))
+        self.assertFalse(self.requests)
+
+    async def test_legacy_job_keeps_original_48_hour_window(self):
+        db = self.job.db
+        with db:
+            db.execute("DROP TABLE job")
+            db.execute("CREATE TABLE job (state TEXT, until REAL, planned INTEGER, message TEXT)")
+            db.execute("INSERT INTO job VALUES ('paused', ?, 0, '')", (self.now,))
+        restored = StartupBackfill(self.root, self.strm, self.play, self.router)
+        self.addAsyncCleanup(restored.close)
+        self.assertEqual(restored.status()['since'], self.now-WINDOW)
+        self.assertEqual(restored.status()['scope'], '48h')
+        self.assertEqual(restored.action('resume')['until'], self.now)
+        restored.action('stop')
+
     async def test_exact_recent_window_not_subtitle_updates_or_replacements(self):
         self.add(2,age=WINDOW+1)
         self.add(3,status='review')
@@ -181,6 +244,38 @@ class BackfillTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.job.db.execute('SELECT attempts FROM queue').fetchone()[0],0)
         self.assertEqual(self.requests,['stat'])
         self.assertFalse(any(cd2.guangya_request_queue().active.values()))
+
+    @patch('app.startup_backfill.REQUEST_GAP', 0)
+    async def test_clear_joins_inflight_cache_write_even_after_stop(self):
+        from app.main import app, clear_startup, StartupClear
+
+        entered, release = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        original = self.cache.put
+
+        def blocked(*args, **kwargs):
+            loop.call_soon_threadsafe(entered.set)
+            if not release.wait(5):
+                raise TimeoutError('test writer was never released')
+            return original(*args, **kwargs)
+
+        state = SimpleNamespace(startup_control=asyncio.Lock(), startup_backfill=self.job,
+                                strm=SimpleNamespace(playback_ranges=self.cache),
+                                nova_cd2=SimpleNamespace(playback=self.play),
+                                nova_router=SimpleNamespace(aclear_cache=AsyncMock()))
+        with patch.object(app, 'state', state), patch.object(self.cache, 'put', blocked):
+            self.job.task = asyncio.create_task(self.job.run())
+            try:
+                await asyncio.wait_for(entered.wait(), 4)
+                self.job.action('stop')
+                clearing = asyncio.create_task(clear_startup(StartupClear(target='spans')))
+                done, _ = await asyncio.wait([clearing], timeout=.1)
+            finally:
+                release.set()
+            await asyncio.wait_for(clearing, 3)
+            self.assertFalse(done, 'clear returned while a write was still running')
+            self.assertEqual(self.job.state, 'stopped')
+            self.assertFalse(self.cache.catalog())
 
     async def test_pause_resume_and_restart_persist_fixed_queue(self):
         await self.job.prepare()

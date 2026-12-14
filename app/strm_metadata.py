@@ -1,9 +1,10 @@
 import asyncio
+import base64
 import json
 import math
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 from xml.etree import ElementTree as ET
@@ -11,14 +12,15 @@ from xml.etree import ElementTree as ET
 import httpx
 
 from .cd2 import DriveError, wait_guangya_send
-from .attachment_layout import inspect_layout, prefix_of
-from .mkv_p2 import Analysis, fingerprints, verify
+from .attachment_layout import (CLUSTER_ID, HEAD, LARGE_ATTACHMENT, MAX_SPANS, MIB,
+                                SPAN_LIMIT, TAIL, inspect_layout, prefix_of)
+from .mkv_p2 import Analysis, matches_fingerprint, verify
 from .om_cache import identity_key, mkv_layout
 from .organizer_lookup import LookupError, TMDB
 from .organizer_rules import Review, TMDB_TAG, parse_name
+from .playback_ranges import ByteSpan, span_etag
 
 
-MIB = 1024 * 1024
 MEDIA_SUFFIXES = {'.mkv', '.mp4', '.m4v', '.mov', '.webm'}
 PROBE_DLL = Path(os.environ.get('ONEMEDIA_DLL', '/opt/onemedia/probe/OneMediaProbe.dll'))
 DOTNET = os.environ.get('ONEMEDIA_DOTNET', '/opt/onemedia/dotnet/dotnet')
@@ -26,11 +28,59 @@ CDN_SUFFIXES = ('guangyacdn.com', 'guangyapan.com', '115cdn.com', '115.com', '11
 MEDIA_HEADERS = {'user-agent', 'referer', 'origin', 'cookie'}
 
 
+def guangya_source(drive, path):
+    uses_guangya = getattr(drive, 'uses_guangya', None)
+    return uses_guangya is not None and uses_guangya(path)
+
+
+def complete_probe(data, optical_hash, etag, hint):
+    """Choose windows after verification. No extra remote reads or duplicate range packets."""
+    if not matches_fingerprint(data, optical_hash):
+        return Analysis(dict(format='MKV', state='original', reason='fingerprint')), []
+    proof = verify(data)
+    windows = proof.playback_windows(len(data))
+    if windows:
+        # record_analysis fills these two ranges under the same per-file budget.
+        head = min(HEAD, SPAN_LIMIT - sum(len(block) for _, block in windows))
+        return proof, [ByteSpan(0, data[:head], etag)] if head else []
+
+    # With a continuous copy, anchor the suffix at EOF. The 16 MiB threshold
+    # only bounds eligible sparse reads and the optional middle window.
+    size = len(data)
+    ranges = [ByteSpan(0, data[:HEAD], etag)]
+    remaining = SPAN_LIMIT - HEAD
+    tail_floor = max(HEAD, size - TAIL)
+    info = proof.info
+    first = info.get('clusterOffset')
+    if first is None and hint and hint.get('attachmentEnd') == info.get('attachmentEnd'):
+        first = hint.get('clusterOffset')
+    if (info.get('attachmentBytes', 0) >= LARGE_ATTACHMENT and first is not None
+            and HEAD <= first < tail_floor and data.startswith(CLUSTER_ID, first)):
+        # Even when font verification failed, a top-level Cues may be known.
+        # Never trim it just to fit the optional Cluster prefix.
+        index_bytes = size - info.get('cuesOffset', size)
+        length = min(HEAD, tail_floor - first, remaining - index_bytes)
+        if length >= len(CLUSTER_ID):
+            info['clusterOffset'] = first
+            ranges.append(ByteSpan(first, data[first:first+length], etag))
+            remaining -= length
+    tail = max(tail_floor, size - remaining)
+    ranges.append(ByteSpan(tail, data[tail:], etag))
+    return proof, ranges
+
+
+@dataclass
+class ProbeResult:
+    """Only metadata is serializable. The spans and P2 analysis stay local."""
+    metadata: dict
+    spans: tuple[ByteSpan, ...] = field(default=(), repr=False)
+    analysis: Analysis | None = field(default=None, repr=False)
+
+
 class Probe:
     def __init__(self):
         self._process = None
         self._lock = asyncio.Lock()
-        self.export_ranges = False
 
     @staticmethod
     def available():
@@ -76,94 +126,149 @@ class Probe:
         return {'Url': link.directUrl, 'Size': size, 'Budget': budget, 'Headers': headers}
 
     @staticmethod
-    async def _receive(process, payload, optical_hash=None):
+    async def _receive(process, payload, optical_hash=None, *, resolve=None, background=False, seeded=0) -> ProbeResult:
         ranges, exported = [], 0
+        # The worker can return original bytes supplied locally as well as
+        # downloaded bytes. Only the latter are charged to the network budget.
+        available = payload['Budget'] + seeded
         complete = None
+        complete_etag = None
         while True:
             result = json.loads(await process.stdout.readline())
             if not isinstance(result, dict):
                 raise ValueError
             packet = result.get('packet')
-            if packet == 'slot' and payload['Pace']:
-                await wait_guangya_send()
+            if packet == 'link' and resolve is not None:
+                request = await resolve()
+                resolve = None
+                process.stdin.write(json.dumps(request, separators=(',', ':')).encode() + b'\n')
+                await process.stdin.drain()
+            elif packet == 'slot' and payload['Pace']:
+                if background:
+                    await wait_guangya_send('prefetch')
+                else:
+                    await wait_guangya_send()
                 process.stdin.write(b'ok\n')
                 await process.stdin.drain()
-            elif packet == 'complete' and payload.get('AnalyzeLayout'):
+            elif packet == 'complete' and payload.get('AnalyzeLayout') and payload['ExportRanges']:
                 length = result.get('length')
                 if (complete is not None or type(length) is not int or length != payload['Size']
-                        or not 2*MIB <= length <= min(payload['Budget'], 128*MIB)):
+                        or not 2*MIB <= length <= min(available, 128*MIB)):
                     raise ValueError
                 complete = await process.stdout.readexactly(length)
+                complete_etag = result.get('etag')
             elif packet == 'range' and (payload['ExportRanges'] or payload.get('AnalyzeLayout')):
                 offset, length = result.get('start'), result.get('length')
                 if (type(offset) is not int or type(length) is not int or offset < 0 or length <= 0
-                        or offset + length > payload['Size'] or len(ranges) >= 128
-                        or exported + length > min(payload['Budget'], 2304*1024)):
+                        or offset + length > payload['Size'] or len(ranges) >= MAX_SPANS
+                        or exported + length > min(available, SPAN_LIMIT)):
                     raise ValueError
-                ranges.append((offset, await process.stdout.readexactly(length), result.get('etag')))
+                ranges.append(ByteSpan(offset, await process.stdout.readexactly(length), result.get('etag')))
                 exported += length
             else:
-                if (packet is not None or type(result.get('bytes')) is not int
-                        or not exported <= result['bytes'] <= payload['Budget']
+                if (packet is not None or '_startup' in result or '_analysis' in result
+                        or type(result.get('bytes')) is not int
+                        or not 0 <= result['bytes'] <= payload['Budget'] or exported > result['bytes'] + seeded
                         or result.get('state') not in ('ok', 'failed', 'timeout', 'limit')):
                     raise ValueError
-                if ranges and result['state'] == 'ok':
-                    if payload['ExportRanges']:
-                        result['_startup'] = ranges
+                probe = ProbeResult(result)
+                if (ranges or complete is not None) and result['state'] == 'ok':
                     if payload.get('AnalyzeLayout'):
                         hint = mkv_layout(result.get('mkvLayout'), payload['Size'])
-                        info = inspect_layout(prefix_of(ranges), payload['Size'], hint)
+                        if complete is not None:
+                            # Failed partial reads also cost bytes. Only the
+                            # verified snapshot must cover the file exactly.
+                            if result['bytes'] + seeded < len(complete):
+                                raise ValueError
+                            # Older workers sent the validator on the redundant ranges.
+                            tag = complete_etag or (ranges[0][2] if ranges else None)
+                            proof, ranges = await asyncio.to_thread(complete_probe, complete, optical_hash, tag, hint)
+                            if proof.info['reason'] == 'fingerprint':
+                                # Neither the tracks nor the bytes belong to this content key.
+                                # Fail before a concurrent reader can reuse the result.
+                                return ProbeResult({'state': 'failed', 'errorKind': 'changed',
+                                                    'bytes': result['bytes']}, analysis=proof)
+                        else:
+                            proof = Analysis(inspect_layout(prefix_of(ranges), payload['Size'], hint))
+                        probe.analysis = proof
+                        info = proof.info
                         # Chapters can be indexed before Attachments. Fill gaps
                         # from the actual prefix without repeating a CDN read.
                         if info.get('attachmentBytes'):
                             result['mkvLayout'] = {k: info[k] for k in (
                                 'attachmentOffset', 'attachmentBytes', 'attachmentEnd', 'clusterOffset') if k in info}
-                        result['_analysis'] = Analysis(info)
-                        if (complete is not None and optical_hash and result['bytes'] == len(complete)
-                                and info.get('attachmentBytes', 0) >= 2*MIB):
-                            kind, digest = optical_hash
-                            if (await asyncio.to_thread(fingerprints, complete)).get(kind) == digest:
-                                result['_analysis'] = await asyncio.to_thread(verify, complete)
-                            else:
-                                # No part of this object belongs under the requested hash.
-                                result.pop('_startup', None)
-                                result.pop('mkvLayout', None)
-                                result['_analysis'] = Analysis(dict(format='MKV', state='original',
-                                                                    reason='fingerprint'))
-                return result
+                    if ranges and payload['ExportRanges']:
+                        probe.spans = tuple(ranges)
+                return probe
 
-    async def read(self, drive, entry, limit):
+    @staticmethod
+    def _encode(payload, spans):
+        request = dict(payload)
+        if spans:
+            tag = span_etag(spans, for_probe=True)
+            if tag is None:
+                raise ValueError('Invalid or conflicting probe validators')
+            request['Seed'] = [{'Start': offset, 'Data': base64.b64encode(data).decode('ascii')}
+                               for offset, data, _ in spans]
+            request['SeedTag'] = tag or None
+        return (json.dumps(request, separators=(',', ':')) + '\n').encode()
+
+    @staticmethod
+    def _restore_seed_tags(ranges, seeds):
+        # The worker reports one response-wide validator. If a returned window
+        # includes local bytes without one, it cannot authorize a CDN range.
+        untagged = [(pos, pos + len(data)) for pos, data, tag in seeds if not tag]
+        if not untagged:
+            return ranges
+        return [ByteSpan(pos, data, '' if any(lo < pos + len(data) and pos < hi for lo, hi in untagged) else tag)
+                for pos, data, tag in ranges]
+
+    async def read(self, drive, entry, limit, *, spans=(), background=False, export_ranges=False) -> ProbeResult:
         if PurePosixPath(entry.path).suffix.lower() not in MEDIA_SUFFIXES or entry.size <= 0:
-            return {'state': 'unsupported', 'bytes': 0}
+            return ProbeResult({'state': 'unsupported', 'bytes': 0})
         if not self.available():
-            return {'state': 'unavailable', 'bytes': 0}
-        try:
+            return ProbeResult({'state': 'unavailable', 'bytes': 0})
+        async def resolve():
             link = await drive.download_link(entry.path)
-            payload = self.request(link, entry.size, limit * MIB)
-            host = urlsplit(link.directUrl).hostname or ''
-            gy = (host in CDN_SUFFIXES[:2] or host.endswith(('.guangyacdn.com', '.guangyapan.com'))
-                  or getattr(drive, 'uses_guangya', lambda p: False)(entry.path))
-            payload.update(Pace=gy, ExportRanges=bool(gy and self.export_ranges and entry.optical_hash),
+            return self.request(link, entry.size, limit * MIB)
+
+        try:
+            gy = guangya_source(drive, entry.path)
+            if spans and gy and entry.optical_hash:
+                # Do not sign a URL unless the worker actually encounters a gap.
+                payload = dict(Url=None, Headers={}, Size=entry.size, Budget=limit * MIB)
+            else:
+                spans = ()
+                payload = await resolve()
+                host = urlsplit(payload['Url']).hostname or ''
+                gy = gy or host in CDN_SUFFIXES[:2] or host.endswith(('.guangyacdn.com', '.guangyapan.com'))
+            payload.update(Pace=gy, ExportRanges=bool(gy and export_ranges and entry.optical_hash),
                            AnalyzeLayout=True)
         except (DriveError, ValueError):
-            return {'state': 'link_error', 'bytes': 0}
+            return ProbeResult({'state': 'link_error', 'bytes': 0})
         async with self._lock:
             try:
                 process = await self._ensure_worker()
             except OSError:
-                return {'state': 'unavailable', 'bytes': 0}
+                return ProbeResult({'state': 'unavailable', 'bytes': 0})
             try:
-                process.stdin.write((json.dumps(payload, separators=(',', ':')) + '\n').encode())
+                packet = await asyncio.to_thread(self._encode, payload, spans) if spans else self._encode(payload, ())
+                process.stdin.write(packet)
                 await asyncio.wait_for(process.stdin.drain(), timeout=5)
-                return await asyncio.wait_for(self._receive(process, payload, entry.optical_hash), timeout=32)
+                result = await asyncio.wait_for(self._receive(
+                    process, payload, entry.optical_hash, resolve=resolve if spans else None,
+                    background=background, seeded=sum(len(data) for _, data, _ in spans)), timeout=32)
+                if spans and result.spans:
+                    result.spans = tuple(self._restore_seed_tags(result.spans, spans))
+                return result
             except (ValueError, OSError, EOFError, DriveError):
                 await self.close()
-                return {'state': 'failed', 'bytes': None}
+                return ProbeResult({'state': 'failed', 'bytes': None})
             except (TimeoutError, asyncio.CancelledError) as error:
                 await self.close()
                 if isinstance(error, asyncio.CancelledError):
                     raise
-                return {'state': 'timeout', 'bytes': None}
+                return ProbeResult({'state': 'timeout', 'bytes': None})
 
 
 CHANNEL_LAYOUTS = {1: 'mono', 2: 'stereo', 3: '2.1', 6: '5.1', 7: '6.1', 8: '7.1'}

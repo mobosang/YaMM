@@ -140,12 +140,13 @@ func (r Resource) valid() bool {
 }
 
 type Store struct {
-	grants   grantWindow
-	db       *sql.DB
-	blobs    string
-	writable bool
-	meter    *trafficMeter
-	now      func() time.Time
+	grants    grantWindow
+	db        *sql.DB
+	lookupSQL string
+	blobs     string
+	writable  bool
+	meter     *trafficMeter
+	now       func() time.Time
 }
 
 // Open accepts a dedicated writable store or a current YaMM cache in read-only mode.
@@ -161,7 +162,12 @@ func Open(dir string, writable bool) (*Store, error) {
 			return nil, err
 		}
 	}
-	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(root, "index.sqlite3")), RawQuery: "mode=" + mode + "&_pragma=busy_timeout(3000)&_txlock=immediate"}
+	indexPath := filepath.ToSlash(filepath.Join(root, "index.sqlite3"))
+	// Keep the Windows drive letter in the URI path, not the authority.
+	if !strings.HasPrefix(indexPath, "/") {
+		indexPath = "/" + indexPath
+	}
+	dsn := url.URL{Scheme: "file", Path: indexPath, RawQuery: "mode=" + mode + "&_pragma=busy_timeout(3000)&_txlock=immediate"}
 	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
 		return nil, err
@@ -174,11 +180,21 @@ func Open(dir string, writable bool) (*Store, error) {
 		}
 	}
 	var pk string
-	if err = db.QueryRow("SELECT group_concat(name) FROM pragma_table_info('om_entries') WHERE pk>0").Scan(&pk); err != nil || pk != "sha1" {
+	var hasPartial bool
+	if err = db.QueryRow(`SELECT group_concat(name) FILTER (WHERE pk>0),
+        count(*) FILTER (WHERE name='partial_mediainfo') FROM pragma_table_info('om_entries')`).Scan(&pk, &hasPartial); err != nil || pk != "sha1" {
 		db.Close()
 		return nil, errors.New("open a current YaMM OM index or initialize an empty writable cache")
 	}
 	s := &Store{db: db, blobs: filepath.Join(root, "assets"), writable: writable, now: time.Now}
+	// Dedicated servers and older read-only indexes lack the local probe marker.
+	partial := "NULL"
+	if hasPartial {
+		partial = "e.partial_mediainfo"
+	}
+	s.lookupSQL = fmt.Sprintf(`SELECT e.identity,e.assets,COALESCE(m.detail,'{}'),%s FROM om_entries e
+        LEFT JOIN om_archive_metadata m ON m.tmdb_id=e.tmdb_id AND m.kind=json_extract(e.identity,'$[0]')
+        WHERE e.sha1=? AND e.hash_type=? AND e.size=?`, partial)
 	if writable {
 		var limits serverSettings
 		if err := db.QueryRow("SELECT global_qps, log_capacity FROM om_settings WHERE id=1").Scan(&limits.GlobalQPS, &limits.LogCapacity); err != nil {
@@ -226,9 +242,8 @@ func (s *Store) Lookup(ctx context.Context, f Fingerprint) (*Resource, error) {
 		return nil, errInvalid
 	}
 	var key, assets, detail string
-	err := s.db.QueryRowContext(ctx, `SELECT e.identity,e.assets,COALESCE(m.detail,'{}') FROM om_entries e
-        LEFT JOIN om_archive_metadata m ON m.tmdb_id=e.tmdb_id AND m.kind=json_extract(e.identity,'$[0]')
-        WHERE e.sha1=? AND e.hash_type=? AND e.size=?`, f.SHA1, f.HashType, f.Size).Scan(&key, &assets, &detail)
+	var partial sql.NullString
+	err := s.db.QueryRowContext(ctx, s.lookupSQL, f.SHA1, f.HashType, f.Size).Scan(&key, &assets, &detail, &partial)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -242,6 +257,9 @@ func (s *Store) Lookup(ctx context.Context, f Fingerprint) (*Resource, error) {
 	r := Resource{Fingerprint: f, Identity: id}
 	if json.Unmarshal([]byte(assets), &r.Assets) != nil || json.Unmarshal([]byte(detail), &r.Metadata) != nil || !r.valid() {
 		return nil, errInvalid
+	}
+	if partial.Valid && r.Assets["mediainfo"] == partial.String {
+		delete(r.Assets, "mediainfo")
 	}
 	return &r, nil
 }

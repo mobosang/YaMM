@@ -10,6 +10,16 @@ import { api, fmtBytes, fmtTime } from "@/lib/api"
 
 type CacheQuery = { page: number; filters: URLSearchParams }
 type StartupStats = { files: number; bytes: number; capacity: number; layouts: number }
+type StartupEntry = {
+  head_bytes: number
+  tail_bytes: number
+  cluster_bytes: number
+  p2_bytes: number
+  stored_bytes: number
+  segments: number
+  last_used: number | null
+  expires_at: number | null
+}
 type LayoutAnalysis = {
   format: string
   state: "ready" | "original" | "unverified"
@@ -37,7 +47,7 @@ type CachePage = {
     size: number
     tmdb_id: number | null
     assets: string[]
-    startup?: { head_bytes: number; tail_bytes: number; cluster_bytes?: number; stored_bytes: number; segments: number; last_used: number | null; expires_at: number | null } | null
+    startup?: StartupEntry | null
     mkv_layout?: { attachmentOffset?: number; attachmentBytes?: number; clusterOffset?: number } | null
     analysis?: LayoutAnalysis
     hits: number
@@ -56,6 +66,24 @@ function binarySize(size: number) {
   if (size < 1048576) return Number((size / 1024).toFixed(1)) + " KiB"
   if (size >= 1073741824) return Number((size / 1073741824).toFixed(2)) + " GiB"
   return Number((size / 1048576).toFixed(2)) + " MiB"
+}
+
+function StartupDetails({ entry }: { entry: StartupEntry }) {
+  const parts = [
+    entry.head_bytes && `文件头 ${binarySize(entry.head_bytes)}`,
+    entry.cluster_bytes && `首块 ${binarySize(entry.cluster_bytes)}`,
+    entry.tail_bytes && `尾部 ${binarySize(entry.tail_bytes)}`,
+  ].filter(Boolean)
+  return (
+    <div title={`${entry.segments} 段，共 ${entry.stored_bytes} 字节`}>
+      {!!entry.p2_bytes && <div>P2 精简头 {binarySize(entry.p2_bytes)}</div>}
+      {!!parts.length && <div>{parts.join(" · ")}</div>}
+      <div className="mt-0.5 text-[11px] text-muted-foreground">
+        {entry.expires_at ? `有效至 ${fmtTime(entry.expires_at)}` : "永久保留"}
+        {" · "}{entry.last_used ? `最近使用 ${fmtTime(entry.last_used)}` : "尚未使用"}
+      </div>
+    </div>
+  )
 }
 
 const originalReasons: Record<string, string> = {
@@ -170,14 +198,22 @@ function StartupSettings({ initial, close, refresh }: {
   </Sheet>, document.body)
 }
 
+const backfillScopes = [
+  { value: "1d", label: "1 天" },
+  { value: "7d", label: "7 天" },
+  { value: "30d", label: "1 个月" },
+  { value: "all", label: "全库" },
+] as const
+type BackfillScope = (typeof backfillScopes)[number]["value"]
 type Backfill = {
   state: "idle" | "running" | "paused" | "done" | "stopped" | "full" | "unavailable"
   total: number; stored: number; skipped: number; failed: number; preferred: number
-  message: string; bytes: number; since: number; until: number
+  message: string; bytes: number; scope: BackfillScope | "48h"; since: number | null; until: number
 }
 
 function StartupBackfill({ refresh }: { refresh: () => void }) {
   const [job, setJob] = React.useState<Backfill>()
+  const [scope, setScope] = React.useState<BackfillScope>("1d")
   const [error, setError] = React.useState("")
   const [changing, setChanging] = React.useState(false)
   const serial = React.useRef(0)
@@ -212,7 +248,8 @@ function StartupBackfill({ refresh }: { refresh: () => void }) {
     ++serial.current
     setChanging(true)
     try {
-      setJob(await api<Backfill>(`/api/om-cache/startup?action=${action}`, { method: "POST" }))
+      const range = action === "start" ? `&scope=${scope}` : ""
+      setJob(await api<Backfill>(`/api/om-cache/startup?action=${action}${range}`, { method: "POST" }))
       setError("")
       refresh()
     } catch (e) {
@@ -224,21 +261,39 @@ function StartupBackfill({ refresh }: { refresh: () => void }) {
   if (!job || job.state === "unavailable") return error ? <p role="alert">{error}</p> : null
   const running = job.state === "running"
   const paused = job.state === "paused"
+  const active = running || paused
+  const rangeLabel = backfillScopes.find(option => option.value === job.scope)?.label ?? "48 小时"
   const state = { running: "进行中", paused: "已暂停", done: "已完成", full: "空间不足", stopped: "已停止", idle: "未启动" }[job.state]
   return (
     <section className="space-y-2 rounded-lg border bg-muted/20 px-3 py-3 text-xs text-muted-foreground">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="font-medium text-foreground">起播片段补缓存 · {state}</span>
         <div className="flex flex-wrap items-center gap-2">
-          {running || paused ? <>
+          {active ? <>
+            <span>{job.scope === "all" ? "全库" : `近 ${rangeLabel}入库`}</span>
             <Button size="sm" variant="outline" disabled={changing} onClick={() => change(running ? "pause" : "resume")}>{running ? "暂停" : "继续"}</Button>
             <Button size="sm" variant="outline" disabled={changing} onClick={() => change("stop")}>停止补读</Button>
-          </> : <Button size="sm" variant="outline" disabled={changing} onClick={() => change("start")}>补近 48 小时入库</Button>}
+          </> : <>
+            <div role="radiogroup" aria-label="入库范围" className="inline-flex rounded-md border bg-background p-0.5">
+              {backfillScopes.map(option => (
+                <label key={option.value} className="cursor-pointer">
+                  <input className="peer sr-only" type="radio" name="backfill-scope" value={option.value}
+                    checked={scope === option.value} disabled={changing} onChange={() => setScope(option.value)} />
+                  <span className="block whitespace-nowrap rounded px-2.5 py-1 font-medium hover:bg-accent peer-checked:bg-primary/10 peer-checked:text-primary peer-focus-visible:ring-2 peer-focus-visible:ring-ring">
+                    {option.label}
+                  </span>
+                </label>
+              ))}
+            </div>
+            <Button size="sm" variant="outline" disabled={changing} onClick={() => change("start")}>开始补读</Button>
+          </>}
         </div>
       </div>
-      <p>优先最近播放和追更剧集。仅在空闲时补缺失片段，遇到播放或整理自动让路。只保存在本机。</p>
+      <p>按入库时间筛选，优先最近播放和追更剧集。仅在空闲时补缺失片段，遇到播放或整理自动让路。只保存在本机。</p>
+      {!active && scope === "30d" && <p>1 个月按点击开始前的 30 天计算。</p>}
+      {!active && scope === "all" && <p className="text-foreground">全库补读可能产生较多下行流量。空间不足时自动停止，保留已有片段。</p>}
       {job.state !== "idle" && <>
-        <p className="tabular-nums">{fmtTime(job.since)} 至 {fmtTime(job.until)} · 已处理 {job.stored + job.skipped + job.failed} / {job.total} · 优先项 {job.preferred} · 已补 {job.stored}（{binarySize(job.bytes)}） · 跳过 {job.skipped} · 失败 {job.failed}</p>
+        <p className="tabular-nums">{job.scope === "all" ? "全库 · 截至 " : `${fmtTime(job.since)} 至 `}{fmtTime(job.until)} · 已处理 {job.stored + job.skipped + job.failed} / {job.total} · 优先项 {job.preferred} · 已补 {job.stored}（{binarySize(job.bytes)}） · 跳过 {job.skipped} · 失败 {job.failed}</p>
         {job.message && <p role="status" className="text-foreground">{job.message}</p>}
       </>}
       {error && <p role="alert" className="text-destructive">{error}</p>}
@@ -364,16 +419,7 @@ export function OmLibrary({ refresh }: { refresh: number }) {
                   <td className="text-xs lg:px-3 lg:py-2.5">{item.assets.map(asset => assetLabels[asset]).filter(Boolean).join("、") || "仅归档资料"}</td>
                   <td className="text-xs tabular-nums lg:whitespace-nowrap lg:px-3 lg:py-2.5">
                     <span className="lg:hidden">本机起播片段 · </span>
-                    {item.startup ? <>
-                      <span title={item.startup.segments + " 段，共 " + item.startup.stored_bytes + " 字节"}>
-                        文件头 {binarySize(item.startup.head_bytes)} · 尾部 {binarySize(item.startup.tail_bytes)}
-                        {!!item.startup.cluster_bytes && <span className="inline-block"> · 首块 {binarySize(item.startup.cluster_bytes)}</span>}
-                      </span>
-                      <div className="mt-0.5 text-[11px] text-muted-foreground">
-                        {item.startup.expires_at ? `有效至 ${fmtTime(item.startup.expires_at)}` : "永久保留"}
-                        {!!item.startup.last_used && ` · 最近使用 ${fmtTime(item.startup.last_used)}`}
-                      </div>
-                    </> : item.analysis?.state === "ready" ? <span>已缓存 P2 片段</span> :
+                    {item.startup ? <StartupDetails entry={item.startup} /> :
                       <span className="text-muted-foreground">{data.local_startup ? "未缓存片段" : "暂不可用"}</span>}
                     {item.analysis ? <LayoutDetails info={item.analysis} /> : !!item.mkv_layout?.attachmentBytes && (
                       <div className="mt-1 text-[11px] text-muted-foreground" title={`附件起始偏移 ${item.mkv_layout.attachmentOffset} 字节`}>

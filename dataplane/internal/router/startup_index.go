@@ -5,6 +5,23 @@ import (
 	"math/bits"
 )
 
+const (
+	ebmlHeaderID    = 0x1a45dfa3
+	ebmlVoidID      = 0xec
+	mkvSegment      = 0x18538067
+	mkvSeekHead     = 0x114d9b74
+	mkvSeek         = 0x4dbb
+	mkvSeekID       = 0x53ab
+	mkvSeekPosition = 0x53ac
+	mkvCluster      = 0x1f43b675
+	mkvCues         = 0x1c53bb6b
+	mkvAttachments  = 0x1941a469
+)
+
+func hasElementID32(data []byte, id uint32) bool {
+	return len(data) >= 4 && binary.BigEndian.Uint32(data) == id
+}
+
 // StartupIndex shares the player's exact tail layout and download budget with
 // the idle worker. The caller supplies a prefix, never a remote URL.
 func StartupIndex(head []byte, total int64) int64 {
@@ -48,17 +65,17 @@ func tailIndex(head []byte, total int64) int64 {
 				break
 			}
 		}
-	case binary.BigEndian.Uint32(head) == 0x1a45dfa3:
-		segment, base := element(head, 0x18538067)
-		seekHead, _ := element(segment, 0x114d9b74)
+	case hasElementID32(head, ebmlHeaderID):
+		segment, base := element(head, mkvSegment)
+		seekHead, _ := element(segment, mkvSeekHead)
 		for len(seekHead) > 0 {
-			seek, n := element(seekHead, 0x4dbb)
+			seek, n := element(seekHead, mkvSeek)
 			if n == 0 {
 				break
 			}
-			id, _ := element(seek, 0x53ab)
-			if len(id) == 4 && binary.BigEndian.Uint32(id) == 0x1c53bb6b {
-				offset, _ := element(seek, 0x53ac)
+			id, _ := element(seek, mkvSeekID)
+			if len(id) == 4 && hasElementID32(id, mkvCues) {
+				offset, _ := element(seek, mkvSeekPosition)
 				if len(offset) == 0 || len(offset) > 8 {
 					return 0
 				}
@@ -137,7 +154,7 @@ type attachmentRegion struct {
 // Only inspect actual Segment children before the first Cluster. Neither a
 // matching byte sequence in codec data nor an untrusted SeekHead is enough.
 func leadingAttachments(head []byte, total int64) attachmentRegion {
-	if len(head) < 8 || binary.BigEndian.Uint32(head) != 0x1a45dfa3 {
+	if len(head) < 8 || !hasElementID32(head, ebmlHeaderID) {
 		return attachmentRegion{}
 	}
 	inside := false
@@ -148,17 +165,17 @@ func leadingAttachments(head []byte, total int64) attachmentRegion {
 		if n == 0 || int64(pos) > limit || size > limit-int64(pos) {
 			break
 		}
-		if !inside && id == 0x18538067 {
+		if !inside && id == mkvSegment {
 			inside = true
 			if size >= 0 {
 				limit = int64(pos) + size
 			}
 			continue
 		}
-		if size < 0 || id == 0x1f43b675 {
+		if size < 0 || id == mkvCluster {
 			break
 		}
-		if inside && id == 0x1941a469 && size >= largeAttachment && int64(pos)+size <= limit-5 {
+		if inside && id == mkvAttachments && size >= largeAttachment && int64(pos)+size <= limit-5 {
 			return attachmentRegion{size: size, end: int64(pos) + size}
 		}
 		if size > int64(len(head)-pos) {

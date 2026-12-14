@@ -1,12 +1,52 @@
 """Bounded, offline layout observations. Offsets are never permission to change bytes."""
 import hashlib
+from typing import Literal, Required, TypedDict
 
 MIB = 1 << 20
 HEAD = 256 << 10
+SPAN_LIMIT = HEAD + 2*MIB
+MAX_SPANS = 128
+TAIL = 16*MIB
+LARGE_ATTACHMENT = 8*MIB
 ATTACHMENTS = 0x1941A469
+ATTACHED_FILE = 0x61A7
+FILE_NAME = 0x466E
+FILE_MIME = 0x4660
+FILE_DATA = 0x465C
+FILE_UID = 0x46AE
+ATTACHMENT_FIELDS = {FILE_NAME, FILE_MIME, FILE_DATA, FILE_UID}
 CLUSTER = 0x1F43B675
+CUES = 0x1C53BB6B
 SEGMENT = 0x18538067
 EBML = 0x1A45DFA3
+DOC_TYPE = 0x4282
+VOID = 0xEC
+CLUSTER_ID = CLUSTER.to_bytes(4, 'big')
+CUES_ID = CUES.to_bytes(4, 'big')
+EBML_ID = EBML.to_bytes(4, 'big')
+
+LayoutState = Literal['ready', 'original', 'unverified']
+LayoutReason = Literal[
+    'verified', 'other_format', 'partial_header', 'no_front', 'small', 'dependencies',
+    'fingerprint', 'low_gain', 'large_prefix', 'capacity', 'evicted',
+]
+
+
+class LayoutInfo(TypedDict, total=False):
+    """JSON fields shared by a partial observation and a fully verified local MKV."""
+    format: Required[str]
+    state: Required[LayoutState]
+    reason: Required[LayoutReason]
+    attachmentOffset: int
+    attachmentBytes: int
+    attachmentEnd: int
+    clusterOffset: int
+    cuesOffset: int
+    attachments: list[dict]
+    requiredFonts: list[str]
+    skippedRanges: list[list[int]]
+    savedBytes: int
+    prefixBytes: int
 
 
 def vint(data, start, *, identifier=False):
@@ -42,7 +82,7 @@ def ebml_type(data, size):
     first, _, begin, end = next(roots)
     if first != EBML or end > min(len(data), HEAD):
         raise ValueError('not EBML')
-    doc, = [data[a:b] for t, _, a, b in elements(data, begin, end) if t == 0x4282]
+    doc, = [data[a:b] for t, _, a, b in elements(data, begin, end) if t == DOC_TYPE]
     return doc, roots
 
 
@@ -57,31 +97,38 @@ def segment_start(roots, size):
     for tag, _, a, b in roots:
         if tag == SEGMENT and b == size:
             return a
-        if tag != 0xec:
+        if tag != VOID:
             break
     raise ValueError('invalid Segment')
 
 
-def describe_attachment(data, offset, start, end):
+def describe_attachment(data, offset, start, end, *, strict=False):
     item = dict(offset=offset, end=end)
+    seen = set()
     for tag, _, a, b in elements(data, start, end):
-        if tag == 0x465c:
+        if strict and tag in ATTACHMENT_FIELDS:
+            if tag in seen:
+                raise ValueError('duplicate attachment field')
+            seen.add(tag)
+        if tag == FILE_DATA:
             item.update(dataOffset=a, size=b-a)
             if b <= len(data):
                 item['sha256'] = hashlib.sha256(memoryview(data)[a:b]).hexdigest()
         elif b-a <= 1024 and b <= len(data):
-            if tag in (0x466e, 0x4660):
-                item['name' if tag == 0x466e else 'mime'] = data[a:b].rstrip(b'\0').decode('utf-8')
-            elif tag == 0x46ae and b-a <= 8:
+            if tag in (FILE_NAME, FILE_MIME):
+                item['name' if tag == FILE_NAME else 'mime'] = data[a:b].rstrip(b'\0').decode('utf-8')
+            elif tag == FILE_UID and b-a <= 8:
                 item['uid'] = str(int.from_bytes(data[a:b], 'big'))
         if b > len(data):
             break
+    if strict and seen != ATTACHMENT_FIELDS:
+        raise ValueError('missing attachment field')
     return item
 
 
-def inspect_layout(head, size, hint=None):
+def inspect_layout(head, size, hint=None) -> LayoutInfo:
     """No reads, no guessed Cluster offsets. Incomplete dependencies remain unverified."""
-    info = dict(format='other', state='original', reason='other_format')
+    info = LayoutInfo(format='other', state='original', reason='other_format')
     if head[4:8] == b'ftyp':
         info['format'] = 'ISO BMFF'
         return info
@@ -91,7 +138,7 @@ def inspect_layout(head, size, hint=None):
     if len(head) > 376 and head[0] == head[188] == head[376] == 0x47:
         info['format'] = 'MPEG-TS'
         return info
-    if head[:4] != b'\x1a\x45\xdf\xa3':
+    if not head.startswith(EBML_ID):
         return info
     info.update(format='EBML', state='unverified', reason='partial_header')
     try:
@@ -102,7 +149,7 @@ def inspect_layout(head, size, hint=None):
             return info
         info['format'] = 'MKV'
         for step, (tag, off, a, b) in enumerate(elements(head, segment_start(roots, size), size)):
-            if step >= 256:
+            if step >= 256 or off > HEAD:
                 break
             if tag == CLUSTER:
                 info.update(clusterOffset=off, state='original', reason='no_front')
@@ -118,12 +165,12 @@ def inspect_layout(head, size, hint=None):
                 info.update(state='original', reason='small')
             else:
                 info['reason'] = 'dependencies'
-            for t, x, i, j in elements(head, a, b):
-                if t == 0x61a7 and len(info['attachments']) < 64:
-                    info['attachments'].append(describe_attachment(head, x, i, j))
-                if j > len(head):
+            for field, offset, start, end in elements(head, a, b):
+                if field == ATTACHED_FILE and len(info['attachments']) < 64:
+                    info['attachments'].append(describe_attachment(head, offset, start, end))
+                if end > len(head):
                     break
-            if head[b:b+4] == b'\x1f\x43\xb6\x75':
+            if head.startswith(CLUSTER_ID, b):
                 info['clusterOffset'] = b
             return info
     except (ValueError, StopIteration):

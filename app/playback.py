@@ -6,6 +6,7 @@ import json
 import logging
 from pathlib import Path, PurePosixPath
 import re
+import secrets
 import sqlite3
 from threading import Thread
 import time
@@ -16,6 +17,7 @@ import httpx
 from google.protobuf.message import DecodeError
 
 from . import cd2_pb2 as wire
+from .attachment_layout import HEAD, SPAN_LIMIT
 from .cd2 import CD2, DriveError, cd2_read_lane, guangya_request_queue, wait_guangya_send
 from .cd2_link_cache import LINK_CACHE_SECONDS
 from .cloud import CloudError
@@ -24,6 +26,8 @@ from .nova_cd2_service import (
     archive_path, data_frame, without_advisory_agent,
 )
 from .organizer import VIDEO_EXTENSIONS
+from .playback_probes import ROUTER_EVENTS
+from .playback_ranges import ByteSpan, ProbeSource
 
 log = logging.getLogger(__name__)
 EPISODE = re.compile(r'(?<![a-z0-9])S(\d{1,3})E(\d{1,4})(?!\d|E\d|[-~]E?\d)', re.I)
@@ -135,6 +139,9 @@ class _PlaybackHandler(CompatHandler):
             return
         if self.path.startswith('/internal/startup/'):
             action = self.path.removeprefix('/internal/startup/')
+            if action == 'probe':
+                self.startup_probe()
+                return
             if action == 'block' and self.headers['Content-Length'] == '0':
                 self.startup_block()
                 return
@@ -174,6 +181,40 @@ class _PlaybackHandler(CompatHandler):
             return
         super().do_POST()
 
+    def startup_probe(self):
+        """Bounded, private handoff. Never forward a user's URL or credentials."""
+        play = self.server.playback
+        kind = self.headers.get('X-YaMM-Event')
+        sig = self.headers.get('X-YaMM-Signature', '')
+        length = self.headers.get('Content-Length', '')
+        token = self.headers.get('X-YaMM-Probe', '')
+        if (play.closed or not play.probes or not token.isascii() or not hmac.compare_digest(token, play.probe_token)
+                or not re.fullmatch('[0-9a-f]{64}', sig) or kind not in ROUTER_EVENTS
+                or not re.fullmatch('[0-9]{1,7}', length) or int(length) > SPAN_LIMIT):
+            self.send_error(400)
+            return
+        bound = play.ranges.probe_binding(sig)
+        if not bound:
+            self.send_error(404)
+            return
+        size = bound.size
+        data = self.rfile.read(int(length))
+        head = self.headers.get('X-YaMM-Head', '0')
+        spans = []
+        # CD2 path-only redirects cannot by themselves attest to file bytes.
+        if (bound.native and data and len(data) == int(length) and self.headers.get('X-YaMM-Size') == str(size)
+                and re.fullmatch('[0-9]{1,6}', head) and 0 < int(head) <= min(HEAD, len(data))
+                and len(data) <= size and len(data) - int(head) <= SPAN_LIMIT - HEAD):
+            tag = self.headers.get('ETag', '')
+            split = int(head)
+            spans.append(ByteSpan(0, data[:split], tag))
+            if split < len(data):
+                spans.append(ByteSpan(size - len(data) + split, data[split:], tag))
+        play.loop.call_soon_threadsafe(play.probes.offer, kind, bound.source, spans, sig)
+        self.send_response(204)
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
     def startup_block(self):
         cache = self.server.playback.ranges
         signature = self.headers.get('X-YaMM-Signature', '')
@@ -183,14 +224,13 @@ class _PlaybackHandler(CompatHandler):
             start, end = map(int, span.groups())
             if (start == 0 and 'If-Match' not in self.headers and self.headers.get('X-YaMM-P2') == '1'
                     and (plan := cache.p2(signature))):
-                prefix, cluster, total, digest = plan
                 # Private protocol. This is an overlay, not a Range of the signed file.
                 self.send_response(200)
                 self.send_header('Cache-Control', 'no-store')
-                self.send_header('X-YaMM-P2', f'{total}:{cluster}:{digest}')
-                self.send_header('Content-Length', str(len(prefix)))
+                self.send_header('X-YaMM-P2', plan.header_value())
+                self.send_header('Content-Length', str(len(plan.prefix)))
                 self.end_headers()
-                self.wfile.write(prefix)
+                self.wfile.write(plan.prefix)
                 return
             block = cache.read(signature, start, end-start+1, self.headers.get('If-Match', ''))
             if not block and start == 0 and 'If-Match' not in self.headers:
@@ -233,6 +273,8 @@ class PlaybackLinks:
         self.pending = {}
         self.last_activity = 0.0
         self.ranges = None
+        self.probes = None
+        self.probe_token = secrets.token_hex(32)
         self.external_ids = {}
         self.external_checks = {}
         self.server = None
@@ -259,12 +301,27 @@ class PlaybackLinks:
         if self.cache:
             await asyncio.to_thread(self.cache.close)
 
+    def resolving(self):
+        # pending includes next-episode timers that can sleep until near the
+        # end of a film. Only an active link resolution holds a per-key lock.
+        return any(lock.locked() for lock in self.locks)
+
+    def probe_enabled(self, *, require_prefetch=False):
+        config = self.service.config()
+        return (not self.closed and config['enabled'] and (not require_prefetch or config.get('prefetch_next'))
+                and self.service.is_dataplane_ready())
+
+    def probe_busy(self, quiet):
+        return time.monotonic() < self.last_activity + quiet or self.resolving() or self.cloud.busy()
+
     def cancel_prefetch(self):
         for task in self.pending.values():
             task.cancel()
         self.pending.clear()
         self.external_ids.clear()
         self.external_checks.clear()
+        if self.probes:
+            self.probes.cancel_next()
         if self.ranges:
             self.ranges.invalidate()
 
@@ -424,6 +481,7 @@ class PlaybackLinks:
 
     def bind_ranges(self, path, response, identity, external_hash):
         try:
+            source = None
             if external_hash:
                 size = json.loads(identity[2])[1]
                 optical_hash = external_hash
@@ -433,7 +491,8 @@ class PlaybackLinks:
                     return
                 size = json.loads(item['fingerprint'])[1]
                 optical_hash = json.loads(item['om_hash'])
-            self.ranges.bind(direct_url(response[2]), optical_hash, size, native=identity is not None)
+                source = ProbeSource.from_item(item)
+            self.ranges.bind(direct_url(response[2]), optical_hash, size, native=identity is not None, source=source)
         except (TypeError, ValueError, IndexError, DecodeError, sqlite3.Error):
             pass  # Optional local cache must never block a verified link.
 
@@ -569,6 +628,7 @@ class PlaybackLinks:
                     if row and row['response']:
                         if prefetch:
                             result = 'skip'
+                            self._offer_prefetched(path, expected_file)
                             return 200, {}, b''
                         try:
                             cache_state = await self.cached_link(key, row, path, provider, user_agent, start)
@@ -607,7 +667,9 @@ class PlaybackLinks:
                             await asyncio.to_thread(self.cache.save, key, path, response[2], row['value'], time.time(), ttl)
                         except sqlite3.Error:
                             reason = '缓存写入失败'
-                    if not prefetch and guangya and cfg['prefetch_next'] and row and episode_parts(path):
+                    if prefetch:
+                        self._offer_prefetched(path, expected_file)
+                    elif guangya and cfg['prefetch_next'] and row and episode_parts(path):
                         external = isinstance(proof, ExternalSource) or (not native and self.external_video(cfg, path))
                         self.schedule(key, path, body, headers, native, version, row['value'],
                                       external=external, identity=identity)
@@ -692,6 +754,12 @@ class PlaybackLinks:
         except Exception as exc:
             log.warning('External episode prefetch skipped (%s)', type(exc).__name__)
 
+    def _offer_prefetched(self, target, fingerprint):
+        # Only verified links and existing cache hits reach this point. An HTTP
+        # 200 response from CD2 can still carry a failed gRPC status or trailer.
+        if self.probes and fingerprint is None and (item := self.indexed(target)):
+            self.probes.offer('next', ProbeSource.from_item(item))
+
     async def prefetch_target(self, target, body, headers, generation, fingerprint=None):
         request = wire.GetDownloadUrlPathRequest.FromString(data_frame(body)[0])
         request.path = target
@@ -712,7 +780,10 @@ class PlaybackLinks:
             await asyncio.sleep(max(3, duration - 180))
             if native and not await self.wait_prefetch_slot():
                 return
-            if version != self.service._config_ver or self.indexed(path) != item:
+            current = self.indexed(path)
+            # A successful media refresh does not change the source identity.
+            if (version != self.service._config_ver or not current
+                    or any(current[k] != v for k, v in item.items() if k != 'probe_result')):
                 return
             parent = str(PurePosixPath(path).parent)
             rows = self.store.rows("""SELECT source FROM strm_items WHERE plan_id=?

@@ -54,13 +54,16 @@ type startupCache struct {
 	detailSeq  uint64
 	detailAt   time.Time
 	detailItem string
+	probeToken string
+	probeSlots chan struct{}
 }
 
 func newStartupCache(port int, local http.RoundTripper) *startupCache {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &startupCache{
 		ctx: ctx, cancel: cancel, local: local,
-		gate: fmt.Sprintf("http://127.0.0.1:%d/internal/startup/", port),
+		probeSlots: make(chan struct{}, 2),
+		gate:       fmt.Sprintf("http://127.0.0.1:%d/internal/startup/", port),
 		cdn: &http.Transport{DisableCompression: true, MaxIdleConns: 8,
 			ResponseHeaderTimeout: 3 * time.Second, TLSHandshakeTimeout: 3 * time.Second, IdleConnTimeout: 30 * time.Second},
 		entries: make(map[blockKey]*mediaBlock), loading: make(map[blockKey]*blockLoad),
@@ -173,12 +176,15 @@ func (c *startupCache) handle(r *http.Request, resp *http.Response, base, item, 
 		return
 	}
 	c.rememberSource(token, item, source)
+	key := fileKey(scope, location)
+	if trace != nil && c.probeToken != "" {
+		trace.probe = &probeRef{key, sha256.Sum256([]byte(location))}
+	}
 	start, end, ok := singleRange(r.Header)
 	if !ok {
 		trace.result("range_passthrough")
 		return
 	}
-	key := fileKey(scope, location)
 	if !c.serveRange(trace.context(r.Context()), resp, key, location, start, end) {
 		c.bypass.Add(1)
 	}
@@ -294,5 +300,8 @@ func (c *startupCache) warm(base, item, source, token string, scope [32]byte, tr
 			c.block(ctx, key, location, start, min(length, limit-start), "local")
 		}
 		c.saveLayout(ctx, location, head)
+	}
+	if trace != nil && trace.Hint != "" && c.probeToken != "" {
+		c.offerProbe("detail", probeRef{key, sha256.Sum256([]byte(location))})
 	}
 }

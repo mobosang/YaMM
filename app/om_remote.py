@@ -329,17 +329,15 @@ class OMRemote:
         sha = fingerprint_sha1(typ, sha, size)
         if not sha:
             return False
-        local = self.cache.lookup_resource(typ, sha, size)
-        if local and identity != _identity_key(local['identity']):
+        previous = self.cache.manifest((typ, sha, size, identity))
+        if previous.assets is None and self.cache.has_sha1(sha):
             return False
-        if not local and self.cache.db.execute('SELECT 1 FROM om_entries WHERE sha1=?', (sha,)).fetchone():
-            return False
-        previous = local['assets'] if local else {}
+        local = previous.complete_assets
         required = {'nfo', 'mediainfo'} if need_media else {'nfo'}
         try:
-            verified = {role: digest for role, digest in previous.items()
+            verified = {role: digest for role, digest in local.items()
                         if role in ROLES and await self._asset(digest, download=False)}
-            if required <= verified.keys() and len(verified) == len(previous):
+            if required <= verified.keys() and len(verified) == len(local):
                 return False
             record = await self._lookup(typ, sha, size)
             if not record or self.cache.remote is not self or identity != _identity_key(record['identity']):
@@ -375,14 +373,13 @@ class OMRemote:
         self.wake.set()
 
     def complete_assets(self, key):
-        """A STRM export may complete an existing archive once, never start an upload."""
+        """Promote an existing archive once. The caller wakes the sender after commit."""
         if not self.writable:
-            return
+            return False
         typ, sha, size, identity = key
-        if self.cache.db.execute('''UPDATE om_contributions SET version=2,due=0,attempts=0
+        return self.cache.db.execute('''UPDATE om_contributions SET version=2,due=0,attempts=0
             WHERE account=? AND sha1=? AND hash_type=? AND size=? AND identity=? AND version=1 AND expires>?''',
-                                 (self.limit_key, sha, typ, size, identity, time.time())).rowcount:
-            self.wake.set()
+                                     (self.limit_key, sha, typ, size, identity, time.time())).rowcount > 0
 
     def progress(self):
         if not self.writable:
@@ -434,7 +431,7 @@ class OMRemote:
         outcome = 'skipped'
         try:
             key = row['hash_type'], row['sha1'], row['size']
-            record = self.cache.lookup_resource(*key)
+            record = self.cache.lookup_resource(*key, for_upload=True)
             if record and _identity_key(record['identity']) == row['identity']:
                 try:
                     record = checked_record({'resource': record}, record['fingerprint'])

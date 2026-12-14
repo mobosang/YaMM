@@ -20,6 +20,8 @@ dist/
 backups/
 tools/onemedia/bin/
 tools/onemedia/obj/
+tests/onemedia/bin/
+tests/onemedia/obj/
 .env.*
 !.env.example
 *.pem

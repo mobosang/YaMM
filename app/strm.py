@@ -9,6 +9,7 @@ import stat
 import tempfile
 import time
 from collections import Counter
+from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -26,8 +27,10 @@ from .organizer import SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS, subtitle_suffix_fo
 from .organizer_lookup import LookupError
 from .organizer_rules import Review
 from .om_cache import MAX_ASSET_BYTES, SHARED_ROLES, BlobRef, OMCache
+from .playback_ranges import ByteSpan, ProbeSource, content_key, startup_enabled
 from .strm_queue import INBOX_BATCH_SIZE, enqueue_paths, ready_paths, scan_scopes
-from .strm_metadata import Probe, StrmMetadata, mediainfo
+from .strm_metadata import Probe, ProbeResult, StrmMetadata, guangya_source, mediainfo
+from .strm_probes import ProbeCoordinator
 
 
 log = logging.getLogger(__name__)
@@ -40,6 +43,10 @@ FLAG_FIELDS = ('EnableRealtimeMonitor', 'EnableChapterImageExtraction', 'Extract
 
 
 _URL_QUERY_RE = re.compile(r'(https?://[^\s?#"\'<>]+)\?[^\s"\'<>]+')
+
+
+class _PlaybackItemChanged(Exception):
+    """The STRM item was removed or changed while a sidecar was being written."""
 
 
 @dataclass
@@ -181,6 +188,19 @@ class Exports:
         _, info = self.inspect(rel)
         return info is not None and stat.S_ISREG(info.st_mode)
 
+    def read_for_update(self, rel, expected) -> tuple[bool, bytes | None]:
+        """Return whether an asset may be written and its original bytes for rollback."""
+        path, info = self.inspect(rel)
+        if info is None:
+            return True, None
+        if not expected or not stat.S_ISREG(info.st_mode) or info.st_size > MAX_ASSET_BYTES:
+            return False, None
+        with path.open('rb') as stream:
+            data = stream.read(MAX_ASSET_BYTES + 1)
+        if len(data) > MAX_ASSET_BYTES or hashlib.sha256(data).hexdigest() != expected:
+            return False, None
+        return True, data
+
     def matches(self, owned, pointer, target):
         path, info = self.inspect(pointer)
         return (info is not None and stat.S_ISREG(info.st_mode) and info.st_size == len(target)
@@ -200,7 +220,7 @@ class Exports:
             raise
         directory.chmod(0o755)
 
-    def write(self, rel, content, *, expected=None, shared=False, max_bytes=8 * 1024 * 1024):
+    def write(self, rel, content, *, expected=None, shared=False, max_bytes=8 * 1024 * 1024, strict=False):
         path, current = self.inspect(rel)
         if current is not None:
             if not stat.S_ISREG(current.st_mode):
@@ -218,7 +238,7 @@ class Exports:
             next_hash = content.digest if prepared else hashlib.sha256(content).hexdigest()
         if current is not None:
             old_hash = checksum(path)
-            if old_hash == next_hash:
+            if old_hash == next_hash and (not strict or old_hash == expected):
                 return expected
             if old_hash != expected:
                 raise Review('本地同名文件已有其他内容，请核对输出目录')
@@ -233,7 +253,13 @@ class Exports:
                     stream.write(content)
                     # Let Emby read the completed sidecars through the shared local mount.
                     os.chmod(temp, 0o644)
-            if expected and current is not None and path.exists():
+            if strict and expected:
+                # A playback probe may have waited on the network. Do not
+                # recreate or overwrite a file changed while staging its bytes.
+                if not self.is_file(rel) or checksum(path) != expected:
+                    raise Review('本地媒体信息已被修改，请核对后再同步')
+                os.replace(temp, path)
+            elif expected and current is not None and path.exists():
                 os.replace(temp, path)
             else:
                 os.link(temp, path)
@@ -251,6 +277,18 @@ class Exports:
         return False
 
 
+@dataclass(frozen=True, kw_only=True)
+class ReadOptions:
+    """Per-consumer budget and accounting, independent of the shared read."""
+    limit: int
+    media_kind: str
+    run_id: int | None = None
+    plan_id: int | None = None
+    counts: dict[str, int] | None = None
+    spans: Sequence[ByteSpan] = ()
+    background: bool = False
+
+
 class Strm:
     def __init__(self, store, organizer, root, output_mounts=(), om_directory=None, dataplane=None):
         self.store, self.organizer = store, organizer
@@ -263,10 +301,11 @@ class Strm:
         self.om = None
         if om_directory is not None:
             try:
-                self.om = OMCache(om_directory)
+                self.om = OMCache(om_directory, legacy_partials=store.partial_strm_media)
             except (OSError, sqlite3.Error):
                 log.warning('Unable to open OM cache', exc_info=True)
         self.probe = Probe()
+        self._probing = ProbeCoordinator()
         self.playback_ranges = None
         self.http = httpx.AsyncClient(timeout=15, trust_env=False)
         self.running = None
@@ -506,8 +545,8 @@ class Strm:
             self.store.db.execute('DELETE FROM strm_events WHERE plan_id=?', (plan_id,))
             self.store.db.execute('DELETE FROM organizer_lookup_calls WHERE strm_plan_id=?', (plan_id,))
             self.store.db.execute(
-                'DELETE FROM strm_onemedia_reads WHERE run_id IN (SELECT id FROM strm_runs WHERE plan_id=?)',
-                (plan_id,),
+                'DELETE FROM strm_onemedia_reads WHERE plan_id=? OR run_id IN (SELECT id FROM strm_runs WHERE plan_id=?)',
+                (plan_id, plan_id),
             )
             self.store.db.execute('DELETE FROM strm_runs WHERE plan_id=?', (plan_id,))
             self.store.db.execute('DELETE FROM strm_items WHERE plan_id=?', (plan_id,))
@@ -811,18 +850,19 @@ class Strm:
                 self.running.cancel()
         return True
 
-    def insert_generation_event(self, plan_id, run_id, created, state, source='', output='', message=''):
-        self.store.db.execute('''INSERT INTO strm_events(plan_id,run_id,created,state,source,output,message)
-            VALUES (?,?,?,?,?,?,?)''', (plan_id, run_id, created, state, source, output, _sanitize_error_urls(message)))
+    @staticmethod
+    def _record_generation(records, plan_id, source, values, generation):
+        run_id, state, output = generation
+        records.insert_event(plan_id, run_id, values['updated'], state, source, output,
+                             _sanitize_error_urls(values.get('message', '')))
 
     def update(self, plan_id, source, *, generation=None, **fields):
         values = {**fields, 'updated': time.time()}
+        records = self.store.strm_records
         with self.store.db:
-            self.store.db.execute('UPDATE strm_items SET ' + ','.join(k + '=?' for k in values) + ' WHERE plan_id=? AND source=?',
-                                  (*values.values(), plan_id, source))
+            records.update(plan_id, source, values)
             if generation is not None:
-                run_id, state, output = generation
-                self.insert_generation_event(plan_id, run_id, values['updated'], state, source, output, fields.get('message', ''))
+                self._record_generation(records, plan_id, source, values, generation)
 
     def catalog_for(self, config, entry, rel, metadata):
         recorded = self.store.rows("""SELECT plan FROM organizer_files WHERE profile_id=? AND destination=?
@@ -836,28 +876,32 @@ class Strm:
             return (*entry.optical_hash, entry.size, catalog.key)
         return None
 
+    async def fill_om(self, key, name, *, need_media):
+        peer = self.om.remote
+        return bool(peer and await peer.fill(key, name, need_media=need_media))
+
     def om_assets(self, key, exports, locations, *, references=False):
         if key is None:
-            return None
+            return None, False
         try:
-            manifest = self.om.lookup(key)
-            if not isinstance(manifest, dict) or not manifest:
-                return None
-            present = {role for role in SHARED_ROLES.intersection(manifest, locations)
+            manifest = self.om.manifest(key)
+            if not isinstance(manifest.assets, dict) or not manifest.assets:
+                return None, False
+            present = {role for role in SHARED_ROLES.intersection(manifest.assets, locations)
                        if exports.is_file(locations[role])}
-            return self.om.read(manifest, existing_shared=present, references=references)
+            return self.om.read(manifest.assets, existing_shared=present, references=references), manifest.incomplete
         except (OSError, sqlite3.Error, ValueError, TypeError):
             log.warning('Unable to read OM cache entry', exc_info=True)
-            return None
+            return None, False
 
     def om_mediainfo(self, entry):
         if self.om is None or not entry.optical_hash or entry.size <= 0:
-            return None
+            return None, False
         try:
-            return self.om.lookup_mediainfo(*entry.optical_hash, entry.size)
+            return self.om.media_with_state(*entry.optical_hash, entry.size)
         except (OSError, sqlite3.Error, ValueError, TypeError):
             log.warning('Unable to read OM cached mediainfo', exc_info=True)
-            return None
+            return None, False
 
     def om_shared(self, kind, tmdb_id, roles, *, references=False):
         if self.om is None or not roles:
@@ -868,7 +912,7 @@ class Strm:
             log.warning('Unable to read OM shared artwork', exc_info=True)
             return {}
 
-    def cache_exports(self, key, pointer, exports, locations, owned, *, layout=None):
+    def cache_exports(self, key, pointer, exports, locations, owned, *, layout=None, incomplete=None):
         assets = {}
         shared_paths = {}
         try:
@@ -887,12 +931,13 @@ class Strm:
                 if expected and hashlib.sha256(value).hexdigest() != expected:
                     continue
                 assets[role] = value
-            return self.om.put(key, PurePosixPath(pointer).name, assets, shared_paths=shared_paths, layout=layout)
+            return self.om.put(key, PurePosixPath(pointer).name, assets, shared_paths=shared_paths,
+                               layout=layout, incomplete=incomplete)
         except (OSError, Review, sqlite3.Error, ValueError):
             log.warning('Unable to save OM cache entry', exc_info=True)
             return False
 
-    def seed_existing(self, key, pointer, exports, locations, owned):
+    def seed_existing(self, key, pointer, exports, locations, owned, *, incomplete=False):
         try:
             manifest = self.om.lookup(key)
             if manifest and ('mediainfo' in manifest or locations['mediainfo'] not in owned):
@@ -900,25 +945,100 @@ class Strm:
         except (sqlite3.Error, ValueError):
             log.warning('Unable to check OM cache during backfill', exc_info=True)
             return False
-        return self.cache_exports(key, pointer, exports, locations, owned)
+        return self.cache_exports(key, pointer, exports, locations, owned, incomplete=incomplete or None)
 
-    async def read_media(self, run_id, drive, entry, limit, counts, media_kind):
-        read_id = self.store.execute('''INSERT INTO strm_onemedia_reads(run_id,cd2_address,source,started,media_kind)
-            VALUES (?,?,?,?,?)''', (run_id, drive.address, entry.path, time.time(), media_kind)).lastrowid
+    def probe_busy(self):
+        return self.plan_running is not None or bool(self.preview_progress)
+
+    @staticmethod
+    def pointer_data(config, rel):
+        return (config['mount'] + '/' + rel.as_posix() + '\n').encode()
+
+    def probe_key(self, entry, config):
+        return json.dumps([entry.fingerprint, config['probe_mib'], self.probe.available()])
+
+    @staticmethod
+    def notice_fields(config, *, existed, notify, skipped=''):
+        return dict(notice_type='Modified' if existed else 'Created',
+                    notice_due=time.time() + config['emby_delay'] if notify else None,
+                    notice_status='等待通知' if notify else skipped)
+
+    def playback_item(self, source: ProbeSource):
+        """Resolve an existing, probe-enabled STRM with its exact source identity."""
+        rows = self.store.rows("""SELECT p.settings,i.plan_id,i.source,i.fingerprint,i.om_hash,i.updated,
+                                         i.artifacts,i.probe_result,i.probe_status
+            FROM strm_items i JOIN strm_plans p ON i.plan_id=p.id
+            WHERE i.plan_id=? AND i.source=? AND i.state='done' AND i.fingerprint=? AND i.om_hash=?""",
+                               source)
+        if not rows:
+            return
+        row = rows[0]
+        config = json.loads(row['settings'])
+        if (config.get('probe') and source.path.startswith(config['source'].rstrip('/') + '/')
+                and source.path.startswith(self.store.guangya_mount().rstrip('/') + '/')):
+            return dict(row, settings=config)
+
+    def commit_playback_export(self, item, key, manifest, *, new_media, entry, result, artifacts, output):
+        """Apply the same conditional export to cached and newly probed media."""
+        config = item['settings']
+        fields = dict(probe_status='ready', probe_result=json.dumps(result) if result else '',
+                      probe_key=self.probe_key(entry, config), probe_bytes=result.get('bytes', 0),
+                      om_status='stored', artifacts=json.dumps(artifacts, ensure_ascii=False))
+        if config['emby_notify'] and config['notify_target'] == 'emby':
+            fields.update(self.notice_fields(config, existed=True, notify=True))
+
+        def record():
+            values = {**fields, 'updated': time.time()}
+            if not records.update_playback(item, values):
+                raise _PlaybackItemChanged
+            self._record_generation(records, item['plan_id'], item['source'], values, (0, 'updated', output))
+
+        try:
+            # OM holds the manifest stable until the STRM item and event commit.
+            with self.store.attached_to(self.om.db) as records:
+                if new_media is None:
+                    return self.om.record_cached_export(key, manifest, record)
+                return self.om.complete_media(key, new_media, manifest.get('mediainfo'), result.get('mkvLayout'),
+                                              record_export=record, incomplete=result.get('metadataIncomplete') is True)
+        except _PlaybackItemChanged:
+            # Let the connection roll back before converting the conflict to a stale result.
+            return False
+
+    async def read_media(self, drive, entry, options: ReadOptions) -> ProbeResult:
+        # One in-flight read per trusted content identity. Each consumer still
+        # checks its own source before exporting and owns its metadata.
+        key = content_key(entry.optical_hash, entry.size)
+        if not key:
+            return await self._read_media(drive, entry, options, export_ranges=False)
+        # Capture the caller's setting before waiting for another reader or a URL.
+        router = self.store.get('nova_play_router', {}) if self.playback_ranges else {}
+        export_ranges = startup_enabled(router) and bool(self.store.get('nova_cd2_compat', {}).get('enabled'))
+        return await self._probing.run(
+            key, options.limit, export_ranges=export_ranges,
+            read=lambda: self._read_media(drive, entry, options, export_ranges=export_ranges))
+
+    async def _read_media(self, drive, entry, options: ReadOptions, *, export_ranges):
+        # The existing NOT NULL column reserves zero for playback outside a STRM run.
+        run_id = options.run_id if options.run_id is not None else 0
+        read_id = self.store.execute('''INSERT INTO strm_onemedia_reads(run_id,cd2_address,source,started,media_kind,plan_id)
+            VALUES (?,?,?,?,?,?)''', (run_id, drive.address, entry.path, time.time(),
+                                      options.media_kind, options.plan_id)).lastrowid
         measured = None
         try:
-            if self.playback_ranges:
-                router = self.store.get('nova_play_router', {})
-                self.probe.export_ranges = bool(router.get('enabled') and router.get('startup_acceleration', True)
-                                                and self.store.get('nova_cd2_compat', {}).get('enabled'))
-            result = await self.probe.read(drive, entry, limit)
-            measured = result.get('bytes')
+            spans = options.spans if export_ranges else ()
+            if export_ranges and guangya_source(drive, entry.path):
+                with suppress(sqlite3.Error, OSError):
+                    spans = await asyncio.to_thread(self.playback_ranges.probe_spans, entry.optical_hash, entry.size, spans)
+            result = await self.probe.read(drive, entry, options.limit, spans=spans, background=options.background,
+                                           export_ranges=export_ranges)
+            measured = result.metadata.get('bytes')
             return result
         finally:
             self.store.execute('UPDATE strm_onemedia_reads SET finished=?,bytes=? WHERE id=?',
                                (time.time(), measured, read_id))
-            counts['probe_bytes'] += measured or 0
-            counts['probe_unknown'] += int(measured is None)
+            if options.counts is not None:
+                options.counts['probe_bytes'] += measured or 0
+                options.counts['probe_unknown'] += int(measured is None)
 
     @staticmethod
     def transient_probe(result):
@@ -959,7 +1079,6 @@ class Strm:
         pointer = str(rel.with_suffix('.strm'))
         output = (exports.root / pointer).as_posix()
         probe_file = str(rel.with_name(rel.stem + '-mediainfo.json'))
-        destination = config['mount'] + '/' + rel.as_posix()
         fingerprint = json.dumps(entry.fingerprint)
         if verified_artifacts is None:
             self.store.execute('INSERT OR IGNORE INTO strm_items(plan_id,source,updated) VALUES (?,?,?)',
@@ -969,7 +1088,7 @@ class Strm:
         prev_subs = json.loads(row.get('subtitle_state') or '{}')
         dir_cache = dir_cache if dir_cache is not None else {}
         previous_probe = json.loads(row['probe_result'] or '{}')
-        probe_key = json.dumps([entry.fingerprint, config['probe_mib'], self.probe.available()])
+        probe_key = self.probe_key(entry, config)
         optical_hash = json.dumps(entry.optical_hash) if entry.optical_hash else ''
         hash_changed = bool(row['om_hash'] and optical_hash and row['om_hash'] != optical_hash)
         same_probe = not hash_changed and (row['probe_key'] == probe_key or
@@ -985,7 +1104,7 @@ class Strm:
                 # An intervening CD2 event can replace the queued retry with an earlier due time.
                 self.defer_path(plan_id, source, delay=remaining)
         same = row['fingerprint'] == fingerprint and not hash_changed
-        pointer_data = (destination + '\n').encode()
+        pointer_data = self.pointer_data(config, rel)
         startup_ranges = None
         analysis = None
         layout = None
@@ -997,7 +1116,8 @@ class Strm:
                     try:
                         catalog = self.catalog_for(config, entry, rel, metadata)
                         key = self.om_key(entry, catalog)
-                        seeded = key and self.seed_existing(key, pointer, exports, catalog.locations(rel), owned)
+                        seeded = key and self.seed_existing(key, pointer, exports, catalog.locations(rel), owned,
+                                                            incomplete=previous_probe.get('metadataIncomplete'))
                         self.update(plan_id, source, om_hash=optical_hash, om_status='stored' if seeded else 'known')
                     except (Review, ValueError):
                         pass
@@ -1040,11 +1160,10 @@ class Strm:
             key = self.om_key(entry, catalog)
             use_go = strm_io.available(self.dataplane)
             images = {}
-            assets = self.om_assets(key, exports, locations, references=use_go)
-            if (key and self.om.remote and
-                    (assets is None or (config['probe'] and 'mediainfo' not in assets))):
-                if await self.om.remote.fill(key, rel.with_suffix('.strm').name, need_media=assets is not None):
-                    assets = self.om_assets(key, exports, locations, references=use_go)
+            assets, incomplete = self.om_assets(key, exports, locations, references=use_go)
+            if key and (assets is None or (config['probe'] and 'mediainfo' not in assets)):
+                if await self.fill_om(key, rel.with_suffix('.strm').name, need_media=assets is not None):
+                    assets, incomplete = self.om_assets(key, exports, locations, references=use_go)
             cached = assets is not None
             cached_probe = cached and 'mediainfo' in assets
             if cached and use_go and assets['nfo'].data is not None:
@@ -1070,22 +1189,31 @@ class Strm:
                         assets[role] = content
             data = assets.get('mediainfo')
             if not cached_probe:
-                reused_media = self.om_mediainfo(entry)
+                reused_media, incomplete = self.om_mediainfo(entry)
                 if reused_media:
                     data = reused_media
                     cached_probe = True
             if cached_probe:
-                self.update(plan_id, source, probe_key=probe_key, probe_status='ready', probe_result='', probe_bytes=0)
+                # A rename creates a fresh STRM row. Reuse the content-bound
+                # probe state even when this path has never had a sidecar.
+                retained = ''
+                if incomplete:
+                    digest = data.digest if isinstance(data, BlobRef) else hashlib.sha256(data).hexdigest()
+                    same_export = same_probe and digest == owned.get(probe_file)
+                    retained = (row['probe_result'] if same_export and previous_probe.get('metadataIncomplete')
+                                else json.dumps({'metadataIncomplete': True}))
+                self.update(plan_id, source, probe_key=probe_key, probe_status='ready',
+                            probe_result=retained, probe_bytes=0)
             elif config['probe']:
                 if same_probe and row['probe_status'] in ('reading', 'interrupted'):
                     result = {'state': 'interrupted', 'bytes': None}
-                elif same_probe and previous_probe:
+                elif same_probe and previous_probe.get('state'):
                     result = previous_probe
                 else:
                     self.update(plan_id, source, probe_key=probe_key, probe_status='reading', probe_bytes=None, probe_result='')
-                    result = await self.read_media(run_id, drive, entry, config['probe_mib'], counts, catalog.kind)
-                    startup_ranges = result.pop('_startup', None)
-                    analysis = result.pop('_analysis', None)
+                    options = ReadOptions(run_id=run_id, limit=config['probe_mib'], counts=counts, media_kind=catalog.kind)
+                    probe = await self.read_media(drive, entry, options)
+                    result, startup_ranges, analysis = probe.metadata, probe.spans, probe.analysis
                     if self.transient_probe(result):
                         result = {**result, 'attempts': attempts + 1}
                         if attempts < len(PROBE_RETRY_DELAYS):
@@ -1096,6 +1224,8 @@ class Strm:
                 if result.get('state') == 'ok':
                     layout = result.get('mkvLayout')
                 data = mediainfo(result, entry.size) if result.get('state') == 'ok' else None
+                if data:
+                    incomplete = result.get('metadataIncomplete') is True
                 probe_state = ('ready' if data else 'incomplete') if result.get('state') == 'ok' else result.get('state', 'failed')
                 self.update(plan_id, source, probe_key=probe_key, probe_status=probe_state,
                             probe_result=json.dumps(result), probe_bytes=result.get('bytes'))
@@ -1112,18 +1242,11 @@ class Strm:
             if (not check or check.fingerprint != entry.fingerprint
                     or (entry.optical_hash and check.optical_hash and check.optical_hash != entry.optical_hash)):
                 raise Review('CD2 文件在生成期间发生变化')
-            if (startup_ranges and self.playback_ranges and entry.optical_hash
-                    and check.optical_hash == entry.optical_hash):
-                observation = analysis.info if analysis and analysis.prefix is None else None
-                stored = await asyncio.to_thread(self.playback_ranges.put, entry.optical_hash, entry.size,
-                                                 startup_ranges, layout=layout, observation=observation)
-                if stored == 'stored' and observation:
-                    analysis = None
-            if (analysis and self.playback_ranges and entry.optical_hash
+            if ((startup_ranges or analysis) and self.playback_ranges and entry.optical_hash
                     and check.optical_hash == entry.optical_hash and check.size == entry.size):
                 with suppress(sqlite3.Error, OSError):
-                    await asyncio.to_thread(self.playback_ranges.record_analysis, entry.optical_hash,
-                                            entry.size, analysis)
+                    await asyncio.to_thread(self.playback_ranges.store_probe, entry.optical_hash, entry.size,
+                                            analysis, startup_ranges, layout)
             if previous:
                 await self.transfer_ownership(plan_id, config, drive, previous, source)
                 owned = json.loads(previous['artifacts'])
@@ -1162,7 +1285,7 @@ class Strm:
                     counts['om_hits'] += 1
                     om_status = 'hit' if cached_probe else 'partial'
                 if not cached or (data and not cached_probe):
-                    saved = self.cache_exports(key, pointer, exports, locations, owned,
+                    saved = self.cache_exports(key, pointer, exports, locations, owned, incomplete=incomplete,
                                                layout=layout if check.optical_hash == entry.optical_hash else None)
                     if not cached:
                         om_status = 'stored' if saved else 'unavailable'
@@ -1171,17 +1294,15 @@ class Strm:
             if nova and catalog.artwork_dir.parts:
                 notice_path = str(catalog.artwork_dir) if catalog.episodes else f"{config['emby_root']}/{catalog.artwork_dir}"
             notify = config['emby_notify'] and (bool(notice_path) if nova else data is not None and probe_file in owned)
-            notice_status = '等待通知' if notify else ''
+            skipped = ''
             if config['emby_notify'] and not notify:
-                notice_status = '缺少独立的资源目录，已跳过' if nova else '缺少有效媒体流 JSON，已跳过'
+                skipped = '缺少独立的资源目录，已跳过' if nova else '缺少有效媒体流 JSON，已跳过'
             self.update(plan_id, source, fingerprint=fingerprint, artifacts=json.dumps(owned, ensure_ascii=False),
                         subtitle_state=json.dumps(next_subs, ensure_ascii=False),
                         state='done', message='', om_hash=optical_hash, om_status=om_status,
                         generation=(run_id, 'updated' if existed else 'generated', output),
-                        notice_type='Modified' if existed else 'Created',
                         notice_path=notice_path,
-                        notice_due=time.time() + config['emby_delay'] if notify else None,
-                        notice_status=notice_status)
+                        **self.notice_fields(config, existed=existed, notify=notify, skipped=skipped))
             counts['generated'] += 1
         except (DriveError, LookupError, Review, ValueError, OSError) as error:
             self.update(plan_id, source, state='review',
@@ -1373,7 +1494,8 @@ class Strm:
                                        counts['issues'], counts['probe_bytes'], counts['probe_unknown'], counts['om_hits'],
                                        directory_bytes, run_id))
                 if state == 'failed':
-                    self.insert_generation_event(plan_id, run_id, finished, state, message=message)
+                    self.store.strm_records.insert_event(plan_id, run_id, finished, state,
+                                                         message=_sanitize_error_urls(message))
             if state != 'done' and claimed:
                 # A bad subtree should not hold up other ready paths on the next tick.
                 self.finish_paths(plan_id, claimed, scope or config['source'], retry=True)

@@ -53,6 +53,7 @@ type PlayEvent struct {
 	ElapsedMS       int64  `json:"elapsed_ms"`
 	InfoToPlayMS    *int64 `json:"info_to_play_ms,omitempty"`
 	GetToPlayMS     *int64 `json:"get_to_play_ms,omitempty"`
+	progressSeen    bool   // Owned by this Playing event, only accessed under playTrace.mu.
 }
 
 type playTrace struct {
@@ -60,6 +61,7 @@ type playTrace struct {
 	sequence atomic.Uint64
 	mu       sync.Mutex
 	ring     [traceCapacity]PlayEvent
+	probes   [traceCapacity]*probeRef // Never included in the public event snapshot.
 	next     int
 }
 
@@ -74,6 +76,7 @@ func (t *playTrace) tag(value string) string {
 
 type traceSpan struct {
 	PlayEvent
+	probe *probeRef
 	trace *playTrace
 	start time.Time
 	sent  time.Time
@@ -171,77 +174,167 @@ func (s *traceSpan) child(kind, method, route string, start time.Time) *traceSpa
 	}}
 }
 
-func (s *traceSpan) finish() {
+func (s *traceSpan) finish() *probeRef {
 	if s == nil {
-		return
+		return nil
 	}
 	s.ElapsedMS = time.Since(s.start).Milliseconds()
 	t := s.trace
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if s.Kind == "progress" && (s.Status < 200 || s.Status >= 300) {
+		return nil
+	}
+	var ref *probeRef
 	if s.Kind == "progress" || s.Kind == "playing" && s.Status >= 200 && s.Status < 300 {
-		if !t.matchReport(&s.PlayEvent) {
-			return
+		var ok bool
+		if ref, ok = t.matchReport(&s.PlayEvent); !ok {
+			return nil
 		}
 	}
 	t.ring[t.next] = s.PlayEvent
+	t.probes[t.next] = s.probe
 	t.next = (t.next + 1) % traceCapacity
+	return ref
 }
 
-// A known mismatch always wins over a single matching tag.
-func (e *PlayEvent) belongsTo(report *PlayEvent) bool {
-	if e.Item != report.Item || e.At > report.At || e.At < report.At-60000 ||
+// Session filtering follows this check: even a different session's stop
+// can fence a GET that carried only the client tag.
+func (e *PlayEvent) inReportScope(report *PlayEvent) bool {
+	if e.Item != report.Item || report.arrivedBefore(e) || e.At < report.At-60000 ||
 		e.Status < 200 || e.Status >= 400 || (e.Variant != "" && report.Variant != "" && e.Variant != report.Variant) ||
 		(e.Client != "" && report.Client != "" && e.Client != report.Client) {
 		return false
 	}
-	if report.Session != "" && e.Session != "" {
-		return e.Session == report.Session
-	}
-	return e.Client != "" && e.Client == report.Client
+	return e.Client != "" && e.Client == report.Client || e.Session != "" && e.Session == report.Session
 }
 
-// Use request arrival times, not completion order. Never include a detail warmup.
-func (t *playTrace) matchReport(report *PlayEvent) bool {
-	var playing, stopped, info, first, progress int64
+type reportTimes struct {
+	playing *PlayEvent
+	info    int64
+}
+
+func (r *reportTimes) includePlaying(e *PlayEvent) {
+	if r.playing == nil || r.playing.arrivedBefore(e) {
+		r.playing = e
+	}
+}
+
+type reportWindow struct {
+	reportTimes
+	stopped, clientStop int64
+	streams             [traceCapacity]uint16
+	count               int
+}
+
+// Use arrival times, not completion order. Scan the ring once and defer
+// choosing among matching GETs until all session boundaries are known.
+func (t *playTrace) collectWindow(report *PlayEvent, window *reportWindow) {
+	var untagged reportTimes
 	for i := range t.ring {
 		e := &t.ring[i]
-		if !e.belongsTo(report) {
+		if !e.inReportScope(report) {
 			continue
+		}
+		if e.Kind == "stopped" {
+			window.clientStop = max(window.clientStop, e.At)
+		}
+		if e.Session != "" && report.Session != "" && e.Session != report.Session {
+			continue
+		}
+		times := &window.reportTimes
+		if e.Session == "" {
+			times = &untagged
 		}
 		switch e.Kind {
 		case "playing":
-			playing = max(playing, e.At)
+			if e.Status < 300 {
+				times.includePlaying(e)
+			}
 		case "stopped":
-			stopped = max(stopped, e.At)
-		case "progress":
-			progress = max(progress, e.At)
+			window.stopped = max(window.stopped, e.At)
 		case "playback_info":
-			info = max(info, e.At)
+			times.info = max(times.info, e.At)
+		case "stream":
+			if e.Method == http.MethodGet {
+				window.streams[window.count] = uint16(i)
+				window.count++
+			}
 		}
 	}
-	if report.Kind == "progress" {
-		return playing > max(progress, stopped)
+	// A stop on the same client/item/version ends ambiguous evidence only.
+	// Concurrent streams explicitly bound to another session remain valid.
+	if untagged.playing != nil && untagged.playing.At > window.clientStop {
+		window.includePlaying(untagged.playing)
 	}
-	boundary := max(playing, stopped)
-	if info > boundary {
-		ms := report.At - info
-		report.InfoToPlayMS = &ms
+	if untagged.info > window.clientStop {
+		window.info = max(window.info, untagged.info)
 	}
-	for i := range t.ring {
+}
+
+// ID is assigned on arrival. The ring is written in completion order.
+func (e *PlayEvent) arrivedBefore(other *PlayEvent) bool {
+	return e.At < other.At || e.At == other.At && e.ID < other.ID
+}
+
+func (t *playTrace) matchReport(report *PlayEvent) (*probeRef, bool) {
+	var window reportWindow
+	t.collectWindow(report, &window)
+	progress := report.Kind == "progress"
+	// Progress may omit the version or session. Restrict both the GETs and
+	// session boundaries to the identity established by Playing, when known.
+	if play := window.playing; progress && play != nil &&
+		(report.Session == "" && play.Session != "" || report.Variant == "" && play.Variant != "") {
+		scope := *report
+		if scope.Session == "" {
+			scope.Session = play.Session
+		}
+		if scope.Variant == "" {
+			scope.Variant = play.Variant
+		}
+		window = reportWindow{}
+		t.collectWindow(&scope, &window)
+	}
+	boundary := window.stopped
+	if progress {
+		if window.playing == nil || window.playing.At <= boundary || window.playing.progressSeen {
+			return nil, false
+		}
+		// Claim exactly once even if the response to an earlier progress
+		// arrives later and cannot see the newer event in its time window.
+		window.playing.progressSeen = true
+	} else {
+		if window.playing != nil {
+			boundary = max(boundary, window.playing.At)
+		}
+		if window.info > boundary {
+			ms := report.At - window.info
+			report.InfoToPlayMS = &ms
+		}
+	}
+	var selected *PlayEvent
+	var ref *probeRef
+	for _, i := range window.streams[:window.count] {
 		e := &t.ring[i]
-		if e.Kind != "stream" || e.Method != "GET" || e.At <= boundary || e.At < info || !e.belongsTo(report) {
+		// PlaybackInfo is inclusive at millisecond precision, Stopped is exclusive.
+		if e.At <= boundary || e.At < window.info || (e.Session == "" && e.At <= window.clientStop) {
 			continue
 		}
-		if first == 0 || e.At < first {
-			first = e.At
+		if progress {
+			// Only the latest authorized GET from the same client may trigger I/O.
+			if report.Client != "" && e.Client == report.Client && t.probes[i] != nil &&
+				(selected == nil || selected.arrivedBefore(e)) {
+				selected, ref = e, t.probes[i]
+			}
+		} else if selected == nil || e.arrivedBefore(selected) {
+			selected = e
 		}
 	}
-	if first > 0 {
-		ms := report.At - first
+	if !progress && selected != nil {
+		ms := report.At - selected.At
 		report.GetToPlayMS = &ms
 	}
-	return true
+	return ref, true
 }
 
 // Trace is fetched on demand through the loopback control API, never /healthz.

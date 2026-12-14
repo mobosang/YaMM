@@ -28,6 +28,26 @@ func p2Sample(size int64) ([]byte, int64, int64) {
 	return data, first, total
 }
 
+func TestP2AttachmentStartAtHeaderLimit(t *testing.T) {
+	for _, start := range []int{startupHead - 8, startupHead - 7, startupHead - 1, startupHead, startupHead + 1} {
+		first := int64(start) + 8 + (8 << 20)
+		total := first + 65536
+		data := make([]byte, start+8+32)
+		copy(data, attachmentHead(256, 32, total-1000)[:41])
+		binary.BigEndian.PutUint32(data[37:], 0x10000000|uint32(start-41))
+		binary.BigEndian.PutUint32(data[start:], 0x1941a469)
+		binary.BigEndian.PutUint32(data[start+4:], 0x10000000|32)
+		data = append(data, 0xec)
+		data = binary.BigEndian.AppendUint32(data, 0x10000000|uint32(first-int64(len(data))-4))
+		resp := p2Response(data, first, total)
+		got := verifiedP2(resp)
+		resp.Body.Close()
+		if (got != nil) != (start <= startupHead) {
+			t.Errorf("start %d: accepted=%v", start, got != nil)
+		}
+	}
+}
+
 func TestP2LargeFontRanges(t *testing.T) {
 	for _, size := range []int64{60 << 20, 100 << 20, (100 << 20) + 1, 128 << 20, 200 << 20} {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
@@ -231,6 +251,10 @@ func TestP2OnlyFirstClusterProbeUsesLocalOpenRange(t *testing.T) {
 	get(0, 206).Body.Close()
 	get(first, 302).Body.Close()
 	c.entries[blockKey{key, first}].omBytes++
+	c.entries[blockKey{key, first}].data[0] = 0
+	get(0, 206).Body.Close()
+	get(first, 302).Body.Close()
+	c.entries[blockKey{key, first}].data[0] = 0x1f
 	c.entries[blockKey{key, index}].data[0] = 0
 	get(0, 206).Body.Close()
 	get(first, 302).Body.Close()

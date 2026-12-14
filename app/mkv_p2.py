@@ -1,5 +1,6 @@
 """Verify a complete, local MKV. Never follows a link or opens a CDN connection."""
 from collections import OrderedDict
+from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
 import io
@@ -8,17 +9,53 @@ import os
 import re
 from threading import Lock
 
-from .attachment_layout import (ATTACHMENTS, CLUSTER, HEAD, MIB, describe_attachment,
-                                elements, inspect_layout, segment, vint)
+from .attachment_layout import (ATTACHED_FILE, ATTACHMENTS, CLUSTER, CLUSTER_ID, CUES,
+                                CUES_ID, HEAD, MIB, SEGMENT, SPAN_LIMIT, VOID, LayoutInfo,
+                                describe_attachment, elements, inspect_layout, segment, vint)
+
+TRACKS = 0x1654AE6B
+TRACK_ENTRY = 0xAE
+TRACK_NUMBER = 0xD7
+TRACK_TYPE = 0x83
+CODEC_ID = 0x86
+CODEC_PRIVATE = 0x63A2
+CONTENT_ENCODINGS = 0x6D80
+ATTACHMENT_LINK = 0x7446
+BLOCK_GROUP = 0xA0
+BLOCK = 0xA1
+SIMPLE_BLOCK = 0xA3
+CODEC_STATE = 0xA4
+BLOCK_ADDITIONS = 0x75A1
+ENCRYPTED_BLOCK = 0xAF
+CRC32 = 0xBF
+TAGS = 0x1254C367
+TAG_ATTACHMENT_UID = 0x63C6
 
 
 @dataclass
 class Analysis:
-    info: dict
+    info: LayoutInfo
     prefix: bytes | None = None
     # Raw media stays local. Only info may enter the OM catalogue.
     cluster: bytes = b''
     cues: bytes = b''
+
+    def without_bytes(self):
+        """Keep independent observations only. A P2 plan is unusable without its bytes."""
+        if self.prefix is not None or self.cluster or self.cues:
+            return None
+        return Analysis(deepcopy(self.info))
+
+    def playback_windows(self, size):
+        """Reserve the verified first media block and Cues together, or neither."""
+        first = self.info.get('clusterOffset')
+        tail = size - len(self.cues)
+        if (self.prefix is None or type(first) is not int or first < 0
+                or len(self.cluster) != MIB or not self.cluster.startswith(CLUSTER_ID)
+                or not self.cues.startswith(CUES_ID) or MIB + len(self.cues) > SPAN_LIMIT
+                or tail != self.info.get('cuesOffset') or tail < first + MIB):
+            return ()
+        return ((first, self.cluster), (tail, self.cues))
 
 
 def require(condition):
@@ -26,13 +63,25 @@ def require(condition):
         raise ValueError('unsupported layout')
 
 
-def fingerprints(data):
-    raw, pieces = hashlib.sha1(), hashlib.sha1()
-    for pos in range(0, len(data), 2*MIB):
-        block = data[pos:pos+2*MIB]
-        raw.update(block)
-        pieces.update(hashlib.sha1(block).digest())
-    return {2: raw.hexdigest(), 3: pieces.hexdigest()}
+def fingerprints(data, kind=None):
+    """Probe and offline verification need only the hash provided by the drive."""
+    hashes = {}
+    if kind in (None, 2):
+        hashes[2] = hashlib.sha1(data).hexdigest()
+    if kind in (None, 3):
+        pieces = hashlib.sha1()
+        with memoryview(data) as view:
+            for pos in range(0, len(data), 2*MIB):
+                pieces.update(hashlib.sha1(view[pos:pos+2*MIB]).digest())
+        hashes[3] = pieces.hexdigest()
+    return hashes
+
+
+def matches_fingerprint(data, optical_hash):
+    if not optical_hash:
+        return False
+    kind, digest = optical_hash
+    return kind in (2, 3) and fingerprints(data, kind)[kind] == digest
 
 
 # Font names and coverage are properties of a font. Never share the selection
@@ -95,37 +144,39 @@ def styles_for(data, a, b):
     return styles
 
 
-def track_styles(data, a, b):
+def _read_uint(data, start, end):
+    require(0 < end-start <= 8)
+    return int.from_bytes(data[start:end], 'big')
+
+
+def track_styles(data, start, end):
     subtitles = {}
     tracks = set()
     video = False
-    for tag, _, i, j in elements(data, a, b):
-        if tag != 0xae:
+    for tag, _, entry_start, entry_end in elements(data, start, end):
+        if tag != TRACK_ENTRY:
             continue
         fields = {}
-        for k, _, s, t in elements(data, i, j):
-            require(k != 0x7446)  # AttachmentLink
-            if k in (0xd7, 0x83, 0x86, 0x63a2, 0x6d80):
-                require(k not in fields)
-                fields[k] = (s, t)
-        def number(k):
-            p, q = fields[k]
-            require(0 < q-p <= 8)
-            return int.from_bytes(data[p:q], 'big')
-        n, kind = number(0xd7), number(0x83)
-        require(n and n not in tracks and kind in (1, 2, 17))
-        tracks.add(n)
+        for field, _, begin, limit in elements(data, entry_start, entry_end):
+            require(field != ATTACHMENT_LINK)
+            if field in (TRACK_NUMBER, TRACK_TYPE, CODEC_ID, CODEC_PRIVATE, CONTENT_ENCODINGS):
+                require(field not in fields)
+                fields[field] = (begin, limit)
+        number = _read_uint(data, *fields[TRACK_NUMBER])
+        kind = _read_uint(data, *fields[TRACK_TYPE])
+        require(number and number not in tracks and kind in (1, 2, 17))
+        tracks.add(number)
         if kind == 1:
             video = True
         if kind == 17:
-            s, t = fields[0x86]
-            require(data[s:t] == b'S_TEXT/ASS' and 0x6d80 not in fields)
-            subtitles[n] = styles_for(data, *fields[0x63a2])
+            begin, limit = fields[CODEC_ID]
+            require(data[begin:limit] == b'S_TEXT/ASS' and CONTENT_ENCODINGS not in fields)
+            subtitles[number] = styles_for(data, *fields[CODEC_PRIVATE])
     require(video and subtitles)
     return tracks, subtitles
 
 
-def requirements(line, styles, used):
+def collect_glyphs(line, styles, used):
     packet = line.decode('utf-8').split(',', 8)
     require(len(packet) == 9 and b'\0' not in line)
     initial = styles[packet[2]]
@@ -153,55 +204,57 @@ def requirements(line, styles, used):
 
 
 def inspect_cluster(data, start, end, tracks, subtitles, used):
-    for tag, _, a, b in elements(data, start, end):
-        if tag == 0xa0:
+    for tag, _, block_start, block_end in elements(data, start, end):
+        if tag == BLOCK_GROUP:
             blocks = []
-            for k, _, s, t in elements(data, a, b):
-                require(k not in (0xa4, 0x75a1))  # CodecState, BlockAdditions
-                if k == 0xa1:
-                    blocks.append((s, t))
+            for field, _, child_start, child_end in elements(data, block_start, block_end):
+                require(field not in (CODEC_STATE, BLOCK_ADDITIONS))
+                if field == BLOCK:
+                    blocks.append((child_start, child_end))
             require(len(blocks) == 1)
-            a, b = blocks[0]
-        elif tag != 0xa3:
-            require(tag != 0xaf)
+            block_start, block_end = blocks[0]
+        elif tag != SIMPLE_BLOCK:
+            require(tag != ENCRYPTED_BLOCK)
             continue
-        num, s = vint(data, a)
-        require(num in tracks and s+3 <= b)
-        if num in subtitles:
-            require(not data[s+2] & 6 and b-s < MIB)
-            requirements(data[s+3:b], subtitles[num], used)
+        track, header = vint(data, block_start)
+        require(track in tracks and header+3 <= block_end)
+        if track in subtitles:
+            require(not data[header+2] & 6 and block_end-header < MIB)
+            collect_glyphs(data[header+3:block_end], subtitles[track], used)
 
 
-def size4(value):
+def encode_ebml_size4(value):
     require(0 <= value < (1<<28)-1)
     return (value | (1<<28)).to_bytes(4, 'big')
 
 
-def build(data, info):
+def void_header(padding):
+    return bytes([VOID]) + encode_ebml_size4(padding)
+
+
+def _inspect_segment(data, info: LayoutInfo):
     used, files, seen, uids = {}, [], set(), set()
     tracks = subtitles = None
     first = None
     for tag, offset, a, b in elements(data, segment(data, len(data)), len(data)):
-        require(tag not in (0xbf, 0x18538067))  # Segment-wide CRC or linked content
-        if tag in (0x1654ae6b, ATTACHMENTS):
+        require(tag not in (CRC32, SEGMENT))  # Segment-wide CRC or linked content
+        if tag in (TRACKS, ATTACHMENTS):
             require(tag not in seen and first is None)
             seen.add(tag)
-        if tag == 0x1654ae6b:
+        if tag == TRACKS:
             tracks, subtitles = track_styles(data, a, b)
         elif tag == ATTACHMENTS:
             require(offset == info['attachmentOffset'] and b == info['attachmentEnd'])
-            for k, x, i, j in elements(data, a, b):
-                require(k == 0x61a7 and len(files) < 64)
-                item = describe_attachment(data, x, i, j)
+            for field, position, start, end in elements(data, a, b):
+                require(field == ATTACHED_FILE and len(files) < 64)
+                item = describe_attachment(data, position, start, end, strict=True)
                 require(item['uid'] not in uids and int(item['uid']) > 0)
                 uids.add(item['uid'])
-                fields = [t for t, _, _, _ in elements(data, i, j)]
-                require(all(fields.count(t) == 1 for t in (0x466e, 0x4660, 0x465c, 0x46ae)))
                 require(item['name'].lower().endswith(('.ttf','.otf')))
                 files.append(item)
             info['attachments'] = files
-        elif tag == 0x1254c367:
-            require(b-a < 8*MIB and b'\x63\xc6' not in data[a:b])
+        elif tag == TAGS:
+            require(b-a < 8*MIB and TAG_ATTACHMENT_UID.to_bytes(2, 'big') not in data[a:b])
         elif tag == CLUSTER:
             require(tracks and files)
             if first is None:
@@ -209,16 +262,26 @@ def build(data, info):
                 require(first == info['attachmentEnd'])
                 info['clusterOffset'] = first
             inspect_cluster(data, a, b, tracks, subtitles, used)
-        elif tag == 0x1c53bb6b and first and first + MIB <= offset and len(data)-offset <= 2*MIB:
+        elif tag == CUES and first and first + MIB <= offset and len(data)-offset <= 2*MIB:
             # Only the start of a top-level Cues element is a valid tail.
             info.setdefault('cuesOffset', offset)
     require(first and used)
+    return first, files, used
+
+
+def _required_font_indices(data, files, used):
     faces = [font_face(data, f) for f in files]
     keep = set()
     for name, chars in used.items():
         hits = [i for i, (names, _) in enumerate(faces) if name in names]
         require(len(hits) == 1 and chars.issubset(faces[hits[0]][1]))
         keep.add(hits[0])
+    return keep
+
+
+def build(data, info: LayoutInfo):
+    first, files, used = _inspect_segment(data, info)
+    keep = _required_font_indices(data, files, used)
     info.update(requiredFonts=[f['name'] for i, f in enumerate(files) if i in keep],
                 skippedRanges=[[f['offset'], f['end']] for i, f in enumerate(files) if i not in keep])
     off = info['attachmentOffset']
@@ -230,13 +293,15 @@ def build(data, info):
     # The first byte of Attachments and every byte from the first Cluster onward
     # stay at the original offsets, including SeekHead, Cues and chapter targets.
     body = b''.join(data[f['offset']:f['end']] for i,f in enumerate(files) if i in keep)
-    prefix = data[:off] + b'\x19\x41\xa4\x69' + size4(length) + body + b'\xec' + size4(first-off-length-13)
+    prefix = data[:off] + ATTACHMENTS.to_bytes(4, 'big') + encode_ebml_size4(length) + body + void_header(savings)
     info.update(state='ready', reason='verified', savedBytes=first-len(prefix), prefixBytes=len(prefix))
     return prefix
 
 
 def verify(data):
-    info = inspect_layout(data[:HEAD], len(data))
+    # The bound is on the element start. A complete local copy can supply
+    # the remaining four ID bytes and up to eight size bytes at that boundary.
+    info = inspect_layout(data[:HEAD+12], len(data))
     if info.get('attachmentBytes', 0) < 2*MIB:
         return Analysis(info)
     try:
@@ -256,8 +321,7 @@ def analyze_file(path, cache, optical_hash):
     """Explicit offline proof for a full local copy. No filename or title matching."""
     with path.open('rb') as fp, mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ) as data:
         before = os.fstat(fp.fileno())
-        hashes = fingerprints(data)
-        if optical_hash[0] not in hashes or hashes[optical_hash[0]] != optical_hash[1]:
+        if not matches_fingerprint(data, optical_hash):
             raise ValueError('文件指纹不匹配')
         result = verify(data)
         after = os.fstat(fp.fileno())

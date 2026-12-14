@@ -402,11 +402,16 @@ test('independent OM center replaces the STRM accordion and keeps search and pag
   for (const field of ['name', 'tmdb_id', 'sha1', 'startup_only']) {
     assert.ok(cache.includes(`name="${field}"`));
   }
-  assert.ok(cache.includes('补近 48 小时入库'));
+  for (const label of ['1 天', '7 天', '1 个月', '全库', '开始补读']) {
+    assert.ok(cache.includes(label));
+  }
+  assert.doesNotMatch(cache, /补近 48 小时入库/);
+  assert.match(cache, /action === "start".*&scope=/);
   assert.match(cache, /\/api\/om-cache\/startup\?action=/);
   assert.match(cache, /change\(running \? "pause" : "resume"\)/);
   assert.ok(cache.includes('停止补读'));
-  for (const field of ['local_startup', 'head_bytes', 'tail_bytes', 'expires_at', '未缓存片段', '本机起播片段',
+  for (const field of ['local_startup', 'head_bytes', 'tail_bytes', 'p2_bytes', 'P2 精简头', '最近使用',
+    '尚未使用', 'expires_at', '未缓存片段', '本机起播片段',
     'item.analysis', 'requiredFonts', 'skippedRanges', 'P2 可用', '保留原片', '未能确认完整的字幕和字体依赖']) {
     assert.ok(cache.includes(field));
   }

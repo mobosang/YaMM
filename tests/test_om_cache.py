@@ -49,6 +49,17 @@ class OMSearchTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '40'):
             cache.page(1, sha1='短哈希')
 
+    def test_has_sha1_normalizes_digest_like_media_lookup(self):
+        cache = self.open_cache()
+        digest = 'a1' * 20
+        self.assertTrue(cache.put((2, digest, 2048, MOVIE), 'movie.strm', {'nfo': NFO, 'mediainfo': MEDIA}))
+        for value in (digest, digest.upper(), '  ' + digest.upper() + '\n'):
+            with self.subTest(value=value):
+                self.assertTrue(cache.has_sha1(value))
+                self.assertEqual(cache.lookup_mediainfo(2, value, 2048), MEDIA)
+        for value in (None, 'bad', digest[:-1], 'f' * 40):
+            self.assertFalse(cache.has_sha1(value))
+
     def test_one_record_per_digest_even_after_catalog_correction(self):
         cache = self.open_cache()
         first = (3, 'a' * 40, 2048, MOVIE)
@@ -66,6 +77,24 @@ class OMSearchTests(unittest.TestCase):
                 (sha1,hash_type,size,identity,tmdb_id,media_name,search_name,strm_name,assets,created,last_used,hits)
                 SELECT upper(sha1),hash_type,size,identity,tmdb_id,media_name,search_name,strm_name,assets,created,last_used,hits
                 FROM om_entries''')
+
+    def test_incomplete_media_is_scoped_to_file_and_digest_across_catalog_changes(self):
+        cache = self.open_cache()
+        first = (3, 'a' * 40, 2048, MOVIE)
+        second = (3, 'b' * 40, 2048, MOVIE)
+        assets = {'nfo': NFO, 'mediainfo': MEDIA}
+        self.assertTrue(cache.put(first, 'a.strm', assets, incomplete=True))
+        self.assertTrue(cache.put(second, 'b.strm', assets, incomplete=False))
+        self.assertEqual(cache.media_with_state(*first[:3]), (MEDIA, True))
+        self.assertEqual(cache.media_with_state(*second[:3]), (MEDIA, False))
+        self.assertEqual(cache.media_with_state(2, first[1], 2048), (None, False))
+        self.assertEqual(cache.media_with_state(3, first[1], 4096), (None, False))
+        corrected = (*first[:3], OTHER)
+        self.assertTrue(cache.record_archive(corrected, 'fixed.strm', {'id': 333}))
+        self.assertTrue(cache.put(corrected, 'fixed.strm', {'nfo': NFO}))
+        self.assertTrue(cache.manifest(corrected).incomplete)
+        self.assertTrue(cache.put(corrected, 'fixed.strm', {**assets, 'mediainfo': MEDIA + b' '}))
+        self.assertFalse(cache.manifest(corrected).incomplete)
 
     def test_mkv_layout_follows_file_across_identity_changes_and_reopen(self):
         cache = self.open_cache()
