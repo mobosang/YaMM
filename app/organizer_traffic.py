@@ -62,31 +62,273 @@ def download_rates(items, root):
 
 
 class OrganizerTraffic:
-    def __init__(self, store, organizer, drive=CD2):
+    def __init__(self, store, organizer, drive=CD2, dataplane=None):
         self.store, self.organizer, self.drive = store, organizer, drive
+        self.dataplane = dataplane
         self.wake = asyncio.Event()
         self.source = None
         self.previous = None
         self.current = None
         self.error = ''
+        self._config_ver = 1
+        self._go_source = None
+        self._go_config_hash = None
+        self._go_instance_id = None
+
+    def bump_version(self):
+        self._config_ver += 1
+        return self._config_ver
 
     def config(self):
         defaults = TrafficSettings().model_dump()
         defaults['cloud_path'] = self.store.guangya_mount()
         return {**defaults, **self.store.get('organizer_traffic', {})}
 
+    def _clear_cursor(self, *sources):
+        self.previous = None
+        for src in set(filter(None, sources)):
+            try:
+                with self.store.db:
+                    self.store.db.execute('DELETE FROM organizer_cd2_traffic_cursor WHERE source=?', (src,))
+            except sqlite3.OperationalError:
+                pass
+
     def save(self, values):
-        config = {**self.config(), **{k: v for k, v in values.items() if v is not None}}
+        prev_cfg = self.config()
+        config = {**prev_cfg, **{k: v for k, v in values.items() if v is not None}}
         config['cloud_path'] = drive_path(config['cloud_path'])
         profile = self.organizer.config(config['profile_id'])
         if 'monitor_token' in values and values['monitor_token'] is not None:
             config['monitor_token'] = self.organizer.token(config['monitor_token'])
             config['monitor_address'] = profile['cd2_url']
-        address, token, _ = self.target(config)
+        address, token, root = self.target(config)
         if config['enabled'] and not (address and token):
             raise ValueError('请先在所选整理方案保存 CD2 地址和令牌')
-        if self.config() != config:
+        if prev_cfg != config:
             self.store.set('organizer_traffic', config)
+            ver = self.bump_version()
+            if not config['enabled']:
+                old_addr, _, old_root = self.target(prev_cfg)
+                self._clear_cursor(
+                    self.key(address, root) if address else None,
+                    self.key(old_addr, old_root) if old_addr else None,
+                )
+            self.sync_dataplane(config_ver=ver)
+            if not config['enabled'] and ver == self._config_ver and not self.config()['enabled']:
+                old_addr, _, old_root = self.target(prev_cfg)
+                self._clear_cursor(
+                    self.key(address, root) if address else None,
+                    self.key(old_addr, old_root) if old_addr else None,
+                )
+            self.wake.set()
+
+    def _dataplane_payload(self, *, config_ver=None):
+        config = self.config()
+        address, token, root = self.target(config)
+        return {
+            'enabled': bool(config['enabled'] and address and token),
+            'cd2_url': address or '',
+            'cd2_token': token or '',
+            'cloud_path': root or self.store.guangya_mount(),
+            'config_version': int(self._config_ver if config_ver is None else config_ver),
+        }
+
+    @staticmethod
+    def config_hash(address, root, token):
+        return hashlib.sha256((address + '\n' + root + '\n' + token).encode()).hexdigest()
+
+    def _current_go_owner_id(self):
+        if self.dataplane is None:
+            return None
+        pid = getattr(self.dataplane, 'pid', None)
+        return f'go-{pid}' if pid else None
+
+    def _go_lease_active(self, source, cfg_hash=None):
+        """Return True if the CURRENT live Go dataplane process holds an unexpired lease for source."""
+        if not source or self.dataplane is None or not self.dataplane.active:
+            return False
+        try:
+            rows = self.store.rows(
+                'SELECT owner, owner_id, config_hash, expires_at FROM organizer_cd2_traffic_lease WHERE source=?',
+                (source,),
+            )
+        except sqlite3.OperationalError:
+            return False
+        if not rows:
+            return False
+        row = rows[0]
+        if row.get('owner') != 'go' or float(row.get('expires_at') or 0) <= time.time():
+            return False
+        expected_owner = self._current_go_owner_id()
+        row_owner = row.get('owner_id') or ''
+        if expected_owner and row_owner and not (row_owner == expected_owner or row_owner.startswith(expected_owner + '-')):
+            # Stale lease left behind by a previously crashed Go process; ignore immediately.
+            return False
+        if cfg_hash is not None and row.get('config_hash') != cfg_hash:
+            return False
+        return True
+
+    def _go_source_owned(self, source):
+        """Source-level mutual exclusion: True if the current live Go process is sampling this source (any token)."""
+        if not source or self.dataplane is None or not self.dataplane.active:
+            return False
+        inst = getattr(self.dataplane, 'instance_id', 0)
+        if self._go_source == source and self._go_instance_id == inst:
+            return True
+        return self._go_lease_active(source)
+
+    def _go_ready_for(self, source, cfg_hash=None):
+        if not source or self.dataplane is None or not self.dataplane.active:
+            return False
+        inst = getattr(self.dataplane, 'instance_id', 0)
+        if (self._go_source == source
+                and self._go_instance_id == inst
+                and (cfg_hash is None or self._go_config_hash == cfg_hash)):
+            return True
+        if cfg_hash is not None and self._go_lease_active(source, cfg_hash):
+            self._go_source = source
+            self._go_config_hash = cfg_hash
+            self._go_instance_id = inst
+            return True
+        return False
+
+    def _record_go_sync(self, payload, inst, resp):
+        if isinstance(resp, dict) and payload.get('enabled') and resp.get('running') and not resp.get('error'):
+            expected_source = self.key(payload['cd2_url'], payload['cloud_path'])
+            expected_hash = self.config_hash(payload['cd2_url'], payload['cloud_path'], payload['cd2_token'])
+            remote_hash = resp.get('config_hash') or ''
+            remote_source = resp.get('source') or ''
+            if remote_source and remote_source != expected_source:
+                return False
+            if remote_hash and remote_hash != expected_hash:
+                return False
+            # Real Go responses include 'current' (null until first fetch completes); do not yield
+            # ownership before Go's first sample succeeds and acquires the lease.
+            if 'current' in resp and resp.get('current') is None and not self._go_lease_active(expected_source, expected_hash):
+                if inst == getattr(self.dataplane, 'instance_id', 0):
+                    self._go_source = None
+                    self._go_config_hash = None
+                    self._go_instance_id = None
+                return False
+            if inst == getattr(self.dataplane, 'instance_id', 0):
+                self._go_source = expected_source
+                self._go_config_hash = expected_hash
+                self._go_instance_id = inst
+                return True
+        if inst == getattr(self.dataplane, 'instance_id', 0):
+            self._go_source = None
+            self._go_config_hash = None
+            self._go_instance_id = None
+        return False
+
+    def _probe_go_traffic(self, payload, inst):
+        """Verify whether Go already accepted and started sampling for payload when POST outcome is uncertain."""
+        if not payload.get('enabled') or self.dataplane is None or not self.dataplane.active:
+            return False
+        expected_source = self.key(payload['cd2_url'], payload['cloud_path'])
+        expected_hash = self.config_hash(payload['cd2_url'], payload['cloud_path'], payload['cd2_token'])
+        try:
+            st = self.dataplane.get('/control/status')
+            remote = (st or {}).get('traffic') or {}
+            remote_hash = remote.get('config_hash') or ''
+            if (remote.get('running')
+                    and not remote.get('error')
+                    and remote.get('source') == expected_source
+                    and (not remote_hash or remote_hash == expected_hash)):
+                return self._record_go_sync(payload, inst, remote)
+        except Exception:
+            pass
+        return False
+
+    def sync_dataplane(self, *, config_ver=None):
+        if self.dataplane is None or not self.dataplane.active:
+            self._go_source = None
+            self._go_config_hash = None
+            self._go_instance_id = None
+            return False
+        ver = self._config_ver if config_ver is None else config_ver
+        if ver < self._config_ver:
+            return False
+        inst = getattr(self.dataplane, 'instance_id', 0)
+        payload = self._dataplane_payload(config_ver=ver)
+        try:
+            resp = self.dataplane.post('/control/traffic', payload)
+            return self._record_go_sync(payload, inst, resp)
+        except Exception as exc:
+            if self._probe_go_traffic(payload, inst):
+                return True
+            if payload.get('enabled'):
+                expected_source = self.key(payload['cd2_url'], payload['cloud_path'])
+                expected_hash = self.config_hash(payload['cd2_url'], payload['cloud_path'], payload['cd2_token'])
+                if self._go_lease_active(expected_source, expected_hash):
+                    self._go_source = expected_source
+                    self._go_config_hash = expected_hash
+                    self._go_instance_id = inst
+                    return True
+            self._go_source = None
+            self._go_config_hash = None
+            self._go_instance_id = None
+            self.error = f'Go 流量采样配置同步失败：{exc}'
+            return False
+
+    async def async_dataplane(self, *, config_ver=None):
+        if self.dataplane is None or not self.dataplane.active:
+            self._go_source = None
+            self._go_config_hash = None
+            self._go_instance_id = None
+            return False
+        ver = self._config_ver if config_ver is None else config_ver
+        if ver < self._config_ver:
+            return False
+        inst = getattr(self.dataplane, 'instance_id', 0)
+        payload = self._dataplane_payload(config_ver=ver)
+        try:
+            resp = await asyncio.to_thread(self.dataplane.post, '/control/traffic', payload)
+            return self._record_go_sync(payload, inst, resp)
+        except Exception as exc:
+            if await asyncio.to_thread(self._probe_go_traffic, payload, inst):
+                return True
+            if payload.get('enabled'):
+                expected_source = self.key(payload['cd2_url'], payload['cloud_path'])
+                expected_hash = self.config_hash(payload['cd2_url'], payload['cloud_path'], payload['cd2_token'])
+                if self._go_lease_active(expected_source, expected_hash):
+                    self._go_source = expected_source
+                    self._go_config_hash = expected_hash
+                    self._go_instance_id = inst
+                    return True
+            self._go_source = None
+            self._go_config_hash = None
+            self._go_instance_id = None
+            self.error = f'Go 流量采样配置同步失败：{exc}'
+            return False
+
+    async def asave(self, values):
+        prev_cfg = self.config()
+        config = {**prev_cfg, **{k: v for k, v in values.items() if v is not None}}
+        config['cloud_path'] = drive_path(config['cloud_path'])
+        profile = self.organizer.config(config['profile_id'])
+        if 'monitor_token' in values and values['monitor_token'] is not None:
+            config['monitor_token'] = self.organizer.token(config['monitor_token'])
+            config['monitor_address'] = profile['cd2_url']
+        address, token, root = self.target(config)
+        if config['enabled'] and not (address and token):
+            raise ValueError('请先在所选整理方案保存 CD2 地址和令牌')
+        if prev_cfg != config:
+            self.store.set('organizer_traffic', config)
+            ver = self.bump_version()
+            if not config['enabled']:
+                old_addr, _, old_root = self.target(prev_cfg)
+                self._clear_cursor(
+                    self.key(address, root) if address else None,
+                    self.key(old_addr, old_root) if old_addr else None,
+                )
+            await self.async_dataplane(config_ver=ver)
+            if not config['enabled'] and ver == self._config_ver and not self.config()['enabled']:
+                old_addr, _, old_root = self.target(prev_cfg)
+                self._clear_cursor(
+                    self.key(address, root) if address else None,
+                    self.key(old_addr, old_root) if old_addr else None,
+                )
             self.wake.set()
 
     def target(self, config):
@@ -100,24 +342,58 @@ class OrganizerTraffic:
         return hashlib.sha256((address + '\n' + root).encode()).hexdigest()
 
     def record(self, source, now, rates):
-        previous = self.previous
-        self.previous = (now, rates)
-        if previous is None:
-            return
-        start, old = previous
-        if not 0 < now - start <= 3 * SAMPLE_SECONDS:
-            return
-        average, probes = ((old[i] + rates[i]) / 2 for i in range(2))
-        with self.store.db:
-            while start < now:
-                minute = int(start // 60) * 60
-                stop = min(now, minute + 60)
-                duration = stop - start
-                self.store.db.execute('''INSERT INTO organizer_cd2_traffic VALUES (?,?,?,?,?)
-                    ON CONFLICT(source,minute) DO UPDATE SET bytes=bytes+excluded.bytes,
-                    probe_bytes=probe_bytes+excluded.probe_bytes,sampled_seconds=sampled_seconds+excluded.sampled_seconds''',
-                    (source, minute, average * duration, probes * duration, duration))
-                start = stop
+        self.store.db.execute('''CREATE TABLE IF NOT EXISTS organizer_cd2_traffic_cursor (
+            source TEXT PRIMARY KEY, sampled_at REAL NOT NULL, total_bps REAL NOT NULL, probe_bps REAL NOT NULL
+        )''')
+        if self.store.db.in_transaction:
+            self.store.db.commit()
+        # Use BEGIN IMMEDIATE so lease check, cursor read, integration, and cursor update are atomic across Go & Python.
+        self.store.db.execute('BEGIN IMMEDIATE')
+        try:
+            if self._go_source_owned(source) or not self.config()['enabled']:
+                self.store.db.rollback()
+                return
+            row = self.store.db.execute(
+                'SELECT sampled_at, total_bps, probe_bps FROM organizer_cd2_traffic_cursor WHERE source=?',
+                (source,),
+            ).fetchone()
+            if row is not None:
+                previous = (float(row[0]), (float(row[1]), float(row[2])))
+            else:
+                previous = self.previous
+            if previous is not None and now <= previous[0]:
+                # Newer or equal sample already committed; never double-count or rewind cursor.
+                self.previous = previous
+                self.store.db.commit()
+                return
+            self.previous = (now, rates)
+            if previous is not None:
+                start, old = previous
+                if 0 < now - start <= 3 * SAMPLE_SECONDS:
+                    average, probes = ((old[i] + rates[i]) / 2 for i in range(2))
+                    cur = start
+                    while cur < now:
+                        minute = int(cur // 60) * 60
+                        stop = min(now, minute + 60)
+                        duration = stop - cur
+                        self.store.db.execute('''INSERT INTO organizer_cd2_traffic VALUES (?,?,?,?,?)
+                            ON CONFLICT(source,minute) DO UPDATE SET bytes=bytes+excluded.bytes,
+                            probe_bytes=probe_bytes+excluded.probe_bytes,sampled_seconds=sampled_seconds+excluded.sampled_seconds''',
+                            (source, minute, average * duration, probes * duration, duration))
+                        cur = stop
+            self.store.db.execute('''INSERT INTO organizer_cd2_traffic_cursor(source, sampled_at, total_bps, probe_bps)
+                VALUES (?,?,?,?)
+                ON CONFLICT(source) DO UPDATE SET
+                    sampled_at=excluded.sampled_at,
+                    total_bps=excluded.total_bps,
+                    probe_bps=excluded.probe_bps
+                WHERE excluded.sampled_at > organizer_cd2_traffic_cursor.sampled_at''',
+                (source, now, rates[0], rates[1]))
+            self.store.db.commit()
+        except Exception:
+            if self.store.db.in_transaction:
+                self.store.db.rollback()
+            raise
 
     async def wait(self):
         try:
@@ -131,19 +407,44 @@ class OrganizerTraffic:
         while True:
             config = self.config()
             address, token, root = self.target(config)
+            if self.dataplane is not None and self.dataplane.active:
+                if not config['enabled'] or not address or not token:
+                    await self.async_dataplane()
+                    await self.wait()
+                    continue
+                if await self.async_dataplane():
+                    self.previous, self.current = None, None
+                    await self.wait()
+                    continue
+                # Source-level mutual exclusion: if live Go already holds a lease for this source
+                # (e.g. still running with previous valid token while new token POST failed), do not double-count.
+                if self._go_source_owned(self.key(address, root)):
+                    self.previous, self.current = None, None
+                    await self.wait()
+                    continue
+                # Go control call failed and Go holds no live lease for this source: fall back to Python sampling.
             self.source, self.current, self.previous, self.error = None, None, None, ''
             if not config['enabled'] or not address or not token:
                 await self.wait()
                 continue
             source = self.key(address, root)
+            cfg_hash = self.config_hash(address, root, token)
             async with self.drive(address, token) as drive:
                 while True:
+                    if self.dataplane is not None and self.dataplane.active:
+                        if self._go_source_owned(source) or await self.async_dataplane():
+                            self.previous, self.current = None, None
+                            break
                     live = self.config()
+                    sample_ver = self._config_ver
                     if not live['enabled'] or self.target(live) != (address, token, root):
                         break
                     self.source = source
                     try:
                         rates = download_rates(await drive.downloads(), root)
+                        if sample_ver != self._config_ver or not self.config()['enabled'] or self._go_source_owned(source):
+                            self.previous, self.current = None, None
+                            break
                         seen = time.time()
                         self.record(source, seen, rates)
                         self.current = (seen, *rates)
@@ -188,7 +489,7 @@ class OrganizerTraffic:
             )
         ''', (address, start, end, root, len(prefix), prefix, start, end, address, root, len(prefix), prefix))[0]
 
-    def status(self):
+    def _status_base(self):
         config = self.config()
         address, token, root = self.target(config)
         source = self.key(address, root)
@@ -202,12 +503,53 @@ class OrganizerTraffic:
                 WHERE finished>=? AND finished<?''', (start, end))[0]['bytes']
             onemedia = self.onemedia_usage(address, root, start, end)
             periods[label] = {**totals, **onemedia, 'starts': start, 'resets': end, 'directory_bytes': directory}
+        return config, address, token, source, periods
+
+    def _finish_status(self, config, address, token, source, periods, *, remote=None, remote_error=None, use_go=False):
         current = self.current if config['enabled'] and source == self.source else None
         error = self.error if config['enabled'] and source == self.source else ''
+        engine = 'go' if use_go else 'python'
+        if use_go:
+            if remote_error is not None:
+                error = remote_error
+            elif remote is not None and config['enabled'] and remote.get('source') == source:
+                cur = remote.get('current')
+                if isinstance(cur, dict):
+                    current = (cur.get('timestamp', 0), cur.get('total_bps', 0), cur.get('probe_bps', 0))
+                else:
+                    current = None
+                error = remote.get('error') or ''
         public = {key: value for key, value in config.items() if key not in ('monitor_token', 'monitor_address')}
         public['monitor_token_set'] = address == config.get('monitor_address') and bool(config['monitor_token'])
-        return {'settings': public, 'periods': periods, 'current': current, 'error': error,
+        return {'settings': public, 'periods': periods, 'current': current, 'error': error, 'engine': engine,
                 'configured': bool(address and token), 'sample_seconds': SAMPLE_SECONDS}
+
+    def status(self):
+        config, address, token, source, periods = self._status_base()
+        if self.dataplane is not None and self.dataplane.active:
+            try:
+                remote = self.dataplane.get('/control/status').get('traffic') or {}
+                return self._finish_status(config, address, token, source, periods, remote=remote, use_go=True)
+            except Exception as exc:
+                return self._finish_status(
+                    config, address, token, source, periods,
+                    remote_error=f'Go 流量采样状态读取失败：{exc}', use_go=True,
+                )
+        return self._finish_status(config, address, token, source, periods)
+
+    async def astatus(self):
+        config, address, token, source, periods = self._status_base()
+        if self.dataplane is not None and self.dataplane.active:
+            try:
+                data = await asyncio.to_thread(self.dataplane.get, '/control/status')
+                remote = data.get('traffic') or {}
+                return self._finish_status(config, address, token, source, periods, remote=remote, use_go=True)
+            except Exception as exc:
+                return self._finish_status(
+                    config, address, token, source, periods,
+                    remote_error=f'Go 流量采样状态读取失败：{exc}', use_go=True,
+                )
+        return self._finish_status(config, address, token, source, periods)
 
     def resource_audit(self, link_cache=None, *, page=1, page_size=20, query=''):
         """Per-resource end-to-end Guangya direct-link traffic audit:
@@ -226,7 +568,7 @@ class OrganizerTraffic:
         page = min(page, pages)
         rows = self.store.rows(
             f'''SELECT plan_id, source, state, probe_status, probe_bytes, om_status, notice_status, updated
-                FROM strm_items {where} ORDER BY updated DESC, source LIMIT ? OFFSET ?''',
+                FROM strm_items {where} ORDER BY updated DESC, source, plan_id LIMIT ? OFFSET ?''',
             (*params, page_size, (page - 1) * page_size),
         )
         paths = [row['source'] for row in rows]
@@ -235,18 +577,20 @@ class OrganizerTraffic:
         if paths:
             placeholders = ','.join('?' for _ in paths)
             for rec in self.store.rows(
-                f'''SELECT destination, MAX(updated) AS organized_at FROM organizer_files
-                    WHERE state='done' AND destination IN ({placeholders}) GROUP BY destination''',
-                paths,
+                f"""SELECT f.destination, p.id AS plan_id, MAX(f.updated) AS organized_at
+                    FROM organizer_files f JOIN strm_plans p
+                      ON f.profile_id=json_extract(p.settings,'$.profile_id')
+                    WHERE f.state='done' AND f.destination IN ({placeholders})
+                    GROUP BY p.id,f.destination""", paths,
             ):
-                organized_map[rec['destination']] = rec['organized_at']
+                organized_map[rec['plan_id'], rec['destination']] = rec['organized_at']
             for rec in self.store.rows(
-                f'''SELECT source, COALESCE(SUM(bytes), 0) AS bytes, COUNT(*) AS reads,
-                    COALESCE(SUM(CASE WHEN bytes IS NULL THEN 1 ELSE 0 END), 0) AS unknown
-                    FROM strm_onemedia_reads WHERE source IN ({placeholders}) GROUP BY source''',
-                paths,
+                f"""SELECT COALESCE(a.plan_id,r.plan_id) AS plan_id, a.source, COALESCE(SUM(a.bytes), 0) AS bytes, COUNT(*) AS reads,
+                    SUM(a.bytes IS NULL) AS unknown
+                    FROM strm_onemedia_reads a LEFT JOIN strm_runs r ON r.id=a.run_id
+                    WHERE a.source IN ({placeholders}) GROUP BY COALESCE(a.plan_id,r.plan_id),a.source""", paths,
             ):
-                onemedia_map[rec['source']] = rec
+                onemedia_map[rec['plan_id'], rec['source']] = rec
         link_cache_available = link_cache is not None
         link_events = {}
         if link_cache is not None and paths:
@@ -257,7 +601,8 @@ class OrganizerTraffic:
         items = []
         for row in rows:
             source = row['source']
-            om_rec = onemedia_map.get(source)
+            key = row['plan_id'], source
+            om_rec = onemedia_map.get(key)
             if om_rec:
                 onemedia_bytes = int(om_rec['bytes'] or 0)
                 onemedia_reads = int(om_rec['reads'] or 0)
@@ -289,7 +634,8 @@ class OrganizerTraffic:
                 'source': source,
                 'name': source.rsplit('/', 1)[-1],
                 'updated': row['updated'],
-                'organized_at': organized_map.get(source),
+                'plan_id': row['plan_id'],
+                'organized_at': organized_map.get(key),
                 'organize_bytes': 0,
                 'om_status': row['om_status'] or '',
                 'probe_status': row['probe_status'] or '',
@@ -311,6 +657,8 @@ class OrganizerTraffic:
             'page': page,
             'pages': pages,
             'page_size': page_size,
+            # CD2 link events carry a path only and must not be summed across plans.
+            'nova_event_scope': 'path',
             'link_cache_available': link_cache_available,
             'items': items,
         }

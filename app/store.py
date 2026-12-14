@@ -1,9 +1,16 @@
+import hashlib
 import json
 import secrets
 import sqlite3
 import time
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from posixpath import dirname
+
+from .name_memory import NameMemory
+from .om_cache import fingerprint_sha1
 
 
 BYTES_PER_GB = 1_000_000_000
@@ -12,11 +19,42 @@ DEFAULT_GUANGYA_MOUNT = '/光鸭云盘'
 TRANSFER_DAY_TIMEZONE = timezone(timedelta(hours=8))
 
 
-class Store:
+@dataclass(frozen=True)
+class _StrmRecords:
+    """STRM writes on the connection and schema selected by Store. The caller owns the transaction."""
+    db: sqlite3.Connection
+    schema: str
+
+    def _update(self, values, where, params):
+        assignments = ','.join(k + '=?' for k in values)
+        return self.db.execute(f'UPDATE {self.schema}.strm_items SET {assignments} WHERE {where}',
+                               (*values.values(), *params)).rowcount
+
+    def update(self, plan_id, source, values):
+        self._update(values, 'plan_id=? AND source=?', (plan_id, source))
+
+    def update_playback(self, item, values) -> bool:
+        """A playback export must still own the exact item seen before writing the sidecar."""
+        if self.schema != 'main' and not self.db.in_transaction:
+            raise sqlite3.OperationalError('Expected an active OM transaction')
+        where = """plan_id=? AND source=? AND state='done'
+            AND fingerprint=? AND om_hash=? AND updated=? AND artifacts=?"""
+        params = (item['plan_id'], item['source'], item['fingerprint'], item['om_hash'],
+                  item['updated'], item['artifacts'])
+        return self._update(values, where, params) == 1
+
+    def insert_event(self, plan_id, run_id, created, state, source='', output='', message=''):
+        self.db.execute(f'''INSERT INTO {self.schema}.strm_events(plan_id,run_id,created,state,source,output,message)
+            VALUES (?,?,?,?,?,?,?)''', (plan_id, run_id, created, state, source, output, message))
+
+
+class Store(NameMemory):
     def __init__(self, directory):
         Path(directory).mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(Path(directory) / 'state.sqlite3')
+        self.path = (Path(directory) / 'state.sqlite3').resolve()
+        self.db = sqlite3.connect(self.path)
         self.db.row_factory = sqlite3.Row
+        self.strm_records = _StrmRecords(self.db, 'main')
         self.db.executescript('''
         PRAGMA journal_mode=WAL;
         PRAGMA synchronous=NORMAL;
@@ -34,6 +72,7 @@ class Store:
           file_id TEXT NOT NULL, size INTEGER NOT NULL, modified TEXT NOT NULL,
           state TEXT NOT NULL DEFAULT 'waiting', destination TEXT NOT NULL DEFAULT '',
           plan TEXT NOT NULL DEFAULT '', cursor INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '',
+          review_action TEXT NOT NULL DEFAULT '',
           created REAL NOT NULL, updated REAL NOT NULL, UNIQUE(scope,source,file_id,size,modified));
         CREATE INDEX IF NOT EXISTS organizer_in_progress ON organizer_files(scope,state,id);
         CREATE INDEX IF NOT EXISTS organizer_history ON organizer_files(updated DESC,id DESC);
@@ -45,6 +84,22 @@ class Store:
         CREATE INDEX IF NOT EXISTS organizer_run_history ON organizer_runs(profile_id,id DESC);
         CREATE UNIQUE INDEX IF NOT EXISTS organizer_run_active ON organizer_runs(profile_id)
           WHERE state IN ('queued','running','stopping');
+        CREATE TABLE IF NOT EXISTS organizer_scan_checkpoints (
+          profile_id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, payload TEXT NOT NULL,
+          scanned INTEGER NOT NULL, processed INTEGER NOT NULL, paused INTEGER NOT NULL, updated REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS organizer_changes (
+          profile_id INTEGER NOT NULL, path TEXT NOT NULL, reason TEXT NOT NULL, revision TEXT NOT NULL,
+          first_at REAL, updated REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+          retry_at REAL NOT NULL DEFAULT 0, PRIMARY KEY(profile_id,path));
+        CREATE TABLE IF NOT EXISTS organizer_batches (
+          run_id INTEGER PRIMARY KEY, profile_id INTEGER NOT NULL, changes TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS organizer_trigger_state (
+          profile_id INTEGER PRIMARY KEY, baseline TEXT, scope TEXT, retry_at REAL NOT NULL DEFAULT 0,
+          maintenance_at REAL NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS organizer_transfer_hints (job_id INTEGER PRIMARY KEY, names TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS organizer_transfer_sources (
+          profile_id INTEGER NOT NULL, path TEXT NOT NULL, job_id INTEGER NOT NULL, PRIMARY KEY(profile_id,path));
+        CREATE INDEX IF NOT EXISTS organizer_transfer_job ON organizer_transfer_sources(job_id);
         CREATE TABLE IF NOT EXISTS organizer_events (
           id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, created REAL NOT NULL,
           level TEXT NOT NULL, message TEXT NOT NULL);
@@ -53,7 +108,8 @@ class Store:
           id INTEGER PRIMARY KEY, profile_id INTEGER NOT NULL, run_id INTEGER, preview INTEGER NOT NULL,
           provider TEXT NOT NULL, operation TEXT NOT NULL, filename TEXT NOT NULL, started REAL NOT NULL,
           state TEXT NOT NULL DEFAULT 'running', http_status INTEGER, elapsed_ms INTEGER,
-          request_payload TEXT NOT NULL DEFAULT '', response_detail TEXT NOT NULL DEFAULT '');
+          request_payload TEXT NOT NULL DEFAULT '', response_detail TEXT NOT NULL DEFAULT '',
+          credential_mask TEXT NOT NULL DEFAULT '', strm_plan_id INTEGER);
         CREATE INDEX IF NOT EXISTS organizer_call_provider ON organizer_lookup_calls(provider,id DESC);
         CREATE INDEX IF NOT EXISTS organizer_call_profile ON organizer_lookup_calls(profile_id,id DESC);
         CREATE INDEX IF NOT EXISTS organizer_call_run ON organizer_lookup_calls(run_id,id DESC);
@@ -62,10 +118,22 @@ class Store:
           media_type TEXT NOT NULL, tmdb_id INTEGER NOT NULL, title TEXT NOT NULL,
           en_title TEXT NOT NULL DEFAULT '', year INTEGER, source_kind TEXT NOT NULL DEFAULT 'ai',
           hits INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL, updated REAL NOT NULL,
+          original_title TEXT NOT NULL DEFAULT '', confirmed_at REAL, version TEXT NOT NULL DEFAULT '',
           UNIQUE(alias_key, media_type));
         CREATE INDEX IF NOT EXISTS organizer_memory_tmdb ON organizer_name_memory(media_type, tmdb_id);
+        CREATE TABLE IF NOT EXISTS organizer_name_memory_revisions (
+          id INTEGER PRIMARY KEY, memory_id INTEGER NOT NULL, action TEXT NOT NULL,
+          before_value TEXT, after_value TEXT, created REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS strm_plans (
           id INTEGER PRIMARY KEY, settings TEXT NOT NULL, source_identity TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS strm_push_inbox (
+          id INTEGER PRIMARY KEY, plan_id INTEGER NOT NULL, epoch TEXT NOT NULL, path TEXT NOT NULL,
+          new_path TEXT NOT NULL, directory INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS strm_inbox_plan ON strm_push_inbox(plan_id);
+        CREATE TABLE IF NOT EXISTS strm_push_pending (
+          plan_id INTEGER NOT NULL, path TEXT NOT NULL, due REAL NOT NULL, revision INTEGER NOT NULL,
+          PRIMARY KEY(plan_id,path)) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS strm_push_ready ON strm_push_pending(plan_id,due,path);
         CREATE TABLE IF NOT EXISTS strm_runs (
           id INTEGER PRIMARY KEY, plan_id INTEGER NOT NULL, trigger TEXT NOT NULL, state TEXT NOT NULL,
           started REAL NOT NULL, finished REAL, message TEXT NOT NULL DEFAULT '',
@@ -75,9 +143,14 @@ class Store:
           om_hits INTEGER NOT NULL DEFAULT 0,
           directory_bytes INTEGER NOT NULL DEFAULT 0);
         CREATE INDEX IF NOT EXISTS strm_run_history ON strm_runs(plan_id,id DESC);
+        CREATE TABLE IF NOT EXISTS strm_events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id INTEGER NOT NULL, run_id INTEGER NOT NULL,
+          created REAL NOT NULL, state TEXT NOT NULL, source TEXT NOT NULL, output TEXT NOT NULL,
+          message TEXT NOT NULL DEFAULT '');
+        CREATE INDEX IF NOT EXISTS strm_event_history ON strm_events(plan_id,id DESC);
         CREATE TABLE IF NOT EXISTS strm_onemedia_reads (
           id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, cd2_address TEXT NOT NULL, source TEXT NOT NULL,
-          started REAL NOT NULL, finished REAL, bytes INTEGER, media_kind TEXT NOT NULL DEFAULT '');
+          started REAL NOT NULL, finished REAL, bytes INTEGER, media_kind TEXT NOT NULL DEFAULT '', plan_id INTEGER);
         CREATE INDEX IF NOT EXISTS strm_onemedia_period ON strm_onemedia_reads(cd2_address,finished);
         CREATE INDEX IF NOT EXISTS strm_onemedia_run ON strm_onemedia_reads(run_id);
         CREATE TABLE IF NOT EXISTS strm_items (
@@ -101,7 +174,8 @@ class Store:
         CREATE TABLE IF NOT EXISTS organizer_retirement_schedule (profile_id INTEGER PRIMARY KEY, next_at REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS directory_clears (
           id TEXT PRIMARY KEY,parent_id TEXT NOT NULL,parent_name TEXT NOT NULL,
-          items TEXT NOT NULL,state TEXT NOT NULL,created REAL NOT NULL,error TEXT NOT NULL DEFAULT '',retirement_run_id INTEGER);
+          items TEXT NOT NULL,state TEXT NOT NULL,created REAL NOT NULL,error TEXT NOT NULL DEFAULT '',
+          retirement_run_id INTEGER,organizer_run_id INTEGER);
         CREATE TABLE IF NOT EXISTS directory_clear_parts (
           clear_id TEXT NOT NULL,part INTEGER NOT NULL,ids TEXT NOT NULL,state TEXT NOT NULL,
           task TEXT NOT NULL DEFAULT '',next_at REAL NOT NULL DEFAULT 0,PRIMARY KEY(clear_id,part));
@@ -117,8 +191,21 @@ class Store:
           next_at REAL NOT NULL DEFAULT 0, remote_task TEXT, error TEXT NOT NULL DEFAULT '',
           created REAL NOT NULL, updated REAL NOT NULL);
         ''')
-        if 'profile_id' not in {row[1] for row in self.db.execute('PRAGMA table_info(organizer_files)')}:
+        file_columns = {row[1] for row in self.db.execute('PRAGMA table_info(organizer_files)')}
+        if 'profile_id' not in file_columns:
             self.db.execute('ALTER TABLE organizer_files ADD COLUMN profile_id INTEGER NOT NULL DEFAULT 1')
+        if 'review_action' not in file_columns:
+            self.db.execute("ALTER TABLE organizer_files ADD COLUMN review_action TEXT NOT NULL DEFAULT ''")
+        if 'retry_count' not in file_columns:
+            self.db.execute('ALTER TABLE organizer_files ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0')
+        if 'retry_at' not in file_columns:
+            self.db.execute('ALTER TABLE organizer_files ADD COLUMN retry_at REAL NOT NULL DEFAULT 0')
+        memory_columns = {row[1] for row in self.db.execute('PRAGMA table_info(organizer_name_memory)')}
+        for column, definition in {'original_title': "TEXT NOT NULL DEFAULT ''", 'confirmed_at': 'REAL',
+                                   'version': "TEXT NOT NULL DEFAULT ''"}.items():
+            if column not in memory_columns:
+                self.db.execute(f'ALTER TABLE organizer_name_memory ADD COLUMN {column} {definition}')
+        self.init_name_memory()
         if 'cd2_metadata_bytes' not in {row[1] for row in self.db.execute('PRAGMA table_info(organizer_runs)')}:
             self.db.execute('ALTER TABLE organizer_runs ADD COLUMN cd2_metadata_bytes INTEGER')
         strm_run_columns = {row[1] for row in self.db.execute('PRAGMA table_info(strm_runs)')}
@@ -133,15 +220,58 @@ class Store:
                 self.db.execute(f"ALTER TABLE strm_items ADD COLUMN {name} TEXT NOT NULL DEFAULT {default}")
         if 'media_kind' not in {row[1] for row in self.db.execute('PRAGMA table_info(strm_onemedia_reads)')}:
             self.db.execute("ALTER TABLE strm_onemedia_reads ADD COLUMN media_kind TEXT NOT NULL DEFAULT ''")
-        if 'retirement_run_id' not in {row[1] for row in self.db.execute('PRAGMA table_info(directory_clears)')}:
-            self.db.execute('ALTER TABLE directory_clears ADD COLUMN retirement_run_id INTEGER')
+        if 'plan_id' not in {row[1] for row in self.db.execute('PRAGMA table_info(strm_onemedia_reads)')}:
+            self.db.execute('ALTER TABLE strm_onemedia_reads ADD COLUMN plan_id INTEGER')
+        clear_columns = {row[1] for row in self.db.execute('PRAGMA table_info(directory_clears)')}
+        for column in ('retirement_run_id', 'organizer_run_id'):
+            if column not in clear_columns:
+                self.db.execute(f'ALTER TABLE directory_clears ADD COLUMN {column} INTEGER')
         call_columns = {row[1] for row in self.db.execute('PRAGMA table_info(organizer_lookup_calls)')}
-        for name in ('request_payload', 'response_detail'):
+        for name in ('request_payload', 'response_detail', 'credential_mask'):
             if name not in call_columns:
                 self.db.execute(f"ALTER TABLE organizer_lookup_calls ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+        if 'strm_plan_id' not in call_columns:
+            self.db.execute('ALTER TABLE organizer_lookup_calls ADD COLUMN strm_plan_id INTEGER')
+        self.db.execute('''CREATE INDEX IF NOT EXISTS organizer_call_strm_plan
+            ON organizer_lookup_calls(strm_plan_id,id DESC) WHERE strm_plan_id IS NOT NULL''')
         self.db.execute('CREATE INDEX IF NOT EXISTS directory_clears_retirement ON directory_clears(retirement_run_id)')
         self.db.execute('CREATE INDEX IF NOT EXISTS organizer_profile_history ON organizer_files(profile_id,updated DESC,id DESC)')
         self.db.execute('CREATE INDEX IF NOT EXISTS organizer_profile_state_source ON organizer_files(profile_id,state,source)')
+        self.db.execute("""CREATE INDEX IF NOT EXISTS organizer_open_receipts ON organizer_files(profile_id,id)
+            WHERE state IN ('moving','uncertain')""")
+        self.db.execute("""CREATE INDEX IF NOT EXISTS organizer_open_reviews ON organizer_files(profile_id,updated DESC,id DESC)
+            WHERE state IN ('review','uncertain')""")
+        self.db.execute("""CREATE INDEX IF NOT EXISTS organizer_review_history ON organizer_files(profile_id,updated DESC,id DESC)
+            WHERE state IN ('review','uncertain') OR review_action<>''""")
+        self.db.execute("CREATE INDEX IF NOT EXISTS organizer_archive_lookup ON organizer_files(destination,profile_id,file_id,size,id DESC) WHERE state='done'")
+        self.db.execute("CREATE INDEX IF NOT EXISTS strm_done_counts ON strm_items(plan_id,updated) WHERE state='done'")
+        self.db.execute("CREATE INDEX IF NOT EXISTS strm_audit_recent ON strm_items(updated DESC,source,plan_id) WHERE state!='removed'")
+        self.db.execute("CREATE INDEX IF NOT EXISTS strm_read_source ON strm_onemedia_reads(source,run_id)")
+        if 'push_epoch' not in {r[1] for r in self.db.execute('PRAGMA table_info(strm_plans)')}:
+            self.db.execute("ALTER TABLE strm_plans ADD COLUMN push_epoch TEXT NOT NULL DEFAULT ''")
+        self.db.execute("UPDATE strm_plans SET push_epoch=hex(randomblob(16)) WHERE push_epoch=''")
+        self.db.executescript("""
+            CREATE TRIGGER IF NOT EXISTS organizer_forget_transfer AFTER DELETE ON jobs
+              BEGIN DELETE FROM organizer_transfer_hints WHERE job_id=OLD.id; END;
+            CREATE TRIGGER IF NOT EXISTS organizer_forget_transfer_source AFTER DELETE ON jobs
+              BEGIN DELETE FROM organizer_transfer_sources WHERE job_id=OLD.id; END;
+            CREATE INDEX IF NOT EXISTS organizer_due_work ON organizer_files(profile_id,retry_at)
+              WHERE retry_at>0 OR review_action<>'' OR state IN ('moving','planned','uncertain');
+            CREATE TRIGGER IF NOT EXISTS strm_plan_insert AFTER INSERT ON strm_plans BEGIN
+                UPDATE strm_plans SET push_epoch=hex(randomblob(16)) WHERE id=NEW.id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS strm_plan_remove AFTER DELETE ON strm_plans BEGIN
+                DELETE FROM strm_push_inbox WHERE plan_id=OLD.id;
+                DELETE FROM strm_push_pending WHERE plan_id=OLD.id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS strm_plan_rebind AFTER UPDATE OF settings ON strm_plans
+            WHEN json_extract(OLD.settings,'$.source','$.mode','$.profile_id','$.output')
+              IS NOT json_extract(NEW.settings,'$.source','$.mode','$.profile_id','$.output') BEGIN
+                UPDATE strm_plans SET push_epoch=hex(randomblob(16)) WHERE id=NEW.id;
+                DELETE FROM strm_push_inbox WHERE plan_id=OLD.id;
+                DELETE FROM strm_push_pending WHERE plan_id=OLD.id;
+            END;
+        """)
         if 'resource_name' not in {row[1] for row in self.db.execute('PRAGMA table_info(jobs)')}:
             self.db.execute("ALTER TABLE jobs ADD COLUMN resource_name TEXT NOT NULL DEFAULT ''")
         columns = {row[1] for row in self.db.execute('PRAGMA table_info(jobs)')}
@@ -154,6 +284,8 @@ class Store:
             'cleanup_completed_at': 'REAL',
             'cleanup_plan': "TEXT NOT NULL DEFAULT ''", 'cleanup_targets': "TEXT NOT NULL DEFAULT ''",
             'quota_wait': 'INTEGER NOT NULL DEFAULT 0', 'transfer_bytes': 'INTEGER',
+            'transfer_owner': "TEXT NOT NULL DEFAULT ''",
+            'last_retry_version': 'REAL',
         }.items():
             if name not in columns:
                 self.db.execute(f'ALTER TABLE jobs ADD COLUMN {name} {definition}')
@@ -178,7 +310,46 @@ class Store:
         if self.get('cloud_token') and not self.get('cloud_cache_owner'):
             self.db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)',
                             ('cloud_cache_owner', json.dumps(secrets.token_hex(16))))
+        if 'transfer_owner' not in columns and self.get('cloud_cache_owner'):
+            self.db.execute("""UPDATE jobs SET transfer_owner=? WHERE transfer_owner=''
+                AND status NOT IN ('success','discarded')""", (self.get('cloud_cache_owner'),))
         self.db.commit()
+        # Refresh planner estimates at startup, outside the request/scan loop.
+        self.db.execute('PRAGMA analysis_limit=1000')
+        self.db.execute('PRAGMA optimize=0x10002')
+        self.db.execute('PRAGMA analysis_limit=0')
+
+    def partial_strm_media(self):
+        """Recover only known incomplete, managed sidecars during the OM schema upgrade."""
+        rows = self.db.execute('''SELECT om_hash,fingerprint,artifacts FROM strm_items
+            WHERE probe_status='ready' AND om_hash!=''
+            AND CASE WHEN json_valid(probe_result)
+                     THEN json_extract(probe_result,'$.metadataIncomplete')=1 END''')
+        for row in rows:
+            try:
+                typ, sha = json.loads(row['om_hash'])
+                _, size, _ = json.loads(row['fingerprint'])
+                owned = json.loads(row['artifacts'])
+            except (ValueError, TypeError):
+                continue
+            sha = fingerprint_sha1(typ, sha.strip() if isinstance(sha, str) else None, size)
+            if not sha or not isinstance(owned, dict):
+                continue
+            for name, digest in owned.items():
+                if name.endswith('-mediainfo.json') and isinstance(digest, str):
+                    yield typ, sha, size, digest
+
+    @contextmanager
+    def attached_to(self, db):
+        """Expose the STRM tables to one synchronous OM transaction."""
+        if self.db.in_transaction or db.in_transaction:
+            raise sqlite3.OperationalError('Cannot attach STRM state during another transaction')
+        records = _StrmRecords(db, 'yamm_state')
+        db.execute(f'ATTACH DATABASE ? AS {records.schema}', (str(self.path),))
+        try:
+            yield records
+        finally:
+            db.execute(f'DETACH DATABASE {records.schema}')
 
     def get(self, key, default=None):
         row = self.db.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()
@@ -248,7 +419,8 @@ class Store:
             quota = self.transfer_quota()
             if quota['remaining_bytes'] < max(size, 1):
                 return quota
-            result = self.db.execute("""UPDATE jobs SET status='submitting',error='',transfer_bytes=?,updated=?
+            result = self.db.execute("""UPDATE jobs SET status='submitting',error='',transfer_bytes=?,
+                updated=MAX(?,COALESCE(last_retry_version+0.000001,0))
                 WHERE id=? AND status='preparing'""", (size, time.time(), job_id))
             if result.rowcount != 1:
                 raise ValueError('任务状态变化，无法提交转存')
@@ -261,8 +433,25 @@ class Store:
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', ('cloud_token', json.dumps(value)))
             if new_session or not self.get('cloud_cache_owner'):
+                owner = secrets.token_hex(16)
                 self.db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)',
-                                ('cloud_cache_owner', json.dumps(secrets.token_hex(16))))
+                                ('cloud_cache_owner', json.dumps(owner)))
+                # Jobs accepted before the first login bind once, never on a later switch.
+                self.db.execute("UPDATE jobs SET transfer_owner=? WHERE transfer_owner='' AND status='queued'", (owner,))
+
+    def transfer_title(self, profile_id, path, root):
+        """Only use a successful receipt for this exact file or an ancestor inside this profile."""
+        if not root or not path.startswith(root + '/'):
+            return ''
+        paths = []
+        while path.startswith(root + '/'):
+            paths.append(path)
+            path = dirname(path)
+        row = self.db.execute(f"""SELECT j.resource_name FROM organizer_transfer_sources s
+            JOIN jobs j ON j.id=s.job_id AND j.status='success'
+            WHERE s.profile_id=? AND s.path IN ({','.join('?' for _ in paths)})
+            ORDER BY length(s.path) DESC LIMIT 1""", (profile_id, *paths)).fetchone()
+        return row[0].strip()[:240] if row else ''
 
     def rows(self, sql, params=()):
         return [dict(x) for x in self.db.execute(sql, params).fetchall()]
@@ -283,12 +472,26 @@ class Store:
         total = self.rows('SELECT COUNT(*) AS n FROM organizer_lookup_calls c' + where, values)[0]['n']
         page = min(page, max(1, (total + 19) // 20))
         items = self.rows('''SELECT c.id,c.profile_id,c.run_id,c.preview,c.provider,c.operation,c.filename,
-            c.started,c.state,c.http_status,c.elapsed_ms,
+            c.started,c.state,c.http_status,c.elapsed_ms,c.credential_mask,c.strm_plan_id,
             (c.response_detail != '' OR c.request_payload != '') AS has_detail,
             p.name AS profile_name FROM organizer_lookup_calls c
             LEFT JOIN organizer_profiles p ON p.id=c.profile_id''' + where + ' ORDER BY c.id DESC LIMIT 20 OFFSET ?',
                           (*values, (page - 1) * 20))
         return {'items':items, 'page':page, 'total':total}
+
+    def tmdb_calls(self, *, profile_id=None, strm_plan_id=None, before=None):
+        if strm_plan_id is None:
+            where = """profile_id=? AND strm_plan_id IS NULL
+                AND (run_id IS NOT NULL OR preview=1 OR credential_mask!='')"""
+            params = (profile_id,)
+        else:
+            where, params = 'strm_plan_id=?', (strm_plan_id,)
+        if before is not None:
+            where += ' AND id<?'
+            params += (before,)
+        items = self.rows(f'''SELECT id,run_id,preview,operation,filename,started,state,http_status,elapsed_ms,credential_mask
+            FROM organizer_lookup_calls WHERE provider='tmdb' AND {where} ORDER BY id DESC LIMIT 21''', params)
+        return {'items': items[:20], 'before': before, 'next_before': items[19]['id'] if len(items) > 20 else None}
 
     def organizer_call_detail(self, call_id):
         rows = self.rows('''SELECT c.*,p.name AS profile_name FROM organizer_lookup_calls c
@@ -297,159 +500,37 @@ class Store:
             raise ValueError('调用记录不存在')
         return rows[0]
 
-    def remember_name(self, alias_key, raw_alias, media_type, tmdb_id, title, en_title='', year=None, source_kind='ai'):
-        if not alias_key or len(alias_key) < 2 or media_type not in ('movie', 'tv') or not tmdb_id or not title:
-            return
-        now = time.time()
-        with self.db:
-            self.db.execute(
-                '''INSERT INTO organizer_name_memory
-                   (alias_key, raw_alias, media_type, tmdb_id, title, en_title, year, source_kind, hits, created, updated)
-                   VALUES (?,?,?,?,?,?,?,?,0,?,?)
-                   ON CONFLICT(alias_key, media_type) DO UPDATE SET
-                     raw_alias=excluded.raw_alias, tmdb_id=excluded.tmdb_id, title=excluded.title,
-                     en_title=CASE WHEN excluded.en_title!='' THEN excluded.en_title ELSE organizer_name_memory.en_title END,
-                     year=COALESCE(excluded.year, organizer_name_memory.year),
-                     source_kind=excluded.source_kind, updated=excluded.updated''',
-                (alias_key, raw_alias, media_type, tmdb_id, title, en_title or '', year, source_kind, now, now),
-            )
-
-    def touch_name_memory(self, memory_id):
-        with self.db:
-            self.db.execute('UPDATE organizer_name_memory SET hits=hits+1, updated=? WHERE id=?', (time.time(), memory_id))
-
-    @staticmethod
-    def _bigram_similarity(a, b):
-        if not a or not b:
-            return 0.0
-        if a == b:
-            return 1.0
-        if min(len(a), len(b)) >= 4 and (a in b or b in a):
-            ratio = min(len(a), len(b)) / max(len(a), len(b))
-            if ratio >= 0.72:
-                return max(ratio, 0.82)
-        if len(a) < 2 or len(b) < 2:
-            return 0.0
-        ga = {a[i:i + 2] for i in range(len(a) - 1)}
-        gb = {b[i:i + 2] for i in range(len(b) - 1)}
-        return (2.0 * len(ga & gb)) / (len(ga) + len(gb))
-
-    def recall_name_memory(self, alias_keys, kind_hint=None):
-        keys = [k for k in dict.fromkeys(alias_keys) if k and len(k) >= 2]
-        if not keys:
-            return None
-        placeholders = ','.join('?' for _ in keys)
-        if kind_hint in ('movie', 'tv'):
-            exact = self.rows(
-                f'SELECT * FROM organizer_name_memory WHERE alias_key IN ({placeholders}) AND media_type=?',
-                (*keys, kind_hint),
-            )
-        else:
-            exact = self.rows(f'SELECT * FROM organizer_name_memory WHERE alias_key IN ({placeholders})', keys)
-        if exact:
-            targets = {(r['media_type'], r['tmdb_id']) for r in exact}
-            if len(targets) == 1:
-                return {**exact[0], 'match_mode': 'exact'}
-            return None
-        # Fuzzy RAG recall for slight obfuscation / suffix variations (only for keys >= 3 chars)
-        long_keys = [k for k in keys if len(k) >= 3]
-        if not long_keys:
-            return None
-        if kind_hint in ('movie', 'tv'):
-            candidates = self.rows('SELECT * FROM organizer_name_memory WHERE media_type=?', (kind_hint,))
-        else:
-            candidates = self.rows('SELECT * FROM organizer_name_memory')
-        scored = []
-        for row in candidates:
-            best = max(self._bigram_similarity(k, row['alias_key']) for k in long_keys)
-            if best >= 0.78:
-                scored.append((best, row))
-        if not scored:
-            return None
-        scored.sort(key=lambda pair: pair[0], reverse=True)
-        top_score, top_row = scored[0]
-        close_targets = {(r['media_type'], r['tmdb_id']) for s, r in scored if top_score - s <= 0.08}
-        if len(close_targets) != 1:
-            return None
-        return {**top_row, 'match_mode': 'fuzzy', 'score': round(top_score, 3)}
-
-    @staticmethod
-    def _rag_similarity(a, b):
-        base = Store._bigram_similarity(a, b)
-        if not a or not b or min(len(a), len(b)) < 2:
-            return base
-        sa, sb = set(a), set(b)
-        char_dice = (2.0 * len(sa & sb)) / (len(sa) + len(sb))
-        return max(base, char_dice * 0.85)
-
-    def retrieve_name_hints(self, alias_keys, kind_hint=None, limit=3, min_score=0.35):
-        """Retrieve top-K similar verified alias memories as RAG context for AI prompts."""
-        keys = [k for k in dict.fromkeys(alias_keys) if k and len(k) >= 2]
-        if not keys:
-            return []
-        candidates = self.rows('SELECT * FROM organizer_name_memory ORDER BY hits DESC, updated DESC')
-        scored = []
-        for row in candidates:
-            best = max(self._rag_similarity(k, row['alias_key']) for k in keys)
-            if kind_hint in ('movie', 'tv') and row['media_type'] == kind_hint:
-                best += 0.03
-            if best >= min_score:
-                scored.append((best, row))
-        if not scored:
-            return []
-        scored.sort(key=lambda pair: (pair[0], pair[1]['hits']), reverse=True)
-        hints = []
-        seen_works = set()
-        for _, row in scored:
-            work = (row['media_type'], row['tmdb_id'])
-            if work in seen_works:
-                continue
-            seen_works.add(work)
-            hints.append({
-                'raw_alias': row['raw_alias'],
-                'title': row['title'],
-                'en_title': row['en_title'],
-                'year': row['year'],
-                'media_type': row['media_type'],
-            })
-            if len(hints) >= limit:
-                break
-        return hints
-
-    def list_name_memory(self, page=1, query=''):
-        page = max(1, int(page))
-        q = (query or '').strip().lower()
-        where, params = '', []
-        if q:
-            where = ' WHERE instr(lower(raw_alias), ?)>0 OR instr(lower(title), ?)>0 OR CAST(tmdb_id AS TEXT)=?'
-            params = [q, q, q]
-        total = self.rows('SELECT COUNT(*) AS n FROM organizer_name_memory' + where, params)[0]['n']
-        page = min(page, max(1, (total + 19) // 20))
-        items = self.rows(
-            'SELECT * FROM organizer_name_memory' + where + ' ORDER BY hits DESC, updated DESC, id DESC LIMIT 20 OFFSET ?',
-            (*params, (page - 1) * 20),
-        )
-        return {'items': items, 'page': page, 'total': total}
-
-    def delete_name_memory(self, memory_id):
-        with self.db:
-            deleted = self.db.execute('DELETE FROM organizer_name_memory WHERE id=?', (memory_id,)).rowcount
-        if not deleted:
-            raise ValueError('记忆条目不存在')
-
     def update_job(self, job_id, **fields):
+        with self.db:
+            self.write_job(job_id, **fields)
+
+    def write_job(self, job_id, **fields):
+        """Update a transfer inside the caller's transaction."""
         allowed = {'status', 'attempts', 'next_at', 'remote_task', 'error', 'code', 'resource_name',
                    'completed_at', 'cleanup_enabled', 'cleanup_folder', 'cleanup_name', 'cleanup_manifest',
                    'cleanup_state', 'cleanup_task', 'cleanup_error', 'cleanup_next', 'cleanup_plan', 'cleanup_targets',
                    'cleanup_completed_at', 'quota_wait'}
         if not fields.keys() <= allowed:
             raise ValueError('Invalid job fields')
-        fields['updated'] = time.time()
-        self.execute('UPDATE jobs SET ' + ','.join(f'{k}=?' for k in fields) + ' WHERE id=?', (*fields.values(), job_id))
+        # The existing public updated field identifies a single-job confirmation.
+        # Keep it past the consumed version even on a repeated or regressing clock.
+        changes = [f'{k}=?' for k in fields]
+        changes.append('updated=MAX(?,COALESCE(last_retry_version+0.000001,0))')
+        self.db.execute('UPDATE jobs SET ' + ','.join(changes) + ' WHERE id=?', (*fields.values(), time.time(), job_id))
 
-    def actionable_jobs(self):
-        return self.rows("""SELECT id,status FROM jobs WHERE status IN ('failed','uncertain')
+    def actionable_jobs(self, *, versioned=False):
+        fields = 'id,status,updated,last_retry_version' if versioned else 'id,status'
+        return self.rows(f"""SELECT {fields} FROM jobs WHERE status IN ('failed','uncertain')
             AND cleanup_state NOT IN ('pending','deleting','submitted','uncertain') ORDER BY id""")
+
+    @staticmethod
+    def retry_tag(jobs):
+        if len(jobs) == 1:
+            job = jobs[0]
+            updated = job['updated']
+            return f'"{job["id"]}@{int(updated) if updated.is_integer() else updated}"'
+        snapshot = [(j['id'], j['status'], j['updated']) for j in jobs]
+        return '"' + hashlib.sha256(json.dumps(snapshot).encode()).hexdigest() + '"'
 
     def cleanup_progress(self, current_id=None):
         fields = 'id,resource_name,share_id,cleanup_state,cleanup_completed_at,completed_at,created,cleanup_next'
@@ -488,16 +569,23 @@ class Store:
                                 [(now, jid) for jid in selected])
         return len(selected)
 
-    def retry_jobs(self, ids, confirm_uncertain=False, code=''):
+    def retry_jobs(self, ids, confirm_uncertain=False, code='', *, expected=None):
         ids = set(ids)
-        selected = {job['id']: job['status'] for job in self.actionable_jobs() if job['id'] in ids}
-        if not confirm_uncertain and 'uncertain' in selected.values():
-            raise ValueError('请先核对云盘，确认结果待核对的任务均尚未转存')
-        now = time.time()
         with self.db:
-            self.db.executemany("""UPDATE jobs SET status='queued',attempts=0,next_at=0,
+            self.db.execute('BEGIN IMMEDIATE')
+            selected = [job for job in self.actionable_jobs(versioned=True) if job['id'] in ids]
+            uncertain = [job for job in selected if job['status'] == 'uncertain']
+            if uncertain and not confirm_uncertain:
+                raise ValueError('请先核对云盘，确认结果待核对的任务均尚未转存')
+            # Legacy clients may only confirm the first attempt. Subsequent attempts
+            # require a fresh snapshot, even if the job has returned to uncertain.
+            if ((expected is not None and expected != self.retry_tag(selected))
+                    or (expected is None and confirm_uncertain and any(j['last_retry_version'] is not None for j in selected))):
+                raise ValueError('转存状态已变化，请刷新后重新核对并确认本次重试')
+            now = time.time()
+            self.db.executemany("""UPDATE jobs SET status='queued',attempts=0,next_at=0,last_retry_version=updated,
                 remote_task=NULL,error='',code=CASE WHEN ?='' THEN code ELSE ? END,updated=? WHERE id=?""",
-                [(code, code, now, jid) for jid in selected])
+                [(code, code, now, job['id']) for job in selected])
         return len(selected)
 
     def enqueue(self, link, source, message_id, resource_name=''):
@@ -506,12 +594,17 @@ class Store:
         target_name = source['target_name'] if source['target_id'] is not None else default['name']
         now = time.time()
         result = self.execute('''INSERT OR IGNORE INTO jobs
-          (share_id,url,code,source_id,message_id,target_id,target_name,created,updated,resource_name,cleanup_enabled)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
+          (share_id,url,code,source_id,message_id,target_id,target_name,created,updated,resource_name,cleanup_enabled,transfer_owner)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?)''',
           (link['share_id'], link['url'], link['code'], source['id'], message_id, target_id, target_name, now, now, resource_name,
-           bool(self.get('auto_cleanup', False))))
+           bool(self.get('auto_cleanup', False)), self.get('cloud_cache_owner') or ''))
         if result.rowcount:
             return result.lastrowid
+        if message_id and link['code']:
+            # Only the originating post can correct an unsubmitted queued link.
+            self.execute("""UPDATE jobs SET code=?,updated=? WHERE share_id=? AND source_id=? AND message_id=?
+                         AND status='queued' AND attempts=0 AND COALESCE(remote_task,'')='' AND code<>?""",
+                         (link['code'], now, link['share_id'], source['id'], message_id, link['code']))
         self.execute('''INSERT OR IGNORE INTO duplicate_shares(job_id,source_id,message_id,created,title)
             SELECT id,?,?,?,? FROM jobs WHERE share_id=?
             AND NOT (source_id=? AND message_id=? AND ?!=0)''',

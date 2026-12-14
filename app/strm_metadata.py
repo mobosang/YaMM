@@ -1,26 +1,80 @@
 import asyncio
+import base64
 import json
 import math
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 from xml.etree import ElementTree as ET
 
 import httpx
 
-from .cd2 import DriveError
+from .cd2 import DriveError, wait_guangya_send
+from .attachment_layout import (CLUSTER_ID, HEAD, LARGE_ATTACHMENT, MAX_SPANS, MIB,
+                                SPAN_LIMIT, TAIL, inspect_layout, prefix_of)
+from .mkv_p2 import Analysis, matches_fingerprint, verify
+from .om_cache import identity_key, mkv_layout
 from .organizer_lookup import LookupError, TMDB
 from .organizer_rules import Review, TMDB_TAG, parse_name
+from .playback_ranges import ByteSpan, span_etag
 
 
-MIB = 1024 * 1024
 MEDIA_SUFFIXES = {'.mkv', '.mp4', '.m4v', '.mov', '.webm'}
 PROBE_DLL = Path(os.environ.get('ONEMEDIA_DLL', '/opt/onemedia/probe/OneMediaProbe.dll'))
 DOTNET = os.environ.get('ONEMEDIA_DOTNET', '/opt/onemedia/dotnet/dotnet')
 CDN_SUFFIXES = ('guangyacdn.com', 'guangyapan.com', '115cdn.com', '115.com', '115cdn.net', 'anxia.com')
 MEDIA_HEADERS = {'user-agent', 'referer', 'origin', 'cookie'}
+
+
+def guangya_source(drive, path):
+    uses_guangya = getattr(drive, 'uses_guangya', None)
+    return uses_guangya is not None and uses_guangya(path)
+
+
+def complete_probe(data, optical_hash, etag, hint):
+    """Choose windows after verification. No extra remote reads or duplicate range packets."""
+    if not matches_fingerprint(data, optical_hash):
+        return Analysis(dict(format='MKV', state='original', reason='fingerprint')), []
+    proof = verify(data)
+    windows = proof.playback_windows(len(data))
+    if windows:
+        # record_analysis fills these two ranges under the same per-file budget.
+        head = min(HEAD, SPAN_LIMIT - sum(len(block) for _, block in windows))
+        return proof, [ByteSpan(0, data[:head], etag)] if head else []
+
+    # With a continuous copy, anchor the suffix at EOF. The 16 MiB threshold
+    # only bounds eligible sparse reads and the optional middle window.
+    size = len(data)
+    ranges = [ByteSpan(0, data[:HEAD], etag)]
+    remaining = SPAN_LIMIT - HEAD
+    tail_floor = max(HEAD, size - TAIL)
+    info = proof.info
+    first = info.get('clusterOffset')
+    if first is None and hint and hint.get('attachmentEnd') == info.get('attachmentEnd'):
+        first = hint.get('clusterOffset')
+    if (info.get('attachmentBytes', 0) >= LARGE_ATTACHMENT and first is not None
+            and HEAD <= first < tail_floor and data.startswith(CLUSTER_ID, first)):
+        # Even when font verification failed, a top-level Cues may be known.
+        # Never trim it just to fit the optional Cluster prefix.
+        index_bytes = size - info.get('cuesOffset', size)
+        length = min(HEAD, tail_floor - first, remaining - index_bytes)
+        if length >= len(CLUSTER_ID):
+            info['clusterOffset'] = first
+            ranges.append(ByteSpan(first, data[first:first+length], etag))
+            remaining -= length
+    tail = max(tail_floor, size - remaining)
+    ranges.append(ByteSpan(tail, data[tail:], etag))
+    return proof, ranges
+
+
+@dataclass
+class ProbeResult:
+    """Only metadata is serializable. The spans and P2 analysis stay local."""
+    metadata: dict
+    spans: tuple[ByteSpan, ...] = field(default=(), repr=False)
+    analysis: Analysis | None = field(default=None, repr=False)
 
 
 class Probe:
@@ -55,7 +109,7 @@ class Probe:
             return self._process
         self._process = await asyncio.create_subprocess_exec(
             DOTNET, str(PROBE_DLL), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL)
+            stderr=asyncio.subprocess.DEVNULL, limit=2*MIB)
         return self._process
 
     @staticmethod
@@ -71,49 +125,231 @@ class Probe:
             headers.setdefault('user-agent', link.userAgent)
         return {'Url': link.directUrl, 'Size': size, 'Budget': budget, 'Headers': headers}
 
-    async def read(self, drive, entry, limit):
+    @staticmethod
+    async def _receive(process, payload, optical_hash=None, *, resolve=None, background=False, seeded=0) -> ProbeResult:
+        ranges, exported = [], 0
+        # The worker can return original bytes supplied locally as well as
+        # downloaded bytes. Only the latter are charged to the network budget.
+        available = payload['Budget'] + seeded
+        complete = None
+        complete_etag = None
+        while True:
+            result = json.loads(await process.stdout.readline())
+            if not isinstance(result, dict):
+                raise ValueError
+            packet = result.get('packet')
+            if packet == 'link' and resolve is not None:
+                request = await resolve()
+                resolve = None
+                process.stdin.write(json.dumps(request, separators=(',', ':')).encode() + b'\n')
+                await process.stdin.drain()
+            elif packet == 'slot' and payload['Pace']:
+                if background:
+                    await wait_guangya_send('prefetch')
+                else:
+                    await wait_guangya_send()
+                process.stdin.write(b'ok\n')
+                await process.stdin.drain()
+            elif packet == 'complete' and payload.get('AnalyzeLayout') and payload['ExportRanges']:
+                length = result.get('length')
+                if (complete is not None or type(length) is not int or length != payload['Size']
+                        or not 2*MIB <= length <= min(available, 128*MIB)):
+                    raise ValueError
+                complete = await process.stdout.readexactly(length)
+                complete_etag = result.get('etag')
+            elif packet == 'range' and (payload['ExportRanges'] or payload.get('AnalyzeLayout')):
+                offset, length = result.get('start'), result.get('length')
+                if (type(offset) is not int or type(length) is not int or offset < 0 or length <= 0
+                        or offset + length > payload['Size'] or len(ranges) >= MAX_SPANS
+                        or exported + length > min(available, SPAN_LIMIT)):
+                    raise ValueError
+                ranges.append(ByteSpan(offset, await process.stdout.readexactly(length), result.get('etag')))
+                exported += length
+            else:
+                if (packet is not None or '_startup' in result or '_analysis' in result
+                        or type(result.get('bytes')) is not int
+                        or not 0 <= result['bytes'] <= payload['Budget'] or exported > result['bytes'] + seeded
+                        or result.get('state') not in ('ok', 'failed', 'timeout', 'limit')):
+                    raise ValueError
+                probe = ProbeResult(result)
+                if (ranges or complete is not None) and result['state'] == 'ok':
+                    if payload.get('AnalyzeLayout'):
+                        hint = mkv_layout(result.get('mkvLayout'), payload['Size'])
+                        if complete is not None:
+                            # Failed partial reads also cost bytes. Only the
+                            # verified snapshot must cover the file exactly.
+                            if result['bytes'] + seeded < len(complete):
+                                raise ValueError
+                            # Older workers sent the validator on the redundant ranges.
+                            tag = complete_etag or (ranges[0][2] if ranges else None)
+                            proof, ranges = await asyncio.to_thread(complete_probe, complete, optical_hash, tag, hint)
+                            if proof.info['reason'] == 'fingerprint':
+                                # Neither the tracks nor the bytes belong to this content key.
+                                # Fail before a concurrent reader can reuse the result.
+                                return ProbeResult({'state': 'failed', 'errorKind': 'changed',
+                                                    'bytes': result['bytes']}, analysis=proof)
+                        else:
+                            proof = Analysis(inspect_layout(prefix_of(ranges), payload['Size'], hint))
+                        probe.analysis = proof
+                        info = proof.info
+                        # Chapters can be indexed before Attachments. Fill gaps
+                        # from the actual prefix without repeating a CDN read.
+                        if info.get('attachmentBytes'):
+                            result['mkvLayout'] = {k: info[k] for k in (
+                                'attachmentOffset', 'attachmentBytes', 'attachmentEnd', 'clusterOffset') if k in info}
+                    if ranges and payload['ExportRanges']:
+                        probe.spans = tuple(ranges)
+                return probe
+
+    @staticmethod
+    def _encode(payload, spans):
+        request = dict(payload)
+        if spans:
+            tag = span_etag(spans, for_probe=True)
+            if tag is None:
+                raise ValueError('Invalid or conflicting probe validators')
+            request['Seed'] = [{'Start': offset, 'Data': base64.b64encode(data).decode('ascii')}
+                               for offset, data, _ in spans]
+            request['SeedTag'] = tag or None
+        return (json.dumps(request, separators=(',', ':')) + '\n').encode()
+
+    @staticmethod
+    def _restore_seed_tags(ranges, seeds):
+        # The worker reports one response-wide validator. If a returned window
+        # includes local bytes without one, it cannot authorize a CDN range.
+        untagged = [(pos, pos + len(data)) for pos, data, tag in seeds if not tag]
+        if not untagged:
+            return ranges
+        return [ByteSpan(pos, data, '' if any(lo < pos + len(data) and pos < hi for lo, hi in untagged) else tag)
+                for pos, data, tag in ranges]
+
+    async def read(self, drive, entry, limit, *, spans=(), background=False, export_ranges=False) -> ProbeResult:
         if PurePosixPath(entry.path).suffix.lower() not in MEDIA_SUFFIXES or entry.size <= 0:
-            return {'state': 'unsupported', 'bytes': 0}
+            return ProbeResult({'state': 'unsupported', 'bytes': 0})
         if not self.available():
-            return {'state': 'unavailable', 'bytes': 0}
-        try:
+            return ProbeResult({'state': 'unavailable', 'bytes': 0})
+        async def resolve():
             link = await drive.download_link(entry.path)
-            payload = self.request(link, entry.size, limit * MIB)
+            return self.request(link, entry.size, limit * MIB)
+
+        try:
+            gy = guangya_source(drive, entry.path)
+            if spans and gy and entry.optical_hash:
+                # Do not sign a URL unless the worker actually encounters a gap.
+                payload = dict(Url=None, Headers={}, Size=entry.size, Budget=limit * MIB)
+            else:
+                spans = ()
+                payload = await resolve()
+                host = urlsplit(payload['Url']).hostname or ''
+                gy = gy or host in CDN_SUFFIXES[:2] or host.endswith(('.guangyacdn.com', '.guangyapan.com'))
+            payload.update(Pace=gy, ExportRanges=bool(gy and export_ranges and entry.optical_hash),
+                           AnalyzeLayout=True)
         except (DriveError, ValueError):
-            return {'state': 'link_error', 'bytes': 0}
+            return ProbeResult({'state': 'link_error', 'bytes': 0})
         async with self._lock:
             try:
                 process = await self._ensure_worker()
             except OSError:
-                return {'state': 'unavailable', 'bytes': 0}
+                return ProbeResult({'state': 'unavailable', 'bytes': 0})
             try:
-                process.stdin.write((json.dumps(payload, separators=(',', ':')) + '\n').encode())
+                packet = await asyncio.to_thread(self._encode, payload, spans) if spans else self._encode(payload, ())
+                process.stdin.write(packet)
                 await asyncio.wait_for(process.stdin.drain(), timeout=5)
-                stdout = await asyncio.wait_for(process.stdout.readline(), timeout=32)
-                if not stdout:
-                    raise ValueError('probe worker exited')
-                result = json.loads(stdout)
-                if (not isinstance(result, dict) or type(result.get('bytes')) is not int
-                        or not 0 <= result['bytes'] <= payload['Budget']
-                        or result.get('state') not in ('ok', 'failed', 'timeout', 'limit')):
-                    raise ValueError
+                result = await asyncio.wait_for(self._receive(
+                    process, payload, entry.optical_hash, resolve=resolve if spans else None,
+                    background=background, seeded=sum(len(data) for _, data, _ in spans)), timeout=32)
+                if spans and result.spans:
+                    result.spans = tuple(self._restore_seed_tags(result.spans, spans))
                 return result
-            except (json.JSONDecodeError, ValueError, OSError):
+            except (ValueError, OSError, EOFError, DriveError):
                 await self.close()
-                return {'state': 'failed', 'bytes': None}
+                return ProbeResult({'state': 'failed', 'bytes': None})
             except (TimeoutError, asyncio.CancelledError) as error:
                 await self.close()
                 if isinstance(error, asyncio.CancelledError):
                     raise
-                return {'state': 'timeout', 'bytes': None}
+                return ProbeResult({'state': 'timeout', 'bytes': None})
 
 
 CHANNEL_LAYOUTS = {1: 'mono', 2: 'stereo', 3: '2.1', 6: '5.1', 7: '6.1', 8: '7.1'}
 
+CODEC_TAG_MAP = {
+    'a_truehd': 'truehd', 'mlpa': 'truehd',
+    'a_mlp': 'mlp',
+    'a_dts': 'dts', 'dtsc': 'dts', 'dtsh': 'dts', 'dtsl': 'dts', 'dtse': 'dts', 'dtsx': 'dts',
+    'a_ac3': 'ac3', 'ac-3': 'ac3',
+    'a_eac3': 'eac3', 'ec-3': 'eac3',
+    'a_flac': 'flac', 'flac': 'flac',
+    'a_opus': 'opus', 'opus': 'opus',
+    'a_aac': 'aac', 'mp4a': 'aac',
+    'a_vorbis': 'vorbis',
+    'a_alac': 'alac', 'alac': 'alac',
+    'a_mpeg/l3': 'mp3', 'a_mpeg/l2': 'mp2',
+    's_hdmv/pgs': 'pgssub',
+    's_hdmv/textst': 'hdmv_text_subtitle',
+    's_text/ass': 'ass', 's_ass': 'ass',
+    's_text/ssa': 'ssa', 's_ssa': 'ssa',
+    's_text/utf8': 'subrip',
+    's_text/webvtt': 'webvtt',
+    's_vobsub': 'dvdsub',
+    's_dvbsub': 'dvbsub',
+    'tx3g': 'mov_text',
+    'v_mpegh/iso/hevc': 'hevc', 'hvc1': 'hevc', 'hev1': 'hevc',
+    'v_mpeg4/iso/avc': 'h264', 'avc1': 'h264', 'avc3': 'h264',
+    'v_av1': 'av1', 'av01': 'av1',
+    'v_vp9': 'vp9', 'vp09': 'vp9',
+    'v_vp8': 'vp8', 'vp08': 'vp8',
+    'v_mpeg2': 'mpeg2video',
+}
 
-def _aspect_ratio(width, height):
+COLOR_PRIMARIES = {
+    1: 'bt709', 4: 'bt470m', 5: 'bt470bg', 6: 'smpte170m', 7: 'smpte240m',
+    8: 'film', 9: 'bt2020', 10: 'smpte428', 11: 'smpte431', 12: 'smpte432',
+}
+COLOR_TRANSFER = {
+    1: 'bt709', 4: 'gamma22', 5: 'gamma28', 6: 'smpte170m', 7: 'smpte240m', 8: 'linear',
+    13: 'iec61966-2-1', 14: 'bt2020-10', 15: 'bt2020-12', 16: 'smpte2084', 17: 'smpte428', 18: 'arib-std-b67',
+}
+COLOR_MATRIX = {
+    0: 'rgb', 1: 'bt709', 4: 'fcc', 5: 'bt470bg', 6: 'smpte170m', 7: 'smpte240m',
+    8: 'ycgco', 9: 'bt2020nc', 10: 'bt2020c', 11: 'smpte2085', 14: 'ictcp',
+}
+CHROMA_BASE = {'Yuv420': 'yuv420p', 'Yuv422': 'yuv422p', 'Yuv444': 'yuv444p', 'Monochrome': 'gray'}
+
+
+def _resolve_codec(raw_codec, codec_tag):
+    codec = str(raw_codec or '').strip().lower()
+    if codec and codec not in ('unknown', 'none'):
+        return codec
+    tag = str(codec_tag or '').strip().lower()
+    if not tag:
+        return ''
+    if tag in CODEC_TAG_MAP:
+        return CODEC_TAG_MAP[tag]
+    if tag.startswith('a_aac/'):
+        return 'aac'
+    if tag.startswith('a_pcm/'):
+        return 'pcm'
+    if tag.startswith('a_dts/'):
+        return 'dts'
+    return ''
+
+
+def _pixel_format(chroma, bit_depth):
+    base = CHROMA_BASE.get(str(chroma or ''))
+    if not base:
+        return None
+    if isinstance(bit_depth, int) and bit_depth > 8:
+        return f'{base}{bit_depth}le'
+    return base
+
+
+def _aspect_ratio(width, height, sar_w=None, sar_h=None):
     if not (isinstance(width, int) and isinstance(height, int) and width > 0 and height > 0):
         return None
+    if isinstance(sar_w, int) and isinstance(sar_h, int) and sar_w > 0 and sar_h > 0:
+        width *= sar_w
+        height *= sar_h
     divisor = math.gcd(width, height)
     return f'{width // divisor}:{height // divisor}'
 
@@ -124,8 +360,10 @@ def _display_title(stream):
     if kind == 'Video':
         height = stream.get('Height')
         res = f'{height}p' if height else ''
+        vrange = stream.get('VideoRangeType')
+        hdr = vrange if vrange and vrange != 'SDR' else ''
         bits = f"{stream['BitDepth']}bit" if stream.get('BitDepth') else ''
-        return ' '.join(part for part in (res, codec, bits) if part)
+        return ' '.join(part for part in (res, codec, hdr, bits) if part)
     if kind == 'Audio':
         parts = [codec]
         if stream.get('ChannelLayout'):
@@ -148,41 +386,95 @@ def mediainfo(result, size):
         return None
     container = formats.get(raw.lower(), raw.lower())
     streams = []
-    seen_default = set()
+    explicit_default = set()
     for index, row in enumerate(result.get('tracks') or []):
+        if row.get('isChapterTrack') is True:
+            continue
         kind = row.get('type')
-        codec = row.get('codec', '').lower()
-        if kind not in ('Video', 'Audio', 'Subtitle') or not codec or codec in ('unknown', 'none'):
+        codec_tag = row.get('codecTag')
+        codec = _resolve_codec(row.get('codec'), codec_tag)
+        if kind not in ('Video', 'Audio', 'Subtitle') or not codec:
             continue
         stream = {'Index': index, 'Type': kind, 'Codec': codec, 'Protocol': 'File', 'IsExternal': False}
+        if isinstance(codec_tag, str) and codec_tag.strip():
+            stream['CodecTag'] = codec_tag.strip()
+        if isinstance(row.get('title'), str) and row['title'].strip():
+            stream['Title'] = row['title'].strip()
         for dest, source in (('Width', 'width'), ('Height', 'height'), ('Channels', 'channels'),
                              ('SampleRate', 'sampleRate'), ('BitDepth', 'bitDepth'),
-                             ('RealFrameRate', 'fps'), ('AverageFrameRate', 'fps')):
+                             ('BitRate', 'bitRate'), ('RealFrameRate', 'fps'), ('AverageFrameRate', 'fps')):
             v = row.get(source)
             if type(v) in (int, float) and math.isfinite(v) and v > 0:
                 stream[dest] = v
-        if kind == 'Video' and stream.get('Width') and stream.get('Height'):
-            ratio = _aspect_ratio(stream['Width'], stream['Height'])
-            if ratio:
-                stream['AspectRatio'] = ratio
+        level = row.get('level')
+        if type(level) in (int, float) and math.isfinite(level) and level >= 0:
+            stream['Level'] = level
+        if kind == 'Video':
+            if stream.get('Width') and stream.get('Height'):
+                ratio = _aspect_ratio(stream['Width'], stream['Height'], row.get('sarWidth'), row.get('sarHeight'))
+                if ratio:
+                    stream['AspectRatio'] = ratio
+            pix_fmt = _pixel_format(row.get('chroma'), stream.get('BitDepth'))
+            if pix_fmt:
+                stream['PixelFormat'] = pix_fmt
+            if isinstance(row.get('isInterlaced'), bool):
+                stream['IsInterlaced'] = row['isInterlaced']
+            color = row.get('color')
+            if isinstance(color, dict):
+                primaries = COLOR_PRIMARIES.get(color.get('primaries'))
+                transfer = COLOR_TRANSFER.get(color.get('transfer'))
+                matrix = COLOR_MATRIX.get(color.get('matrix'))
+                if primaries:
+                    stream['ColorPrimaries'] = primaries
+                if transfer:
+                    stream['ColorTransfer'] = transfer
+                if matrix:
+                    stream['ColorSpace'] = matrix
+                if isinstance(color.get('fullRange'), bool):
+                    stream['ColorRange'] = 'pc' if color['fullRange'] else 'tv'
+                if transfer == 'smpte2084':
+                    stream['VideoRange'] = 'HDR'
+                    stream['VideoRangeType'] = 'HDR10'
+                elif transfer == 'arib-std-b67':
+                    stream['VideoRange'] = 'HDR'
+                    stream['VideoRangeType'] = 'HLG'
+                elif primaries or transfer or matrix:
+                    stream['VideoRange'] = 'SDR'
+                    stream['VideoRangeType'] = 'SDR'
         if kind == 'Audio' and stream.get('Channels') in CHANNEL_LAYOUTS:
             stream['ChannelLayout'] = CHANNEL_LAYOUTS[stream['Channels']]
         if row.get('language'):
             stream['Language'] = row['language']
         if row.get('profile'):
             stream['Profile'] = row['profile']
-        if kind in ('Video', 'Audio') and kind not in seen_default:
+        if row.get('isDefault') is True:
             stream['IsDefault'] = True
-            seen_default.add(kind)
+            explicit_default.add(kind)
+        if row.get('isForced') is True:
+            stream['IsForced'] = True
+        if row.get('isHearingImpaired') is True:
+            stream['IsHearingImpaired'] = True
         title = _display_title(stream)
         if title:
             stream['DisplayTitle'] = title
         streams.append(stream)
+    for kind in ('Video', 'Audio'):
+        if kind not in explicit_default:
+            for stream in streams:
+                if stream['Type'] == kind:
+                    stream['IsDefault'] = True
+                    break
     if not any(s['Type'] == 'Video' and s.get('Width') and s.get('Height') for s in streams):
         return None
+    chapters = []
+    for idx, ch in enumerate(result.get('chapters') or [], 1):
+        start = ch.get('startTicks') if isinstance(ch, dict) else None
+        if type(start) is int and start >= 0:
+            name = str(ch.get('title') or '').strip() or f'Chapter {idx}'
+            chapters.append({'StartPositionTicks': start, 'Name': name})
     source = {'Protocol': 'File', 'Type': 'Default', 'Container': container, 'Size': size, 'IsRemote': False,
               'RunTimeTicks': ticks, 'MediaStreams': streams, 'Bitrate': min(2_147_483_647, size * 80_000_000 // ticks)}
-    return json.dumps([{'MediaSourceInfo': source, 'Chapters': []}], ensure_ascii=False).encode()
+    return json.dumps([{'MediaSourceInfo': source, 'Chapters': chapters}], ensure_ascii=False).encode()
 
 
 def add_tag(node, tag, value, **attributes):
@@ -236,7 +528,7 @@ class Catalog:
 
     @property
     def key(self):
-        return json.dumps([self.kind, self.tmdb, self.season, self.episodes], separators=(',', ':'))
+        return identity_key(self.kind, self.tmdb, self.season, self.episodes)
 
     def locations(self, rel):
         result = {'nfo': str(rel.with_suffix('.nfo')),
@@ -250,9 +542,9 @@ class Catalog:
 
 
 class StrmMetadata:
-    def __init__(self, http, config, store, profile_id):
+    def __init__(self, http, config, store, profile_id, *, pool=None, plan_id=None):
         self.http = http
-        self.tmdb = TMDB(http, config, None, store=store, profile_id=profile_id)
+        self.tmdb = TMDB(http, config, None, store=store, profile_id=profile_id, pool=pool, strm_plan_id=plan_id)
 
     @staticmethod
     def identify(rel, recorded_id, source_root):

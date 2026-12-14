@@ -1,7 +1,6 @@
 services:
   sbtg2cloud:
-    build: .
-    image: sbtg2cloud:local
+    image: jjjjmo/sbtg2cloud:latest
     platform: linux/amd64
     container_name: sbtg2cloud
     restart: unless-stopped
@@ -19,6 +18,9 @@ services:
       STRM_OUTPUT_ROOT: ${STRM_OUTPUT_ROOT:-/data/strm}
       STRM_OUTPUT_MOUNTS: ${STRM_OUTPUT_MOUNTS:-}
       STRM_NOVA_SERIES_INDEX: ${STRM_NOVA_SERIES_INDEX:-}
+      # Optional shared OM service. No outbound OM requests without a URL.
+      YAMM_OM_URL: ${YAMM_OM_URL:-}
+      YAMM_OM_TOKEN: ${YAMM_OM_TOKEN:-}
       # Only Telegram uses the proxy address (WebUI setting overrides this env var).
       TELEGRAM_PROXY_URL: ${TELEGRAM_PROXY_URL:-}
       # Keep Guangya direct even if Docker/client defaults contain proxy settings.

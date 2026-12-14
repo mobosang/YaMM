@@ -2,11 +2,14 @@
 import asyncio
 import json
 import time
+from collections import deque
 import httpx
+from .cd2 import DriveError, wait_guangya_send
 from .proxy import validate_http_environment, ProxyConfigError
 
 ACCOUNT = 'https://account.guangyapan.com/v1'
 API = 'https://api.guangyapan.com/userres/v1'
+DOWNLOAD_API = 'https://api.guangyapan.com/nd.bizuserres.s/v1/get_res_download_url'
 CLIENT_ID = 'aMe-8VSlkrbQXpUR'
 
 
@@ -47,22 +50,85 @@ class Cloud:
             self.http = httpx.AsyncClient(timeout=30, follow_redirects=False, trust_env=False)
         self.lock = asyncio.Lock()
         self.request_lock = asyncio.Lock()
+        self._receipts = deque()
+        self._playback = deque()
+        self._ordinary = deque()
+        self._priority_streak = 0
+        self._last_receipt = False
         self.operation_lock = asyncio.Lock()
         self.next_request_at = 0.0
         self.history_lock = asyncio.Lock()
         self.history_cache = {}
         self.login_error = self.proxy_error
 
-    async def raw(self, url, payload, token=''):
-        # All Guangya traffic in this process shares the same pacing, including UI reads.
-        async with self.request_lock:
-            delay = self.next_request_at - time.monotonic()
-            if delay > 0:
-                await asyncio.sleep(delay)
-            try:
-                return await self._raw(url, payload, token)
-            finally:
-                self.next_request_at = max(self.next_request_at, time.monotonic() + 2)
+    def _next_queue(self):
+        # Never starve ordinary requests. Alternate task confirmations and
+        # playback when both are waiting, preserving FIFO within each queue.
+        if self._ordinary and self._priority_streak >= 2:
+            return self._ordinary
+        if self._receipts and (not self._playback or not self._last_receipt):
+            return self._receipts
+        return self._playback or self._ordinary
+
+    def busy(self):
+        return bool(self._next_queue() or self.request_lock.locked() or self.lock.locked()
+                    or self.next_request_at > time.monotonic())
+
+    async def raw(self, url, payload, token='', *, before_send=None, prefetch=False):
+        # One waiter owns the timer. Re-elect at the send slot so a background
+        # task waiting out the two seconds cannot reserve the next request.
+        if prefetch and self.busy():
+            raise CloudError('光鸭忙，已跳过预取')
+        queue = self._ordinary
+        if url == DOWNLOAD_API and not prefetch:
+            queue = self._playback
+        elif url == API + '/get_task_status':
+            queue = self._receipts
+        turn = asyncio.Event()
+        if not self._next_queue():
+            turn.set()
+        queue.append(turn)
+        try:
+            while True:
+                await turn.wait()
+                async with self.request_lock:
+                    delay = self.next_request_at - time.monotonic()
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    selected = self._next_queue()[0]
+                    if selected is not turn:
+                        turn.clear()
+                        selected.set()
+                        continue
+                    try:
+                        if prefetch:
+                            async with asyncio.timeout(.45):
+                                await wait_guangya_send('prefetch')
+                            if self._playback or self._receipts:
+                                raise CloudError('已有播放或回执等待，已跳过预取')
+                        elif url == DOWNLOAD_API:
+                            await wait_guangya_send('playback')
+                        else:
+                            await wait_guangya_send()
+                    except TimeoutError:
+                        raise CloudError('光鸭忙，已跳过预取') from None
+                    except DriveError:
+                        raise CloudError('等待光鸭全局请求名额超时', retryable=True) from None
+                    if before_send is not None:
+                        before_send()
+                    self._priority_streak = self._priority_streak + 1 if queue is not self._ordinary and self._ordinary else 0
+                    if queue is not self._ordinary:
+                        self._last_receipt = queue is self._receipts
+                    try:
+                        return await self._raw(url, payload, token)
+                    finally:
+                        self.next_request_at = max(self.next_request_at, time.monotonic() + 2)
+        finally:
+            # Cancellation can happen before the wake-up, during pacing, or in
+            # flight. Only the current timer owner passes on the next turn.
+            queue.remove(turn)
+            if turn.is_set() and (waiting := self._next_queue()):
+                waiting[0].set()
 
     async def _raw(self, url, payload, token=''):
         if self.proxy_error:
@@ -112,33 +178,56 @@ class Cloud:
             return token['access_token']
 
     async def call(self, path, payload):
+        owner = self.store.get('cloud_cache_owner') if path == '/restore_share' else None
+        return await self._call_url(API + path, payload, owner)
+
+    async def download_link(self, file_id, owner, before_send=None, prefetch=False):
+        if not owner or not file_id:
+            raise CloudError('缺少光鸭账号或文件 ID')
+        result = await self._call_url(DOWNLOAD_API, {'fileId': str(file_id)}, owner,
+                                      before_send=before_send, prefetch=prefetch)
+        if not isinstance(result, dict) or owner != self.store.get('cloud_cache_owner'):
+            raise CloudError('光鸭响应无效或账号已切换')
+        return result
+
+    async def _call_url(self, url, payload, owner, *, before_send=None, prefetch=False):
         token = await self.token()
+        if owner and self.store.get('cloud_cache_owner') != owner:
+            raise CloudError('光鸭账号已切换，转存已中止' if url != DOWNLOAD_API else '光鸭账号已切换')
+        options = {'before_send': before_send} if before_send is not None else {}
+        if prefetch:
+            options['prefetch'] = True
         try:
-            body = await self.raw(API + path, payload, token)
+            body = await self.raw(url, payload, token, **options)
         except CloudError as error:
-            if not error.login:
+            if not error.login or prefetch:
                 raise
             token = await self.token(force=True)
-            body = await self.raw(API + path, payload, token)
+            if owner and self.store.get('cloud_cache_owner') != owner:
+                raise CloudError('光鸭账号已切换，不能重发转存' if url != DOWNLOAD_API else '光鸭账号已切换')
+            body = await self.raw(url, payload, token, **options)
         return check(body).get('data')
 
     async def qr(self):
         return check(await self.raw(ACCOUNT + '/auth/device/code', {'client_id': CLIENT_ID, 'scope': 'user'}))
 
     async def poll_qr(self, device_code):
-        body = await self.raw(ACCOUNT + '/auth/token', {
-            'client_id': CLIENT_ID, 'grant_type': 'urn:ietf:params:oauth:grant-type:device_code', 'device_code': device_code})
-        if body.get('error') in ('authorization_pending', 'slow_down'):
-            return body['error']
-        check(body)
-        self.save_token(body, new_session=True)
-        return 'authorized'
+        # Use the same lock order as token(): session, then HTTP request.
+        async with self.lock:
+            body = await self.raw(ACCOUNT + '/auth/token', {
+                'client_id': CLIENT_ID, 'grant_type': 'urn:ietf:params:oauth:grant-type:device_code', 'device_code': device_code})
+            if body.get('error') in ('authorization_pending', 'slow_down'):
+                return body['error']
+            check(body)
+            self.save_token(body, new_session=True)
+            return 'authorized'
 
     async def pages(self, path, payload, cursor_mode=False):
         items = []
         seen = set()
         cursor = None
         cursors = set()
+        expected_total = None
         for page in range(10000):
             paging = ({'cursor': cursor} if cursor else {}) if cursor_mode else {'page': page}
             data = await self.call(path, {**payload, **paging, 'pageSize': 100})
@@ -155,8 +244,8 @@ class Cloud:
                     rows = []
             if not isinstance(rows, list):
                 raise CloudError('文件列表字段无法识别，需核对接口')
-            ids = [str(x.get('id', x.get('fileId', ''))) for x in rows]
-            if any(not x or x in seen for x in ids):
+            ids = [str(x.get('id') or x.get('fileId') or '') for x in rows]
+            if len(set(ids)) != len(ids) or any(not x or x in seen for x in ids):
                 raise CloudError('文件分页返回重复或缺少 ID，已停止以避免漏转存')
             seen.update(ids)
             items.extend(rows)
@@ -167,15 +256,40 @@ class Cloud:
                 if not cursor or cursor in cursors or not rows:
                     raise CloudError('分页游标异常，已停止以避免漏转存')
                 cursors.add(cursor)
-            # A full final page is followed by {"total": N} without a list field.
-            elif len(rows) < 100 or (isinstance(data.get('total'), int) and len(items) == data['total']):
-                return items
+            else:
+                # A short page must not turn a partial tree into a verified empty directory.
+                total = data.get('total')
+                if total is not None:
+                    if isinstance(total, str) and total.isdecimal():
+                        total = int(total)
+                    if type(total) is not int or total < 0 or expected_total not in (None, total):
+                        raise CloudError('目录分页总数异常，无法完整核对')
+                    expected_total = total
+                more = data.get('hasMore')
+                if more is not None and type(more) is not bool:
+                    raise CloudError('目录分页标志异常，无法完整核对')
+                finished = len(rows) < 100 or more is False or len(items) == expected_total
+                if len(rows) > 100 or (expected_total is not None and len(items) > expected_total):
+                    raise CloudError('目录分页数量异常，无法完整核对')
+                if finished:
+                    if more or expected_total not in (None, len(items)):
+                        raise CloudError('目录分页不完整，无法核对全部文件')
+                    return items
         raise CloudError('文件列表超过分页上限')
 
     async def folders(self, parent=''):
         rows = await self.pages('/file/get_file_list', {'parentId': parent})
         return [{'id': str(x.get('id', x.get('fileId'))), 'name': x.get('name', x.get('fileName', '未命名'))}
                 for x in rows if x.get('resType') == 2 or x.get('isDir') in (True, 1) or x.get('kind') == 'drive#folder']
+
+    async def directory_is_empty(self, folder_id):
+        data = await self.call('/file/get_file_list', {'parentId': folder_id, 'page': 0, 'pageSize': 100})
+        if data == {}:
+            return True
+        if not isinstance(data, dict) or data.get('hasMore') or data.get('total') not in (None, 0, '0'):
+            return False
+        lists = [data[key] for key in ('files', 'list') if key in data]
+        return bool(lists) and all(rows is None or rows == [] for rows in lists)
 
     async def history_files(self, parent):
         # Only previews may use stale listings. Deletion preflight always reads fresh data.
@@ -258,12 +372,14 @@ class Cloud:
             raise CloudError('缺少待删除目录 ID')
         return await self.delete_cleanup_targets([folder])
 
-    async def delete_cleanup_targets(self, ids):
+    async def delete_cleanup_targets(self, ids, *, expected_owner=None):
         if not ids or any(not isinstance(x, str) or not x for x in ids):
             raise CloudError('缺少待删除目标 ID')
         # Deliberately do not use call(): no automatic retry of this destructive request,
         # including after HTTP 401. A second delete can permanently erase recycled files.
         token = await self.token()
+        if expected_owner is not None and expected_owner != self.store.get('cloud_cache_owner'):
+            raise CloudError('光鸭账号已切换，未提交删除')
         data = check(await self.raw(API + '/file/delete_file', {'fileIds': ids}, token)).get('data')
         if not isinstance(data, dict) or not data.get('taskId'):
             raise CloudError('删除提交结果不明，请手动核对')

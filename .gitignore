@@ -2,6 +2,8 @@
 __pycache__/
 *.pyc
 data/
+om-shared/
+om-server-data/
 .research/
 .env
 dist/
@@ -18,7 +20,11 @@ dist/
 backups/
 tools/onemedia/bin/
 tools/onemedia/obj/
+tests/onemedia/bin/
+tests/onemedia/obj/
 .env.*
 !.env.example
 *.pem
 *.key
+frontend/node_modules/
+frontend/tsconfig.tsbuildinfo

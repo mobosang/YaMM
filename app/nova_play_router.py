@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import json
 import logging
 import os
 import re
@@ -9,13 +10,14 @@ from urllib.parse import urlsplit
 
 import httpx
 import uvicorn
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 log = logging.getLogger('nova_play_router')
 
 VIDEO_STREAM_RE = re.compile(r'^/(?:emby/)?videos/([^/]+)/(?:original(?:\.[^/]+)?|stream(?:\.[^/]+)?|master\.m3u8|main\.m3u8)$', re.I)
+PLAYBACK_INFO_RE = re.compile(r'^/(?:emby/)?items/([^/]+)/playbackinfo/?$', re.I)
 HOP_BY_HOP_HEADERS = {
     'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
     'te', 'trailers', 'transfer-encoding', 'upgrade', 'host',
@@ -272,14 +274,14 @@ def create_app(
                 continue
         return ''
 
-    async def resolve_stream_upstream(item_id: str, request: Request) -> tuple[bool, str, str]:
+    async def resolve_stream_upstream(item_id: str, request: Request, media_source_id='') -> tuple[bool, str, str]:
         gen = rt.generation
         prefixes = rt.prefixes
         direct_base = rt.direct_base
         default_base = rt.default_base
         if not prefixes or not direct_base:
             return False, direct_base, default_base
-        media_source_id = extract_media_source_id(request)
+        media_source_id = extract_media_source_id(request) or media_source_id
         cache_key = (item_id, media_source_id)
         now = time.monotonic()
         cached = rt.cache.get(cache_key)
@@ -345,8 +347,22 @@ def create_app(
         raw_path = request.url.path
         target_base = rt.default_base
         item_id = match_video_item_id(raw_path) if request.method in ('GET', 'HEAD') else None
+        info = PLAYBACK_INFO_RE.fullmatch(raw_path) if request.method in ('GET', 'HEAD', 'POST') else None
+        selected = ''
+        if info:
+            item_id = info[1]
+            if request.method == 'POST' and not extract_media_source_id(request):
+                body = await request.body()
+                if body and len(body) <= 256 * 1024:
+                    try:
+                        payload = json.loads(body)
+                    except (ValueError, RecursionError):
+                        payload = None
+                    if isinstance(payload, dict):
+                        selected = next((v.strip() for k, v in payload.items()
+                                         if k.lower() == 'mediasourceid' and isinstance(v, str)), '')
         if item_id is not None:
-            matched, snap_direct, snap_default = await resolve_stream_upstream(item_id, request)
+            matched, snap_direct, snap_default = await resolve_stream_upstream(item_id, request, selected)
             if matched:
                 target_base = snap_direct
                 rt.direct_hits += 1
@@ -401,6 +417,7 @@ def create_app(
 
 class NovaPlayRouterSettings(BaseModel):
     enabled: bool = Field(default=False, strict=True)
+    startup_acceleration: bool = Field(default=True, strict=True)
     listen_host: str = Field(default='0.0.0.0', max_length=255)
     listen_port: int = Field(default=29991, ge=1024, le=65535, strict=True)
     default_upstream: str = Field(default='', max_length=2048)
@@ -411,14 +428,21 @@ class NovaPlayRouterSettings(BaseModel):
 
 
 class NovaPlayRouterService:
-    def __init__(self, store, strm):
+    def __init__(self, store, strm, dataplane=None, *, playback=None):
         self.store = store
         self.strm = strm
+        self.dataplane = dataplane
+        self.playback = playback
         self._lock = asyncio.Lock()
         self._server = None
         self._task = None
         self._runtime = None
         self._bound = None
+        self._config_ver = 1
+        self._dp_running = None
+        self._dp_instance_id = None
+        self._dp_bound_target = None
+        self._dp_applied_ver = 0
         self.error = ''
 
     def config(self):
@@ -509,10 +533,89 @@ class NovaPlayRouterService:
     async def save(self, settings: NovaPlayRouterSettings):
         cfg = self.validate(settings)
         self.store.set('nova_play_router', cfg)
-        await self.apply(cfg)
-        return self.status()
+        self._config_ver += 1
+        ver = self._config_ver
+        await self.apply(cfg, config_ver=ver)
+        return await self.astatus()
+
+    def _target_bind(self, cfg):
+        return (cfg.get('listen_host') or '0.0.0.0', int(cfg.get('listen_port') or 29991))
+
+    def _build_dataplane_payload(self, cfg, *, config_ver=None):
+        host, port = self._target_bind(cfg)
+        startup_port = 0
+        if (cfg.get('startup_acceleration', True) and self.playback and self.playback.port
+                and self.playback.service.config().get('enabled')):
+            startup_port = self.playback.port
+        return {
+            'startup_port': startup_port,
+            'probe_token': getattr(self.playback, 'probe_token', '') if startup_port else '',
+            'enabled': bool(cfg.get('enabled')),
+            'listen_host': host,
+            'listen_port': port,
+            'default_upstream': cfg.get('default_upstream') or '',
+            'direct_upstream': self.effective_direct_upstream(cfg),
+            'nova_api_key': self.effective_api_key(cfg),
+            'direct_prefixes': list(self.effective_prefixes(cfg)),
+            'config_version': int(self._config_ver if config_ver is None else config_ver),
+        }
+
+    def is_dataplane_ready(self, cfg=None):
+        if self.dataplane is None or not self.dataplane.active:
+            return False
+        inst = getattr(self.dataplane, 'instance_id', 0)
+        if not (self._dp_running is True and self._dp_instance_id == inst and self._dp_applied_ver == self._config_ver):
+            return False
+        cur = cfg if cfg is not None else self.config()
+        if not cur.get('enabled'):
+            return True
+        return self._dp_bound_target == self._target_bind(cur)
+
+    def _prepare_target_transition(self, cfg):
+        target = self._target_bind(cfg) if cfg.get('enabled') else None
+        if target != self._dp_bound_target:
+            self._dp_running = False
+            self._dp_bound_target = None
+        return target
+
+    def _push_dataplane(self, cfg, *, config_ver=None):
+        ver = self._config_ver if config_ver is None else config_ver
+        if ver < self._config_ver:
+            return
+        inst = getattr(self.dataplane, 'instance_id', 0)
+        target = self._prepare_target_transition(cfg)
+        payload = self._build_dataplane_payload(cfg, config_ver=ver)
+        try:
+            st = self.dataplane.post('/control/play-router', payload)
+            if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
+                running = bool(st.get('running')) and (
+                    not cfg.get('enabled') or int(st.get('bound_port') or 0) == payload['listen_port']
+                )
+                self._dp_running = running
+                self._dp_instance_id = inst
+                self._dp_bound_target = target if running else None
+                self._dp_applied_ver = int(st.get('config_version') or ver) if running else 0
+                self.error = st.get('error', '')
+        except Exception as exc:
+            if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
+                already_confirmed = (
+                    self._dp_running is True
+                    and self._dp_instance_id == inst
+                    and self._dp_applied_ver >= ver
+                )
+                if not already_confirmed:
+                    self._dp_running = False
+                    self._dp_instance_id = inst
+                    self._dp_bound_target = None
+                    self._dp_applied_ver = 0
+                    self.error = str(exc)
 
     def refresh_runtime(self):
+        self._config_ver += 1
+        ver = self._config_ver
+        if self.dataplane is not None and self.dataplane.active:
+            self._push_dataplane(self.config(), config_ver=ver)
+            return
         if self._runtime is not None:
             cfg = self.config()
             self._runtime.update(
@@ -522,13 +625,80 @@ class NovaPlayRouterService:
                 self.effective_api_key(cfg),
             )
 
-    def clear_cache(self):
-        if self._runtime is None:
-            return 0
-        return self._runtime.clear_cache()
+    async def arefresh_runtime(self):
+        self._config_ver += 1
+        ver = self._config_ver
+        if self.dataplane is not None and self.dataplane.active:
+            await self.apply(self.config(), config_ver=ver)
+            return
+        if self._runtime is not None:
+            cfg = self.config()
+            self._runtime.update(
+                cfg.get('default_upstream', ''),
+                self.effective_direct_upstream(cfg),
+                self.effective_prefixes(cfg),
+                self.effective_api_key(cfg),
+            )
 
-    async def apply(self, config=None):
+    def _clear_go_cache(self):
+        try:
+            result = self.dataplane.post('/control/play-router/clear-cache', {})
+            count = result['cleared']
+            if type(count) is not int or count < 0:
+                raise ValueError('invalid cache count')
+            return count
+        except Exception as exc:
+            log.warning('Go router cache clear failed (%s)', type(exc).__name__)
+            raise HTTPException(503, '分流缓存清空未确认，请检查 Go 服务后重试') from None
+
+    def clear_cache(self):
+        if self.dataplane is not None and self.dataplane.active:
+            return self._clear_go_cache()
+        return self._runtime.clear_cache() if self._runtime is not None else 0
+
+    async def aclear_cache(self):
+        if self.dataplane is not None and self.dataplane.active:
+            return await asyncio.to_thread(self._clear_go_cache)
+        return self._runtime.clear_cache() if self._runtime is not None else 0
+
+    async def apply(self, config=None, *, config_ver=None):
         cfg = config if config is not None else self.config()
+        ver = self._config_ver if config_ver is None else config_ver
+        if self.dataplane is not None and self.dataplane.active:
+            if ver < self._config_ver:
+                return
+            async with self._lock:
+                await self._stop_locked()
+            if ver < self._config_ver:
+                return
+            inst = getattr(self.dataplane, 'instance_id', 0)
+            target = self._prepare_target_transition(cfg)
+            payload = self._build_dataplane_payload(cfg, config_ver=ver)
+            try:
+                st = await asyncio.to_thread(self.dataplane.post, '/control/play-router', payload)
+                if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
+                    running = bool(st.get('running')) and (
+                        not cfg.get('enabled') or int(st.get('bound_port') or 0) == payload['listen_port']
+                    )
+                    self._dp_running = running
+                    self._dp_instance_id = inst
+                    self._dp_bound_target = target if running else None
+                    self._dp_applied_ver = int(st.get('config_version') or ver) if running else 0
+                    self.error = st.get('error', '')
+            except Exception as exc:
+                if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
+                    already_confirmed = (
+                        self._dp_running is True
+                        and self._dp_instance_id == inst
+                        and self._dp_applied_ver >= ver
+                    )
+                    if not already_confirmed:
+                        self._dp_running = False
+                        self._dp_instance_id = inst
+                        self._dp_bound_target = None
+                        self._dp_applied_ver = 0
+                        self.error = str(exc)
+            return
         async with self._lock:
             if not cfg.get('enabled'):
                 await self._stop_locked()
@@ -602,24 +772,63 @@ class NovaPlayRouterService:
         async with self._lock:
             await self._stop_locked()
 
-    def status(self):
-        cfg = self.config()
+    def _format_status(self, cfg, *, remote=None):
+        public = {k: v for k, v in cfg.items() if k != 'nova_api_key'}
+        effective_direct = self.effective_direct_upstream(cfg)
+        effective_prefixes = list(self.effective_prefixes(cfg))
+        if remote is not None:
+            return {
+                **public,
+                'engine': 'go',
+                'nova_api_key_saved': bool(cfg.get('nova_api_key')),
+                'running': bool(remote.get('running')),
+                'bound_host': remote.get('bound_host', ''),
+                'bound_port': int(remote.get('bound_port') or 0),
+                'effective_direct_upstream': effective_direct,
+                'effective_prefixes': effective_prefixes,
+                'cache_size': int(remote.get('cache_size') or 0),
+                'direct_hits': int(remote.get('direct_hits') or 0),
+                'default_hits': int(remote.get('default_hits') or 0),
+                'startup': remote.get('startup') or {},
+                'error': remote.get('error') or self.error,
+            }
         running = bool(self._server is not None and self._server.started
                        and self._task is not None and not self._task.done())
-        public = {k: v for k, v in cfg.items() if k != 'nova_api_key'}
         return {
             **public,
+            'engine': 'python',
             'nova_api_key_saved': bool(cfg.get('nova_api_key')),
             'running': running,
             'bound_host': self._bound[0] if self._bound else '',
             'bound_port': self._bound[1] if self._bound else 0,
-            'effective_direct_upstream': self.effective_direct_upstream(cfg),
-            'effective_prefixes': list(self.effective_prefixes(cfg)),
+            'effective_direct_upstream': effective_direct,
+            'effective_prefixes': effective_prefixes,
             'cache_size': len(self._runtime.cache) if self._runtime else 0,
             'direct_hits': self._runtime.direct_hits if self._runtime else 0,
             'default_hits': self._runtime.default_hits if self._runtime else 0,
             'error': self.error,
         }
+
+    def status(self):
+        cfg = self.config()
+        if self.dataplane is not None and self.dataplane.active:
+            try:
+                remote = self.dataplane.get('/control/status').get('play_router') or {}
+                return self._format_status(cfg, remote=remote)
+            except Exception as exc:
+                self.error = f'Go 数据面通信失败：{exc}'
+        return self._format_status(cfg)
+
+    async def astatus(self):
+        cfg = self.config()
+        if self.dataplane is not None and self.dataplane.active:
+            try:
+                data = await asyncio.to_thread(self.dataplane.get, '/control/status')
+                remote = data.get('play_router') or {}
+                return self._format_status(cfg, remote=remote)
+            except Exception as exc:
+                self.error = f'Go 数据面通信失败：{exc}'
+        return self._format_status(cfg)
 
 
 def main():

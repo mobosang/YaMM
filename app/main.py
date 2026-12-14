@@ -12,14 +12,13 @@ from typing import Annotated, Literal
 
 import httpx
 import qrcode
-from fastapi import FastAPI, HTTPException, Request, Query
+from fastapi import FastAPI, HTTPException, Request, Response, Query
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import VERSION
 from .cloud import Cloud, CloudError
 from .store import BYTES_PER_GB, Store
 from .extract import extract
@@ -29,13 +28,21 @@ from .cleanup import history_preview, queue_history
 from .directory_clear import DirectoryClear
 from .cd2 import DriveError
 from .cd2_link_cache import CD2LinkCache
+from .playback_ranges import MAX_MIB, PlaybackRanges
+from .playback_probes import PlaybackProbes
+from .startup_backfill import BackfillScope, StartupBackfill
+from .dataplane_client import GoDataplaneClient
 from .nova_cd2_service import NovaCD2CompatService, NovaCD2CompatSettings
 from .nova_play_router import NovaPlayRouterService, NovaPlayRouterSettings
 from .organizer import Organizer, OrganizerRecognition, OrganizerSettings
+from .organizer_lookup import LookupError
 from .organizer_retirement import OrganizerRetirement
 from .organizer_rules import RULE_SIZE
+from .name_memory import memory_key, usable_alias
 from .organizer_traffic import OrganizerTraffic, TrafficSettings
+from .om_center import OMCenter, Connection as OMConnection, ClientAction as OMClientAction
 from .strm import Strm, StrmSettings
+from .version import display_version
 
 DATA = Path(os.environ.get('DATA_DIR', './data'))
 STATIC = Path(__file__).parent / 'static'
@@ -61,29 +68,169 @@ async def lifespan(app):
     app.state.store, app.state.cloud, app.state.tg = store, cloud, tg
     app.state.directory_clear = DirectoryClear(store, cloud)
     app.state.cloud_qr = {'state': 'idle'}
+    app.state.cloud_qr_lock = asyncio.Lock()
     app.state.cloud_login_task = None
-    app.state.organizer = Organizer(store, cloud.operation_lock)
+    app.state.organizer = Organizer(store, cloud.operation_lock, directory_clear=app.state.directory_clear)
     app.state.worker = Worker(store, cloud, app.state.directory_clear, organizer=app.state.organizer)
+    app.state.dataplane = GoDataplaneClient(DATA / 'nova-link-cache' / 'links.sqlite3', state_db_path=DATA / 'state.sqlite3')
+    app.state.dataplane.start()
     strm_mounts = tuple(filter(None, os.environ.get('STRM_OUTPUT_MOUNTS', '').split(os.pathsep)))
     app.state.strm = Strm(store, app.state.organizer, os.environ.get('STRM_OUTPUT_ROOT') or DATA / 'strm',
-                         strm_mounts, DATA / 'om-cache')
-    app.state.organizer_traffic = OrganizerTraffic(store, app.state.organizer)
+                         strm_mounts, DATA / 'om-cache', dataplane=app.state.dataplane)
+    app.state.om_cache = app.state.organizer.om_cache = app.state.strm.om
+    app.state.om_center = OMCenter(store, app.state.om_cache)
+    app.state.organizer_traffic = OrganizerTraffic(store, app.state.organizer, dataplane=app.state.dataplane)
     app.state.organizer_retirement = OrganizerRetirement(store, cloud, app.state.organizer, app.state.directory_clear)
     try:
         app.state.link_cache = CD2LinkCache(DATA / 'nova-link-cache' / 'links.sqlite3')
     except (OSError, sqlite3.Error) as error:
         log.warning('CD2 link cache is unavailable (%s)', type(error).__name__)
         app.state.link_cache = None
-    app.state.nova_cd2 = NovaCD2CompatService(store, app.state.organizer, app.state.link_cache)
+    app.state.nova_cd2 = NovaCD2CompatService(store, app.state.organizer, app.state.link_cache,
+                                            dataplane=app.state.dataplane, cloud=cloud)
+    startup_connection = None
+    playback = app.state.nova_cd2.playback
+    # Layout observations belong to the local OM library even when the
+    # playback worker is unavailable. Only a live signer can serve bytes.
+    if app.state.om_cache or (playback and playback.port):
+        try:
+            ranges = PlaybackRanges(DATA / 'nova-link-cache' / 'startup.sqlite3')
+            # Keep WAL open across short-lived playback requests. A connection
+            # per worker still owns each query and no transaction stays open.
+            startup_connection = ranges.connect()
+            app.state.strm.playback_ranges = ranges
+            if playback and playback.port:
+                playback.ranges = ranges
+        except (OSError, sqlite3.Error) as error:
+            log.warning('Local playback ranges unavailable (%s)', type(error).__name__)
     app.state.nova_cd2.apply()
-    app.state.nova_router = NovaPlayRouterService(store, app.state.strm)
+    app.state.nova_router = NovaPlayRouterService(store, app.state.strm, dataplane=app.state.dataplane,
+                                                 playback=app.state.nova_cd2.playback)
     await app.state.nova_router.apply()
+    app.state.startup_backfill = None
+    app.state.startup_control = asyncio.Lock()
+    if app.state.strm.playback_ranges and app.state.om_cache and playback and playback.port:
+        playback.probes = PlaybackProbes(app.state.strm, playback, app.state.nova_router)
+        try:
+            app.state.startup_backfill = StartupBackfill(DATA, app.state.strm, app.state.nova_cd2.playback,
+                                                        app.state.nova_router)
+        except (sqlite3.Error, OSError) as error:
+            log.warning('Startup backfill unavailable (%s)', type(error).__name__)
+    async def recover_dataplane():
+        await app.state.nova_cd2.aapply()
+        await app.state.nova_router.apply()
+        await app.state.organizer_traffic.async_dataplane()
+        app.state.organizer_traffic.wake.set()
+        app.state.strm._go_watcher_specs = None
+
+    async def reconcile_dataplane():
+        dp = app.state.dataplane
+        if not dp.active:
+            return
+        inst = getattr(dp, 'instance_id', 0)
+        cd2_ver_before = app.state.nova_cd2._config_ver
+        rt_ver_before = app.state.nova_router._config_ver
+        try:
+            st = await asyncio.to_thread(dp.get, '/control/status')
+        except Exception:
+            if inst == getattr(dp, 'instance_id', 0):
+                cd2_cfg_now = app.state.nova_cd2.config()
+                rt_cfg_now = app.state.nova_router.config()
+                if cd2_cfg_now.get('enabled') and app.state.nova_cd2._config_ver == cd2_ver_before:
+                    app.state.nova_cd2._dp_running = False
+                    app.state.nova_cd2._dp_instance_id = inst
+                    app.state.nova_cd2._dp_bound_target = None
+                if rt_cfg_now.get('enabled') and app.state.nova_router._config_ver == rt_ver_before:
+                    app.state.nova_router._dp_running = False
+                    app.state.nova_router._dp_instance_id = inst
+                    app.state.nova_router._dp_bound_target = None
+            return
+        if inst != getattr(dp, 'instance_id', 0):
+            return
+        cd2_st = st.get('cd2_compat') or {}
+        rt_st = st.get('play_router') or {}
+
+        # Re-read live config & version AFTER awaiting /control/status so a concurrent save is never overwritten.
+        cd2_ver_now = app.state.nova_cd2._config_ver
+        if cd2_ver_now == cd2_ver_before:
+            cd2_cfg = app.state.nova_cd2.config()
+            cd2_on = bool(cd2_cfg.get('enabled'))
+            cd2_running = bool(cd2_st.get('running'))
+            cd2_applied_ver = int(cd2_st.get('config_version') or 0)
+            cd2_stale_status = (
+                app.state.nova_cd2._dp_instance_id == inst
+                and cd2_applied_ver < app.state.nova_cd2._dp_applied_ver
+            )
+            if cd2_stale_status:
+                pass
+            elif cd2_on:
+                cd2_expected_port = int(cd2_cfg.get('listen_port') or 19799)
+                cd2_expected_roots = list(app.state.nova_cd2.effective_source_roots(cd2_cfg))
+                cd2_expected_up = (app.state.nova_cd2.effective_upstream(cd2_cfg) or '').rstrip('/')
+                cd2_actual_up = (cd2_st.get('upstream_cd2_url') or '').rstrip('/')
+                cd2_actual_roots = list(cd2_st.get('source_roots') or [])
+                cd2_port_ok = cd2_running and int(cd2_st.get('bound_port') or 0) == cd2_expected_port
+                cd2_ver_ok = cd2_applied_ver == cd2_ver_now
+                cd2_ok = cd2_port_ok and cd2_ver_ok and cd2_actual_roots == cd2_expected_roots and cd2_actual_up == cd2_expected_up
+                app.state.nova_cd2._dp_running = cd2_ok
+                app.state.nova_cd2._dp_instance_id = inst
+                app.state.nova_cd2._dp_applied_ver = cd2_applied_ver if cd2_port_ok else 0
+                app.state.nova_cd2._dp_bound_target = app.state.nova_cd2._target_bind(cd2_cfg) if cd2_port_ok else None
+                if not cd2_ok:
+                    await app.state.nova_cd2.aapply(cd2_cfg, config_ver=cd2_ver_now)
+            elif cd2_running:
+                await app.state.nova_cd2.aapply(cd2_cfg, config_ver=cd2_ver_now)
+
+        rt_ver_now = app.state.nova_router._config_ver
+        if rt_ver_now == rt_ver_before:
+            rt_cfg = app.state.nova_router.config()
+            router_on = bool(rt_cfg.get('enabled'))
+            rt_running = bool(rt_st.get('running'))
+            rt_applied_ver = int(rt_st.get('config_version') or 0)
+            rt_stale_status = (
+                app.state.nova_router._dp_instance_id == inst
+                and rt_applied_ver < app.state.nova_router._dp_applied_ver
+            )
+            if rt_stale_status:
+                pass
+            elif router_on:
+                rt_expected_port = int(rt_cfg.get('listen_port') or 29991)
+                rt_expected_prefixes = list(app.state.nova_router.effective_prefixes(rt_cfg))
+                rt_expected_direct = (app.state.nova_router.effective_direct_upstream(rt_cfg) or '').rstrip('/')
+                rt_expected_default = (rt_cfg.get('default_upstream') or '').rstrip('/')
+                rt_actual_direct = (rt_st.get('direct_upstream') or '').rstrip('/')
+                rt_actual_default = (rt_st.get('default_upstream') or '').rstrip('/')
+                rt_actual_prefixes = list(rt_st.get('direct_prefixes') or [])
+                rt_port_ok = rt_running and int(rt_st.get('bound_port') or 0) == rt_expected_port
+                rt_ver_ok = rt_applied_ver == rt_ver_now
+                rt_ok = (rt_port_ok and rt_ver_ok and rt_actual_prefixes == rt_expected_prefixes
+                         and rt_actual_direct == rt_expected_direct and rt_actual_default == rt_expected_default)
+                app.state.nova_router._dp_running = rt_ok
+                app.state.nova_router._dp_instance_id = inst
+                app.state.nova_router._dp_applied_ver = rt_applied_ver if rt_port_ok else 0
+                app.state.nova_router._dp_bound_target = app.state.nova_router._target_bind(rt_cfg) if rt_port_ok else None
+                if not rt_ok:
+                    await app.state.nova_router.apply(rt_cfg, config_ver=rt_ver_now)
+            elif rt_running:
+                await app.state.nova_router.apply(rt_cfg, config_ver=rt_ver_now)
+
     tasks = [asyncio.create_task(tg.run()), asyncio.create_task(app.state.worker.run()),
              asyncio.create_task(app.state.organizer.run()), asyncio.create_task(app.state.organizer_traffic.run()),
-             asyncio.create_task(app.state.organizer_retirement.run()), asyncio.create_task(app.state.strm.run())]
+             asyncio.create_task(app.state.organizer_retirement.run()), asyncio.create_task(app.state.strm.run()),
+             asyncio.create_task(app.state.dataplane.supervise(recover_dataplane, on_check=reconcile_dataplane))]
+    app.state.om_center.start()
     yield
+    if playback and playback.probes:
+        await playback.probes.close()
+    if app.state.startup_backfill:
+        await app.state.startup_backfill.close()
+    await app.state.om_center.close()
     await app.state.nova_router.stop()
     app.state.nova_cd2.stop()
+    app.state.dataplane.stop()
+    await app.state.nova_cd2.playback.close()
+    if startup_connection:
+        startup_connection.close()
     if app.state.cloud_login_task:
         tasks.append(app.state.cloud_login_task)
     for task in tasks:
@@ -95,7 +242,8 @@ async def lifespan(app):
     store.db.close()
 
 
-app = FastAPI(title='鸭妈妈', version=VERSION, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title='鸭妈妈', version=display_version(), lifespan=lifespan,
+              docs_url=None, redoc_url=None, openapi_url=None)
 app.mount('/static', StaticFiles(directory=STATIC), name='static')
 
 
@@ -128,7 +276,7 @@ async def value_exception(request, error):
 
 @app.exception_handler(RequestValidationError)
 async def organizer_validation_exception(request, error):
-    if request.url.path.startswith(('/api/organizer', '/api/strm', '/api/nova')):
+    if request.url.path.startswith(('/api/organizer', '/api/strm', '/api/nova', '/api/om-cache')):
         return JSONResponse({'detail': '配置格式有误，请检查输入'}, status_code=422)
     return await request_validation_exception_handler(request, error)
 
@@ -147,6 +295,21 @@ async def index():
 
 @app.get('/healthz')
 async def health():
+    dp = getattr(app.state, 'dataplane', None)
+    if dp is not None and dp.configured:
+        cd2_cfg = app.state.nova_cd2.config()
+        rt_cfg = app.state.nova_router.config()
+        cd2_on = bool(cd2_cfg.get('enabled'))
+        router_on = bool(rt_cfg.get('enabled'))
+        traffic_on = bool(app.state.organizer_traffic.config().get('enabled'))
+        if not dp.active:
+            if cd2_on or router_on or traffic_on:
+                return JSONResponse({'status': 'degraded', 'dataplane': 'down'}, status_code=503)
+        else:
+            if cd2_on and not app.state.nova_cd2.is_dataplane_ready(cd2_cfg):
+                return JSONResponse({'status': 'degraded', 'cd2_compat': 'down'}, status_code=503)
+            if router_on and not app.state.nova_router.is_dataplane_ready(rt_cfg):
+                return JSONResponse({'status': 'degraded', 'play_router': 'down'}, status_code=503)
     return {'status': 'ok'}
 
 
@@ -154,7 +317,7 @@ async def health():
 async def state():
     store, tg, cloud = app.state.store, app.state.tg, app.state.cloud
     return {
-        'version': os.environ.get('APP_VERSION') or VERSION,
+        'version': app.version,
         'guangya_mount': store.guangya_mount(),
         'telegram': {'state': tg.state, 'error': tg.error, 'configured': bool(store.get('telegram')),
                      'qr': qr_image(tg.qr_url), 'proxy': tg.proxy_info()},
@@ -222,7 +385,10 @@ async def save_guangya_mount(value: GuangyaMountSetting):
             names = '、'.join(referencing[:3]) + (' 等' if len(referencing) > 3 else '')
             raise ValueError(f'整理方案「{names}」仍在使用旧挂载根 {old_mount}，请先更新方案路径后再修改')
     cleaned = store.set_guangya_mount(value.path)
-    app.state.nova_cd2.refresh_runtime()
+    await app.state.nova_cd2.arefresh_runtime()
+    await app.state.nova_router.arefresh_runtime()
+    app.state.organizer_traffic.bump_version()
+    await app.state.organizer_traffic.async_dataplane()
     return {'guangya_mount': cleaned}
 
 
@@ -247,15 +413,21 @@ async def strm_mounts(value: StrmMountsSetting):
 
 @app.get('/api/nova/status')
 async def nova_status():
+    cd2_st, rt_st = await asyncio.gather(
+        app.state.nova_cd2.astatus(),
+        app.state.nova_router.astatus(),
+    )
     return {
-        'cd2_compat': app.state.nova_cd2.status(),
-        'play_router': app.state.nova_router.status(),
+        'cd2_compat': cd2_st,
+        'play_router': rt_st,
     }
 
 
 @app.post('/api/nova/cd2-compat')
 async def nova_cd2_save(value: NovaCD2CompatSettings):
-    return app.state.nova_cd2.save(value)
+    result = await app.state.nova_cd2.asave(value)
+    await app.state.nova_router.arefresh_runtime()
+    return result
 
 
 @app.post('/api/nova/play-router')
@@ -265,11 +437,37 @@ async def nova_router_save(value: NovaPlayRouterSettings):
 
 @app.post('/api/nova/play-router/clear-cache')
 async def nova_router_clear_cache():
-    return {'cleared': app.state.nova_router.clear_cache()}
+    return {'cleared': await app.state.nova_router.aclear_cache()}
+
+
+@app.get('/api/nova/play-router/trace')
+async def nova_router_trace():
+    dp = app.state.dataplane
+    if not dp.active:
+        raise HTTPException(503, 'Go 播放分流服务未运行')
+    try:
+        return await asyncio.to_thread(dp.get, '/control/play-router/trace', timeout=2.0)
+    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+        raise HTTPException(503, '暂时无法读取起播时间线') from exc
 
 
 class OrganizerRuleFile(BaseModel):
     text: str = Field(max_length=RULE_SIZE)
+
+
+class OrganizerMemoryForm(BaseModel):
+    raw_alias: str = Field(min_length=2, max_length=300)
+    media_type: Literal['movie', 'tv']
+    tmdb_id: int = Field(strict=True, ge=1, le=9_007_199_254_740_991)
+
+
+class OrganizerMemoryEdit(OrganizerMemoryForm):
+    expected_version: str = Field(max_length=32)
+
+
+class OrganizerReviewAction(BaseModel):
+    action: Literal['reprocess', 'remove']
+    expected_updated: float = Field(ge=0, allow_inf_nan=False)
 
 
 class OrganizerProfileForm(OrganizerSettings):
@@ -282,10 +480,26 @@ async def strm_status(plan_id: int | None = Query(None, ge=1), page: int = Query
     return app.state.strm.status(plan_id, page)
 
 
+@app.get('/api/strm/logs')
+async def strm_logs(plan_id: int = Query(..., ge=1), before: int | None = Query(None, ge=1)):
+    return app.state.strm.logs(plan_id, before)
+
+
+@app.get('/api/strm/tmdb-calls')
+async def strm_tmdb_calls(plan_id: int = Query(..., ge=1), before: int | None = Query(None, ge=1)):
+    app.state.strm.plan(plan_id)
+    return app.state.store.tmdb_calls(strm_plan_id=plan_id, before=before)
+
+
+@app.get('/api/strm/live')
+async def strm_live(preview_id: str | None = Query(None, pattern=r'^[0-9a-f]{24}$')):
+    return app.state.strm.live_status(preview_id)
+
+
 @app.post('/api/strm/settings')
 async def strm_save(value: StrmSettings, plan_id: int | None = Query(None, ge=1)):
     saved_id = app.state.strm.save(value, plan_id)
-    app.state.nova_router.refresh_runtime()
+    await app.state.nova_router.arefresh_runtime()
     return {'id': saved_id}
 
 
@@ -294,19 +508,130 @@ async def strm_output_folders(path: str | None = Query(None, max_length=4096)):
     return app.state.strm.output_folders(path)
 
 
+@app.get('/api/om-cache/status')
+async def om_center_status():
+    return app.state.om_center.status()
+
+
+@app.post('/api/om-cache/settings')
+async def om_center_settings(value: OMConnection):
+    return await app.state.om_center.save(value)
+
+
+@app.post('/api/om-cache/test')
+async def om_center_test(value: OMConnection):
+    return await app.state.om_center.test(value)
+
+
+@app.post('/api/om-cache/clients')
+async def om_center_clients(action: OMClientAction):
+    return await app.state.om_center.clients(action)
+
+
+def playback_probes():
+    return getattr(app.state.nova_cd2.playback, 'probes', None)
+
+
+@app.get('/api/om-cache/startup')
+async def startup_status():
+    worker = app.state.startup_backfill
+    status = worker.status() if worker else {'state': 'unavailable'}
+    probes = playback_probes()
+    if probes:
+        status['playback_probes'] = probes.status()
+    return status
+
+
+@app.post('/api/om-cache/startup')
+async def startup_action(action: Literal['start', 'pause', 'resume', 'stop'], scope: BackfillScope | None = None):
+    worker = app.state.startup_backfill
+    if not worker:
+        raise HTTPException(503, '本机起播缓存不可用')
+    async with app.state.startup_control:
+        return worker.action(action, scope=scope)
+
+
+class StartupSettings(BaseModel):
+    capacity_mib: int = Field(strict=True, ge=0, le=MAX_MIB)
+    confirm: bool = Field(default=False, strict=True)
+
+
+class StartupClear(BaseModel):
+    target: Literal['spans', 'layouts']
+
+
+def local_ranges():
+    ranges = app.state.strm.playback_ranges
+    if not ranges:
+        raise HTTPException(503, '本机起播缓存不可用')
+    return ranges
+
+
+@app.post('/api/om-cache/startup/settings')
+async def startup_settings(value: StartupSettings):
+    ranges = local_ranges()
+    async with app.state.startup_control:
+        try:
+            removed = await asyncio.to_thread(ranges.configure, value.capacity_mib, confirm=value.confirm)
+            return {**await asyncio.to_thread(ranges.summary), 'evicted': removed}
+        except sqlite3.Error as error:
+            raise HTTPException(503, '本机起播缓存暂不可用，请稍后重试') from error
+
+
+@app.post('/api/om-cache/startup/clear')
+async def clear_startup(value: StartupClear):
+    ranges = local_ranges()
+    async with app.state.startup_control:
+        probes = playback_probes()
+        if probes:
+            await probes.reset()
+        worker = app.state.startup_backfill
+        if value.target == 'spans' and worker:
+            if worker.state in ('running', 'paused'):
+                worker.action('stop')
+            if worker.task:
+                await asyncio.shield(asyncio.gather(worker.task, return_exceptions=True))
+        try:
+            await asyncio.to_thread(ranges.clear, value.target)
+            await app.state.nova_router.aclear_cache()
+            return await asyncio.to_thread(ranges.summary)
+        except sqlite3.Error as error:
+            raise HTTPException(503, '清理起播缓存失败，请稍后重试') from error
+
+
+@app.get('/api/om-cache/entries')
 @app.get('/api/strm/om-cache')
 async def strm_om_cache(page: int = Query(1, ge=1, le=1_000_000),
                         tmdb_id: int | None = Query(None, ge=1, le=2_147_483_647),
-                        sha1: str = Query('', max_length=80), name: str = Query('', max_length=256)):
+                        sha1: str = Query('', max_length=80), name: str = Query('', max_length=256),
+                        startup_only: bool = False):
     cache = app.state.strm.om
     if cache is None:
         return {'total': 0, 'hits': 0, 'items': [], 'page': 1, 'pages': 1, 'available': False}
-    return cache.page(page, tmdb_id=tmdb_id, sha1=sha1, name=name)
+    ranges = app.state.strm.playback_ranges
+    filters = dict(tmdb_id=tmdb_id, sha1=sha1, name=name, startup_only=startup_only)
+    if ranges:
+        try:
+            return await asyncio.to_thread(ranges.page, cache, page, **filters)
+        except sqlite3.Error:
+            log.warning('Startup statistics temporarily unavailable')
+    return cache.page(page, **filters)
+
+
+@app.get('/api/om-cache/lookup')
+async def om_cache_lookup(hash_type: int = Query(..., ge=2, le=3),
+                          sha1: str = Query(..., pattern=r'^[0-9a-fA-F]{40}$'),
+                          size: int = Query(..., ge=1, le=2**63 - 1)):
+    cache = app.state.om_cache
+    if cache is None:
+        raise HTTPException(503, 'OM 缓存库暂不可用')
+    return {'resource': await cache.resolve(hash_type, sha1, size, track=False)}
 
 
 @app.post('/api/strm/preview')
-async def strm_preview(plan_id: int = Query(..., ge=1)):
-    return await app.state.strm.preview(plan_id)
+async def strm_preview(plan_id: int = Query(..., ge=1),
+                       preview_id: str | None = Query(None, pattern=r'^[0-9a-f]{24}$')):
+    return await app.state.strm.preview(plan_id, preview_id)
 
 
 @app.post('/api/strm/run')
@@ -314,10 +639,15 @@ async def strm_run(plan_id: int = Query(..., ge=1)):
     return {'id': app.state.strm.start(plan_id)}
 
 
+@app.post('/api/strm/stop')
+async def strm_stop(plan_id: int = Query(..., ge=1), run_id: int = Query(..., ge=1)):
+    return {'stopping': app.state.strm.stop(plan_id, run_id)}
+
+
 @app.delete('/api/strm/plans/{plan_id}')
 async def strm_delete(plan_id: int):
     app.state.strm.delete(plan_id)
-    app.state.nova_router.refresh_runtime()
+    await app.state.nova_router.arefresh_runtime()
     return {'ok': True}
 
 
@@ -326,31 +656,48 @@ async def organizer_status(page: int = Query(1, ge=1, le=1_000_000), profile_id:
     return app.state.organizer.status(page, profile_id)
 
 
+@app.get('/api/organizer/recent')
+async def organizer_recent(profile_id: int = Query(1, ge=1)):
+    return {'items': app.state.organizer.recent_items(profile_id)}
+
+
+@app.get('/api/organizer/live')
+async def organizer_live():
+    return app.state.organizer.live_status()
+
+
+@app.get('/api/organizer/profiles')
+async def organizer_profiles():
+    return app.state.organizer.profile_overview()
+
+
 @app.post('/api/organizer/profiles')
 async def organizer_create(value: OrganizerProfileForm):
     profile_id = app.state.organizer.create(value.name or '', value.model_dump(exclude_unset=True), value.copy_from)
-    app.state.nova_cd2.refresh_runtime()
+    await app.state.nova_cd2.arefresh_runtime()
     return {'id': profile_id}
 
 
 @app.delete('/api/organizer/profiles/{profile_id}')
 async def organizer_delete(profile_id: int):
     app.state.organizer.delete(profile_id)
-    app.state.nova_cd2.refresh_runtime()
+    await app.state.nova_cd2.arefresh_runtime()
     return {'ok': True}
 
 
 @app.post('/api/organizer/settings')
 async def organizer_settings(value: OrganizerProfileForm, profile_id: int = Query(1, ge=1)):
-    app.state.organizer.save(value.model_dump(exclude_unset=True), profile_id, value.name)
-    app.state.nova_cd2.refresh_runtime()
+    app.state.organizer.save(value.model_dump(exclude_unset=True), profile_id, value.name, require_version=True)
+    await app.state.nova_cd2.arefresh_runtime()
+    app.state.organizer_traffic.bump_version()
+    await app.state.organizer_traffic.async_dataplane()
     return {'ok': True}
 
 
 @app.post('/api/organizer/recognition')
 async def organizer_recognition(value: OrganizerRecognition):
-    app.state.organizer.save_recognition(value.model_dump(exclude_unset=True))
-    return {'ok': True}
+    receipt = app.state.organizer.save_recognition(value.model_dump(exclude_unset=True), require_version=True)
+    return {'ok': True, **receipt}
 
 
 @app.post('/api/organizer/rules/sync')
@@ -371,13 +718,19 @@ async def organizer_preview(profile_id: int = Query(1, ge=1)):
 
 
 @app.post('/api/organizer/run')
-async def organizer_run(profile_id: int = Query(1, ge=1)):
-    return {'run_id': app.state.organizer.start(profile_id)}
+async def organizer_run(profile_id: int = Query(1, ge=1), fresh: bool = False):
+    return {'run_id': app.state.organizer.start(profile_id, fresh=fresh)}
+
+
+@app.post('/api/organizer/pause')
+async def organizer_pause(profile_id: int = Query(1, ge=1)):
+    app.state.organizer.stop(profile_id, pause=True)
+    return {'ok': True}
 
 
 @app.post('/api/organizer/stop')
-async def organizer_stop(profile_id: int = Query(1, ge=1)):
-    app.state.organizer.stop(profile_id)
+async def organizer_stop(profile_id: int = Query(1, ge=1), queued_run_id: int | None = Query(None, ge=1)):
+    app.state.organizer.stop(profile_id, queued_run_id=queued_run_id)
     return {'ok': True}
 
 
@@ -398,31 +751,79 @@ async def organizer_call_detail(call_id: int):
     return app.state.store.organizer_call_detail(call_id)
 
 
+@app.get('/api/organizer/tmdb-calls')
+async def organizer_tmdb_calls(profile_id: int = Query(1, ge=1), before: int | None = Query(None, ge=1)):
+    return app.state.store.tmdb_calls(profile_id=profile_id, before=before)
+
+
 @app.get('/api/organizer/memory')
 async def organizer_memory(page: int = Query(1, ge=1, le=1_000_000), q: str = Query('', max_length=200)):
     return app.state.store.list_name_memory(page, q)
 
 
+@app.get('/api/organizer/memory/tmdb')
+async def organizer_memory_work(media_type: Literal['movie', 'tv'], tmdb_id: int = Query(ge=1, le=9_007_199_254_740_991)):
+    try:
+        return await app.state.organizer.name_memory_work(media_type, tmdb_id)
+    except LookupError as error:
+        raise HTTPException(502, str(error)) from None
+
+
+async def save_organizer_memory(value, *, memory_id=None, expected_version=None):
+    alias = value.raw_alias.strip()
+    alias_key = memory_key(alias)
+    if len(alias_key) < 2 or any(ord(char) < 32 or ord(char) == 127 for char in alias):
+        raise ValueError('原始片名至少需要两个有效字符')
+    if not usable_alias(alias_key):
+        raise ValueError('分类目录或纯集号不能用作片名记忆')
+    work = await organizer_memory_work(value.media_type, value.tmdb_id)
+    async with app.state.organizer.operation_lock:
+        return app.state.store.save_name_memory(alias_key, alias, work,
+                                                memory_id=memory_id, expected_version=expected_version)
+
+
+@app.post('/api/organizer/memory')
+async def organizer_memory_add(value: OrganizerMemoryForm):
+    return await save_organizer_memory(value)
+
+
+@app.put('/api/organizer/memory/{memory_id}')
+async def organizer_memory_edit(memory_id: int, value: OrganizerMemoryEdit):
+    return await save_organizer_memory(value, memory_id=memory_id, expected_version=value.expected_version)
+
+
 @app.delete('/api/organizer/memory/{memory_id}')
-async def organizer_memory_delete(memory_id: int):
-    app.state.store.delete_name_memory(memory_id)
+async def organizer_memory_delete(memory_id: int, expected_version: str = Query(min_length=1, max_length=32)):
+    async with app.state.organizer.operation_lock:
+        app.state.store.delete_name_memory(memory_id, expected_version)
     return {'ok': True}
 
 
 @app.get('/api/organizer/traffic')
 async def organizer_traffic_status():
-    return app.state.organizer_traffic.status()
+    return await app.state.organizer_traffic.astatus()
 
 
 @app.post('/api/organizer/traffic')
 async def organizer_traffic_settings(value: TrafficSettings):
-    app.state.organizer_traffic.save(value.model_dump(exclude_unset=True))
+    await app.state.organizer_traffic.asave(value.model_dump(exclude_unset=True))
     return {'ok': True}
 
 
 @app.get('/api/organizer/traffic/resources')
 async def organizer_traffic_resources(page: int = Query(1, ge=1), q: str = Query('', max_length=200)):
     return app.state.organizer_traffic.resource_audit(app.state.link_cache, page=page, query=q)
+
+
+@app.get('/api/organizer/review')
+async def organizer_review(profile_id: int = Query(1, ge=1), page: int = Query(1, ge=1, le=1_000_000),
+                           q: str = Query('', max_length=200), view: Literal['all', 'pending', 'receipts', 'history'] = 'all'):
+    return app.state.organizer.review_records(profile_id, page, q, view)
+
+
+@app.post('/api/organizer/review/{job_id}')
+async def organizer_review_action(job_id: int, value: OrganizerReviewAction, profile_id: int = Query(1, ge=1)):
+    return await app.state.organizer.queue_review_action(job_id, profile_id, value.action, value.expected_updated)
 
 
 @app.post('/api/organizer/{job_id}/retry')
@@ -432,9 +833,13 @@ async def organizer_retry(job_id: int, profile_id: int = Query(1, ge=1)):
 
 
 @app.post('/api/media/cache/clear')
-def clear_media_cache():
+async def clear_media_cache():
     try:
-        return {'cleared': link_cache().clear()}
+        cache = link_cache()
+        if app.state.nova_cd2.playback:
+            app.state.nova_cd2.playback.cancel_prefetch()
+        await app.state.nova_router.aclear_cache()
+        return {'cleared': await asyncio.to_thread(cache.clear)}
     except sqlite3.Error:
         raise HTTPException(503, '直链缓存暂不可用') from None
 
@@ -517,6 +922,16 @@ class HistoryTarget(BaseModel):
     name: str = Field(min_length=1, max_length=2048)
 
 
+@app.get('/api/cleanup/history/{job_id}')
+async def cleanup_history_status(job_id: int):
+    rows = app.state.store.rows(
+        'SELECT id,cleanup_enabled,cleanup_folder,cleanup_name,cleanup_state FROM jobs WHERE id=?', (job_id,)
+    )
+    if not rows:
+        raise HTTPException(404, '记录不存在')
+    return rows[0]
+
+
 @app.post('/api/cleanup/history/{job_id}')
 async def cleanup_history_target(job_id: int, value: HistoryTarget):
     await queue_history(app.state.store, app.state.cloud, job_id, value.file_id, value.name)
@@ -574,38 +989,51 @@ async def telegram_logout():
 
 
 async def poll_cloud(device, expires, interval):
+    me = asyncio.current_task()
     try:
         deadline = time.time() + expires
         while time.time() < deadline:
             await asyncio.sleep(interval)
+            if app.state.cloud_login_task is not me:
+                return
             try:
                 result = await app.state.cloud.poll_qr(device)
             except httpx.HTTPError:
                 continue
+            if app.state.cloud_login_task is not me:
+                return
             if result == 'authorized':
                 app.state.cloud_qr = {'state': 'authorized'}
                 return
             if result == 'slow_down':
                 interval += 5
-        app.state.cloud_qr = {'state': 'expired'}
+        if app.state.cloud_login_task is me:
+            app.state.cloud_qr = {'state': 'expired'}
     except CloudError as error:
-        app.state.cloud_qr = {'state': 'failed', 'error': str(error)}
+        if app.state.cloud_login_task is me:
+            app.state.cloud_qr = {'state': 'failed', 'error': str(error)}
     except Exception:
-        app.state.cloud_qr = {'state': 'failed', 'error': '扫码登录异常，请重新生成二维码'}
+        if app.state.cloud_login_task is me:
+            app.state.cloud_qr = {'state': 'failed', 'error': '扫码登录异常，请重新生成二维码'}
 
 
 @app.post('/api/cloud/qr')
 async def cloud_qr():
-    previous = app.state.cloud_login_task
-    if previous:
-        previous.cancel()
-        await asyncio.gather(previous, return_exceptions=True)
-    data = await app.state.cloud.qr()
-    if not data.get('verification_uri_complete') or not data.get('device_code'):
-        raise CloudError('二维码返回格式异常')
-    app.state.cloud_qr = {'state': 'scan_qr', 'qr': qr_image(data['verification_uri_complete'])}
-    app.state.cloud_login_task = asyncio.create_task(poll_cloud(data['device_code'], min(int(data.get('expires_in', 300)), 900), max(int(data.get('interval', 5)), 2)))
-    return {'ok': True}
+    lock = getattr(app.state, 'cloud_qr_lock', None)
+    if lock is None:
+        lock = asyncio.Lock()
+        app.state.cloud_qr_lock = lock
+    async with lock:
+        previous = app.state.cloud_login_task
+        if previous:
+            previous.cancel()
+            await asyncio.gather(previous, return_exceptions=True)
+        data = await app.state.cloud.qr()
+        if not data.get('verification_uri_complete') or not data.get('device_code'):
+            raise CloudError('二维码返回格式异常')
+        app.state.cloud_qr = {'state': 'scan_qr', 'qr': qr_image(data['verification_uri_complete'])}
+        app.state.cloud_login_task = asyncio.create_task(poll_cloud(data['device_code'], min(int(data.get('expires_in', 300)), 900), max(int(data.get('interval', 5)), 2)))
+        return {'ok': True}
 
 
 @app.get('/api/folders')
@@ -696,6 +1124,8 @@ async def jobs(before: int = 0):
     for item in items:
         item.pop('cleanup_manifest', None)
         item.pop('cleanup_plan', None)
+        item.pop('transfer_owner', None)
+        item.pop('last_retry_version', None)
     return items
 
 
@@ -724,6 +1154,8 @@ async def job_pages(page: int = Query(1, ge=1), page_size: int = Query(20),
     for item in items:
         item.pop('cleanup_manifest', None)
         item.pop('cleanup_plan', None)
+        item.pop('transfer_owner', None)
+        item.pop('last_retry_version', None)
     return {'items': items, 'page': page, 'page_size': page_size, 'pages': pages, 'total': total, 'max_id': max_id,
             'status_filter': status_filter,
             'duplicates': store.rows("""SELECT d.job_id,d.created,j.status,d.source_id=0 AS manual,
@@ -765,8 +1197,9 @@ class BulkRetry(JobBatch):
 
 @app.get('/api/jobs/retry-preview')
 @app.get('/api/jobs/discard-preview')
-async def job_action_preview():
-    jobs = app.state.store.actionable_jobs()
+async def job_action_preview(response: Response):
+    jobs = app.state.store.actionable_jobs(versioned=True)
+    response.headers['ETag'] = app.state.store.retry_tag(jobs)
     return {'ids': [job['id'] for job in jobs], 'count': len(jobs),
             'uncertain': sum(job['status'] == 'uncertain' for job in jobs)}
 
@@ -778,9 +1211,9 @@ async def discard_batch(value: JobBatch):
 
 
 @app.post('/api/jobs/retry-batch')
-async def retry_batch(value: BulkRetry):
+async def retry_batch(value: BulkRetry, request: Request):
     try:
-        count = app.state.store.retry_jobs(value.ids, value.confirm_uncertain)
+        count = app.state.store.retry_jobs(value.ids, value.confirm_uncertain, expected=request.headers.get('if-match'))
     except ValueError as error:
         raise HTTPException(409, str(error)) from None
     return {'retried': count, 'skipped': len(set(value.ids)) - count}
@@ -802,9 +1235,10 @@ async def discard(job_id: int):
 
 
 @app.post('/api/jobs/{job_id}/retry')
-async def retry(job_id: int, value: Retry):
+async def retry(job_id: int, value: Retry, request: Request):
     try:
-        count = app.state.store.retry_jobs([job_id], value.confirm_uncertain, value.code)
+        count = app.state.store.retry_jobs([job_id], value.confirm_uncertain, value.code,
+                                           expected=request.headers.get('if-match'))
     except ValueError as error:
         raise HTTPException(409, str(error)) from None
     if not count:

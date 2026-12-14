@@ -36,12 +36,31 @@ class Worker:
                                   next_at=quota['resets_at'], error='今日剩余转存额度不足，等待额度恢复后继续')
         return True
 
+    def transfer_owner_matches(self, job):
+        owner = job.get('transfer_owner')
+        if not owner or owner == self.store.get('cloud_cache_owner'):
+            return True
+        if job['remote_task']:
+            self.store.update_job(job['id'], status='uncertain', error='光鸭账号已切换，请核对原账号的转存回执')
+        else:
+            self.store.update_job(job['id'], status='failed', error='光鸭账号已切换，不能用新账号提交原转存任务')
+        return False
+
     async def process(self, job):
         jid = job['id']
+        if not self.transfer_owner_matches(job):
+            return
         if job['remote_task']:
             try:
-                if await self.cloud.task(job['remote_task']):
-                    self.store.update_job(jid, status='success', error='', completed_at=time.time())
+                complete = await self.cloud.task(job['remote_task'])
+                if not self.transfer_owner_matches(job):
+                    return
+                if complete:
+                    now = time.time()
+                    with self.store.db:
+                        self.store.write_job(jid, status='success', error='', completed_at=now)
+                        if self.organizer:
+                            self.organizer.triggers.transfer(job, now)
                     if job['cleanup_enabled']:
                         try:
                             if job['cleanup_folder']:
@@ -77,8 +96,9 @@ class Worker:
             if self.discard_oversized(jid, size) or self.defer_for_quota(job, self.store.transfer_quota(), size):
                 return
             stage = '读取分享'
-            if job['cleanup_enabled']:
-                access, ids, title, source_rows = await self.cloud.prepare(job['share_id'], job['code'], details=True)
+            if job['cleanup_enabled'] or self.organizer:
+                access, ids, title, *details = await self.cloud.prepare(job['share_id'], job['code'], details=True)
+                source_rows = details[0] if details else []
             else:
                 access, ids, title = await self.cloud.prepare(job['share_id'], job['code'])
             if not job['resource_name'] and title:
@@ -107,6 +127,8 @@ class Worker:
             self.store.update_job(jid, status='failed', error=f'{stage}发生异常，未提交转存；请检查接口或配置后重试')
             return
         # Settings may change while share and destination metadata are being read.
+        if not self.transfer_owner_matches(job):
+            return
         if self.organizer and self.organizer.holds_transfer(job['target_name']):
             self.store.update_job(jid, status='queued', attempts=job['attempts'], quota_wait=job['quota_wait'])
             return
@@ -122,7 +144,12 @@ class Worker:
             # A timeout/5xx can happen AFTER the cloud accepted the request.
             self.store.update_job(jid, status='uncertain', error='提交未取得明确回执，可能已转存。请核对云盘后手动重试，避免重复文件')
             return
-        self.store.update_job(jid, status='submitted', remote_task=task, next_at=time.time() + 15)
+        with self.store.db:
+            self.store.write_job(jid, status='submitted', remote_task=task, next_at=time.time() + 15)
+            if self.organizer:
+                names = [file_spec(row)['name'] for row in source_rows]
+                self.store.db.execute('INSERT OR REPLACE INTO organizer_transfer_hints VALUES (?,?)',
+                                      (jid, json.dumps(names, ensure_ascii=False)))
 
     async def cleanup(self, job):
         jid = job['id']
@@ -223,6 +250,8 @@ class Worker:
                                 >= self.store.get('cleanup_interval_seconds', 30)):
                             await self.cleanup_due()
                             last_cleanup_check = time.monotonic()
+                if self.organizer:
+                    await self.directory_clear.step_organizer_empty(self.organizer)
             await asyncio.sleep(1)
 
     def next_jobs(self, preferred_status):

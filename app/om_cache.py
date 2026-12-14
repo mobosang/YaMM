@@ -3,17 +3,62 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import tempfile
 import time
 import unicodedata
+from collections import OrderedDict
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from xml.etree import ElementTree
 
 
+@dataclass(frozen=True)
+class BlobRef:
+    """A verified inline asset or a content address for the streaming worker."""
+    digest: str
+    size: int
+    data: bytes | None = None
+
+
+@dataclass(frozen=True)
+class LocalManifest:
+    """Asset references and their local probe state from the same SQLite row."""
+    assets: dict | None = None
+    partial_digest: str | None = None
+
+    @property
+    def media(self):
+        return self.assets.get('mediainfo') if self.assets else None
+
+    @property
+    def incomplete(self):
+        return self.partial_digest is not None and self.partial_digest == self.media
+
+    @property
+    def complete_assets(self):
+        """A partial sidecar is neither a contribution nor a full local hit."""
+        if self.incomplete:
+            return {role: digest for role, digest in self.assets.items() if role != 'mediainfo'}
+        return self.assets or {}
+
+    def local_overrides(self, previous, incoming):
+        """Preserve local edits during a download, including completion with unchanged bytes."""
+        before = previous.assets or {}
+        keep = {role: digest for role, digest in self.assets.items() if before.get(role) != digest}
+        if self.media and (self.incomplete != previous.incomplete or
+                           (self.incomplete and 'mediainfo' not in incoming)):
+            keep['mediainfo'] = self.media
+        return keep
+
+
 MAX_ASSET_BYTES = 8 * 1024 * 1024
+# Small, fully cached bundles are cheaper to materialize than a worker round trip.
+INLINE_BUNDLE_BYTES = 1024 * 1024
 ROLES = frozenset(('nfo', 'mediainfo', 'tvshow', 'poster', 'fanart', 'logo', 'still'))
 SHARED_ROLES = frozenset(('tvshow', 'poster', 'fanart', 'logo'))
+SHARED_FILE_LIMIT = 512
 SHA1 = re.compile(r'[0-9a-f]{40}')
 ENTRY_SCHEMA = '''
 CREATE TABLE om_entries (
@@ -27,6 +72,64 @@ CREATE TABLE om_entries (
 
 def normalize_name(value):
     return unicodedata.normalize('NFKC', value).casefold()
+
+
+def identity_key(kind, tmdb_id, season, episodes):
+    return json.dumps([kind, tmdb_id, season, episodes], separators=(',', ':'))
+
+
+def resource_identity(value):
+    try:
+        kind, tmdb_id, season, episodes = json.loads(value)
+    except (TypeError, ValueError):
+        return None
+    if type(tmdb_id) is not int or not 0 < tmdb_id <= 2_147_483_647 or not isinstance(episodes, list):
+        return None
+    if kind == 'movie' and season is None and not episodes:
+        return kind, tmdb_id, season, episodes
+    if (kind == 'tv' and type(season) is int and season >= 0 and episodes
+            and all(type(ep) is int and ep > 0 for ep in episodes)):
+        return kind, tmdb_id, season, episodes
+    return None
+
+
+def fingerprint_sha1(hash_type, sha1, size):
+    if type(hash_type) is not int or hash_type not in (2, 3) or type(size) is not int or not 0 < size < 2**63 or not isinstance(sha1, str):
+        return None
+    digest = sha1.lower()
+    return digest if SHA1.fullmatch(digest) and digest != '0' * 40 else None
+
+
+def mkv_layout(value, size):
+    """File offsets from a local OneMedia walk. Never consume paths or arbitrary ranges."""
+    if not isinstance(value, dict):
+        return None
+    offset, amount, end, cluster = (value.get(k) for k in (
+        'attachmentOffset', 'attachmentBytes', 'attachmentEnd', 'clusterOffset'))
+    result = {}
+    if any(v is not None for v in (offset, amount, end)):
+        if (not all(type(n) is int for n in (offset, amount, end))
+                or not 0 < offset < end <= size or amount <= 0 or not 5 <= end-offset-amount <= 12):
+            return None
+        result.update(attachmentOffset=offset, attachmentBytes=amount, attachmentEnd=end)
+    if cluster is not None:
+        if type(cluster) is not int or not (end or 1) <= cluster <= size-5:
+            return None
+        result['clusterOffset'] = cluster
+    return result or None
+
+
+def json_object(value):
+    try:
+        data = json.loads(value)
+    except (TypeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def merge_metadata(base, preferred):
+    """Keep known values, including empty fields for which TMDB already answered."""
+    return {**base, **{k: v for k, v in preferred.items() if v is not None or k not in base}}
 
 
 def entry_labels(identity, strm_name, nfo):
@@ -52,11 +155,17 @@ def entry_labels(identity, strm_name, nfo):
 class OMCache:
     """Local archive of path-independent media sidecars and shared artwork."""
 
-    def __init__(self, directory):
+    def __init__(self, directory, *, legacy_partials=None):
         root = Path(directory)
         root.mkdir(parents=True, exist_ok=True)
         self.blobs = root / 'assets'
-        self.db = sqlite3.connect(root / 'index.sqlite3')
+        self.remote = None
+        # Identity lookup counts, distinct from per-file STRM material reuse.
+        self.lookups = dict(local=0, remote=0, miss=0)
+        # Small, process-local index across push batches. Never retain image bytes.
+        self._shared_files = OrderedDict()
+        self.path = root / 'index.sqlite3'
+        self.db = sqlite3.connect(self.path)
         self.db.row_factory = sqlite3.Row
         try:
             self.db.execute('PRAGMA journal_mode=WAL')
@@ -69,8 +178,23 @@ class OMCache:
                     self.db.execute(ENTRY_SCHEMA)
                 elif [col['name'] for col in columns if col['pk']] != ['sha1']:
                     self.migrate_sha1_index()
+                fields = {r['name'] for r in self.db.execute('PRAGMA table_info(om_entries)')}
+                if 'mkv_layout' not in fields:
+                    self.db.execute('ALTER TABLE om_entries ADD COLUMN mkv_layout TEXT')
+                if 'partial_mediainfo' not in fields:
+                    # Bind incompleteness to this file's exact local sidecar. A
+                    # different file can legitimately have identical empty chapters.
+                    self.db.execute('ALTER TABLE om_entries ADD COLUMN partial_mediainfo TEXT')
+                    if columns and legacy_partials:
+                        self.db.executemany('''UPDATE om_entries SET partial_mediainfo=?
+                            WHERE hash_type=? AND sha1=? AND size=?
+                            AND CASE WHEN json_valid(assets) THEN json_extract(assets,'$.mediainfo') END=?''',
+                            ((digest, typ, sha, size, digest) for typ, sha, size, digest in legacy_partials()))
                 self.db.execute('CREATE INDEX IF NOT EXISTS om_entries_recent ON om_entries(created DESC)')
                 self.db.execute('CREATE INDEX IF NOT EXISTS om_entries_tmdb ON om_entries(tmdb_id,created DESC)')
+                self.db.execute('''CREATE TABLE IF NOT EXISTS om_archive_metadata (
+                    kind TEXT NOT NULL, tmdb_id INTEGER NOT NULL, detail TEXT NOT NULL,
+                    PRIMARY KEY(kind,tmdb_id)) WITHOUT ROWID''')
         except Exception:
             self.db.close()
             raise
@@ -103,33 +227,169 @@ class OMCache:
     def close(self):
         self.db.close()
 
+    async def resolve(self, hash_type, sha1, size, *, track=True):
+        record, _ = await self.resolve_for_archive(hash_type, sha1, size, track=track)
+        return record
+
+    async def resolve_for_archive(self, hash_type, sha1, size, *, track=True):
+        """Only the organizer carries a confirmed miss through to its archive receipt."""
+        local = self.lookup_resource(hash_type, sha1, size)
+        peer = self.remote
+        result, miss = await peer.resolve(hash_type, sha1, size, local) if peer else (local, None)
+        if track:
+            self.lookups['local' if local else 'remote' if result else 'miss'] += 1
+        return result, miss
+
+    def lookup_resource(self, hash_type, sha1, size, *, for_upload=False):
+        """Return the portable resource record for a file fingerprint."""
+        sha1 = fingerprint_sha1(hash_type, sha1, size)
+        if sha1 is None:
+            return None
+        row = self.db.execute(
+            'SELECT identity,assets,partial_mediainfo FROM om_entries WHERE sha1=? AND hash_type=? AND size=?',
+            (sha1, hash_type, size),
+        ).fetchone()
+        identity = resource_identity(row['identity']) if row else None
+        if identity is None:
+            return None
+        kind, tmdb_id, season, episodes = identity
+        metadata = self.db.execute(
+            'SELECT detail FROM om_archive_metadata WHERE kind=? AND tmdb_id=?', (kind, tmdb_id)
+        ).fetchone()
+        assets = json_object(row['assets'])
+        if for_upload:
+            assets = LocalManifest(assets, row['partial_mediainfo']).complete_assets
+        return {
+            'fingerprint': {'hash_type': hash_type, 'sha1': sha1, 'size': size},
+            'identity': {'media_type': kind, 'tmdb_id': tmdb_id, 'season': season, 'episodes': episodes},
+            'archive_metadata': json_object(metadata['detail']) if metadata else {},
+            'assets': assets,
+        }
+
+    def record_archive(self, key, strm_name, metadata, *, miss=None):
+        """Publish a confirmed identity and its classification data after archive."""
+        hash_type, sha1, size, identity = key
+        sha1 = fingerprint_sha1(hash_type, sha1, size)
+        parsed = resource_identity(identity)
+        if sha1 is None or parsed is None:
+            return False
+        kind, tmdb_id, _, _ = parsed
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            current = self.db.execute('SELECT hash_type,size,identity,assets FROM om_entries WHERE sha1=?', (sha1,)).fetchone()
+            if current and (current['hash_type'], current['size']) != (hash_type, size):
+                return False
+            if not current or current['identity'] != identity:
+                items = json_object(current['assets']) if current else {}
+                # Media streams describe the same bytes even when the assigned title changes.
+                assets = {'mediainfo': items['mediainfo']} if items.get('mediainfo') else {}
+                labels = entry_labels(identity, strm_name, None)
+                self.db.execute('''INSERT INTO om_entries
+                    (sha1,hash_type,size,identity,tmdb_id,media_name,search_name,strm_name,assets,created)
+                    VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(sha1) DO UPDATE SET
+                    identity=excluded.identity,tmdb_id=excluded.tmdb_id,media_name=excluded.media_name,
+                    search_name=excluded.search_name,strm_name=excluded.strm_name,assets=excluded.assets,
+                    created=excluded.created''',
+                                (sha1, hash_type, size, identity, *labels, strm_name, json.dumps(assets), time.time()))
+            existing = self.db.execute(
+                'SELECT detail FROM om_archive_metadata WHERE kind=? AND tmdb_id=?', (kind, tmdb_id)
+            ).fetchone()
+            old = json_object(existing['detail']) if existing else {}
+            merged = merge_metadata(old, metadata)
+            if merged != old:
+                self.db.execute('''INSERT INTO om_archive_metadata(kind,tmdb_id,detail) VALUES (?,?,?)
+                    ON CONFLICT(kind,tmdb_id) DO UPDATE SET detail=excluded.detail''',
+                                (kind, tmdb_id, json.dumps(merged, ensure_ascii=False, separators=(',', ':'))))
+            if self.remote and miss and not current:
+                self.remote.confirm((hash_type, sha1, size, identity), miss)
+        return True
+
+    def manifest(self, key) -> LocalManifest:
+        row = self.db.execute('''SELECT assets,partial_mediainfo FROM om_entries
+            WHERE hash_type=? AND sha1=? AND size=? AND identity=?''', key).fetchone()
+        return LocalManifest(json_object(row['assets']), row['partial_mediainfo']) if row else LocalManifest()
+
     def lookup(self, key):
-        row = self.db.execute('SELECT assets FROM om_entries WHERE hash_type=? AND sha1=? AND size=? AND identity=?', key).fetchone()
-        return json.loads(row['assets']) if row else None
+        return self.manifest(key).assets
+
+    def has_sha1(self, sha1):
+        digest = self._lookup_digest(sha1)
+        return digest is not None and self.db.execute(
+            'SELECT 1 FROM om_entries WHERE sha1=?', (digest,)).fetchone() is not None
+
+    @staticmethod
+    def _lookup_digest(sha1):
+        digest = sha1.strip().lower() if isinstance(sha1, str) else ''
+        return digest if SHA1.fullmatch(digest) else None
+
+    def _content_manifest(self, hash_type, sha1, size) -> LocalManifest:
+        sha1 = self._lookup_digest(sha1)
+        if sha1 is None:
+            return LocalManifest()
+        row = self.db.execute(
+            'SELECT assets,partial_mediainfo FROM om_entries WHERE sha1=? AND hash_type=? AND size=?',
+            (sha1, hash_type, size),
+        ).fetchone()
+        return LocalManifest(json_object(row['assets']), row['partial_mediainfo']) if row else LocalManifest()
+
+    def media_with_state(self, hash_type, sha1, size):
+        content = self._content_manifest(hash_type, sha1, size)
+        return self.read_blob(content.media, verify=True), content.incomplete
 
     def lookup_mediainfo(self, hash_type, sha1, size):
         """Reuse file-level mediainfo by content hash even if TMDB identity changed."""
-        sha1 = (sha1 or '').strip().lower()
-        if not SHA1.fullmatch(sha1):
-            return None
-        row = self.db.execute(
-            'SELECT assets FROM om_entries WHERE sha1=? AND hash_type=? AND size=?',
-            (sha1, hash_type, size),
-        ).fetchone()
-        if not row:
-            return None
-        manifest = json.loads(row['assets'])
-        if not isinstance(manifest, dict):
-            return None
-        return self.read_blob(manifest.get('mediainfo'))
+        return self.media_with_state(hash_type, sha1, size)[0]
 
-    def lookup_shared(self, tmdb_id):
+    def playback_media(self, key):
+        """Prefer the current identity's reference if the SHA-1 row changed between lookups."""
+        candidate = self._content_manifest(*key[:3])
+        current = self.manifest(key)
+        if current.assets is None:
+            return None, None, False
+        source = current if current.media else candidate
+        return current.assets, self.read_blob(source.media, verify=True), source.incomplete
+
+    def record_cached_export(self, key, manifest, record_export):
+        """Pin the verified manifest while recording a sidecar in the attached STRM database."""
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            current = self.manifest(key)
+            if current.incomplete or current.assets != manifest:
+                return False
+            record_export()
+        return True
+
+    def complete_media(self, key, data, expected, layout=None, *, record_export=None, incomplete=False):
+        """Roll back the manifest and contribution together if recording the export fails."""
+        if not data or len(data) > MAX_ASSET_BYTES:
+            return False
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            assets = self.lookup(key)
+            if assets is None or assets.get('mediainfo') != expected:
+                return False
+            assets['mediainfo'] = self.put_blob(data, repair=True)
+            verified = mkv_layout(layout, key[2])
+            self.db.execute('''UPDATE om_entries SET assets=?,partial_mediainfo=?,mkv_layout=COALESCE(?,mkv_layout)
+                WHERE hash_type=? AND sha1=? AND size=? AND identity=?''',
+                (json.dumps(assets, separators=(',', ':')), assets['mediainfo'] if incomplete else None,
+                 json.dumps(verified) if verified else None, *key))
+            wake = not incomplete and self.remote and self.remote.complete_assets(key)
+            if record_export is not None:
+                record_export()
+        if wake:
+            self.remote.wake.set()
+        return True
+
+    def lookup_shared(self, kind, tmdb_id, *, roles=SHARED_ROLES, references=False):
         """Reuse shared work-level artwork/tvshow.nfo across versions of the same TMDB entry."""
-        if type(tmdb_id) is not int or tmdb_id <= 0:
+        if kind not in ('movie', 'tv') or type(tmdb_id) is not int or tmdb_id <= 0:
             return {}
         row = self.db.execute(
-            'SELECT assets FROM om_entries WHERE tmdb_id=? ORDER BY created DESC LIMIT 1',
-            (tmdb_id,),
+            """SELECT assets FROM om_entries WHERE tmdb_id=? AND instr(assets, '"nfo"')>0
+               AND CASE WHEN json_valid(identity) THEN json_extract(identity, '$[0]') END = ?
+               ORDER BY created DESC LIMIT 1""",
+            (tmdb_id, kind),
         ).fetchone()
         if not row:
             return {}
@@ -137,25 +397,44 @@ class OMCache:
         if not isinstance(manifest, dict):
             return {}
         shared = {}
-        for role in SHARED_ROLES:
+        for role in SHARED_ROLES.intersection(roles):
             if role in manifest:
-                data = self.read_blob(manifest[role])
+                data = self._asset(manifest[role], references)
                 if data is not None:
                     shared[role] = data
         return shared
 
-    def read(self, manifest):
+    def _asset(self, digest, references):
+        if references:
+            size = self._blob_size(digest)
+            return BlobRef(digest, size) if size else None
+        return self.read_blob(digest)
+
+    def read(self, manifest, *, existing_shared=(), references=False):
         if not isinstance(manifest, dict):
             return None
         assets = {}
         for role, digest in manifest.items():
             if role not in ROLES:
                 return None
-            data = self.read_blob(digest)
+            if role in SHARED_ROLES and role in existing_shared:
+                # Keep the original cache-miss path if the blob has disappeared.
+                if not self._blob_present(digest):
+                    return None
+                continue
+            data = self._asset(digest, references)
             if data is None:
                 return None
             assets[role] = data
-        return assets if 'nfo' in assets else None
+        if 'nfo' not in assets:
+            return None
+        if references and sum(ref.size for ref in assets.values()) <= INLINE_BUNDLE_BYTES:
+            for role, ref in assets.items():
+                data = self.read_blob(ref.digest, verify=True)
+                if data is None:
+                    return None
+                assets[role] = BlobRef(ref.digest, len(data), data)
+        return assets
 
     def read_blob(self, digest, *, verify=False):
         if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
@@ -172,7 +451,52 @@ class OMCache:
             return None
         return data
 
-    def put(self, key, strm_name, assets):
+    def _blob_size(self, digest):
+        if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+            return 0
+        try:
+            info = (self.blobs / digest[:2] / digest).stat(follow_symlinks=False)
+        except FileNotFoundError:
+            return 0
+        return info.st_size if stat.S_ISREG(info.st_mode) and 0 < info.st_size <= MAX_ASSET_BYTES else 0
+
+    def _blob_present(self, digest, size=None):
+        actual = self._blob_size(digest)
+        return actual > 0 and (size is None or actual == size)
+
+    @staticmethod
+    def _shared_stamp(info):
+        # On Windows stat and fstat can disagree on ctime after an atomic rename.
+        # Compare creation times there, and inode change times on POSIX.
+        change = getattr(info, 'st_birthtime_ns', info.st_ctime_ns) if os.name == 'nt' else info.st_ctime_ns
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, change
+
+    def _shared_file_digest(self, path):
+        """Reuse an exported work-level asset only while the same file and blob exist."""
+        try:
+            info = path.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_ASSET_BYTES:
+            return None
+        stamp = self._shared_stamp(info)
+        previous = self._shared_files.get(path)
+        if previous and previous[0] == stamp and self._blob_present(previous[1], info.st_size):
+            self._shared_files.move_to_end(path)
+            return previous[1]
+        with path.open('rb') as stream:
+            data = stream.read(MAX_ASSET_BYTES + 1)
+            current = os.fstat(stream.fileno())
+        if len(data) != info.st_size or stamp != self._shared_stamp(current):
+            return None
+        digest = self.put_blob(data)
+        self._shared_files[path] = stamp, digest
+        self._shared_files.move_to_end(path)
+        if len(self._shared_files) > SHARED_FILE_LIMIT:
+            self._shared_files.popitem(last=False)
+        return digest
+
+    def put(self, key, strm_name, assets, *, shared_paths=None, layout=None, incomplete=None):
         hash_type, sha1, size, identity = key
         sha1 = sha1.strip().lower()
         if not SHA1.fullmatch(sha1):
@@ -183,29 +507,90 @@ class OMCache:
                 manifest[role] = self.put_blob(data)
         if 'nfo' not in manifest:
             return False
+        for role, path in (shared_paths or {}).items():
+            if role in SHARED_ROLES:
+                digest = self._shared_file_digest(path)
+                if digest:
+                    manifest[role] = digest
         labels = entry_labels(identity, strm_name, assets['nfo'])
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
-            if 'mediainfo' not in manifest:
-                previous = self.db.execute('SELECT assets FROM om_entries WHERE sha1=? AND hash_type=? AND size=?',
-                                           (sha1, hash_type, size)).fetchone()
-                preserved = json.loads(previous['assets']).get('mediainfo') if previous else None
-                if self.read_blob(preserved):
-                    manifest['mediainfo'] = preserved
+            if 'mediainfo' not in manifest or incomplete is None:
+                previous = self._content_manifest(hash_type, sha1, size)
+                if 'mediainfo' not in manifest and self.read_blob(previous.media):
+                    manifest['mediainfo'] = previous.media
+                incomplete = previous.incomplete and previous.media == manifest.get('mediainfo')
+            partial = manifest.get('mediainfo') if incomplete else None
             changed = self.db.execute('''INSERT INTO om_entries
-                (sha1,hash_type,size,identity,tmdb_id,media_name,search_name,strm_name,assets,created)
-                VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(sha1) DO UPDATE SET
+                (sha1,hash_type,size,identity,tmdb_id,media_name,search_name,strm_name,assets,created,partial_mediainfo)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(sha1) DO UPDATE SET
                 identity=excluded.identity,tmdb_id=excluded.tmdb_id,media_name=excluded.media_name,
-                search_name=excluded.search_name,strm_name=excluded.strm_name,assets=excluded.assets
+                search_name=excluded.search_name,strm_name=excluded.strm_name,assets=excluded.assets,
+                partial_mediainfo=excluded.partial_mediainfo
                 WHERE om_entries.hash_type=excluded.hash_type AND om_entries.size=excluded.size''',
                                       (sha1, hash_type, size, identity, *labels, strm_name,
-                                       json.dumps(manifest, separators=(',', ':')), time.time())).rowcount
+                                       json.dumps(manifest, separators=(',', ':')), time.time(), partial)).rowcount
+            if changed and (verified := mkv_layout(layout, size)):
+                self.db.execute('UPDATE om_entries SET mkv_layout=? WHERE sha1=? AND hash_type=? AND size=?',
+                                (json.dumps(verified, separators=(',', ':')), sha1, hash_type, size))
+            wake = changed and not partial and self.remote and self.remote.complete_assets((hash_type, sha1, size, identity))
+        if wake:
+            self.remote.wake.set()
         return bool(changed)
 
-    def put_blob(self, data):
+    def accept_remote(self, key, strm_name, resource, previous: LocalManifest):
+        """Import only verified, path-independent assets. Never replace a local identity."""
+        hash_type, sha1, size, identity = key
+        sha1 = fingerprint_sha1(hash_type, sha1, size)
+        parsed = resource_identity(identity)
+        if not sha1 or not parsed or resource['fingerprint'] != dict(hash_type=hash_type, sha1=sha1, size=size):
+            return False
+        kind, tmdb_id, season, episodes = parsed
+        if resource['identity'] != dict(media_type=kind, tmdb_id=tmdb_id, season=season, episodes=episodes):
+            return False
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            row = self.db.execute('SELECT hash_type,size,identity,assets,partial_mediainfo FROM om_entries WHERE sha1=?',
+                                  (sha1,)).fetchone()
+            if row and (row['hash_type'], row['size'], row['identity']) != (hash_type, size, identity):
+                return False
+            # Another task may have finished a local export while the download was in flight.
+            manifest = dict(resource['assets'])
+            if not all(self._blob_present(d) for d in manifest.values()):
+                return False
+            partial = None
+            if row:
+                local = LocalManifest(json_object(row['assets']), row['partial_mediainfo'])
+                retained = {role: digest for role, digest in local.local_overrides(previous, manifest).items()
+                            if role in ROLES and self._blob_present(digest)}
+                manifest.update(retained)
+                if 'mediainfo' in retained and local.incomplete:
+                    partial = local.partial_digest
+            nfo = self.read_blob(manifest.get('nfo'), verify=True)
+            if not nfo:
+                return False
+            labels = entry_labels(identity, strm_name, nfo)
+            self.db.execute('''INSERT INTO om_entries
+                (sha1,hash_type,size,identity,tmdb_id,media_name,search_name,strm_name,assets,created,partial_mediainfo)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(sha1) DO UPDATE SET
+                media_name=excluded.media_name,search_name=excluded.search_name,
+                strm_name=excluded.strm_name,assets=excluded.assets,
+                partial_mediainfo=excluded.partial_mediainfo''',
+                            (sha1, hash_type, size, identity, *labels, strm_name,
+                             json.dumps(manifest, separators=(',', ':')), time.time(), partial))
+            if resource['archive_metadata']:
+                current = self.db.execute('SELECT detail FROM om_archive_metadata WHERE kind=? AND tmdb_id=?',
+                                          (kind, tmdb_id)).fetchone()
+                merged = merge_metadata(resource['archive_metadata'], json_object(current['detail']) if current else {})
+                self.db.execute('''INSERT INTO om_archive_metadata(kind,tmdb_id,detail) VALUES (?,?,?)
+                    ON CONFLICT(kind,tmdb_id) DO UPDATE SET detail=excluded.detail''',
+                                (kind, tmdb_id, json.dumps(merged, ensure_ascii=False, separators=(',', ':'))))
+        return True
+
+    def put_blob(self, data, *, repair=False):
         digest = hashlib.sha256(data).hexdigest()
         path = self.blobs / digest[:2] / digest
-        if path.is_file() and path.stat().st_size == len(data):
+        if not repair and path.is_file() and path.stat().st_size == len(data):
             return digest
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, temp = tempfile.mkstemp(prefix='.om-', dir=path.parent)
@@ -281,8 +666,18 @@ class OMCache:
             self.db.execute('''UPDATE om_entries SET hits=hits+1,last_used=?
                 WHERE hash_type=? AND sha1=? AND size=? AND identity=?''', (time.time(), *key))
 
-    def page(self, page, *, tmdb_id=None, sha1='', name=''):
+    def page(self, page, *, tmdb_id=None, sha1='', name='', startup=None, startup_only=False, startup_db=None):
+        db = self.db if startup_db is None else startup_db
         terms, values = [], []
+        if startup_only and startup_db is not None:
+            terms.append("""EXISTS (SELECT 1 FROM spans WHERE key =
+                om_entries.hash_type || ':' || om_entries.sha1 || ':' || om_entries.size
+                UNION ALL SELECT 1 FROM p2_plans WHERE key =
+                om_entries.hash_type || ':' || om_entries.sha1 || ':' || om_entries.size)""")
+        elif startup_only:
+            terms.append("""(sha1,hash_type,size) IN (SELECT json_extract(value,'$[0]'),
+                json_extract(value,'$[1]'),json_extract(value,'$[2]') FROM json_each(?))""")
+            values.append(json.dumps(list(startup or {})))
         if tmdb_id is not None:
             terms.append('tmdb_id=?')
             values.append(tmdb_id)
@@ -295,14 +690,18 @@ class OMCache:
             terms.append('instr(search_name,?)>0')
             values.append(name)
         where = ' WHERE ' + ' AND '.join(terms) if terms else ''
-        total, hits = self.db.execute('SELECT COUNT(*),COALESCE(SUM(hits),0) FROM om_entries' + where, values).fetchone()
+        total, hits = db.execute('SELECT COUNT(*),COALESCE(SUM(hits),0) FROM om_entries' + where, values).fetchone()
         pages = max(1, (total + 24) // 25)
         page = min(page, pages)
-        rows = self.db.execute('''SELECT hash_type,sha1,size,tmdb_id,media_name,strm_name,assets,created,last_used,hits
+        rows = db.execute('''SELECT hash_type,sha1,size,tmdb_id,media_name,strm_name,assets,created,last_used,hits,mkv_layout
             FROM om_entries''' + where + ' ORDER BY created DESC,sha1 LIMIT 25 OFFSET ?', (*values, (page - 1) * 25))
         items = []
         for row in rows:
             item = dict(row)
+            if item['mkv_layout'] is not None:
+                item['mkv_layout'] = mkv_layout(json_object(item['mkv_layout']), item['size'])
             item['assets'] = sorted(json.loads(item['assets']))
+            if startup is not None:
+                item['startup'] = startup.get((item['sha1'].lower(), item['hash_type'], item['size']))
             items.append(item)
         return {'total': total, 'hits': hits, 'items': items, 'page': page, 'pages': pages}

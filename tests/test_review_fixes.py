@@ -2,9 +2,11 @@ import asyncio
 import json
 import signal
 import socket
+import sqlite3
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -67,6 +69,146 @@ class ReviewFixesRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('/光鸭云盘', r_bad.json()['detail'])
         finally:
             main_mod.DATA = orig_data
+
+    def test_recognition_http_writers_check_version_and_keep_the_stored_token(self):
+        import app.main as main_mod
+
+        headers = {'X-Sbtg-Client': 'web'}
+        recognition = '/api/organizer/recognition'
+        settings = '/api/organizer/settings?profile_id=1'
+        with mock.patch.object(main_mod, 'DATA', self.data / 'recognition-e2e'), TestClient(main_mod.app) as client:
+            saved = client.post(recognition, headers=headers, json={
+                'expected_version': 0,
+                'ai_providers': [{'name': 'Primary', 'url': 'https://ai.test/v1/chat/completions',
+                                  'model': 'initial', 'token': 'test-key', 'keep_token': False}],
+            })
+            self.assertEqual(saved.status_code, 200)
+            version = saved.json()['recognition_version']
+            provider, = saved.json()['ai_providers']
+            self.assertTrue(provider['id'])
+            self.assertTrue(provider['token_set'])
+            self.assertNotIn('test-key', saved.text)
+            edited = {**provider, 'model': 'edited', 'token': '', 'keep_token': True}
+
+            unversioned = client.post(settings, headers=headers, json={'ai_providers': [edited]})
+            self.assertEqual(unversioned.status_code, 400)
+            updated = client.post(settings, headers=headers, json={'expected_version': version, 'ai_providers': [edited]})
+            self.assertEqual(updated.status_code, 200)
+            for path in (recognition, settings):
+                stale = client.post(path, headers=headers, json={
+                    'expected_version': version, 'ai_providers': [{**edited, 'keep_token': False}],
+                })
+                self.assertEqual(stale.status_code, 400)
+
+            ordinary = client.post(settings, headers=headers, json={'minutes': 11})
+            self.assertEqual(ordinary.status_code, 200)
+            status = client.get('/api/organizer', headers=headers).json()['settings']
+            self.assertEqual(status['recognition_version'], version + 1)
+            self.assertEqual(status['ai_providers'], [{**provider, 'model': 'edited'}])
+            self.assertEqual(status['minutes'], 11)
+            no_change = client.post(recognition, headers=headers, json={
+                'expected_version': version + 1, 'ai_providers': [edited],
+            })
+            self.assertEqual(no_change.status_code, 200)
+            self.assertEqual(no_change.json()['recognition_version'], version + 1)
+
+    def test_tmdb_credentials_keep_tokens_by_id_and_legacy_save_preserves_other_rows(self):
+        import app.main as main_mod
+
+        headers = {'X-Sbtg-Client': 'web'}
+        path = '/api/organizer/recognition'
+        with mock.patch.object(main_mod, 'DATA', self.data / 'tmdb-pool-e2e'), TestClient(main_mod.app) as client:
+            initial = client.post(path, headers=headers, json={
+                'expected_version': 0, 'tmdb_token': 'old-tmdb-token',
+                'ai_providers': [{'url': 'https://ai.test/v1/chat/completions', 'model': 'fixture', 'token': 'ai-test-token'}],
+            })
+            self.assertEqual(initial.status_code, 200)
+            initial = initial.json()
+            existing, = initial['tmdb_credentials']
+            pool = client.post(path, headers=headers, json={
+                'expected_version': initial['recognition_version'],
+                'tmdb_credentials': [{**existing, 'token': ''}, {'name': 'Second', 'token': 'second-tmdb-token'}],
+            })
+            self.assertEqual(pool.status_code, 200)
+            self.assertNotIn('tmdb-token', pool.text)
+            saved = pool.json()
+            self.assertEqual(saved['ai_providers'], initial['ai_providers'])
+            self.assertEqual(saved['tmdb_credentials'][0], existing)
+            self.assertEqual(len(saved['tmdb_credentials']), 2)
+            read_recognition = main_mod.app.state.organizer.recognition_config
+            self.assertEqual(client.portal.call(read_recognition)['tmdb_token'], 'old-tmdb-token')
+
+            stale = client.post(path, headers=headers, json={'expected_version': initial['recognition_version'],
+                                                             'tmdb_token': 'stale-tmdb-token'})
+            self.assertEqual(stale.status_code, 400)
+            legacy = client.post(path, headers=headers, json={'expected_version': saved['recognition_version'],
+                                                              'tmdb_token': 'new-tmdb-token'})
+            self.assertEqual(legacy.status_code, 200)
+            self.assertEqual(legacy.json()['tmdb_credentials'], saved['tmdb_credentials'])
+            removed = client.post(path, headers=headers, json={
+                'expected_version': legacy.json()['recognition_version'],
+                'tmdb_credentials': [saved['tmdb_credentials'][1]],
+            })
+            self.assertEqual(removed.status_code, 200)
+            current = client.portal.call(read_recognition)
+            self.assertEqual(current['tmdb_token'], 'second-tmdb-token')
+            self.assertEqual(current['ai_token'], 'ai-test-token')
+            settings = client.get('/api/organizer', headers=headers).json()['settings']
+            self.assertEqual(settings['tmdb_credentials'], [saved['tmdb_credentials'][1]])
+            self.assertNotIn('second-tmdb-token', json.dumps(settings))
+
+    def test_tmdb_history_http_keeps_old_logs_and_paginates_without_mixing_sources(self):
+        import app.main as main_mod
+
+        data = self.data / 'tmdb-call-history'
+        data.mkdir()
+        with closing(sqlite3.connect(data / 'state.sqlite3')) as db:
+            db.executescript("""CREATE TABLE organizer_lookup_calls (
+                id INTEGER PRIMARY KEY, profile_id INTEGER, run_id INTEGER, preview INTEGER,
+                provider TEXT, operation TEXT, filename TEXT, started REAL,
+                state TEXT, http_status INTEGER, elapsed_ms INTEGER);
+                INSERT INTO organizer_lookup_calls VALUES
+                (1,1,100,0,'tmdb','/movie/1','old.mkv',1,'success',200,5);""")
+        with mock.patch.object(main_mod, 'DATA', data), TestClient(main_mod.app) as client:
+            def seed():
+                store = main_mod.app.state.store
+                store.execute("INSERT INTO strm_plans(id,settings) VALUES (2,'{}')")
+                with store.db:
+                    store.db.executemany("""INSERT INTO organizer_lookup_calls
+                        (profile_id,preview,provider,operation,filename,started,credential_mask,strm_plan_id)
+                        VALUES (?,?,?,?,?,?,?,?)""", [
+                            *[(1,1,'tmdb','/search/movie','title.mkv',2,'abcd…0123',None)] * 20,
+                            (2,1,'tmdb','/movie/3','other-profile.mkv',3,'0000…ffff',None),
+                            (1,0,'tmdb','/movie/2','strm.mkv',4,'eyJh…0987',2),
+                            (1,0,'ai','/chat/completions','ai.mkv',5,'',None),
+                        ])
+
+            client.portal.call(seed)
+            headers = {'X-Sbtg-Client': 'web'}
+            path = '/api/organizer/tmdb-calls?profile_id=1'
+            latest = client.get(path, headers=headers).json()
+            self.assertEqual([row['filename'] for row in latest['items']], ['title.mkv'] * 20)
+            earlier = client.get(f"{path}&before={latest['next_before']}", headers=headers).json()
+            self.assertEqual([(row['filename'], row['credential_mask']) for row in earlier['items']], [('old.mkv', '')])
+            self.assertEqual(earlier['before'], latest['next_before'])
+            self.assertIsNone(earlier['next_before'])
+            strm = client.get('/api/strm/tmdb-calls?plan_id=2', headers=headers).json()
+            self.assertEqual([(row['filename'], row['credential_mask']) for row in strm['items']],
+                             [('strm.mkv', 'eyJh…0987')])
+
+    def test_failed_recognition_version_write_rolls_back_both_settings(self):
+        original_minutes = self.organizer.config()['minutes']
+        initial = self.organizer.save_recognition({'tmdb_token': 'initial-key'})
+        version = initial['recognition_version']
+        self.store.db.execute("""CREATE TRIGGER fail_recognition_version BEFORE INSERT ON settings
+            WHEN NEW.key='organizer_recognition_version' BEGIN SELECT RAISE(ABORT, 'test version write failure'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.organizer.save_recognition({'tmdb_token': 'new-key', 'expected_version': version})
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.organizer.save({'tmdb_token': 'new-key', 'expected_version': version, 'minutes': 11})
+        self.assertEqual(self.organizer.recognition_config()['tmdb_token'], 'initial-key')
+        self.assertEqual(self.organizer.recognition_version(), version)
+        self.assertEqual(self.organizer.config()['minutes'], original_minutes)
 
     async def test_p1_malformed_episode_range_does_not_abort_whole_scan(self):
         raw = CountingFakeDrive({
@@ -320,7 +462,7 @@ class ReviewFixesRegressionTests(unittest.IsolatedAsyncioTestCase):
         remaining_subs = [e.name for e in raw.tree['/光鸭云盘/in/Pack'] if e.name.endswith('.srt')]
         self.assertEqual(remaining_subs, [])
 
-    async def test_retest1_stop_cancels_and_awaits_all_inflight_prefetch_tasks(self):
+    async def test_stop_cancels_and_awaits_current_recognition(self):
         raw = CountingFakeDrive({
             '/光鸭云盘/in': [
                 Entry(f'/光鸭云盘/in/Movie{i}.2025.mkv', f'f{i}', False, 5000, '2026-01-01T00:00:00Z', False, 'acc1', None)
@@ -337,31 +479,34 @@ class ReviewFixesRegressionTests(unittest.IsolatedAsyncioTestCase):
         }, 1)
 
         in_flight = 0
-        all_four_entered = asyncio.Event()
-        post_stop_writes = []
+        recognition_started = asyncio.Event()
+        started = []
         run = ScanRun(id=1, profile_id=1)
 
-        async def slow_recognize(ent):
+        async def slow_recognize(entry):
             nonlocal in_flight
+            started.append(entry.name)
             in_flight += 1
-            if in_flight == 4:
-                all_four_entered.set()
+            recognition_started.set()
             try:
-                await asyncio.sleep(10)
-                post_stop_writes.append(ent.name)
-                return Clues(title='X', year=2025, kind='movie', tmdb=1), {'title': 'X', 'year': 2025}
+                await asyncio.Future()
             finally:
                 in_flight -= 1
 
         with mock.patch('app.organizer_lookup.TMDB.recognize', side_effect=slow_recognize):
             scan_task = asyncio.create_task(self.organizer.scan(preview=False, profile_id=1, run=run))
-            await asyncio.wait_for(all_four_entered.wait(), timeout=3.0)
-            run.stop.set()
-            with self.assertRaises(ScanStopped):
-                await asyncio.wait_for(scan_task, timeout=3.0)
-        # All 4 inflight prefetch tasks must already be cancelled & drained before ScanStopped propagates
+            try:
+                await asyncio.wait_for(recognition_started.wait(), timeout=3)
+                run.stop.set()
+                with self.assertRaises(ScanStopped):
+                    await asyncio.wait_for(scan_task, timeout=3)
+            finally:
+                if not scan_task.done():
+                    scan_task.cancel()
+                await asyncio.gather(scan_task, return_exceptions=True)
         self.assertEqual(in_flight, 0)
-        self.assertEqual(post_stop_writes, [])
+        self.assertEqual(started, ['Movie1.2025.mkv'])
+        self.assertEqual(raw.move_calls, [])
 
     async def test_retest2_naming_rule_bound_episode_reuses_sibling_tmdb_in_same_batch(self):
         raw = CountingFakeDrive({

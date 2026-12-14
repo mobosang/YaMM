@@ -1,5 +1,6 @@
 """Managed gRPC-Web adapter & direct-link cache service for NovaEmby's Guangya CD2 playback."""
 
+import asyncio
 from contextlib import nullcontext
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -8,6 +9,7 @@ import logging
 import sqlite3
 import struct
 from threading import Lock, Thread
+from typing import Literal
 import time
 from urllib.parse import urlsplit
 
@@ -194,9 +196,6 @@ class CompatHandler(BaseHTTPRequestHandler):
             self.send_error(413)
             return
         upstream = self._upstream()
-        if not upstream:
-            self.send_error(503)
-            return
         self.connection.settimeout(15)
         started = False
         try:
@@ -206,7 +205,28 @@ class CompatHandler(BaseHTTPRequestHandler):
                 return
             headers = {key: self.headers[key] for key in FORWARD_HEADERS if key in self.headers}
             headers['Accept-Encoding'] = 'identity'
-            path = archive_path(body, self._source_roots()) if method == 'GetDownloadUrlPath' else None
+            private = getattr(self.server, 'playback_only', False)
+            # Private requests are scoped in PlaybackLinks.resolve against the current roots.
+            path = archive_path(body, self._source_roots()) if not private and method == 'GetDownloadUrlPath' else None
+            playback = getattr(self.server, 'playback', None)
+            if private or (path and playback is not None):
+                if method != 'GetDownloadUrlPath':
+                    self.send_error(404)
+                    return
+                status, reply_headers, reply = playback.from_thread(body, headers)
+                self.send_response(status)
+                if not private or status != 200 or self.close_connection:
+                    self.send_header('Connection', 'close')
+                self.send_header('Content-Length', str(len(reply)))
+                for k in REPLY_HEADERS:
+                    if k in reply_headers:
+                        self.send_header(k, reply_headers[k])
+                self.end_headers()
+                self.wfile.write(reply)
+                return
+            if not upstream:
+                self.send_error(503)
+                return
             if path:
                 headers['Grpc-Accept-Encoding'] = 'identity'
             cache = getattr(self.server, 'link_cache', None) if path else None
@@ -231,6 +251,9 @@ class CompatHandler(BaseHTTPRequestHandler):
                             started = True
                             self.send_cached(cached)
                             return
+                if playback is not None and not playback.admit_proxy(method, body):
+                    self.send_error(503)
+                    return
                 if method == 'GetDownloadUrlPath':
                     log.info('NovaEmby requested a CloudDrive2 URL guangya_archive=%s', bool(path))
                 with self.server.client.stream('POST', upstream + self.path,
@@ -278,22 +301,36 @@ class NovaCD2CompatSettings(BaseModel):
     upstream_cd2_url: str = Field(default='', max_length=2048)
     auto_sync_organizer_archives: bool = Field(default=True, strict=True)
     source_roots: list[str] = Field(default_factory=list, max_length=50)
+    link_provider: Literal['cd2', 'native'] = 'cd2'
+    prefetch_next: bool = Field(default=False, strict=True)
+    native_client_token: str = Field(default='', max_length=8192, repr=False)
+    reset_native_token: bool = Field(default=False, strict=True)
 
 
 class NovaCD2CompatService:
-    def __init__(self, store, organizer, link_cache):
+    def __init__(self, store, organizer, link_cache, dataplane=None, *, cloud=None):
         self.store = store
         self.organizer = organizer
         self.link_cache = link_cache
+        self.dataplane = dataplane
+        self.playback = None
+        if cloud is not None:
+            from .playback import PlaybackLinks
+            self.playback = PlaybackLinks(self, cloud)
         self._lock = Lock()
         self._server = None
         self._thread = None
         self._client = None
         self._bound = None
+        self._config_ver = 1
+        self._dp_running = None
+        self._dp_instance_id = None
+        self._dp_bound_target = None
+        self._dp_applied_ver = 0
         self.error = ''
 
     def config(self):
-        defaults = NovaCD2CompatSettings().model_dump()
+        defaults = NovaCD2CompatSettings().model_dump(exclude={'native_client_token', 'reset_native_token'})
         saved = self.store.get('nova_cd2_compat', {})
         if not isinstance(saved, dict):
             saved = {}
@@ -326,7 +363,17 @@ class NovaCD2CompatService:
         return normalize_source_roots([self.store.guangya_mount()])
 
     def validate(self, settings: NovaCD2CompatSettings):
-        cfg = settings.model_dump()
+        cfg = settings.model_dump(exclude={'native_client_token', 'reset_native_token'})
+        previous = self.config()
+        token = settings.native_client_token.strip()
+        if token:
+            cfg['_native_digest'] = hashlib.sha256(token.encode()).hexdigest()
+        elif not settings.reset_native_token and previous.get('_native_digest'):
+            cfg['_native_digest'] = previous['_native_digest']
+        if cfg['link_provider'] == 'native' and cfg['enabled']:
+            if not self.store.get('cloud_token') or not self.store.get('cloud_cache_owner'):
+                raise ValueError('请先在光鸭云盘页面登录，再启用原生取链')
+            cfg['_native_owner'] = self.store.get('cloud_cache_owner')
         host = cfg['listen_host'].strip() or '0.0.0.0'
         if any(c.isspace() or ord(c) < 32 for c in host):
             raise ValueError('监听地址格式无效')
@@ -334,26 +381,165 @@ class NovaCD2CompatService:
         upstream = cfg['upstream_cd2_url'].strip()
         cfg['upstream_cd2_url'] = cd2_address(upstream) if upstream else ''
         cfg['source_roots'] = list(normalize_source_roots(cfg['source_roots']))
-        if cfg['enabled'] and not self.effective_upstream(cfg):
+        native_only = cfg['link_provider'] == 'native' and cfg.get('_native_digest') and self.playback
+        if cfg['enabled'] and not self.effective_upstream(cfg) and not native_only:
             raise ValueError('请填写上游 CD2 地址，或先在自动整理方案中配置 CD2 地址')
         return cfg
 
     def save(self, settings: NovaCD2CompatSettings):
         cfg = self.validate(settings)
         self.store.set('nova_cd2_compat', cfg)
-        self.apply(cfg)
+        if self.playback:
+            self.playback.cancel_prefetch()
+        self._config_ver += 1
+        self.apply(cfg, config_ver=self._config_ver)
         return self.status()
 
+    def _target_bind(self, cfg):
+        return (cfg.get('listen_host') or '0.0.0.0', int(cfg.get('listen_port') or 19799))
+
+    def _build_dataplane_payload(self, cfg, *, config_ver=None):
+        host, port = self._target_bind(cfg)
+        return {
+            'enabled': bool(cfg.get('enabled')),
+            'listen_host': host,
+            'listen_port': port,
+            'upstream_cd2_url': self.effective_upstream(cfg),
+            'managed_link_port': self.playback.port if self.playback and cfg.get('enabled') else 0,
+            'source_roots': list(self.effective_source_roots(cfg)),
+            'config_version': int(self._config_ver if config_ver is None else config_ver),
+        }
+
+    def is_dataplane_ready(self, cfg=None):
+        if self.dataplane is None or not self.dataplane.active:
+            return False
+        inst = getattr(self.dataplane, 'instance_id', 0)
+        if not (self._dp_running is True and self._dp_instance_id == inst and self._dp_applied_ver == self._config_ver):
+            return False
+        cur = cfg if cfg is not None else self.config()
+        if not cur.get('enabled'):
+            return True
+        return self._dp_bound_target == self._target_bind(cur)
+
+    def _prepare_target_transition(self, cfg):
+        target = self._target_bind(cfg) if cfg.get('enabled') else None
+        if target != self._dp_bound_target:
+            self._dp_running = False
+            self._dp_bound_target = None
+        return target
+
+    def _push_dataplane(self, cfg, *, config_ver=None):
+        ver = self._config_ver if config_ver is None else config_ver
+        if ver < self._config_ver:
+            return
+        inst = getattr(self.dataplane, 'instance_id', 0)
+        target = self._prepare_target_transition(cfg)
+        payload = self._build_dataplane_payload(cfg, config_ver=ver)
+        try:
+            st = self.dataplane.post('/control/cd2-compat', payload)
+            if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
+                running = bool(st.get('running')) and (
+                    not cfg.get('enabled') or int(st.get('bound_port') or 0) == payload['listen_port']
+                )
+                self._dp_running = running
+                self._dp_instance_id = inst
+                self._dp_bound_target = target if running else None
+                self._dp_applied_ver = int(st.get('config_version') or ver) if running else 0
+                self.error = st.get('error', '')
+        except Exception as exc:
+            if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
+                already_confirmed = (
+                    self._dp_running is True
+                    and self._dp_instance_id == inst
+                    and self._dp_applied_ver >= ver
+                )
+                if not already_confirmed:
+                    self._dp_running = False
+                    self._dp_instance_id = inst
+                    self._dp_bound_target = None
+                    self._dp_applied_ver = 0
+                    self.error = str(exc)
+
+    async def aapply(self, config=None, *, config_ver=None):
+        cfg = config if config is not None else self.config()
+        ver = self._config_ver if config_ver is None else config_ver
+        if self.dataplane is not None and self.dataplane.active:
+            if ver < self._config_ver:
+                return
+            with self._lock:
+                self._stop_locked()
+            inst = getattr(self.dataplane, 'instance_id', 0)
+            target = self._prepare_target_transition(cfg)
+            payload = self._build_dataplane_payload(cfg, config_ver=ver)
+            try:
+                st = await asyncio.to_thread(self.dataplane.post, '/control/cd2-compat', payload)
+                if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
+                    running = bool(st.get('running')) and (
+                        not cfg.get('enabled') or int(st.get('bound_port') or 0) == payload['listen_port']
+                    )
+                    self._dp_running = running
+                    self._dp_instance_id = inst
+                    self._dp_bound_target = target if running else None
+                    self._dp_applied_ver = int(st.get('config_version') or ver) if running else 0
+                    self.error = st.get('error', '')
+            except Exception as exc:
+                if ver == self._config_ver and inst == getattr(self.dataplane, 'instance_id', 0):
+                    already_confirmed = (
+                        self._dp_running is True
+                        and self._dp_instance_id == inst
+                        and self._dp_applied_ver >= ver
+                    )
+                    if not already_confirmed:
+                        self._dp_running = False
+                        self._dp_instance_id = inst
+                        self._dp_bound_target = None
+                        self._dp_applied_ver = 0
+                        self.error = str(exc)
+            return
+        self.apply(cfg, config_ver=ver)
+
+    async def asave(self, settings: NovaCD2CompatSettings):
+        cfg = self.validate(settings)
+        self.store.set('nova_cd2_compat', cfg)
+        if self.playback:
+            self.playback.cancel_prefetch()
+        self._config_ver += 1
+        ver = self._config_ver
+        await self.aapply(cfg, config_ver=ver)
+        return await self.astatus()
+
     def refresh_runtime(self):
+        self._config_ver += 1
+        ver = self._config_ver
+        with self._lock:
+            if self.dataplane is not None and self.dataplane.active:
+                self._push_dataplane(self.config(), config_ver=ver)
+                return
+            if self._server is not None:
+                cfg = self.config()
+                self._server.upstream = self.effective_upstream(cfg)
+                self._server.source_roots = self.effective_source_roots(cfg)
+
+    async def arefresh_runtime(self):
+        self._config_ver += 1
+        ver = self._config_ver
+        if self.dataplane is not None and self.dataplane.active:
+            await self.aapply(self.config(), config_ver=ver)
+            return
         with self._lock:
             if self._server is not None:
                 cfg = self.config()
                 self._server.upstream = self.effective_upstream(cfg)
                 self._server.source_roots = self.effective_source_roots(cfg)
 
-    def apply(self, config=None):
+    def apply(self, config=None, *, config_ver=None):
         cfg = config if config is not None else self.config()
+        ver = self._config_ver if config_ver is None else config_ver
         with self._lock:
+            if self.dataplane is not None and self.dataplane.active:
+                self._stop_locked()
+                self._push_dataplane(cfg, config_ver=ver)
+                return
             if not cfg.get('enabled'):
                 self._stop_locked()
                 self.error = ''
@@ -365,6 +551,7 @@ class NovaCD2CompatService:
                 self._server.upstream = upstream
                 self._server.source_roots = roots
                 self._server.link_cache = self.link_cache
+                self._server.playback = self.playback
                 self.error = ''
                 return
             self._stop_locked()
@@ -375,6 +562,7 @@ class NovaCD2CompatService:
                 server.source_roots = roots
                 server.client = client
                 server.link_cache = self.link_cache
+                server.playback = self.playback
                 thread = Thread(target=server.serve_forever, name='nova-cd2-compat', daemon=True)
                 thread.start()
                 self._client = client
@@ -412,15 +600,53 @@ class NovaCD2CompatService:
         with self._lock:
             self._stop_locked()
 
-    def status(self):
-        cfg = self.config()
+    def _format_status(self, cfg, *, remote=None):
+        cfg = {**{k: v for k, v in cfg.items() if not k.startswith('_')},
+               'native_token_saved': bool(cfg.get('_native_digest')),
+               'native_account_changed': bool(cfg.get('_native_owner') and
+                                              cfg['_native_owner'] != self.store.get('cloud_cache_owner'))}
+        effective_upstream = self.effective_upstream(cfg)
+        effective_roots = list(self.effective_source_roots(cfg))
+        if remote is not None:
+            return {
+                **cfg,
+                'engine': 'go',
+                'running': bool(remote.get('running')),
+                'bound_host': remote.get('bound_host', ''),
+                'bound_port': int(remote.get('bound_port') or 0),
+                'effective_upstream': effective_upstream,
+                'effective_source_roots': effective_roots,
+                'error': remote.get('error') or self.error,
+            }
         running = bool(self._server is not None and self._thread is not None and self._thread.is_alive())
         return {
             **cfg,
+            'engine': 'python',
             'running': running,
             'bound_host': self._bound[0] if self._bound else '',
             'bound_port': self._bound[1] if self._bound else 0,
-            'effective_upstream': self.effective_upstream(cfg),
-            'effective_source_roots': list(self.effective_source_roots(cfg)),
+            'effective_upstream': effective_upstream,
+            'effective_source_roots': effective_roots,
             'error': self.error,
         }
+
+    def status(self):
+        cfg = self.config()
+        if self.dataplane is not None and self.dataplane.active:
+            try:
+                remote = self.dataplane.get('/control/status').get('cd2_compat') or {}
+                return self._format_status(cfg, remote=remote)
+            except Exception as exc:
+                self.error = f'Go 数据面通信失败：{exc}'
+        return self._format_status(cfg)
+
+    async def astatus(self):
+        cfg = self.config()
+        if self.dataplane is not None and self.dataplane.active:
+            try:
+                data = await asyncio.to_thread(self.dataplane.get, '/control/status')
+                remote = data.get('cd2_compat') or {}
+                return self._format_status(cfg, remote=remote)
+            except Exception as exc:
+                self.error = f'Go 数据面通信失败：{exc}'
+        return self._format_status(cfg)

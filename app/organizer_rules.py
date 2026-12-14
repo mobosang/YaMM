@@ -2,7 +2,7 @@ import math
 import re
 import unicodedata
 from dataclasses import dataclass, replace
-from posixpath import basename, splitext
+from posixpath import basename, dirname, splitext
 
 import yaml
 
@@ -24,10 +24,19 @@ X_EPISODE = re.compile(
     r'(?<![a-z0-9])(\d{1,2})x(\d{1,4})(?:[-~](\d{1,4}))?(?![a-z0-9])', re.I)
 CN_DIGITS = {'零': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9, '十': 10}
 SEASON = re.compile(r'(?:\bSeason[ ._-]*|\bS)(\d{1,3})(?!\d)|第\s*(\d{1,3}|[一二两三四五六七八九十]{1,3})\s*季', re.I)
+SEASON_RANGE = re.compile(r'(?:第|S)?\s*\d{1,3}\s*[-~至到]\s*(?:S)?\d{1,3}\s*季', re.I)
+SEASON_QUALITY = re.compile(r'(?:[ ._-]+(?:[248]K|\d{3,4}p|UHD|HDR|SDR|DV|HEVC|10bit))+$', re.I)
+EDITION = re.compile(r'花絮|先导片|直播回放|陪看|加更版|衍生版|幕后特辑|番外篇|'
+                     r'(?:第?[0-9一二三四五六七八九十百]+[期集话話]|(?:EP|E)\d+)[(【\[]?[上中下](?:半|部|篇|集|期|[)】\]]|$|[0-9])', re.I)
 EPISODE = re.compile(r'第\s*(\d{1,4})(?:\s*[-~到至]\s*(\d{1,4}))?\s*[集话話]|(?<![a-z0-9])(?:EP|E)[ ._-]*(\d{1,4})(?:[-~](?:EP|E)?(\d{1,4}))?(?!\d)', re.I)
 FANSUB_EPISODE = re.compile(r'(?:\s+-\s+|\[\s*)(\d{1,4})(?:v\d)?(?:\s*\]|\s+(?=\[|\(|\d{3,4}[pi]|4K|WEB|BDRip|BD|HD|END|完|$)|\s*$)', re.I)
 LEADING_NUMERIC_EP = re.compile(r'^(\d{1,4})(?:v\d)?(?:\s*$|[\s._-]+(?:\d{3,4}[pi]|4K|UHD|WEB|Blu|BD|HDR|DV|DoVi|HEVC|H\.?26[45]|AAC|DDP|FLAC|高码|国语|中字))', re.I)
 SPECIAL_EPISODE = re.compile(r'(?<![a-z0-9])(?:SP|OVA|OAD)[ ._-]*(\d{1,3})?(?![a-z0-9])', re.I)
+NUMBERED_RELEASE = re.compile(
+    r'(?P<number>[0-9]{1,3})(?:\s+(?P<caption>[^\s~\[\]][^~\[\]]*?))?'
+    r'(?P<separator>~)?\s*(?P<tags>\[[^\]]+\](?:\s*\[[^\]]+\])*)')
+EPISODE_DATE = re.compile(r'\[\d{4}[.-]\d{2}[.-]\d{2}\]')
+EXTRA_TITLE = re.compile(r'片头|片尾|预告|番外|花絮|特典|特辑|特别篇|剧场版|\b(?:NC)?(?:OP|ED|PV|MV)\d*\b', re.I)
 LEADING_TAGS = re.compile(r'^(?:\s*(?:\[[^\]]{1,48}\]|【[^】]{1,48}】))+\s*')
 TRAILING_GROUP = re.compile(r'-[A-Za-z0-9@._]{2,24}$')
 RELEASE = re.compile(
@@ -54,6 +63,8 @@ class Clues:
     season: int | None = None
     episodes: tuple[int, ...] = ()
     en_title: str = ''
+    alternatives: tuple[str, ...] = ()
+    uncertain: bool = False
 
 
 def name_key(value):
@@ -85,6 +96,32 @@ def _parse_season_num(raw):
 def _season_from(text):
     match = SEASON.search(text or '')
     return _parse_season_num(match[1] or match[2]) if match else None
+
+
+def series_directory(path, root=''):
+    """Peel off structural wrappers such as 1-6季/S01 4K, never a named show."""
+    folder = dirname(path)
+    while folder and folder != root and folder != '/':
+        label = SEASON_QUALITY.sub('', TMDB_TAG.sub('', basename(folder)).strip())
+        if not (SEASON.fullmatch(label) or SEASON_RANGE.fullmatch(label)):
+            break
+        folder = dirname(folder)
+    return folder
+
+
+def needs_edition_review(stem):
+    # Punctuation is frequently inserted into labels such as 直.播.回.放.
+    label = re.sub(r'[\s._~·-]+', '', unicodedata.normalize('NFKC', stem))
+    label = re.sub(r'[\[【](?:4K|8K|HEVC|HDR|\d{3,4}p).*$', '', label, flags=re.I)
+    return bool(EDITION.search(label))
+
+
+def release_season(title):
+    """A transfer season is only a hint for an otherwise unlabelled episode."""
+    if SEASON_RANGE.search(title):
+        return None
+    seasons = {_season_from(m[0]) for m in SEASON.finditer(title)}
+    return seasons.pop() if len(seasons) == 1 else None
 
 
 def _split_bilingual(title):
@@ -181,6 +218,22 @@ def parse_name(stem, parent='', ancestor=''):
     if len(ids) > 1:
         raise Review('文件名和目录给出了不同的 TMDB 编号')
     return Clues(title, year, 'tv' if episodes else '', next(iter(ids), None), season, episodes, en_title)
+
+
+def numbered_release_clues(stem, parent, ancestor):
+    """A show-folder hint only. A leading number alone can be part of a movie title."""
+    match = NUMBERED_RELEASE.fullmatch(unicodedata.normalize('NFKC', stem))
+    if not match or not RELEASE.match(match['tags']) or int(match['number']) in (0, 480, 720):
+        return None
+    if not match['separator'] and not EPISODE_DATE.search(match['tags']):
+        return None
+    if (YEAR.search(EPISODE_DATE.sub('', match[0])) or SEASON.search(match[0]) or EXTRA_TITLE.search(match[0])
+            or _season_from(parent) == 0 or _season_from(ancestor) == 0
+            or re.match(r'[-至到]\s*\d', match['caption'] or '')):
+        return None
+    # A release date such as [2026.03.14] belongs to the episode. Only the
+    # directory can supply the show's year, including for seasons crossing January.
+    return parse_name('E' + match['number'], parent, ancestor)
 
 
 def decode_rules(text, allowed=RULE_FAMILIES):

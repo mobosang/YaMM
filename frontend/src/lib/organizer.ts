@@ -1,0 +1,102 @@
+import { fmtTime } from "./api"
+
+export interface OrganizerLive {
+  running: {
+    profile_id: number
+    profile_name: string
+    state: "running" | "stopping"
+    pausing?: boolean
+    phase_label: string
+    elapsed: number
+    scanned: number
+    counts: { done: number; retired: number; review: number; unstable?: number }
+    current_file: string
+    current_action: string
+    directory_requests?: number
+    directory_throttle_seconds?: number
+    directory_rpc_seconds?: number
+    history_seconds?: number
+    history_skipped?: number
+    backlog_queued?: number
+    cd2_queue?: Record<"directory" | "status" | "mutation" | "receipt", { active: number; queued: number }> | null
+    pipeline?: {
+      directory_action: string
+      checking_file: string
+      checking_action?: string
+      moving_file: string
+      waiting_check: number
+      check_capacity?: number
+      waiting_move: number
+      move_capacity?: number
+      qps?: { discovery: number; checking: number; moving: number }
+      qps_limit?: number
+    } | null
+    recent: { at: number; message: string }[]
+  } | null
+  queued: { run_id: number; profile_id: number; profile_name: string }[]
+  resumable?: { profile_id: number; run_id: number; scanned: number; processed: number; message: string }[]
+}
+
+export interface OrganizerProfile {
+  id: number
+  name: string
+  source: string
+  archive: string
+  enabled: boolean
+  mode: string
+  minutes: number
+  full_scan: boolean
+  change_count: number
+  push_state: "off" | "connecting" | "listening" | "retrying"
+  poll_state: "off" | "waiting" | "ready" | "retrying"
+  trigger_label: string
+  last_trigger: string | null
+  last_scan: number | null
+  next_scan: number | null
+  run_state: string | null
+  run_message: string | null
+  pending_count: number
+  receipt_count: number
+}
+
+export function profileActivity(live: OrganizerLive, profileId: number) {
+  const liveRunning = live.running
+  const running = liveRunning?.profile_id === profileId ? liveRunning : null
+  const queuePosition = live.queued.findIndex(run => run.profile_id === profileId) + 1
+  const queued = queuePosition ? live.queued[queuePosition - 1] : null
+  const checkpoint = live.resumable?.find(run => run.profile_id === profileId)
+  return { running, queuePosition, queued, checkpoint }
+}
+
+export type ProfileActivity = ReturnType<typeof profileActivity>
+
+export function profileStatus(profile: OrganizerProfile, { running, queued, checkpoint }: ProfileActivity) {
+  if (running?.state === "stopping") return running.pausing ? "正在暂停" : "正在停止"
+  if (running) return "整理中"
+  if (queued) return "排队中"
+  if (profile.mode === "external") return "外部整理"
+  if (!profile.enabled) return "未启用"
+  if (checkpoint && profile.run_state === "paused") return "已暂停"
+  if (profile.run_state === "failed") return "上次失败"
+  if (checkpoint) return "有断点"
+  return "空闲"
+}
+
+export function nextScan(profile: OrganizerProfile, { running, queued, checkpoint }: ProfileActivity) {
+  if (profile.mode === "external") return "由 MoviePilot 调度"
+  if (!profile.enabled) return "未启用"
+  if (running?.pausing) return "等待手动继续"
+  if (profile.full_scan === false) return "已关闭"
+  if ((running || queued) && ["manual", "scheduled"].includes(profile.last_trigger ?? "")) return `本轮结束 ${profile.minutes} 分钟后`
+  if (!profile.next_scan) return checkpoint ? "等待手动继续" : "尚未安排"
+  if (profile.next_scan * 1000 <= Date.now()) return "等待调度"
+  return fmtTime(profile.next_scan)
+}
+
+export function triggerStatus(profile: OrganizerProfile) {
+  if (!profile.enabled || profile.mode === "external") return ""
+  const push = { off: "", connecting: "推送连接中", listening: "推送监听中", retrying: "推送重连中" }
+  const poll = { off: "", waiting: "等待轮询", ready: "入口轮询中", retrying: "轮询重试中" }
+  return [profile.trigger_label && `触发来源 ${profile.trigger_label}`,
+    push[profile.push_state], poll[profile.poll_state], `待核对路径 ${profile.change_count ?? 0}`].filter(Boolean).join(" · ")
+}

@@ -1,4 +1,5 @@
 import asyncio
+import os
 import tempfile
 import time
 import unittest
@@ -14,6 +15,26 @@ from app.store import Store
 from app.cloud import Cloud, CloudError, TaskFailed
 from app.worker import Worker
 from app.telegram import Telegram
+from app.version import display_version
+
+
+class VersionTests(unittest.TestCase):
+    def test_display_version_uses_build_ref_and_shanghai_date(self):
+        ref = '081cf380c2a64db4635949b9aedf8884bc895ac7 2026-12-07T17:00:00+00:00'
+        with patch.dict(os.environ, {'APP_VERSION': 'v1.1', 'YAMM_BUILD_REF': ref}):
+            self.assertEqual(display_version(), '2026-12-08-v1.1-081cf38')
+
+    def test_display_version_uses_archive_ref_with_plain_version_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build_ref_file = Path(tmp) / 'build_ref.txt'
+            with (patch('app.version.BUILD_REF_FILE', build_ref_file),
+                  patch.dict(os.environ, {'APP_VERSION': 'v1.1', 'YAMM_BUILD_REF': ''})):
+                self.assertEqual(display_version(), 'v1.1')
+                build_ref_file.write_text('$Format:%H %cI$\n', encoding='utf-8')
+                self.assertEqual(display_version(), 'v1.1')
+                build_ref_file.write_text('1a16fe94733f720bff0223ca94ad95bf8e5dad02 2026-12-08T19:45:00+08:00\n',
+                                          encoding='utf-8')
+                self.assertEqual(display_version(), '2026-12-08-v1.1-1a16fe9')
 
 
 class ExtractTests(unittest.TestCase):
