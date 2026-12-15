@@ -140,7 +140,7 @@ export function AppShell({ page, onPageChange, state, onOpenManualShare, childre
   const counts = state?.counts || {}
   const attentionCount = (counts.failed || 0) + (counts.uncertain || 0)
   const tgOnline = state?.telegram?.state === "connected" || state?.telegram?.state === "authorized"
-  const cloudConfigured = Boolean(state?.cloud?.configured)
+  const cloudConfigured = Boolean(state?.cloud?.configured && !state?.cloud?.expired)
   const currentSkin = SKINS.find((s) => s.id === skin) || SKINS[1]
 
   const navContent = (isMobile = false) => (
@@ -226,7 +226,7 @@ export function AppShell({ page, onPageChange, state, onOpenManualShare, childre
           <div className="flex items-center justify-between px-2 py-0.5 text-xs text-muted-foreground">
             <span>光鸭云盘</span>
             <Badge variant={cloudConfigured ? "success" : "warning"} dot>
-              {cloudConfigured ? "已授权" : "未登录"}
+              {state?.cloud?.expired ? "需重新扫码" : cloudConfigured ? "已授权" : "未登录"}
             </Badge>
           </div>
         </div>

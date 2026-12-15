@@ -40,6 +40,7 @@ type Config struct {
 	NovaAPIKey      string   `json:"nova_api_key"`
 	DirectPrefixes  []string `json:"direct_prefixes"`
 	ConfigVersion   uint64   `json:"config_version,omitempty"`
+	Edge115Socket   string   `json:"edge115_socket,omitempty"`
 	StartupPort     int      `json:"startup_port,omitempty"`
 	ProbeToken      string   `json:"probe_token,omitempty"`
 }
@@ -74,6 +75,7 @@ type cacheEntry struct {
 
 type snapshot struct {
 	trace       *playTrace
+	edge115     *edgeTransport
 	startup     *startupCache
 	generation  uint64
 	defaultBase string
@@ -632,6 +634,9 @@ func (s *Service) handleProxy(w http.ResponseWriter, r *http.Request) {
 			http.Error(rw, "Upstream unavailable", http.StatusBadGateway)
 		},
 	}
+	if !entry.direct && snap.edge115 != nil && edgeEligible(r) {
+		proxy.Transport = snap.edge115
+	}
 	accelerate := snap.startup != nil && kind != "" && r.Method != http.MethodHead
 	if trace != nil || accelerate {
 		proxy.ModifyResponse = func(resp *http.Response) error {
@@ -695,6 +700,7 @@ func (s *Service) resetStartup(cfg Config) {
 
 func sameRouterConfig(a, b Config) bool {
 	return a.Enabled == b.Enabled &&
+		a.Edge115Socket == b.Edge115Socket &&
 		a.StartupPort == b.StartupPort &&
 		a.ProbeToken == b.ProbeToken &&
 		a.ListenHost == b.ListenHost &&
@@ -727,6 +733,7 @@ func (s *Service) UpdateConfig(cfg Config) error {
 		}
 	}
 	normCfg := Config{
+		Edge115Socket:   cfg.Edge115Socket,
 		StartupPort:     cfg.StartupPort,
 		ProbeToken:      cfg.ProbeToken,
 		Enabled:         cfg.Enabled,
@@ -770,6 +777,13 @@ func (s *Service) UpdateConfig(cfg Config) error {
 	if changed || startupChanged {
 		clear(s.cache)
 		s.snap.generation++
+	}
+	if s.snap.edge115 != nil && (!cfg.Enabled || s.snap.edge115.path != cfg.Edge115Socket) {
+		s.snap.edge115.local.CloseIdleConnections()
+		s.snap.edge115 = nil
+	}
+	if cfg.Enabled && s.snap.edge115 == nil && cfg.Edge115Socket != "" {
+		s.snap.edge115 = newEdgeTransport(cfg.Edge115Socket, s.transport)
 	}
 	s.snap.defaultBase = defaultBase
 	s.snap.directBase = directBase

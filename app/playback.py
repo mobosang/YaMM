@@ -462,7 +462,10 @@ class PlaybackLinks:
                                             wire.CloudDriveFile, timeout=5, paths=(path,), before_send=verify)
         except DriveError as exc:
             if exc.grpc_code in ('UNAUTHENTICATED', 'PERMISSION_DENIED'):
-                raise LinkError('NovaEmby 令牌无 CD2 路径查询权限', 403) from None
+                self.cloud.path_error = ('CD2 路径查询身份认证失败（UNAUTHENTICATED）'
+                                         if exc.grpc_code == 'UNAUTHENTICATED' else
+                                         'CD2 拒绝路径查询（PERMISSION_DENIED）')
+                raise LinkError(self.cloud.path_error, 403) from None
             raise LinkError('CD2 查询额外目录文件 ID 失败', 502) from None
         verify()
         if row is None:
@@ -472,6 +475,7 @@ class PlaybackLinks:
                 or not row.id.isascii() or not row.id.isdigit() or not row.id.strip('0')
                 or row.CloudAPI.name.strip().casefold() not in ('光鸭云盘', 'guangyapan')):
             raise LinkError('CD2 返回的光鸭路径或文件身份不匹配', 409)
+        self.cloud.path_error = ''
         modified = row.writeTime.ToJsonString() if row.HasField('writeTime') else ''
         identity = source.owner, row.id, json.dumps([row.id, row.size, modified])
         if len(self.external_ids) >= MAX_EXTERNAL_IDS:
@@ -648,7 +652,20 @@ class PlaybackLinks:
                             if self.cloud.next_request_at > time.monotonic() + 13:
                                 raise LinkError('光鸭接口退避中，请稍后重试', 503)
 
-                            response, ttl = await self.native_fetch(identity, verify, prefetch)
+                            try:
+                                response, ttl = await self.native_fetch(identity, verify, prefetch)
+                            except CloudError as exc:
+                                if not exc.login or prefetch or not upstream:
+                                    raise
+                                verify()
+                                # Same caller and exact allowed path only. No native cache or P2 binding.
+                                provider = 'cd2'
+                                response, ttl = await self.cd2_fetch(upstream, body, headers)
+                                verify()
+                                if not ttl:
+                                    raise LinkError('光鸭登录过期，CD2 回退未取得有效直链')
+                                result, reason = 'fetch', '光鸭登录过期，已回退 CD2'
+                                return response
                         else:
                             response, ttl = await self.cd2_fetch(upstream, body, headers, prefetch=prefetch)
                         if not ttl:

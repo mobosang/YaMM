@@ -49,7 +49,7 @@ export function CloudPage({
       <div>
         <h1 className="text-xl font-semibold tracking-tight">光鸭云盘</h1>
         <p className="text-[13px] text-muted-foreground mt-0.5">
-          管理光鸭云盘扫码授权、默认保存目录以及 CD2 挂载根路径别名。
+          原账号重新扫码并验证通过后，保留原生取链设置，排队转存自动继续。换号或无法确认身份时，旧任务不会转入新账号。
         </p>
       </div>
 
@@ -58,10 +58,10 @@ export function CloudPage({
           <CardHeader>
             <div>
               <CardTitle>账号授权与保存位置</CardTitle>
-              <CardDescription>登录凭据保存在本地数据目录，过期时自动尝试续期</CardDescription>
+              <CardDescription>到期前 5 分钟尝试续期，授权失效时通知 Telegram 收藏夹</CardDescription>
             </div>
-            <Badge variant={cloud.configured ? "success" : "warning"} dot>
-              {cloud.configured ? "已登录" : "未登录"}
+            <Badge variant={cloud.configured && !cloud.expired ? "success" : "warning"} dot>
+              {cloud.expired ? "需重新扫码" : cloud.configured ? "已登录" : "未登录"}
             </Badge>
           </CardHeader>
 

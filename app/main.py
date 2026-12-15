@@ -214,7 +214,7 @@ async def lifespan(app):
             elif rt_running:
                 await app.state.nova_router.apply(rt_cfg, config_ver=rt_ver_now)
 
-    tasks = [asyncio.create_task(tg.run()), asyncio.create_task(app.state.worker.run()),
+    tasks = [asyncio.create_task(cloud.monitor_auth(tg)), asyncio.create_task(tg.run()), asyncio.create_task(app.state.worker.run()),
              asyncio.create_task(app.state.organizer.run()), asyncio.create_task(app.state.organizer_traffic.run()),
              asyncio.create_task(app.state.organizer_retirement.run()), asyncio.create_task(app.state.strm.run()),
              asyncio.create_task(app.state.dataplane.supervise(recover_dataplane, on_check=reconcile_dataplane))]
@@ -321,7 +321,8 @@ async def state():
         'guangya_mount': store.guangya_mount(),
         'telegram': {'state': tg.state, 'error': tg.error, 'configured': bool(store.get('telegram')),
                      'qr': qr_image(tg.qr_url), 'proxy': tg.proxy_info()},
-        'cloud': {'configured': bool(store.get('cloud_token')), 'error': cloud.login_error, **app.state.cloud_qr},
+        'cloud': {'configured': bool(store.get('cloud_token')), 'error': cloud.login_error, 'expired': cloud.login_expired,
+                  'path_error': cloud.path_error, **app.state.cloud_qr},
         'target': store.get('target', {'id': '', 'name': '/'}),
         'share_size_limit_gb': store.get('share_size_limit_gb', 200),
         'daily_transfer_quota': store.transfer_quota_status(),

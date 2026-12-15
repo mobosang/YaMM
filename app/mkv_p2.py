@@ -20,6 +20,9 @@ TRACK_TYPE = 0x83
 CODEC_ID = 0x86
 CODEC_PRIVATE = 0x63A2
 CONTENT_ENCODINGS = 0x6D80
+CONTENT_ENCODING = 0x6240
+CONTENT_COMPRESSION = 0x5034
+CONTENT_COMP_ALGO = 0x4254
 ATTACHMENT_LINK = 0x7446
 BLOCK_GROUP = 0xA0
 BLOCK = 0xA1
@@ -114,6 +117,11 @@ def font_face(data, attachment):
     return names, chars
 
 
+def _title_comment(line):
+    # Only an inert, standard ASS title comment at t=0, never a dialogue.
+    return re.fullmatch(r'Comment: *0,0:00:00\.00,0:00:00\.00,[^,]+,[^,]*,0+,0+,0+,,[^{}\\]*', line)
+
+
 def styles_for(data, a, b):
     require(0 < b-a <= MIB)
     lines = data[a:b].decode('utf-8-sig').splitlines()
@@ -139,7 +147,11 @@ def styles_for(data, a, b):
         elif section == '[v4+ styles]':
             require(not line or line.startswith(';'))
         elif section == '[events]':
-            require(not line or line.startswith(('Format:', ';')))
+            if line.startswith('Format:'):
+                formatted = [s.strip() for s in line[7:].split(',')] == [
+                    'Layer', 'Start', 'End', 'Style', 'Name', 'MarginL', 'MarginR', 'MarginV', 'Effect', 'Text']
+            else:
+                require(not line or line.startswith(';') or (formatted and _title_comment(line)))
     require(styles)
     return styles
 
@@ -147,6 +159,24 @@ def styles_for(data, a, b):
 def _read_uint(data, start, end):
     require(0 < end-start <= 8)
     return int.from_bytes(data[start:end], 'big')
+
+
+def _single_child(data, bounds, expected):
+    children = elements(data, *bounds)
+    tag, _, start, end = next(children)
+    require(tag == expected and next(children, None) is None)
+    return start, end
+
+
+def _check_bitmap_track(data, fields):
+    # PGS carries rendered bitmaps. Its packets and compression are kept verbatim.
+    require(CODEC_PRIVATE not in fields)
+    if CONTENT_ENCODINGS in fields:
+        encoding = _single_child(data, fields[CONTENT_ENCODINGS], CONTENT_ENCODING)
+        compression = _single_child(data, encoding, CONTENT_COMPRESSION)
+        if compression[0] != compression[1]:  # Matroska defaults to zlib (0).
+            algorithm = _single_child(data, compression, CONTENT_COMP_ALGO)
+            require(_read_uint(data, *algorithm) == 0)
 
 
 def track_styles(data, start, end):
@@ -170,7 +200,11 @@ def track_styles(data, start, end):
             video = True
         if kind == 17:
             begin, limit = fields[CODEC_ID]
-            require(data[begin:limit] == b'S_TEXT/ASS' and CONTENT_ENCODINGS not in fields)
+            codec = data[begin:limit]
+            if codec == b'S_HDMV/PGS':
+                _check_bitmap_track(data, fields)
+                continue
+            require(codec == b'S_TEXT/ASS' and CONTENT_ENCODINGS not in fields)
             subtitles[number] = styles_for(data, *fields[CODEC_PRIVATE])
     require(video and subtitles)
     return tracks, subtitles

@@ -60,6 +60,12 @@ class Cloud:
         self.history_lock = asyncio.Lock()
         self.history_cache = {}
         self.login_error = self.proxy_error
+        self.login_expired = bool(store.get('cloud_login_expired'))
+        self.path_error = ''
+        self.next_notice = 0.0
+        self.next_refresh = 0.0
+        if self.login_expired:
+            self.login_error = '光鸭授权已失效，请重新扫码'
 
     def _next_queue(self):
         # Never starve ordinary requests. Alternate task confirmations and
@@ -159,19 +165,74 @@ class Cloud:
     def save_token(self, data, new_session=False):
         if not data.get('access_token') or not data.get('refresh_token'):
             raise CloudError('扫码授权返回缺少令牌')
-        self.store.save_cloud_token({**data, 'expires_at': time.time() + int(data.get('expires_in', 3600))}, new_session)
+        value = {**data, 'expires_at': time.time() + int(data.get('expires_in', 3600))}
+        if self.store.save_cloud_token(value, new_session) is False:
+            self.expire_login()
+            raise CloudError(self.login_error, login=True)
         self.login_error = ''
+        self.login_expired = False
+        self.next_notice = self.next_refresh = 0.0
 
-    async def token(self, force=False):
+    def expire_login(self):
+        if not self.login_expired:
+            self.login_expired = True
+            self.login_error = '光鸭授权已失效，请重新扫码'
+            self.store.set('cloud_login_expired', True)
+
+    async def check_auth(self, tg):
+        token = self.store.get('cloud_token')
+        if not token:
+            return
+        now = time.monotonic()
+        if (not self.login_expired and token.get('expires_at', 0) <= time.time() + 300
+                and not self.busy() and now >= self.next_refresh):
+            self.next_refresh = now + 60
+            try:
+                await self.token(lead=300)
+            except (CloudError, httpx.HTTPError):
+                pass  # A transport failure is not evidence of expired authorization.
+        if (not self.login_expired or not tg or tg.state != 'connected'
+                or time.monotonic() < self.next_notice or self.store.get('cloud_alert_sent')):
+            return
+        self.next_notice = time.monotonic() + 300
+        owner = self.store.get('cloud_cache_owner')
+        async with asyncio.timeout(12):
+            await tg.client.send_message('me', 'YaMM 光鸭授权已失效。请在「光鸭云盘」使用原账号重新扫码。验证为同一账号后，排队任务将自动继续。')
+        if self.login_expired and owner == self.store.get('cloud_cache_owner'):
+            self.store.set('cloud_alert_sent', True)
+
+    async def monitor_auth(self, tg):
+        while True:
+            try:
+                await self.check_auth(tg)
+            except Exception:
+                # Never log provider bodies or Telegram session details.
+                import logging
+                logging.getLogger(__name__).warning('光鸭授权检查或通知暂时失败，稍后重试')
+            await asyncio.sleep(30)
+
+    async def token(self, force=False, *, lead=60):
         async with self.lock:
             token = self.store.get('cloud_token')
             if not token:
                 raise CloudError('请先扫码登录光鸭云盘', login=True)
-            if force or token['expires_at'] < time.time() + 60:
-                data = await self.raw(ACCOUNT + '/auth/token', {
-                    'client_id': CLIENT_ID, 'grant_type': 'refresh_token', 'refresh_token': token['refresh_token']})
+            if self.login_expired:
+                raise CloudError(self.login_error, login=True)
+            if force or token['expires_at'] <= time.time() + lead:
+                if not token.get('refresh_token'):
+                    self.expire_login()
+                    raise CloudError(self.login_error, login=True)
+                try:
+                    data = await self.raw(ACCOUNT + '/auth/token', {
+                        'client_id': CLIENT_ID, 'grant_type': 'refresh_token', 'refresh_token': token['refresh_token']})
+                except CloudError as exc:
+                    if exc.login:
+                        self.expire_login()
+                    raise
+                if data.get('error') in ('server_error', 'temporarily_unavailable', 'slow_down'):
+                    raise CloudError('光鸭续期服务繁忙', retryable=True)
                 if data.get('error'):
-                    self.login_error = '光鸭登录失效，请重新扫码'
+                    self.expire_login()
                     raise CloudError(self.login_error, login=True)
                 self.save_token(data)
                 token = self.store.get('cloud_token')
@@ -202,10 +263,17 @@ class Cloud:
         except CloudError as error:
             if not error.login or prefetch:
                 raise
-            token = await self.token(force=True)
+            # Another request may have renewed this session while we waited.
+            current = self.store.get('cloud_token') or {}
+            token = await self.token(force=current.get('access_token', token) == token)
             if owner and self.store.get('cloud_cache_owner') != owner:
                 raise CloudError('光鸭账号已切换，不能重发转存' if url != DOWNLOAD_API else '光鸭账号已切换')
-            body = await self.raw(url, payload, token, **options)
+            try:
+                body = await self.raw(url, payload, token, **options)
+            except CloudError as exc:
+                if exc.login and (self.store.get('cloud_token') or {}).get('access_token') == token:
+                    self.expire_login()
+                raise
         return check(body).get('data')
 
     async def qr(self):
@@ -294,13 +362,16 @@ class Cloud:
     async def history_files(self, parent):
         # Only previews may use stale listings. Deletion preflight always reads fresh data.
         async with self.history_lock:
-            cached = self.history_cache.get(parent)
+            key = (self.store.get('cloud_cache_owner'), parent)
+            cached = self.history_cache.get(key)
             if cached and time.monotonic() - cached[0] < 300:
                 return cached[1]
             rows = await self.pages('/file/get_file_list', {'parentId': parent})
             if len(self.history_cache) >= 8:
                 self.history_cache.pop(next(iter(self.history_cache)))
-            self.history_cache[parent] = (time.monotonic(), rows)
+            if key[0] != self.store.get('cloud_cache_owner'):
+                raise CloudError('光鸭账号已切换，请重新读取目录')
+            self.history_cache[key] = (time.monotonic(), rows)
             return rows
 
     async def share_size(self, share_id):

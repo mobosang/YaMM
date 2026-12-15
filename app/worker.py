@@ -115,6 +115,14 @@ class Worker:
                 self.store.update_job(jid, cleanup_plan=json.dumps(plan, ensure_ascii=False),
                                       cleanup_folder='', cleanup_name='', cleanup_targets='')
         except (CloudError, httpx.HTTPError) as error:
+            if (isinstance(error, CloudError) and error.login and self.store.get('cloud_login_expired')
+                    and job.get('transfer_owner') and job['transfer_owner'] == self.store.get('cloud_cache_owner')
+                    and job.get('transfer_bytes') is None and not job.get('completed_at')
+                    and not job.get('cleanup_folder') and not job.get('cleanup_task')):
+                # No submission or quota reservation yet. Keep the original owner and retry budget.
+                self.store.update_job(jid, status='queued', attempts=job['attempts'],
+                                      error='等待光鸭原账号重新授权，尚未提交转存')
+                return
             retryable = isinstance(error, httpx.HTTPError) or error.retryable
             retry = retryable and attempts < 3
             reason = str(error) if isinstance(error, CloudError) else '网络连接失败或超时'
@@ -236,7 +244,7 @@ class Worker:
         last_cleanup_check = None
         preferred_status = 'queued'
         while True:
-            if self.store.get('cloud_token'):
+            if self.store.get('cloud_token') and not self.store.get('cloud_login_expired'):
                 async with self.cloud.operation_lock:
                     if not await self.directory_clear.step():
                         jobs = self.next_jobs(preferred_status)

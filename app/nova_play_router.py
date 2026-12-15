@@ -418,6 +418,7 @@ def create_app(
 class NovaPlayRouterSettings(BaseModel):
     enabled: bool = Field(default=False, strict=True)
     startup_acceleration: bool = Field(default=True, strict=True)
+    startup_115: bool = Field(default=False, strict=True)
     listen_host: str = Field(default='0.0.0.0', max_length=255)
     listen_port: int = Field(default=29991, ge=1024, le=65535, strict=True)
     default_upstream: str = Field(default='', max_length=2048)
@@ -438,6 +439,8 @@ class NovaPlayRouterService:
         self._task = None
         self._runtime = None
         self._bound = None
+        from .edge115_service import Edge115Service
+        self.edge115 = Edge115Service()
         self._config_ver = 1
         self._dp_running = None
         self._dp_instance_id = None
@@ -523,6 +526,11 @@ class NovaPlayRouterService:
         else:
             cfg['nova_api_key'] = current.get('nova_api_key', '')
         cfg['extra_direct_prefixes'] = list(normalize_prefixes(cfg['extra_direct_prefixes']))
+        if cfg['startup_115']:
+            from urllib.parse import urlsplit
+            upstream = urlsplit(cfg['default_upstream'])
+            if upstream.path.strip('/') or upstream.query or upstream.fragment or upstream.username is not None:
+                raise ValueError('115 加速需要 ResourceTool 的根地址，请移除路径、凭据和查询参数')
         if cfg['enabled']:
             if not cfg['default_upstream']:
                 raise ValueError('启用播放分流前请填写默认上游地址（如 115 / resource-tool）')
@@ -549,6 +557,7 @@ class NovaPlayRouterService:
             startup_port = self.playback.port
         return {
             'startup_port': startup_port,
+            'edge115_socket': self.edge115.endpoint(cfg),
             'probe_token': getattr(self.playback, 'probe_token', '') if startup_port else '',
             'enabled': bool(cfg.get('enabled')),
             'listen_host': host,
@@ -669,6 +678,7 @@ class NovaPlayRouterService:
                 return
             async with self._lock:
                 await self._stop_locked()
+                await self.edge115.configure(cfg, self.store)
             if ver < self._config_ver:
                 return
             inst = getattr(self.dataplane, 'instance_id', 0)
@@ -700,6 +710,7 @@ class NovaPlayRouterService:
                         self.error = str(exc)
             return
         async with self._lock:
+            await self.edge115.stop()
             if not cfg.get('enabled'):
                 await self._stop_locked()
                 self.error = ''
@@ -771,9 +782,11 @@ class NovaPlayRouterService:
     async def stop(self):
         async with self._lock:
             await self._stop_locked()
+            await self.edge115.stop()
 
     def _format_status(self, cfg, *, remote=None):
         public = {k: v for k, v in cfg.items() if k != 'nova_api_key'}
+        public['startup_115_running'] = bool(remote and remote.get('running') and self.edge115.endpoint(cfg))
         effective_direct = self.effective_direct_upstream(cfg)
         effective_prefixes = list(self.effective_prefixes(cfg))
         if remote is not None:

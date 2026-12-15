@@ -156,6 +156,18 @@ export function App() {
         state={state}
         onOpenManualShare={() => setManualOpen(true)}
       >
+        {state?.cloud?.expired && (
+          <div role="alert" className="mb-4 rounded-xl border border-red-300 bg-red-50 p-4 text-sm text-red-900">
+            光鸭授权已失效。播放时将尝试 CD2 取链，转存和原生清理仍需重新授权。
+            <a className="ml-2 font-medium underline" href="#cloud">重新扫码</a>
+            <p className="mt-1">原账号验证通过后自动恢复排队转存，无需重新保存原生取链设置。</p>
+          </div>
+        )}
+        {state?.cloud?.path_error && (
+          <div role="alert" className="mb-4 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900">
+            最近一次额外目录查询失败。{state.cloud.path_error}。请先检查 CD2 中的光鸭挂载是否需要重新登录，再核对 NovaEmby 调用令牌和 FindFileByPath 权限。
+          </div>
+        )}
         {page === "overview" && (
           <OverviewPage
             state={state}

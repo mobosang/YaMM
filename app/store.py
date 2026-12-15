@@ -429,15 +429,26 @@ class Store(NameMemory):
         return None
 
     def save_cloud_token(self, value, new_session=False):
-        # Retired-file cleanup uses the account identifier to guard against account changes.
+        # Only a provider-issued, exact subject match can carry bindings across QR sessions.
         with self.db:
+            previous = (self.get('cloud_token') or {}).get('sub')
+            subject = value.get('sub')
+            same = isinstance(previous, str) and bool(previous.strip()) and previous == previous.strip() and previous == subject
+            if not new_session and previous:
+                if 'sub' not in value:
+                    value = {**value, 'sub': previous}
+                elif not same:
+                    return False
+            owner = self.get('cloud_cache_owner')
             self.db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', ('cloud_token', json.dumps(value)))
-            if new_session or not self.get('cloud_cache_owner'):
+            self.db.execute("DELETE FROM settings WHERE key IN ('cloud_login_expired','cloud_alert_sent')")
+            if not owner or (new_session and not same):
                 owner = secrets.token_hex(16)
                 self.db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)',
                                 ('cloud_cache_owner', json.dumps(owner)))
                 # Jobs accepted before the first login bind once, never on a later switch.
                 self.db.execute("UPDATE jobs SET transfer_owner=? WHERE transfer_owner='' AND status='queued'", (owner,))
+        return True
 
     def transfer_title(self, profile_id, path, root):
         """Only use a successful receipt for this exact file or an ancestor inside this profile."""

@@ -29,6 +29,7 @@ export function MediaPage() {
   const [routerForm, setRouterForm] = React.useState({
     enabled: false,
     startup_acceleration: true,
+    startup_115: false,
     listen_host: "0.0.0.0",
     listen_port: 29991,
     default_upstream: "",
@@ -77,6 +78,7 @@ export function MediaPage() {
         setRouterForm({
           enabled: Boolean(r.enabled),
           startup_acceleration: r.startup_acceleration !== false,
+          startup_115: r.startup_115 === true,
           listen_host: r.listen_host || "0.0.0.0",
           listen_port: r.listen_port || 29991,
           default_upstream: r.default_upstream || "",
@@ -354,6 +356,24 @@ export function MediaPage() {
                 checked={routerForm.auto_sync_strm_prefixes}
                 onCheckedChange={(v) => setRouterForm((f) => ({ ...f, auto_sync_strm_prefixes: v }))}
               />
+            </div>
+
+            <div className="flex flex-col gap-2 rounded-lg bg-muted/50 p-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium">115 起播加速</span>
+                <Switch
+                  aria-label="115 起播加速"
+                  checked={routerForm.startup_115}
+                  onCheckedChange={(v) => setRouterForm((f) => ({ ...f, startup_115: v }))}
+                />
+              </div>
+              <p className="text-muted-foreground leading-relaxed">
+                默认上游请填写 ResourceTool 直连地址。启用后由 Go 分流复用本机文件头、索引和续播片段，并预读后两集。
+                关闭后直接走默认上游，保留磁盘缓存。此开关不影响光鸭。
+              </p>
+              {status?.play_router?.startup_115 && (
+                <span role="status">{status.play_router.startup_115_running ? "115 加速运行中" : "115 加速未运行，走默认上游"}</span>
+              )}
             </div>
 
             <div className="flex flex-col gap-2 rounded-lg bg-muted/50 p-3 text-xs">
