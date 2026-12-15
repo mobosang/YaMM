@@ -1,3 +1,4 @@
+import asyncio
 import tempfile
 import unittest
 from unittest.mock import AsyncMock
@@ -108,3 +109,34 @@ class ReauthorizeTests(unittest.IsolatedAsyncioTestCase):
             self.store.update_job(self.jid, status=status, error='not a login failure')
             self.cloud.save_token(self.token, new_session=True)
             self.assertEqual(self.job()['status'], status)
+
+    async def test_simultaneous_unauthorized_rechecks_token_inside_lock(self):
+        ready = asyncio.Event()
+        count = 0
+
+        async def raw(url, payload, token=''):
+            nonlocal count
+            if not token:
+                count += 1
+                await asyncio.sleep(0)
+                return dict(self.token, access_token='fresh')
+            if token == 'fixture':
+                if ready.is_set():
+                    raise CloudError('expired', login=True)
+                ready.set()
+                await asyncio.sleep(0)
+                raise CloudError('expired', login=True)
+            return {'data': 'ok'}
+
+        self.cloud.raw = raw
+        await asyncio.gather(*(self.cloud.call('/example', {}) for _ in range(2)))
+        self.assertEqual(count, 1)
+
+    async def test_refresh_explicit_invalid_subject_cannot_replace_login(self):
+        for invalid in (None, ''):
+            self.cloud.save_token(self.token, new_session=True)
+            self.cloud.raw = AsyncMock(return_value=dict(self.token, sub=invalid))
+            with self.assertRaises(CloudError):
+                await self.cloud.token(force=True)
+            self.assertTrue(self.cloud.login_expired)
+            self.assertEqual(self.store.get('cloud_token')['sub'], 'account-a')

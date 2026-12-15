@@ -68,8 +68,8 @@ class AuthRecovery(unittest.IsolatedAsyncioTestCase):
             with patch.object(fixtures.CD2, 'unary', side_effect=fixtures.DriveError('hidden',grpc_code=code)):
                 res=await self.links.resolve(fixtures.request(fixtures.EXTERNAL_VIDEO),fixtures.HEADERS)
             self.assertEqual(res[0],403)
-            self.assertIn(code,self.cloud.path_error)
-            self.assertNotIn('NovaEmby 令牌无',self.cloud.path_error)
+            self.assertIn(code,self.links.path_error)
+            self.assertNotIn('NovaEmby 令牌无',self.links.path_error)
             self.assertFalse(self.calls)
             self.assertFalse(self.cloud.login_expired)
 

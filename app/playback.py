@@ -133,9 +133,17 @@ class _PlaybackHandler(CompatHandler):
     disable_nagle_algorithm = True
     timeout = 15
 
+    def _bad_request(self):
+        # Send one complete response before closing with unread request bytes.
+        # On Windows a separate HTML error body can be lost to a TCP reset.
+        self.send_response(400)
+        self.send_header('Content-Length', '0')
+        self.send_header('Connection', 'close')
+        self.end_headers()
+
     def do_POST(self):
         if 'Transfer-Encoding' in self.headers or len(self.headers.get_all('Content-Length', [])) != 1:
-            self.send_error(400)
+            self._bad_request()
             return
         if self.path.startswith('/internal/startup/'):
             action = self.path.removeprefix('/internal/startup/')
@@ -156,7 +164,7 @@ class _PlaybackHandler(CompatHandler):
                 self.end_headers()
                 return
             if action not in ('idle', 'warm', 'stream') or self.headers['Content-Length'] != '0':
-                self.send_error(400)
+                self._bad_request()
                 return
             allowed = self.server.playback.admit_startup(action)
             self.send_response(204 if allowed else 503)
@@ -170,7 +178,7 @@ class _PlaybackHandler(CompatHandler):
             length = self.headers['Content-Length']
             if (method not in PROXY_REQUESTS or len(length) > len(str(MAX_MESSAGE_BYTES))
                     or not length.isascii() or not length.isdecimal() or not 0 < int(length) <= MAX_MESSAGE_BYTES):
-                self.send_error(400)
+                self._bad_request()
                 return
             body = self.rfile.read(int(length))
             if len(body) != int(length) or not self.server.playback.admit_proxy(method, body):
@@ -266,6 +274,7 @@ class _PlaybackServer(_ReusableThreadingHTTPServer):
 class PlaybackLinks:
     def __init__(self, service, cloud):
         self.service, self.cloud = service, cloud
+        self.path_error = ''
         self.store, self.cache = service.store, service.link_cache
         self.loop = asyncio.get_running_loop()
         self.http = httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=httpx.Timeout(12, connect=4))
@@ -462,10 +471,10 @@ class PlaybackLinks:
                                             wire.CloudDriveFile, timeout=5, paths=(path,), before_send=verify)
         except DriveError as exc:
             if exc.grpc_code in ('UNAUTHENTICATED', 'PERMISSION_DENIED'):
-                self.cloud.path_error = ('CD2 路径查询身份认证失败（UNAUTHENTICATED）'
+                self.path_error = ('CD2 路径查询身份认证失败（UNAUTHENTICATED）'
                                          if exc.grpc_code == 'UNAUTHENTICATED' else
                                          'CD2 拒绝路径查询（PERMISSION_DENIED）')
-                raise LinkError(self.cloud.path_error, 403) from None
+                raise LinkError(self.path_error, 403) from None
             raise LinkError('CD2 查询额外目录文件 ID 失败', 502) from None
         verify()
         if row is None:
@@ -475,7 +484,7 @@ class PlaybackLinks:
                 or not row.id.isascii() or not row.id.isdigit() or not row.id.strip('0')
                 or row.CloudAPI.name.strip().casefold() not in ('光鸭云盘', 'guangyapan')):
             raise LinkError('CD2 返回的光鸭路径或文件身份不匹配', 409)
-        self.cloud.path_error = ''
+        self.path_error = ''
         modified = row.writeTime.ToJsonString() if row.HasField('writeTime') else ''
         identity = source.owner, row.id, json.dumps([row.id, row.size, modified])
         if len(self.external_ids) >= MAX_EXTERNAL_IDS:

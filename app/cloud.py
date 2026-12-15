@@ -1,6 +1,7 @@
 """Guangya protocol adapter. See docs/INTEGRATION.md for evidence and limits."""
 import asyncio
 import json
+import logging
 import time
 from collections import deque
 import httpx
@@ -61,7 +62,6 @@ class Cloud:
         self.history_cache = {}
         self.login_error = self.proxy_error
         self.login_expired = bool(store.get('cloud_login_expired'))
-        self.path_error = ''
         self.next_notice = 0.0
         self.next_refresh = 0.0
         if self.login_expired:
@@ -207,17 +207,19 @@ class Cloud:
                 await self.check_auth(tg)
             except Exception:
                 # Never log provider bodies or Telegram session details.
-                import logging
                 logging.getLogger(__name__).warning('光鸭授权检查或通知暂时失败，稍后重试')
             await asyncio.sleep(30)
 
-    async def token(self, force=False, *, lead=60):
+    async def token(self, force=False, *, lead=60, stale_token=None):
         async with self.lock:
             token = self.store.get('cloud_token')
             if not token:
                 raise CloudError('请先扫码登录光鸭云盘', login=True)
             if self.login_expired:
                 raise CloudError(self.login_error, login=True)
+            # Recheck under the lock after any concurrent refresh has finished.
+            if stale_token is not None:
+                force = token['access_token'] == stale_token
             if force or token['expires_at'] <= time.time() + lead:
                 if not token.get('refresh_token'):
                     self.expire_login()
@@ -264,8 +266,7 @@ class Cloud:
             if not error.login or prefetch:
                 raise
             # Another request may have renewed this session while we waited.
-            current = self.store.get('cloud_token') or {}
-            token = await self.token(force=current.get('access_token', token) == token)
+            token = await self.token(stale_token=token)
             if owner and self.store.get('cloud_cache_owner') != owner:
                 raise CloudError('光鸭账号已切换，不能重发转存' if url != DOWNLOAD_API else '光鸭账号已切换')
             try:

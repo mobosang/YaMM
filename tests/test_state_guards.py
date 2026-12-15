@@ -290,8 +290,8 @@ class TransferGuards(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(cloud.http.aclose)
         self.store.set('cloud_cache_owner', 'A')
 
-        async def token(force=False):
-            if force:
+        async def token(force=False, *, stale_token=None):
+            if force or stale_token is not None:
                 self.store.set('cloud_cache_owner', 'B')
             return self.store.get('cloud_cache_owner')
 
