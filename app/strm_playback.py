@@ -29,7 +29,7 @@ class PlaybackTarget:
             return None
         return target
 
-    def __init__(self, strm: Strm, source: ProbeSource, entry, row):
+    def __init__(self, strm: Strm, source: ProbeSource, entry, row, *, cached_only=False):
         self.strm = strm
         self.om = strm.om
         self.item = row
@@ -44,7 +44,11 @@ class PlaybackTarget:
         self.locations = catalog.locations(self.rel)
         self.sidecar = self.locations['mediainfo']
         self.original = None
-        self.key = strm.om_key(entry, catalog)
+        self.cached_only = cached_only
+        self.key = (self.om.stored_key(*entry.optical_hash, entry.size) if cached_only
+                    else strm.om_key(entry, catalog))
+        if not self.key:
+            raise Review('缺少已验证的 OM 文件记录')
         self.local_partial = json.loads(row['probe_result'] or '{}').get('metadataIncomplete') is True
         self._reload()
         self.data = None
@@ -141,6 +145,8 @@ class PlaybackTarget:
             # A completed probe may produce the same bytes as a partial one.
             # Only a cache reuse can omit the OM completeness update.
             stored = not result and self.data == self.cached and digest == self.manifest.get('mediainfo')
+            if self.cached_only and not stored:
+                return 'stale'
             committed = strm.commit_playback_export(
                 self.item, self.key, self.manifest, new_media=None if stored else self.data,
                 entry=self.entry, result=result, artifacts={**self.owned, self.sidecar: digest},

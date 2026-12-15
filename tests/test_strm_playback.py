@@ -15,7 +15,7 @@ import httpx
 
 from app.mkv_p2 import Analysis
 from app.cd2 import DriveError, Entry
-from app.cloud import CloudError
+from app.cloud import Cloud, CloudError, DOWNLOAD_API
 from app.om_cache import OMCache
 from app.om_remote import OMRemote
 from app.playback import PlaybackLinks
@@ -23,10 +23,65 @@ from app.playback_probes import POLICIES, PlaybackProbes
 from app.playback_ranges import ByteSpan, PlaybackRanges
 from app.strm import Exports, ReadOptions
 from app.strm_metadata import Probe, ProbeResult, mediainfo
+from app.strm_reconcile import candidates, reconcile, CHANGED
 from tests.test_strm import FILE, SOURCE, STREAM, StrmTestCase
 
 
 class PlaybackProbeTests(StrmTestCase):
+    async def renamed_review(self):
+        q, entry, source, sig = await self.pending_media()
+        q.offer('progress', source, (), sig)
+        await q.task
+        self.assertEqual(q.counts['completed'], 1)
+        self.strm.probe.read.reset_mock()
+        self.drive.stat.reset_mock()
+        self.store.execute("UPDATE strm_items SET fingerprint=?", (json.dumps(['123', entry.size, 'new']),))
+        self.store.execute("""INSERT INTO organizer_files
+            (scope,source,file_id,size,modified,state,destination,plan,created,updated)
+            VALUES ('scope','old','123',?,'old','done',?,'{}',1,2)""", (entry.size, entry.path))
+        self.store.execute("""INSERT INTO strm_items(plan_id,source,state,probe_status,probe_key,message,updated)
+            VALUES (?,?,'review','link_error',?,?,1)""", (self.plan, SOURCE + '/old.mkv',
+            json.dumps([['123', entry.size, 'old'], 10, True]), CHANGED))
+        return candidates(self.store)[0], (self.out / FILE).with_name('作品.1080p-mediainfo.json')
+
+    async def test_retire_renamed_review_is_idempotent_and_local(self):
+        old, side = await self.renamed_review()
+        before = side.stat().st_mtime_ns
+        self.assertEqual(reconcile(self.strm, old), 'retired')
+        self.assertIsNone(reconcile(self.strm, old))
+        self.assertEqual(candidates(self.store), [])
+        self.assertEqual(before, side.stat().st_mtime_ns)
+        self.strm.probe.read.assert_not_awaited()
+        self.drive.stat.assert_not_awaited()
+
+    async def test_restore_only_media_across_corrected_tmdb_identity(self):
+        old, side = await self.renamed_review()
+        data = side.read_bytes()
+        side.unlink()
+        om = self.strm.om
+        with om.db:
+            om.db.execute("""UPDATE om_entries SET identity='["movie",456,null,[]]'""")
+        before = om.db.execute('SELECT identity,assets FROM om_entries').fetchone()
+        self.assertEqual(reconcile(self.strm, old), 'restored')
+        self.assertEqual(data, side.read_bytes())
+        self.assertEqual(before, om.db.execute('SELECT identity,assets FROM om_entries').fetchone())
+        self.drive.stat.assert_not_awaited()
+        self.strm.probe.read.assert_not_awaited()
+
+    async def test_retain_review_on_manual_edit_or_ambiguous_receipt(self):
+        old, side = await self.renamed_review()
+        data = side.read_bytes()
+        side.write_bytes(b'manual')
+        self.assertIsNone(reconcile(self.strm, old))
+        self.assertEqual(side.read_bytes(), b'manual')
+        side.write_bytes(data)
+        self.store.execute("""INSERT INTO organizer_files
+            (scope,source,file_id,size,modified,state,destination,plan,created,updated)
+            SELECT scope,'another',file_id,size,modified,state,'other',plan,created,updated
+            FROM organizer_files WHERE file_id='123'""")
+        self.assertIsNone(reconcile(self.strm, old))
+        self.assertEqual(candidates(self.store), [old])
+
     async def test_probe_native_first_only_for_bound_drive_and_owner(self):
         cfg = dict(enabled=True, link_provider='native', _native_owner='owner')
         self.store.set('cloud_cache_owner', 'owner')
@@ -45,7 +100,7 @@ class PlaybackProbeTests(StrmTestCase):
         self.assertEqual((await probe.resolve_link(self.drive, entry, 100))['Url'], 'https://a.guangyacdn.com/movie')
         self.drive.download_link.assert_not_awaited()
         self.assertEqual(cloud.download_link.await_args.args[:2], ('123', 'owner'))
-        self.assertIs(cloud.download_link.await_args.args[-1], True)
+        self.assertTrue(cloud.download_link.await_args.kwargs['probe'])
         cloud.download_link.side_effect = CloudError('expired', login=True)
         self.assertIn('fallback', (await probe.resolve_link(self.drive, entry, 100))['Url'])
         self.store.set('cloud_cache_owner', 'changed')
@@ -67,13 +122,36 @@ class PlaybackProbeTests(StrmTestCase):
         entry = Entry(SOURCE + '/' + FILE, '123', size=1234, optical_hash=(3, 'a'*40))
         play.wait_prefetch_slot = AsyncMock(return_value=True)
         self.assertIsNotNone(await play.probe_link(self.drive, entry))
-        play.wait_prefetch_slot.assert_awaited_once()
-        async def switch():
+        play.wait_prefetch_slot.assert_not_awaited()
+        async def switch(*args, **kwargs):
             self.store.set('cloud_cache_owner', 'another')
-            return True
-        play.wait_prefetch_slot.side_effect = switch
+            args[2]()
+        cloud.download_link.side_effect = switch
         self.assertIsNone(await play.probe_link(self.drive, entry))
-        cloud.download_link.assert_awaited_once()
+        self.assertEqual(cloud.download_link.await_count, 2)
+
+    async def test_queued_probe_yields_to_playback_even_after_priority_burst(self):
+        cloud = Cloud(self.store)
+        self.addAsyncCleanup(cloud.http.aclose)
+        cloud._priority_streak = 2
+        sent = []
+        async def send(url, payload, token):
+            sent.append(payload)
+        cloud._raw = send
+        first = asyncio.Event()
+        release = asyncio.Event()
+        async def gate(lane):
+            first.set()
+            await release.wait()
+        with patch('app.cloud.wait_guangya_send', side_effect=gate):
+            probe = asyncio.create_task(cloud.raw(DOWNLOAD_API, 'probe', probe=True))
+            await asyncio.wait_for(first.wait(), 1)
+            play = asyncio.create_task(cloud.raw(DOWNLOAD_API, 'play'))
+            await asyncio.sleep(0)
+            release.set()
+            await asyncio.wait_for(asyncio.gather(probe, play), 4)
+        self.assertEqual(sent, ['play', 'probe'])
+        self.assertFalse(cloud._probe_turns)
 
     async def test_probe_distinguishes_empty_invalid_and_denied_links(self):
         probe = Probe()

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Literal
 
-from .cd2 import Entry, cd2_read_lane
+from .cd2 import Entry, cd2_read_lane, guangya_request_queue
 from .playback_ranges import ByteSpan, ProbeSource, content_key, startup_enabled
 from .strm_metadata import MEDIA_SUFFIXES
 from .strm_playback import CommitOutcome, PlaybackTarget, ProbeFailure
@@ -194,8 +194,12 @@ class PlaybackProbes:
     def offer_repair(self):
         """One local row per idle turn. Never enqueue a scan or a file operation."""
         if (self.closed or self.active or self.pending or not self.enabled() or self.busy()
-                or self.strm.organizer.active_run or not self.strm.probe.available()):
+                or not self.strm.probe.available()):
             return
+        if self.strm.organizer.active_run:
+            queue = guangya_request_queue(create=False)
+            if not queue or any(queue.pending.values()) or any(queue.active.values()):
+                return
         store = self.strm.store
         now = time.time()
         rows = store.rows("""
@@ -272,8 +276,7 @@ class PlaybackProbes:
         if not request.authorized(self.ranges):
             return
         item = self.strm.playback_item(request.source)
-        if request.event == 'repair' and (not item or item['probe_status'] != 'link_error'
-                                          or self.strm.organizer.active_run):
+        if request.event == 'repair' and (not item or item['probe_status'] != 'link_error'):
             return
         return item
 

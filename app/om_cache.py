@@ -340,6 +340,14 @@ class OMCache:
         """Reuse file-level mediainfo by content hash even if TMDB identity changed."""
         return self.media_with_state(hash_type, sha1, size)[0]
 
+    def stored_key(self, hash_type, sha1, size):
+        """Resolve the existing identity without creating or correcting a mapping."""
+        digest = fingerprint_sha1(hash_type, sha1, size)
+        row = self.db.execute("""SELECT identity FROM om_entries
+            WHERE hash_type=? AND sha1=? AND size=?""", (hash_type, digest, size)).fetchone()
+        if row and resource_identity(row['identity']):
+            return hash_type, digest, size, row['identity']
+
     def playback_media(self, key):
         """Prefer the current identity's reference if the SHA-1 row changed between lookups."""
         candidate = self._content_manifest(*key[:3])

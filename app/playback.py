@@ -528,22 +528,18 @@ class PlaybackLinks:
 
         try:
             check()
-            # A preceding probe leaves a two-second native cooldown. Wait
-            # outside both queues so a new playback can take the next turn.
-            if self.cloud.busy():
-                if not await self.wait_prefetch_slot():
-                    return None
-                check()
-            response, _ = await self.native_fetch((owner, entry.id, entry.fingerprint), check, True)
-            check()
+            response, _ = await self.native_fetch((owner, entry.id, entry.fingerprint), check, False, probe=True)
+            if self.service.config() != cfg or self.store.get('cloud_cache_owner') != owner:
+                return None
             return wire.DownloadUrlPathInfo(directUrl=direct_url(response[2]))
         except (CloudError, LinkError, httpx.HTTPError, TimeoutError, DriveError, ValueError) as exc:
             log.info('OneMedia native link unavailable (%s), trying CD2', type(exc).__name__)
             return None
 
-    async def native_fetch(self, identity, before_send, prefetch):
+    async def native_fetch(self, identity, before_send, prefetch, *, probe=False):
         owner, file_id, _ = identity
-        data = await self.cloud.download_link(file_id, owner, before_send, prefetch)
+        options = {'probe': True} if probe else {}
+        data = await self.cloud.download_link(file_id, owner, before_send, prefetch, **options)
         url = data.get('signedURL') or data.get('signedUrl') or data.get('downloadURL') or data.get('downloadUrl')
         if not isinstance(url, str) or not url or len(url.encode()) > MAX_MESSAGE_BYTES - 100:
             raise LinkError('光鸭未返回有效直链')

@@ -54,6 +54,7 @@ class Cloud:
         self._receipts = deque()
         self._playback = deque()
         self._ordinary = deque()
+        self._probe_turns = set()
         self._priority_streak = 0
         self._last_receipt = False
         self.operation_lock = asyncio.Lock()
@@ -68,6 +69,8 @@ class Cloud:
             self.login_error = '光鸭授权已失效，请重新扫码'
 
     def _next_queue(self):
+        if self._playback and self._ordinary and self._ordinary[0] in self._probe_turns:
+            return self._playback
         # Never starve ordinary requests. Alternate task confirmations and
         # playback when both are waiting, preserving FIFO within each queue.
         if self._ordinary and self._priority_streak >= 2:
@@ -80,13 +83,13 @@ class Cloud:
         return bool(self._next_queue() or self.request_lock.locked() or self.lock.locked()
                     or self.next_request_at > time.monotonic())
 
-    async def raw(self, url, payload, token='', *, before_send=None, prefetch=False):
+    async def raw(self, url, payload, token='', *, before_send=None, prefetch=False, probe=False):
         # One waiter owns the timer. Re-elect at the send slot so a background
         # task waiting out the two seconds cannot reserve the next request.
         if prefetch and self.busy():
             raise CloudError('光鸭忙，已跳过预取')
         queue = self._ordinary
-        if url == DOWNLOAD_API and not prefetch:
+        if url == DOWNLOAD_API and not prefetch and not probe:
             queue = self._playback
         elif url == API + '/get_task_status':
             queue = self._receipts
@@ -94,6 +97,8 @@ class Cloud:
         if not self._next_queue():
             turn.set()
         queue.append(turn)
+        if probe:
+            self._probe_turns.add(turn)
         try:
             while True:
                 await turn.wait()
@@ -112,6 +117,14 @@ class Cloud:
                                 await wait_guangya_send('prefetch')
                             if self._playback or self._receipts:
                                 raise CloudError('已有播放或回执等待，已跳过预取')
+                        elif probe:
+                            # Wait once on the real serial clock, not a 1/2/4 s
+                            # polling timer. Yield if playback arrived during admission.
+                            await wait_guangya_send('api')
+                            if self._playback:
+                                turn.clear()
+                                self._playback[0].set()
+                                continue
                         elif url == DOWNLOAD_API:
                             await wait_guangya_send('playback')
                         else:
@@ -133,6 +146,7 @@ class Cloud:
             # Cancellation can happen before the wake-up, during pacing, or in
             # flight. Only the current timer owner passes on the next turn.
             queue.remove(turn)
+            self._probe_turns.discard(turn)
             if turn.is_set() and (waiting := self._next_queue()):
                 waiting[0].set()
 
@@ -244,22 +258,24 @@ class Cloud:
         owner = self.store.get('cloud_cache_owner') if path == '/restore_share' else None
         return await self._call_url(API + path, payload, owner)
 
-    async def download_link(self, file_id, owner, before_send=None, prefetch=False):
+    async def download_link(self, file_id, owner, before_send=None, prefetch=False, *, probe=False):
         if not owner or not file_id:
             raise CloudError('缺少光鸭账号或文件 ID')
         result = await self._call_url(DOWNLOAD_API, {'fileId': str(file_id)}, owner,
-                                      before_send=before_send, prefetch=prefetch)
+                                      before_send=before_send, prefetch=prefetch, probe=probe)
         if not isinstance(result, dict) or owner != self.store.get('cloud_cache_owner'):
             raise CloudError('光鸭响应无效或账号已切换')
         return result
 
-    async def _call_url(self, url, payload, owner, *, before_send=None, prefetch=False):
+    async def _call_url(self, url, payload, owner, *, before_send=None, prefetch=False, probe=False):
         token = await self.token()
         if owner and self.store.get('cloud_cache_owner') != owner:
             raise CloudError('光鸭账号已切换，转存已中止' if url != DOWNLOAD_API else '光鸭账号已切换')
         options = {'before_send': before_send} if before_send is not None else {}
         if prefetch:
             options['prefetch'] = True
+        if probe:
+            options['probe'] = True
         try:
             body = await self.raw(url, payload, token, **options)
         except CloudError as error:

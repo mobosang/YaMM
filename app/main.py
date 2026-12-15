@@ -31,6 +31,7 @@ from .cd2_link_cache import CD2LinkCache
 from .playback_ranges import MAX_MIB, PlaybackRanges
 from .playback_probes import PlaybackProbes
 from .startup_backfill import BackfillScope, StartupBackfill
+from .strm_reconcile import reconcile_loop
 from .dataplane_client import GoDataplaneClient
 from .nova_cd2_service import NovaCD2CompatService, NovaCD2CompatSettings
 from .nova_play_router import NovaPlayRouterService, NovaPlayRouterSettings
@@ -226,6 +227,8 @@ async def lifespan(app):
              asyncio.create_task(app.state.dataplane.supervise(recover_dataplane, on_check=reconcile_dataplane))]
     if playback and playback.probes:
         tasks.append(asyncio.create_task(playback.probes.repair_loop()))
+    if app.state.strm.om:
+        tasks.append(asyncio.create_task(reconcile_loop(app.state.strm)))
     app.state.om_center.start()
     yield
     if playback and playback.probes:
