@@ -528,6 +528,12 @@ class PlaybackLinks:
 
         try:
             check()
+            # A preceding probe leaves a two-second native cooldown. Wait
+            # outside both queues so a new playback can take the next turn.
+            if self.cloud.busy():
+                if not await self.wait_prefetch_slot():
+                    return None
+                check()
             response, _ = await self.native_fetch((owner, entry.id, entry.fingerprint), check, True)
             check()
             return wire.DownloadUrlPathInfo(directUrl=direct_url(response[2]))

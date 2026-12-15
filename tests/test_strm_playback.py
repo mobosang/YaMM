@@ -32,7 +32,8 @@ class PlaybackProbeTests(StrmTestCase):
         self.store.set('cloud_cache_owner', 'owner')
         service = SimpleNamespace(store=self.store, link_cache=None, dataplane=None,
                                   config=lambda: cfg, effective_upstream=lambda _: 'http://cd2:19798')
-        cloud = SimpleNamespace(download_link=AsyncMock(return_value={'signedURL': 'https://a.guangyacdn.com/movie'}))
+        cloud = SimpleNamespace(busy=lambda: False,
+                                download_link=AsyncMock(return_value={'signedURL': 'https://a.guangyacdn.com/movie'}))
         play = PlaybackLinks(service, cloud)
         self.addAsyncCleanup(play.close)
         probe = Probe()
@@ -53,6 +54,26 @@ class PlaybackProbeTests(StrmTestCase):
         self.drive.address = 'http://other:19798'
         self.assertIn('fallback', (await probe.resolve_link(self.drive, entry, 100))['Url'])
         self.assertEqual(cloud.download_link.await_count, 2)
+
+    async def test_probe_yields_native_cooldown_then_rechecks_binding(self):
+        cfg = dict(enabled=True, link_provider='native', _native_owner='owner')
+        self.store.set('cloud_cache_owner', 'owner')
+        service = SimpleNamespace(store=self.store, link_cache=None, dataplane=None,
+                                  config=lambda: cfg, effective_upstream=lambda _: self.drive.address)
+        cloud = SimpleNamespace(busy=lambda: True, download_link=AsyncMock(
+            return_value={'signedURL': 'https://a.guangyacdn.com/movie'}))
+        play = PlaybackLinks(service, cloud)
+        self.addAsyncCleanup(play.close)
+        entry = Entry(SOURCE + '/' + FILE, '123', size=1234, optical_hash=(3, 'a'*40))
+        play.wait_prefetch_slot = AsyncMock(return_value=True)
+        self.assertIsNotNone(await play.probe_link(self.drive, entry))
+        play.wait_prefetch_slot.assert_awaited_once()
+        async def switch():
+            self.store.set('cloud_cache_owner', 'another')
+            return True
+        play.wait_prefetch_slot.side_effect = switch
+        self.assertIsNone(await play.probe_link(self.drive, entry))
+        cloud.download_link.assert_awaited_once()
 
     async def test_probe_distinguishes_empty_invalid_and_denied_links(self):
         probe = Probe()
