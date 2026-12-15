@@ -18,7 +18,7 @@ from google.protobuf.message import DecodeError
 
 from . import cd2_pb2 as wire
 from .attachment_layout import HEAD, SPAN_LIMIT
-from .cd2 import CD2, DriveError, cd2_read_lane, guangya_request_queue, wait_guangya_send
+from .cd2 import CD2, DriveError, cd2_address, cd2_read_lane, guangya_request_queue, wait_guangya_send
 from .cd2_link_cache import LINK_CACHE_SECONDS
 from .cloud import CloudError
 from .nova_cd2_service import (
@@ -508,6 +508,32 @@ class PlaybackLinks:
             self.ranges.bind(direct_url(response[2]), optical_hash, size, native=identity is not None, source=source)
         except (TypeError, ValueError, IndexError, DecodeError, sqlite3.Error):
             pass  # Optional local cache must never block a verified link.
+
+    async def probe_link(self, drive, entry):
+        """Only fresh CD2 entries on the bound mount may use the local signer."""
+        cfg = self.service.config()
+        owner = cfg.get('_native_owner')
+        if (self.closed or not cfg.get('enabled') or cfg.get('link_provider') != 'native'
+                or not owner or owner != self.store.get('cloud_cache_owner')
+                or not entry.optical_hash or not entry.id.isascii() or not entry.id.isdigit()
+                or not entry.path.startswith(self.store.guangya_mount().rstrip('/') + '/')
+                or not self.service.effective_upstream(cfg)
+                or drive.address != cd2_address(self.service.effective_upstream(cfg))):
+            return None
+
+        def check():
+            if (self.closed or self.service.config() != cfg or self.store.get('cloud_cache_owner') != owner
+                    or self.resolving()):
+                raise LinkError('后台取链已让路或绑定已变化')
+
+        try:
+            check()
+            response, _ = await self.native_fetch((owner, entry.id, entry.fingerprint), check, True)
+            check()
+            return wire.DownloadUrlPathInfo(directUrl=direct_url(response[2]))
+        except (CloudError, LinkError, httpx.HTTPError, TimeoutError, DriveError, ValueError) as exc:
+            log.info('OneMedia native link unavailable (%s), trying CD2', type(exc).__name__)
+            return None
 
     async def native_fetch(self, identity, before_send, prefetch):
         owner, file_id, _ = identity

@@ -14,6 +14,8 @@ from unittest.mock import AsyncMock, Mock, patch
 import httpx
 
 from app.mkv_p2 import Analysis
+from app.cd2 import DriveError, Entry
+from app.cloud import CloudError
 from app.om_cache import OMCache
 from app.om_remote import OMRemote
 from app.playback import PlaybackLinks
@@ -25,6 +27,82 @@ from tests.test_strm import FILE, SOURCE, STREAM, StrmTestCase
 
 
 class PlaybackProbeTests(StrmTestCase):
+    async def test_probe_native_first_only_for_bound_drive_and_owner(self):
+        cfg = dict(enabled=True, link_provider='native', _native_owner='owner')
+        self.store.set('cloud_cache_owner', 'owner')
+        service = SimpleNamespace(store=self.store, link_cache=None, dataplane=None,
+                                  config=lambda: cfg, effective_upstream=lambda _: 'http://cd2:19798')
+        cloud = SimpleNamespace(download_link=AsyncMock(return_value={'signedURL': 'https://a.guangyacdn.com/movie'}))
+        play = PlaybackLinks(service, cloud)
+        self.addAsyncCleanup(play.close)
+        probe = Probe()
+        probe.native_link = play.probe_link
+        self.drive.uses_guangya = lambda path: path.startswith(SOURCE + '/')
+        self.drive.download_link.return_value = SimpleNamespace(directUrl='https://b.guangyacdn.com/fallback',
+                                                               userAgent='', additionalHeaders={})
+        entry = Entry(SOURCE + '/' + FILE, '123', size=1234, optical_hash=(2, 'a'*40))
+        self.assertEqual((await probe.resolve_link(self.drive, entry, 100))['Url'], 'https://a.guangyacdn.com/movie')
+        self.drive.download_link.assert_not_awaited()
+        self.assertEqual(cloud.download_link.await_args.args[:2], ('123', 'owner'))
+        self.assertIs(cloud.download_link.await_args.args[-1], True)
+        cloud.download_link.side_effect = CloudError('expired', login=True)
+        self.assertIn('fallback', (await probe.resolve_link(self.drive, entry, 100))['Url'])
+        self.store.set('cloud_cache_owner', 'changed')
+        self.assertIn('fallback', (await probe.resolve_link(self.drive, entry, 100))['Url'])
+        self.store.set('cloud_cache_owner', 'owner')
+        self.drive.address = 'http://other:19798'
+        self.assertIn('fallback', (await probe.resolve_link(self.drive, entry, 100))['Url'])
+        self.assertEqual(cloud.download_link.await_count, 2)
+
+    async def test_probe_distinguishes_empty_invalid_and_denied_links(self):
+        probe = Probe()
+        probe.available = lambda: True
+        entry = self.drive.records[SOURCE + '/' + FILE]
+        for url, code in [('', 'cd2_empty_url'), ('https://invalid.example/?secret=1', 'cd2_invalid_url'),
+                          (None, 'cd2_permission_denied')]:
+            self.drive.download_link.return_value = SimpleNamespace(directUrl=url)
+            if url is None:
+                self.drive.download_link.side_effect = DriveError('secret', grpc_code='PERMISSION_DENIED')
+            result = await probe.read(self.drive, entry, 5)
+            self.assertEqual(result.metadata, dict(state='link_error', bytes=0, errorKind=code))
+
+    async def test_idle_link_repair_respects_priority_and_writes_existing_om(self):
+        q, entry, source, _ = await self.pending_media()
+        self.strm.organizer.active_run = object()
+        self.store.execute("UPDATE strm_items SET probe_status='link_error',probe_result=?",
+                           (json.dumps(dict(state='link_error', attempts=4)),))
+        q.offer_repair()
+        self.assertIsNone(q.task)
+        self.strm.organizer.active_run = None
+        with patch.object(q.play, 'probe_busy', return_value=True):
+            q.offer_repair()
+            self.assertIsNone(q.task)
+        q.offer_repair()
+        await q.task
+        self.assertEqual(q.counts['completed'], 1)
+        self.assertTrue(self.strm.om.lookup_mediainfo(*entry.optical_hash, entry.size))
+        self.assertEqual(self.store.rows('SELECT probe_status FROM strm_items')[0]['probe_status'], 'ready')
+        q.offer_repair()
+        self.strm.probe.read.assert_awaited_once()
+
+    async def test_idle_repair_skips_review_and_persists_retry_delay(self):
+        q, entry, source, _ = await self.pending_media()
+        self.strm.organizer.active_run = None
+        self.store.execute("""UPDATE strm_items SET state='review',probe_status='link_error',
+                            probe_result='{"state":"link_error"}'""")
+        q.offer_repair()
+        self.assertIsNone(q.task)
+        self.store.execute("UPDATE strm_items SET state='done'")
+        self.strm.probe.read.return_value = ProbeResult(dict(state='link_error', bytes=0))
+        q.offer_repair()
+        await q.task
+        self.assertEqual(q.counts['incomplete'], 1)
+        old = q.task
+        q.offer_repair()
+        self.assertIs(q.task, old)
+        self.assertGreater(json.loads(self.store.rows('SELECT probe_result FROM strm_items')[0]['probe_result'])
+                           ['repair_after'], time.time())
+
     async def pending_media(self, sha1='e' * 40, *, partial_on_scan=False):
         path = SOURCE + '/' + FILE
         entry = replace(self.drive.records[path], optical_hash=(2, sha1))

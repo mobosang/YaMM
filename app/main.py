@@ -90,6 +90,8 @@ async def lifespan(app):
                                             dataplane=app.state.dataplane, cloud=cloud)
     startup_connection = None
     playback = app.state.nova_cd2.playback
+    if playback:
+        app.state.strm.probe.native_link = playback.probe_link
     # Layout observations belong to the local OM library even when the
     # playback worker is unavailable. Only a live signer can serve bytes.
     if app.state.om_cache or (playback and playback.port):
@@ -222,6 +224,8 @@ async def lifespan(app):
              asyncio.create_task(app.state.organizer.run()), asyncio.create_task(app.state.organizer_traffic.run()),
              asyncio.create_task(app.state.organizer_retirement.run()), asyncio.create_task(app.state.strm.run()),
              asyncio.create_task(app.state.dataplane.supervise(recover_dataplane, on_check=reconcile_dataplane))]
+    if playback and playback.probes:
+        tasks.append(asyncio.create_task(playback.probes.repair_loop()))
     app.state.om_center.start()
     yield
     if playback and playback.probes:

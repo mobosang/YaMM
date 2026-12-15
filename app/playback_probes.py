@@ -19,7 +19,7 @@ log = logging.getLogger(__name__)
 QUIET = 3
 MAX_PENDING = 8
 TTL = 120
-ProbeEvent = Literal['progress', 'next', 'detail']
+ProbeEvent = Literal['progress', 'next', 'detail', 'repair']
 ProbeOutcome = Literal['hit', ProbeFailure, CommitOutcome]
 
 
@@ -34,6 +34,7 @@ POLICIES: dict[ProbeEvent, ProbePolicy] = {
     'progress': ProbePolicy(priority=0, delay=2, from_router=True),
     'next': ProbePolicy(priority=1, delay=6, from_router=False),
     'detail': ProbePolicy(priority=2, delay=12, from_router=True),
+    'repair': ProbePolicy(priority=3, delay=0, from_router=False),
 }
 ROUTER_EVENTS = frozenset(event for event, policy in POLICIES.items() if policy.from_router)
 
@@ -56,7 +57,7 @@ class ProbeRequest:
 
     def authorized(self, ranges):
         if not self.signature:
-            return self.event == 'next' and not self.spans
+            return self.event in ('next', 'repair') and not self.spans
         bound = ranges.probe_binding(self.signature)
         return (bound is not None and bound.source == self.source and bound.key == self.key
                 and (not self.spans or bound.native))
@@ -182,6 +183,42 @@ class PlaybackProbes:
     def busy(self):
         return self.play.probe_busy(QUIET) or self.strm.probe_busy()
 
+    async def repair_loop(self):
+        while not self.closed:
+            await asyncio.sleep(10)
+            try:
+                self.offer_repair()
+            except (sqlite3.Error, ValueError, OSError) as exc:
+                log.warning('OneMedia repair deferred (%s)', type(exc).__name__)
+
+    def offer_repair(self):
+        """One local row per idle turn. Never enqueue a scan or a file operation."""
+        if (self.closed or self.active or self.pending or not self.enabled() or self.busy()
+                or self.strm.organizer.active_run or not self.strm.probe.available()):
+            return
+        store = self.strm.store
+        now = time.time()
+        rows = store.rows("""
+            SELECT i.plan_id,i.source,i.fingerprint,i.om_hash,i.probe_result
+            FROM strm_items i JOIN strm_plans p ON p.id=i.plan_id
+            WHERE i.state='done' AND i.probe_status='link_error'
+              AND json_valid(i.fingerprint) AND json_valid(i.om_hash)
+              AND json_extract(p.settings,'$.probe')=1
+              AND instr(i.source,?)=1 AND instr(i.source,rtrim(json_extract(p.settings,'$.source'),'/')||'/')=1
+              AND CASE WHEN json_valid(i.probe_result) THEN
+                max(coalesce(json_extract(i.probe_result,'$.retry_at'),0),
+                    coalesce(json_extract(i.probe_result,'$.repair_after'),0))<=? ELSE 0 END
+            ORDER BY i.updated LIMIT 1""", (store.guangya_mount().rstrip('/') + '/', now))
+        if not rows:
+            return
+        row = rows[0]
+        source = ProbeSource.from_item(row)
+        # Reserve before dispatch so restarts and repeatedly stale sources cannot spin.
+        store.execute("""UPDATE strm_items SET probe_result=json_set(probe_result,'$.repair_after',?)
+            WHERE plan_id=? AND source=? AND fingerprint=? AND om_hash=? AND probe_result=?""",
+                      (now + 3600, *source, row['probe_result']))
+        self.offer('repair', source)
+
     async def run(self):
         while self.pending:
             self.changed.clear()
@@ -234,7 +271,11 @@ class PlaybackProbes:
             return
         if not request.authorized(self.ranges):
             return
-        return self.strm.playback_item(request.source)
+        item = self.strm.playback_item(request.source)
+        if request.event == 'repair' and (not item or item['probe_status'] != 'link_error'
+                                          or self.strm.organizer.active_run):
+            return
+        return item
 
     async def process(self, request: ProbeRequest) -> ProbeOutcome:
         row = self.resolve_live_item(request)

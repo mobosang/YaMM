@@ -213,6 +213,8 @@ class Store(NameMemory):
             if name not in strm_run_columns:
                 self.db.execute(f'ALTER TABLE strm_runs ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0')
         self.db.execute('CREATE INDEX IF NOT EXISTS strm_run_probe_period ON strm_runs(finished) WHERE probe_bytes>0 OR probe_unknown>0')
+        self.db.execute("""CREATE INDEX IF NOT EXISTS strm_link_repairs ON strm_items(updated)
+            WHERE state='done' AND probe_status='link_error'""")
         strm_columns = {row[1] for row in self.db.execute('PRAGMA table_info(strm_items)')}
         for name in ('om_hash', 'om_status', 'notice_path', 'subtitle_state'):
             if name not in strm_columns:

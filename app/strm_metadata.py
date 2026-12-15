@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import logging
 import math
 import os
 import re
@@ -11,7 +12,7 @@ from xml.etree import ElementTree as ET
 
 import httpx
 
-from .cd2 import DriveError, wait_guangya_send
+from .cd2 import DriveError, cd2_read_lane, wait_guangya_send
 from .attachment_layout import (CLUSTER_ID, HEAD, LARGE_ATTACHMENT, MAX_SPANS, MIB,
                                 SPAN_LIMIT, TAIL, inspect_layout, prefix_of)
 from .mkv_p2 import Analysis, matches_fingerprint, verify
@@ -77,8 +78,13 @@ class ProbeResult:
     analysis: Analysis | None = field(default=None, repr=False)
 
 
+class ProbeLinkFailure(Exception):
+    """A fixed diagnostic code, never a signed URL or raw RPC message."""
+
+
 class Probe:
     def __init__(self):
+        self.native_link = None
         self._process = None
         self._lock = asyncio.Lock()
 
@@ -223,14 +229,42 @@ class Probe:
         return [ByteSpan(pos, data, '' if any(lo < pos + len(data) and pos < hi for lo, hi in untagged) else tag)
                 for pos, data, tag in ranges]
 
+    async def resolve_link(self, drive, entry, budget):
+        gy = guangya_source(drive, entry.path)
+        if gy and self.native_link:
+            try:
+                native = await self.native_link(drive, entry)
+                if native:
+                    return self.request(native, entry.size, budget)
+            except ValueError:
+                logging.getLogger(__name__).warning('OneMedia rejected native link, trying CD2')
+        try:
+            if gy:
+                with cd2_read_lane('prefetch'):
+                    link = await drive.download_link(entry.path)
+            else:
+                link = await drive.download_link(entry.path)
+            if not link.directUrl:
+                raise ProbeLinkFailure('cd2_empty_url')
+            return self.request(link, entry.size, budget)
+        except DriveError as exc:
+            code = exc.grpc_code if re.fullmatch('[A-Z_]{1,32}', exc.grpc_code or '') else 'RPC'
+            raise ProbeLinkFailure('cd2_' + code.lower()) from None
+        except ValueError:
+            raise ProbeLinkFailure('cd2_invalid_url') from None
+
+    @staticmethod
+    def link_failure(error):
+        logging.getLogger(__name__).warning('OneMedia link failed (%s)', error)
+        return ProbeResult({'state': 'link_error', 'bytes': 0, 'errorKind': str(error)})
+
     async def read(self, drive, entry, limit, *, spans=(), background=False, export_ranges=False) -> ProbeResult:
         if PurePosixPath(entry.path).suffix.lower() not in MEDIA_SUFFIXES or entry.size <= 0:
             return ProbeResult({'state': 'unsupported', 'bytes': 0})
         if not self.available():
             return ProbeResult({'state': 'unavailable', 'bytes': 0})
         async def resolve():
-            link = await drive.download_link(entry.path)
-            return self.request(link, entry.size, limit * MIB)
+            return await self.resolve_link(drive, entry, limit * MIB)
 
         try:
             gy = guangya_source(drive, entry.path)
@@ -244,8 +278,8 @@ class Probe:
                 gy = gy or host in CDN_SUFFIXES[:2] or host.endswith(('.guangyacdn.com', '.guangyapan.com'))
             payload.update(Pace=gy, ExportRanges=bool(gy and export_ranges and entry.optical_hash),
                            AnalyzeLayout=True)
-        except (DriveError, ValueError):
-            return ProbeResult({'state': 'link_error', 'bytes': 0})
+        except ProbeLinkFailure as error:
+            return self.link_failure(error)
         async with self._lock:
             try:
                 process = await self._ensure_worker()
@@ -261,6 +295,9 @@ class Probe:
                 if spans and result.spans:
                     result.spans = tuple(self._restore_seed_tags(result.spans, spans))
                 return result
+            except ProbeLinkFailure as error:
+                await self.close()
+                return self.link_failure(error)
             except (ValueError, OSError, EOFError, DriveError):
                 await self.close()
                 return ProbeResult({'state': 'failed', 'bytes': None})
