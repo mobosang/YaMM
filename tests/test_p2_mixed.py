@@ -33,6 +33,14 @@ class P2MixedTests(unittest.TestCase):
                 self.assertEqual(data[:offset], analysis.prefix[:offset])
                 self.assertEqual(analysis.info['clusterOffset'], analysis.info['attachmentEnd'])
 
+    def test_explicit_pgs_defaults_only(self):
+        defaults = el('5031', b'\0') + el('5032', b'\1') + el('5033', b'\0')
+        for extra in (b'', el('5032', b'\1'), el('5035')):
+            data = mixed(movie(), encoding=el('6240', defaults + extra + el('5034')))
+            self.assertEqual(verify(data).prefix is not None, not extra)
+        data = mixed(movie(), encoding=el('6240', el('5032', b'\2') + el('5034')))
+        self.assertIsNone(verify(data).prefix)
+
     def test_unknown_encrypted_linked_and_bitmap_only_fall_back(self):
         for options in (dict(codec=b'S_TEXT/UTF8'), dict(only=True),
                         dict(extra=el('7446',b'\1')), dict(extra=el('63a2',b'opaque')),

@@ -21,6 +21,7 @@ CODEC_ID = 0x86
 CODEC_PRIVATE = 0x63A2
 CONTENT_ENCODINGS = 0x6D80
 CONTENT_ENCODING = 0x6240
+ENCODING_DEFAULTS = {0x5031: 0, 0x5032: 1, 0x5033: 0}  # order, scope, type
 CONTENT_COMPRESSION = 0x5034
 CONTENT_COMP_ALGO = 0x4254
 ATTACHMENT_LINK = 0x7446
@@ -173,7 +174,16 @@ def _check_bitmap_track(data, fields):
     require(CODEC_PRIVATE not in fields)
     if CONTENT_ENCODINGS in fields:
         encoding = _single_child(data, fields[CONTENT_ENCODINGS], CONTENT_ENCODING)
-        compression = _single_child(data, encoding, CONTENT_COMPRESSION)
+        compression = None
+        seen = set()
+        for tag, _, start, end in elements(data, *encoding):
+            require(tag not in seen)
+            seen.add(tag)
+            if tag == CONTENT_COMPRESSION:
+                compression = (start, end)
+            else:
+                require(tag in ENCODING_DEFAULTS and _read_uint(data, start, end) == ENCODING_DEFAULTS[tag])
+        require(compression is not None)
         if compression[0] != compression[1]:  # Matroska defaults to zlib (0).
             algorithm = _single_child(data, compression, CONTENT_COMP_ALGO)
             require(_read_uint(data, *algorithm) == 0)
