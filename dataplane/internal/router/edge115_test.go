@@ -70,3 +70,50 @@ func TestEdge115Fallback(t *testing.T) {
 		t.Fatal("unexpected replay")
 	}
 }
+
+func TestEdge115KeepAliveDisconnect(t *testing.T) {
+	var fallback atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallback.Add(1)
+		w.WriteHeader(204)
+	}))
+	defer origin.Close()
+	socket := t.TempDir() + "/edge.sock"
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(204)
+			return
+		}
+		panic(http.ErrAbortHandler)
+	})}
+	defer server.Close()
+	go server.Serve(listener)
+	transport := newEdgeTransport(socket, http.DefaultTransport)
+	defer transport.local.CloseIdleConnections()
+	for _, method := range []string{"GET", "GET", "POST"} {
+		req, _ := http.NewRequest(method, origin.URL+"/Items/42", nil)
+		resp, err := transport.RoundTrip(req)
+		if method == "POST" {
+			if err == nil {
+				resp.Body.Close()
+				t.Fatal("interrupted POST was replayed")
+			}
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 204 {
+			t.Fatal(resp.StatusCode)
+		}
+	}
+	if fallback.Load() != 1 {
+		t.Fatal("expected exactly one fallback GET")
+	}
+}

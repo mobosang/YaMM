@@ -1,4 +1,5 @@
 import asyncio
+import socket
 import sqlite3
 import tempfile
 import unittest
@@ -20,10 +21,12 @@ class Edge115Tests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.router.stop)
 
     async def test_prefetch_only_next_two_and_skip_ambiguous_versions(self):
-        from app.edge115 import next_rows, signed
-        eps = [(1, i, str(i), True, False) for i in range(1, 5)]
+        from app.edge115 import Episode, next_rows, signed
+        eps = [Episode(1, i, str(i), ("src", "mp4"), False, 0, "") for i in range(1, 5)]
         self.assertEqual(next(next_rows(eps))[1], tuple(eps[1:3]))
         self.assertEqual(next(next_rows(eps + [eps[1]]))[1], ())
+        eps[1] = eps[1]._replace(source=None)
+        self.assertEqual(next(next_rows(eps))[1], ())
         self.assertTrue(signed('https://video.115cdn.net/file'))
         self.assertFalse(signed('https://video.115cdn.net.example.org/file'))
 
@@ -35,6 +38,7 @@ class Edge115Tests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             self.router.validate(NovaPlayRouterSettings(startup_115=True, default_upstream='http://localhost/path'))
 
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "requires Unix sockets")
     async def test_worker_proxy_switch_and_cache_retention(self):
         async def resource(reader, writer):
             await reader.readuntil(b'\r\n\r\n')
@@ -71,3 +75,13 @@ class Edge115Tests(unittest.IsolatedAsyncioTestCase):
         await edge.configure(cfg, self.store)
         self.assertTrue(edge.endpoint(cfg))
         self.assertEqual(db.execute("SELECT COUNT(*) FROM parts WHERE k='fixture'").fetchone()[0], 1)
+
+        edge.process.kill()
+        await edge.process.wait()
+        self.assertTrue(edge.needs_apply(cfg, address))
+        await edge.configure(cfg, self.store)
+        self.assertFalse(edge.needs_apply(cfg, ''))
+        edge.retry_at = 0
+        await edge.configure(cfg, self.store)
+        self.assertTrue(edge.endpoint(cfg))
+        self.assertFalse(edge.needs_apply(cfg, edge.endpoint(cfg)))

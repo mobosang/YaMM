@@ -1,17 +1,16 @@
 """ResourceTool playback accelerator, started as a private process by Edge115Service."""
 
 import asyncio
-import bisect
+import logging
 import hashlib
 import json
 import os
 import re
-import sqlite3
-import struct
 import sys
 import time
 from collections import OrderedDict, defaultdict, deque
-from urllib.parse import parse_qs, unquote, urlencode, urlsplit
+from typing import NamedTuple
+from urllib.parse import parse_qs, quote_from_bytes, unquote, urlencode, urlsplit
 
 import httpx
 import uvicorn
@@ -20,71 +19,15 @@ from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
 
 from app.attachment_layout import inspect_layout
+from app.edge115_cache import MIB, SegmentCache, cachekey
+from app.edge115_mp4 import index_bytes, mp4, predicted
 
+logger = logging.getLogger(__name__)
 mode = "115-F2"
-MIB = 1 << 20
-LIMIT = 2048 * MIB
-DB: str
+cache: SegmentCache
 origin: str
 rt: httpx.AsyncClient
 cdn: httpx.AsyncClient
-
-
-def connect():
-    return sqlite3.connect(DB, timeout=1)
-
-
-def init():
-    with connect() as db:
-        db.execute("PRAGMA journal_mode=WAL")
-        db.execute(
-            "CREATE TABLE IF NOT EXISTS parts(k TEXT PRIMARY KEY,h BLOB,t BLOB,cut INTEGER,used INTEGER,n INTEGER,digest BLOB)"
-        )
-
-
-def cachekey(size, tag):
-    return hashlib.sha256(("115/" + str(size) + "/" + tag).encode()).hexdigest()
-
-
-def save(key, first, last, cluster):
-    n = len(first) + len(last)
-    if n > LIMIT:
-        return False
-    cut = len(first)
-    if cluster and first[cluster : cluster + 4] == bytes.fromhex("1f43b675"):
-        cut = min(cut, ((cluster + 65536 + MIB - 1) // MIB) * MIB)
-    digest = hashlib.sha256(first + last).digest()
-    with connect() as db:
-        db.execute("BEGIN IMMEDIATE")
-        db.execute("DELETE FROM parts WHERE k=?", (key,))
-        total = db.execute("SELECT coalesce(sum(n),0) FROM parts").fetchone()[0]
-        while total + n > LIMIT:
-            old, count = db.execute("SELECT k,n FROM parts ORDER BY used LIMIT 1").fetchone()
-            db.execute("DELETE FROM parts WHERE k=?", (old,))
-            total -= count
-        db.execute(
-            "INSERT INTO parts VALUES(?,?,?,?,?,?,?)", (key, first, last, cut, time.time_ns(), n, digest)
-        )
-    return True
-
-
-def load_cache(key):
-    with connect() as db:
-        row = db.execute("SELECT h,t,cut,digest FROM parts WHERE k=?", (key,)).fetchone()
-        if not row:
-            return
-        a, b, c, digest = row
-        if hashlib.sha256(a + b).digest() != digest:
-            db.execute("DELETE FROM parts WHERE k=? AND digest=?", (key, digest))
-            return
-        db.execute("UPDATE parts SET used=? WHERE k=?", (time.time_ns(), key))
-        if (
-            c == MIB
-            and a.startswith(bytes.fromhex("1a45dfa3"))
-            and 0 <= a.find(bytes.fromhex("1f43b675"), 0, 192 * 1024)
-        ):
-            c = 256 * 1024
-        return a, b, c
 
 
 def client():
@@ -115,10 +58,11 @@ def log(**kw):
             "wait",
             "offset",
             "rt",
-            "prepare",
+            "prepare", "code", "etag_ok", "range_ok", "hit", "size", "head", "tail",
+            "when", "seconds", "generation", "episodes", "verified_early", "bytes", "head_budget_ms",
         )
     }
-    print(json.dumps(dict(arm=mode, at_ms=int(time.time() * 1000), **safe)), flush=True)
+    logger.info("%s", json.dumps(dict(arm=mode, at_ms=int(time.time() * 1000), **safe)))
 
 
 drop = {
@@ -137,20 +81,59 @@ drop = {
 }
 
 
-seen = OrderedDict()
-pending = {}
-bound = OrderedDict()
-throttle = OrderedDict()
-waiting = {}
-active = set()
-jobs = set()
+class WorkerState:
+    """One private worker per process. Tests can replace its entire session state."""
+
+    def __init__(self):
+        self.seen = OrderedDict()
+        self.pending = {}
+        self.bound = OrderedDict()
+        self.throttle = OrderedDict()
+        self.waiting = {}
+        self.active = set()
+        self.jobs = set()
+        self.ram = OrderedDict()
+        self.fills = set()
+        self.slots = asyncio.Semaphore(1)
+        self.disk_tasks = set()
+        self.loading = {}
+        self.views = OrderedDict()
+        self.playing = OrderedDict()
+        self.speculative = {}
+        self.spent = deque()
+        self.series_tasks = set()
+        self.series_last = OrderedDict()
+        self.following = OrderedDict()
+        self.ticks = OrderedDict()
+        self.ranges = OrderedDict()
+        self.serial = asyncio.Lock()
+        self.sessions = OrderedDict()
+        self.refresh_due = OrderedDict()
+        self.link_state = OrderedDict()
+        self.last_stop = OrderedDict()
+        self.ledger = defaultdict(deque)
+        self.generation = OrderedDict()
+        self.pending_stop = {}
+        self.anchors = OrderedDict()
+        self.plans = OrderedDict()
+        self.series_ids = OrderedDict()
+        self.positions = OrderedDict()
+        self.recent_keys = OrderedDict()
+        self.inflight = {}
 
 
-def bounded(table, k, v):
+state = WorkerState()
+
+
+def bounded(table, k, v, *, limit=96):
     table[k] = v
     table.move_to_end(k)
-    if len(table) > (400 if table is following or table is positions else 96):
+    if len(table) > limit:
         table.popitem(last=False)
+
+
+def is_senplayer(ua):
+    return "senplayer" in ua.lower()
 
 
 def signed(loc):
@@ -169,23 +152,50 @@ def mid(s):
     return str(s).lower().removeprefix("mediasource_")
 
 
-ram = OrderedDict()
-fills = set()
+async def disk_call(function, *args):
+    task = asyncio.create_task(asyncio.to_thread(function, *args))
+    state.disk_tasks.add(task)
+    def finished(done):
+        state.disk_tasks.discard(done)
+        if not done.cancelled():
+            done.exception()
 
-slots = asyncio.Semaphore(1)
+    task.add_done_callback(finished)
+    return await asyncio.shield(task)
+
+
+async def lifespan(receive, send):
+    global rt, cdn, cache, state
+    state = WorkerState()
+    await receive()
+    cache = SegmentCache(database)
+    rt, cdn = client(), client()
+    log(event="ready")
+    await send({"type": "lifespan.startup.complete"})
+    try:
+        await receive()
+    finally:
+        tasks = set(state.jobs).union(state.loading.values(), state.pending.values(), state.speculative.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*state.disk_tasks, return_exceptions=True)
+        await asyncio.gather(rt.aclose(), cdn.aclose())
+    await send({"type": "lifespan.shutdown.complete"})
 
 
 def addjob(coro):
     task = asyncio.create_task(coro)
-    jobs.add(task)
-    task.add_done_callback(lambda f: (jobs.discard(f), None if f.cancelled() else f.exception()))
+    state.jobs.add(task)
+    task.add_done_callback(lambda f: (state.jobs.discard(f), None if f.cancelled() else f.exception()))
+    return task
 
 
 def remember(k, row):
-    ram[k] = row
-    ram.move_to_end(k)
-    while len(ram) > 3:
-        ram.popitem(last=False)
+    state.ram[k] = row
+    state.ram.move_to_end(k)
+    while len(state.ram) > 3:
+        state.ram.popitem(last=False)
 
 
 async def fetch(loc, ua, tag, size, start, stop):
@@ -220,47 +230,52 @@ async def defer_fill(*args):
     await fill(*args)
 
 
+async def complete_windows(loc, ua, tag, size, first, reserve=None):
+    layout = inspect_layout(first[:262144], size)
+    cluster = layout.get("clusterOffset") or layout.get("attachmentEnd")
+    length = min(size - 3 * MIB, max(3 * MIB, (cluster or 0) + MIB))
+    if length > 12 * MIB:
+        length = 3 * MIB
+    if length > len(first):
+        if reserve and not reserve(length - len(first)):
+            return None
+        first += await fetch(loc, ua, tag, size, len(first), length)
+    last = await fetch(loc, ua, tag, size, size - 3 * MIB, size)
+    return first, last, cluster
+
+
 async def fill(loc, ua, size, tag, k):
     try:
-        async with slots:
+        async with state.slots:
             async with asyncio.timeout(28):
                 first = await fetch(loc, ua, tag, size, 0, 262144)
-                layout = inspect_layout(first, size)
-                cluster = layout.get("clusterOffset") or layout.get("attachmentEnd")
-                length = min(size - 3 * MIB, max(3 * MIB, (cluster or 0) + MIB))
-                if length > 12 * MIB:
-                    length = 3 * MIB
-                first += await fetch(loc, ua, tag, size, len(first), length)
-                last = await fetch(loc, ua, tag, size, size - 3 * MIB, size)
-                if await asyncio.to_thread(save, k, first, last, cluster):
-                    remember(k, await asyncio.to_thread(load_cache, k))
+                first, last, cluster = await complete_windows(loc, ua, tag, size, first)
+                if await disk_call(cache.save, k, first, last, cluster):
+                    remember(k, await disk_call(cache.load_cache, k))
                     log(event="store", size=size, head=len(first), tail=len(last))
     except Exception as ex:
         log(event="fill_skip", reason=type(ex).__name__)
     finally:
-        fills.discard(k)
-
-
-loading = {}
+        state.fills.discard(k)
 
 
 async def disk_read(k):
-    if k in loading:
-        return await asyncio.shield(loading[k])
-    if len(loading) >= 3:
+    if k in state.loading:
+        return await asyncio.shield(state.loading[k])
+    if len(state.loading) >= 3:
         return
 
     async def read():
         try:
-            row = await asyncio.to_thread(load_cache, k)
+            row = await disk_call(cache.load_cache, k)
             if row:
                 remember(k, row)
             return row
         finally:
-            loading.pop(k, None)
+            state.loading.pop(k, None)
 
-    loading[k] = asyncio.create_task(read())
-    return await asyncio.shield(loading[k])
+    state.loading[k] = asyncio.create_task(read())
+    return await asyncio.shield(state.loading[k])
 
 
 async def resolve(loc, ua, identity, play, margin=0):
@@ -277,97 +292,85 @@ async def resolve(loc, ua, identity, play, margin=0):
             if r.status_code != 200 or size < 6 * MIB or not re.fullmatch(r'"[A-Za-z0-9_.:-]{16,160}"', tag):
                 return
             k = cachekey(size, tag)
-            if k not in ram:
+            if k not in state.ram:
                 await disk_read(k)
-            bounded(seen, key, (time.monotonic() + 45, size, tag, k))
-            log(event="etag", cost=ms(t), hit=k in ram, size=size)
+            bounded(state.seen, key, (time.monotonic() + 45, size, tag, k))
+            log(event="etag", cost=ms(t), hit=k in state.ram, size=size)
         except Exception as e:
             log(event="check_skip", reason=type(e).__name__)
         finally:
-            pending.pop(key, None)
+            state.pending.pop(key, None)
 
-    entry = seen.get(key)
+    entry = state.seen.get(key)
     if not entry or entry[0] <= time.monotonic() + margin:
-        if key not in pending:
-            if len(pending) >= 4:
+        if key not in state.pending:
+            if len(state.pending) >= 4:
                 return
-            seen.pop(key, None)
-            pending[key] = asyncio.create_task(check())
-        await asyncio.shield(pending[key])
-    entry = seen.get(key)
+            state.seen.pop(key, None)
+            state.pending[key] = asyncio.create_task(check())
+        await asyncio.shield(state.pending[key])
+    entry = state.seen.get(key)
     if not entry or entry[0] <= time.monotonic():
         return
     _, size, tag, k = entry
-    if k in ram:
-        ram.move_to_end(k)
-        return size, tag, ram[k]
-    if play and k in speculative and k in fills:
-        await asyncio.wait({speculative[k]}, timeout=0.065)
-        if k in ram:
-            return size, tag, ram[k]
+    if k in state.ram:
+        state.ram.move_to_end(k)
+        return size, tag, state.ram[k]
+    if play and k in state.speculative and k in state.fills:
+        await asyncio.wait({state.speculative[k]}, timeout=0.065)
+        if k in state.ram:
+            return size, tag, state.ram[k]
         return
-    if play and k not in fills:
+    if play and k not in state.fills:
         row = await disk_read(k)
         if row:
             return size, tag, row
-    if play and k not in fills and len(fills) < 2:
-        fills.add(k)
+    if play and k not in state.fills and len(state.fills) < 2:
+        state.fills.add(k)
         addjob(defer_fill(loc, ua, size, tag, k))
 
 
 # Prefetch only after an eligible detail response and a validated CDN HEAD.
 
 
-views = OrderedDict()
-playing = OrderedDict()
-speculative = {}
-spent = deque()
-
-
 def budget(n):
     now = time.monotonic()
-    while spent and spent[0][0] <= now - 60:
-        spent.popleft()
-    if sum(v for _, v in spent) + n > 30 * MIB:
+    while state.spent and state.spent[0][0] <= now - 60:
+        state.spent.popleft()
+    if sum(v for _, v in state.spent) + n > 30 * MIB:
         return False
-    spent.append((now, n))
+    state.spent.append((now, n))
     return True
 
 
 def interested(identity, item):
-    plan = plans.get(identity)
+    plan = state.plans.get(identity)
     queued = plan and plan[0] == live_anchor(identity) and item in plan[1]
-    return (queued or views.get(identity) == item) and playing.get((identity, item), 0) <= time.monotonic()
+    return (queued or state.views.get(identity) == item) and state.playing.get((identity, item), 0) <= time.monotonic()
 
 
 async def preload(loc, ua, identity, item, entry, opened):
     expiry, size, tag, k = entry
     try:
         await asyncio.sleep(max(0, opened + 0.45 - time.monotonic()))
-        async with slots:
+        async with state.slots:
             if time.monotonic() > min(expiry, opened + 8) or not interested(identity, item):
                 return
-            if k in fills or k in ram or await disk_read(k):
+            if k in state.fills or k in state.ram or await disk_read(k):
                 return
-            if k in fills or not interested(identity, item) or not budget(6 * MIB):
+            if k in state.fills or not interested(identity, item) or not budget(6 * MIB):
                 return
-            fills.add(k)
+            state.fills.add(k)
             t = time.monotonic()
             log(event="detail_begin", item=item, size=size)
             try:
                 async with asyncio.timeout(12):
                     first = await fetch(loc, ua, tag, size, 0, 3 * MIB)
-                    layout = inspect_layout(first[:262144], size)
-                    cluster = layout.get("clusterOffset") or layout.get("attachmentEnd")
-                    length = min(size - 3 * MIB, max(3 * MIB, (cluster or 0) + MIB))
-                    if length > 12 * MIB:
-                        length = 3 * MIB
-                    if length > len(first):
-                        if not budget(length - len(first)):
-                            return
-                        first += await fetch(loc, ua, tag, size, len(first), length)
-                    last = await fetch(loc, ua, tag, size, size - 3 * MIB, size)
-                    if await asyncio.to_thread(save, k, first, last, cluster):
+                    windows = await complete_windows(loc, ua, tag, size, first, reserve=budget)
+                    if not windows:
+                        return
+                    first, last, cluster = windows
+                    if await disk_call(cache.save, k, first, last, cluster):
                         row = await disk_read(k)
                         if row:
                             log(
@@ -378,41 +381,41 @@ async def preload(loc, ua, identity, item, entry, opened):
                                 cost=ms(t),
                             )
             finally:
-                fills.discard(k)
+                state.fills.discard(k)
     except Exception as exc:
         log(event="detail_skip", item=item, reason=type(exc).__name__)
     finally:
-        speculative.pop(k, None)
+        state.speculative.pop(k, None)
 
 
 async def validate(loc, ua, identity, item, why, opened, src):
     hit = await resolve(loc, ua, identity, False, 15)
-    entry = seen.get((identity, hashlib.sha256(loc.encode()).digest()))
+    entry = state.seen.get((identity, hashlib.sha256(loc.encode()).digest()))
     if entry and entry[0] > time.monotonic():
-        bounded(recent_keys, (identity, item, mid(src)), (time.monotonic() + 1800, entry[3]))
-        bounded(link_state, (identity, item, mid(src)), (identity, hashlib.sha256(loc.encode()).digest()))
+        bounded(state.recent_keys, (identity, item, mid(src)), (time.monotonic() + 1800, entry[3]))
+        bounded(state.link_state, (identity, item, mid(src)), (identity, hashlib.sha256(loc.encode()).digest()))
         if hit:
             log(event="already_cached", item=item)
-            stamp = ticks.get((identity, item, version(src)), 0)
-            if not mp4(hit[2]) or "senplayer" not in ua.lower():
+            stamp = state.ticks.get((identity, item, version(src)), 0)
+            if not mp4(hit[2]) or not is_senplayer(ua):
                 return
             if stamp and why == "stop":
-                await prepare_range(loc, ua, item, hit, stamp, why=why)
-            elif stamp and len(jobs) < 8 and item not in pending_stop:
-                addjob(prepare_range(loc, ua, item, hit, stamp, why=why, epoch=generation.get(item, 0)))
+                await prepare_range(loc, ua, (identity, item), hit, stamp, why=why)
+            elif stamp and len(state.jobs) < 8 and (identity, item) not in state.pending_stop:
+                addjob(prepare_range(loc, ua, (identity, item), hit, stamp, why=why, epoch=state.generation.get((identity, item), 0)))
     if (
         hit
         or why not in ("detail", "series", "next")
-        or "senplayer" not in ua.lower()
+        or not is_senplayer(ua)
         or not interested(identity, item)
     ):
         return
-    if not entry or len(speculative) >= 2:
+    if not entry or len(state.speculative) >= 2:
         return
     k = entry[3]
-    if k in speculative or k in fills or k in ram:
+    if k in state.speculative or k in state.fills or k in state.ram:
         return
-    speculative[k] = asyncio.create_task(preload(loc, ua, identity, item, entry, opened))
+    state.speculative[k] = asyncio.create_task(preload(loc, ua, identity, item, entry, opened))
 
 
 async def warm(item, src, identity, ua, d, headers, q, why):
@@ -448,11 +451,6 @@ def eligible_source(source):
     return src, "mp4" if name.lower().endswith(".mp4") else "mkv"
 
 
-series_tasks = set()
-series_last = OrderedDict()
-following = OrderedDict()
-
-
 def warm_headers(headers):
     return {
         k: v
@@ -471,95 +469,11 @@ def warm_headers(headers):
     }
 
 
-def boxes(data):
-    i = 0
-    while i < len(data):
-        n, name = struct.unpack_from(">I4s", data, i)
-        if n < 8 or n > len(data) - i:
-            raise ValueError()
-        yield name, memoryview(data)[i + 8 : i + n]
-        i += n
-
-
-def u(data, i):
-    return struct.unpack_from(">I", data, i)[0]
-
-
-def samples(table, fmt):
-    if u(table, 4) > 250000:
-        raise ValueError()
-    if u(table, 4) * struct.calcsize(fmt) != len(table) - 8:
-        raise ValueError()
-    return list(struct.iter_unpack(fmt, table[8:]))
-
-
-def mp4(row):
-    return row[0][4:8] == b"ftyp"
-
-
-def index_bytes(head, tail):
-    for block in (tail, head):
-        i = block.find(b"moov")
-        if i >= 4:
-            length = u(block, i - 4)
-            if 8 < length <= len(block) - i + 4:
-                return block[i - 4 : i - 4 + length]
-    raise ValueError("incomplete moov")
-
-
-def keys(tail):
-    moov = dict(boxes(tail))[b"moov"]
-    for name, track in boxes(moov):
-        if name != b"trak":
-            continue
-        md = dict(boxes(dict(boxes(track))[b"mdia"]))
-        if md[b"hdlr"][8:12] != b"vide":
-            continue
-        hd = md[b"mdhd"]
-        scale = u(hd, 12 if hd[0] == 0 else 20)
-        st = dict(boxes(dict(boxes(md[b"minf"]))[b"stbl"]))
-        sync = {x - 1 for (x,) in samples(st[b"stss"], ">I")}
-        timing = iter(samples(st[b"stts"], ">II"))
-        counts = samples(st[b"stsc"], ">III")
-        offsets = samples(st[b"stco"], ">I")
-        sizes = st[b"stsz"]
-        if u(sizes, 8) > 500000:
-            raise ValueError()
-        out = []
-        idx = sample = ts = left = 0
-        for chunk, (pos,) in enumerate(offsets, 1):
-            if idx + 1 < len(counts) and chunk == counts[idx + 1][0]:
-                idx += 1
-            count = counts[idx][1]
-            if sample + count > u(sizes, 8):
-                raise ValueError()
-            for _ in range(count):
-                if not left:
-                    left, step = next(timing)
-                if sample in sync:
-                    out.append((ts / scale, pos))
-                pos += u(sizes, 4) or u(sizes, 12 + sample * 4)
-                sample += 1
-                ts += step
-                left -= 1
-        if sample != u(sizes, 8) or len(out) != len(sync):
-            raise ValueError()
-        return out
-    raise ValueError()
-
-
 def version(src):
     return hashlib.sha256(mid(src).encode()).hexdigest()[:20]
 
 
-ticks = OrderedDict()
-ranges = OrderedDict()
-serial = asyncio.Lock()
 # Only a recent, authorized stream can drive progress-based work.
-sessions = OrderedDict()
-refresh_due = OrderedDict()
-link_state = OrderedDict()
-last_stop = OrderedDict()
 
 
 def session_id(s):
@@ -567,39 +481,39 @@ def session_id(s):
 
 
 def link_ready(key, margin=0):
-    ref = link_state.get(key)
-    entry = seen.get(ref)
-    return bool(entry and entry[0] > time.monotonic() + margin and entry[3] in ram)
+    ref = state.link_state.get(key)
+    entry = state.seen.get(ref)
+    return bool(entry and entry[0] > time.monotonic() + margin and entry[3] in state.ram)
 
 
 async def covered(key):
     identity, item, src = key
-    stamp = ticks.get((identity, item, version(src)), 0)
+    stamp = state.ticks.get((identity, item, version(src)), 0)
     if not stamp:
         return True
-    entry = seen.get(link_state.get(key))
-    if not entry or entry[3] not in ram:
+    entry = state.seen.get(state.link_state.get(key))
+    if not entry or entry[3] not in state.ram:
         return False
     ck = entry[3]
-    head, tail, *_ = ram[ck]
-    if not mp4(ram[ck]):
+    head, tail, *_ = state.ram[ck]
+    if not mp4(state.ram[ck]):
         return True
     try:
         pos = await asyncio.to_thread(lambda: predicted(index_bytes(head, tail), stamp))
     except Exception:
         return False
     return pos is not None and (
-        pos < len(head) or any(a <= pos < a + len(data) - 262144 for a, data in ranges.get(ck, []))
+        pos < len(head) or any(a <= pos < a + len(data) - 262144 for a, data in resume_window((identity, item), ck))
     )
 
 
 def record_session(identity, item, src, session):
     key = (identity, item)
     stamp = session_id(session)
-    old = sessions.get(key)
+    old = state.sessions.get(key)
     if not old or old[:2] != (src, stamp):
-        bounded(refresh_due, key, time.monotonic() + 30)
-    bounded(sessions, key, (src, stamp, time.monotonic() + 7200))
+        bounded(state.refresh_due, key, time.monotonic() + 30)
+    bounded(state.sessions, key, (src, stamp, time.monotonic() + 7200))
 
 
 COOLDOWN = 5.0
@@ -608,20 +522,16 @@ BLOCK = 4 * MIB
 ALLOWANCE = 8 * MIB
 
 
-ledger = defaultdict(deque)
-generation = OrderedDict()
-pending_stop = {}
-current_key = OrderedDict()
 clock = time.monotonic
 
 
-def wait_for_budget(item, n=BLOCK):
+def wait_for_budget(slot, n=BLOCK):
     now = clock()
-    if len(ledger) > 96:
-        for old, charges in list(ledger.items()):
+    if len(state.ledger) > 96:
+        for old, charges in list(state.ledger.items()):
             if not charges or charges[-1][0] + WINDOW <= now:
-                ledger.pop(old, None)
-    history = ledger[item]
+                state.ledger.pop(old, None)
+    history = state.ledger[slot]
     while history and history[0][0] + WINDOW <= now:
         history.popleft()
     if not history:
@@ -638,35 +548,36 @@ def wait_for_budget(item, n=BLOCK):
 
 def replace_stop(key, stamp, ua, headers, q):
     identity, item, src = key
-    g = generation.get(item, 0) + 1
-    bounded(generation, item, g)
-    old = pending_stop.pop(item, None)
+    slot = (identity, item)
+    g = state.generation.get(slot, 0) + 1
+    bounded(state.generation, slot, g)
+    old = state.pending_stop.pop(slot, None)
     if old:
         old.cancel()
-    if len(pending_stop) >= 8:
+    if len(state.pending_stop) >= 8:
         return
     if not 0 < stamp < 86400 * 10000000:
-        ticks.pop((identity, item, version(src)), None)
+        state.ticks.pop((identity, item, version(src)), None)
         return
-    bounded(ticks, (identity, item, version(src)), stamp)
-    bounded(last_stop, (identity, item, version(src)), time.monotonic() + WINDOW + 15)
+    bounded(state.ticks, (identity, item, version(src)), stamp)
+    bounded(state.last_stop, (identity, item, version(src)), time.monotonic() + WINDOW + 15)
     log(event="stop_plan", item=item, seconds=round(stamp / 1e7, 2), generation=g)
 
     async def latest():
         try:
             await asyncio.sleep(0.2)
-            while generation.get(item, 0) == g:
-                if (identity, item) in sessions:
+            while state.generation.get(slot, 0) == g:
+                if (identity, item) in state.sessions:
                     return
                 if link_ready(key, 15) and await covered(key):
                     log(event="resume_reuse", item=item, when="stop")
                     return
-                delay = wait_for_budget(item)
+                delay = wait_for_budget(slot)
                 if delay > 0:
                     log(event="resume_delay", item=item, seconds=round(delay, 2), generation=g)
                     await asyncio.sleep(delay)
                     continue
-                if generation.get(item, 0) != g:
+                if state.generation.get(slot, 0) != g:
                     return
                 await asyncio.wait_for(
                     warm(
@@ -685,20 +596,17 @@ def replace_stop(key, stamp, ua, headers, q):
         except Exception as e:
             log(event="stop_skip", item=item, reason=type(e).__name__)
         finally:
-            if pending_stop.get(item) is asyncio.current_task():
-                pending_stop.pop(item, None)
+            if state.pending_stop.get(slot) is asyncio.current_task():
+                state.pending_stop.pop(slot, None)
 
-    task = asyncio.create_task(latest())
-    pending_stop[item] = task
-    jobs.add(task)
-    task.add_done_callback(jobs.discard)
+    state.pending_stop[slot] = addjob(latest())
 
 
 def report(identity, item, body, kind, stamp, ua, headers, q):
-    if "senplayer" not in ua.lower():
+    if not is_senplayer(ua):
         return
     slot = (identity, item)
-    current = sessions.get(slot)
+    current = state.sessions.get(slot)
     if not current or current[2] <= time.monotonic():
         return
     src, sid, _ = current
@@ -711,88 +619,77 @@ def report(identity, item, body, kind, stamp, ua, headers, q):
     now = time.monotonic()
     key = identity, item, src
     if kind == "stopped":
-        sessions.pop(slot, None)
-        playing.pop(slot, None)
+        state.sessions.pop(slot, None)
+        state.playing.pop(slot, None)
         replace_stop(key, stamp, ua, warm_headers(headers), {k: v for k, v in q.items() if k == "api_key"})
-    elif kind == "progress" and now >= refresh_due.get(slot, 0):
-        bounded(refresh_due, slot, now + 30)
+    elif kind == "progress" and now >= state.refresh_due.get(slot, 0):
+        bounded(state.refresh_due, slot, now + 30)
         a = (now, item, src)
         targets = pick_following(identity, a)
         if not targets:
             return
-        bounded(anchors, identity, a)
+        bounded(state.anchors, identity, a)
         schedule(identity, a, targets, ua, headers, q)
 
 
 def rank(eps):
-    recent = sorted((e for e in eps if e[3] and e[6] and (e[4] or e[5])), key=lambda e: e[6], reverse=True)
+    recent = sorted((e for e in eps if e.source and e.last_played and (e.played or e.ticks)), key=lambda e: e.last_played, reverse=True)
     if not recent:
-        partial = [e for e in eps if e[5] and not e[4]]
+        partial = [e for e in eps if e.source and e.ticks and not e.played]
         if partial:
             return partial[:2]
         adjacent = [
             b
             for a, b in zip(eps, eps[1:])
-            if a[4] and not b[4] and b[3] and a[0] == b[0] and b[1] == a[1] + 1
+            if a.played and not b.played and b.source and a.season == b.season and b.number == a.number + 1
         ]
         return adjacent if len(adjacent) == 1 else []
     a = recent[0]
-    targets = [a] if a[5] else []
+    targets = [a] if a.ticks else []
     for e in recent:
-        if e[5] and e not in targets:
+        if e.ticks and e not in targets:
             targets.append(e)
-    for e in eps:
-        if e[0] == a[0] and a[1] < e[1] <= a[1] + 2 and e[3] and not e[4] and e not in targets:
-            targets.append(e)
+    for anchor, following_rows in next_rows(eps):
+        if anchor == a:
+            targets.extend(row for row in following_rows if row not in targets)
+            break
     return targets[:2]
 
 
-def predicted(tail, stamp):
-    pts = keys(tail)
-    ix = bisect.bisect_right(pts, (stamp / 10000000, float("inf"))) - 1
-    if ix < 0:
-        return
-    return pts[ix][1]
-
-
-async def prepare_range(loc, ua, item, hit, stamp, why="progress", epoch=None):
+async def prepare_range(loc, ua, slot, hit, stamp, why="progress", epoch=None):
     size, tag, row = hit
-    if not mp4(row) or serial.locked() and why != "stop":
+    _, item = slot
+    if not mp4(row) or state.serial.locked() and why != "stop":
         return
     k = cachekey(size, tag)
     try:
-        epoch = generation.get(item, 0) if epoch is None else epoch
+        epoch = state.generation.get(slot, 0) if epoch is None else epoch
         pos = await asyncio.to_thread(lambda: predicted(index_bytes(row[0], row[1]), stamp))
         if not pos or pos < len(row[0]) or pos >= size - len(row[1]):
             return
-        async with serial:
-            if generation.get(item, 0) != epoch or (item in pending_stop and why != "stop"):
+        async with state.serial:
+            if state.generation.get(slot, 0) != epoch or (slot in state.pending_stop and why != "stop"):
                 return
-            if any(a <= pos < a + len(buf) - 262144 for a, buf in ranges.get(k, [])):
+            if any(a <= pos < a + len(buf) - 262144 for a, buf in resume_window(slot, k)):
                 log(event="resume_reuse", item=item, when=why)
                 return
             lo = max(len(row[0]), pos - 262144)
             hi = min(lo + BLOCK, size - len(row[1]))
             if hi <= lo:
                 return
-            wait = wait_for_budget(item, hi - lo)
+            wait = wait_for_budget(slot, hi - lo)
             if wait:
                 log(event="resume_limited", item=item, seconds=round(wait, 2))
                 return
             # Charge even cancelled/failed reads. Swap only after the complete 206 passes validation.
-            ledger[item].append((clock(), hi - lo))
+            state.ledger[slot].append((clock(), hi - lo))
             t = time.monotonic()
             blob = await fetch(loc, ua, tag, size, lo, hi)
-            if epoch != generation.get(item, 0):
+            if epoch != state.generation.get(slot, 0):
                 return
-            previous = current_key.get(item)
-            ranges[k] = [(lo, blob)]
-            ranges.move_to_end(k)
-            while len(ranges) > 8:
-                ranges.popitem(last=False)
-            bounded(current_key, item, k)
-            if previous and previous != k:
-                ranges.pop(previous, None)
+            previous = slot in state.ranges
+            # Replace only this client's window, even when the content hash is shared.
+            bounded(state.ranges, slot, (k, (lo, blob)), limit=8)
             log(
                 event="resume_cached",
                 item=item,
@@ -807,9 +704,16 @@ async def prepare_range(loc, ua, item, hit, stamp, why="progress", epoch=None):
         log(event="resume_skip", item=item, reason=type(exc).__name__)
 
 
-def resume_response(hit, start, end, ctx):
+def resume_window(slot, content):
+    entry = state.ranges.get(slot)
+    if entry and entry[0] == content:
+        return (entry[1],)
+    return ()
+
+
+def resume_response(slot, hit, start, end, ctx):
     size, tag, row = hit
-    for lo, blob in ranges.get(cachekey(size, tag), []):
+    for lo, blob in resume_window(slot, cachekey(size, tag)):
         if lo <= start < lo + len(blob):
             buf = blob[start - lo : min(len(blob), end + 1 - lo, start - lo + 2 * MIB)]
             if not buf:
@@ -828,6 +732,16 @@ def resume_response(hit, start, end, ctx):
             )
 
 
+class Episode(NamedTuple):
+    season: int
+    number: int
+    item: str
+    source: tuple[str, str] | None
+    played: bool
+    ticks: int
+    last_played: str
+
+
 def episode_list(rows, series):
     episodes = []
     for r in rows:
@@ -843,7 +757,7 @@ def episode_list(rows, series):
         if not isinstance(u, dict):
             continue
         episodes.append(
-            (
+            Episode(
                 season,
                 num,
                 item,
@@ -856,13 +770,8 @@ def episode_list(rows, series):
     return sorted(episodes, key=lambda e: e[:2])
 
 
-def has_cached(k):
-    with connect() as db:
-        return db.execute("SELECT 1 FROM parts WHERE k=?", (k,)).fetchone() is not None
-
-
 async def episode_warm(e, identity, ua, headers, q, why):
-    _, _, item, pair, *_ = e
+    item, pair = e.item, e.source
     if not pair:
         return
     src, ext = pair
@@ -873,19 +782,19 @@ async def episode_warm(e, identity, ua, headers, q, why):
         return
     if why == "next" and not interested(identity, item):
         return
-    if k in active:
+    if k in state.active:
         return
-    bounded(throttle, k, now + 15)
+    bounded(state.throttle, k, now + 15)
     if why != "next":
-        bounded(views, identity, item)
+        bounded(state.views, identity, item)
     d = dict(label="115", ext=ext, opened=now)
-    bounded(bound, k, (d, now + 180))
-    active.add(k)
+    bounded(state.bound, k, (d, now + 180))
+    state.active.add(k)
     try:
-        log(event="episode_pick", when=why, item=item, season=e[0], episode=e[1])
+        log(event="episode_pick", when=why, item=item, season=e.season, episode=e.number)
         await asyncio.wait_for(warm(item, src, identity, ua, d, headers, q, why), 3)
     finally:
-        active.discard(k)
+        state.active.discard(k)
 
 
 async def series_lookup(series, user, identity, ua, headers, q):
@@ -912,7 +821,7 @@ async def series_lookup(series, user, identity, ua, headers, q):
                         return
                     data.extend(chunk)
         eps = episode_list(json.loads(data).get("Items", []), series)
-        log(event="series_list", item=series, count=len(eps), eligible=sum(bool(e[3]) for e in eps))
+        log(event="series_list", item=series, count=len(eps), eligible=sum(bool(e.source) for e in eps))
         if not eps:
             return
         targets = register_series(identity, series, eps)
@@ -920,29 +829,29 @@ async def series_lookup(series, user, identity, ua, headers, q):
         if a and targets is not None:
             schedule(identity, a, targets, ua, headers, q)
             return
-        if views.get(identity) != series or (a and time.monotonic() - a[0] < 5):
+        if state.views.get(identity) != series or (a and time.monotonic() - a[0] < 5):
             return
         for e in eps:
-            if e[3]:
-                tk = identity, e[2], version(e[3][0])
-                if last_stop.get(tk, 0) < time.monotonic():
-                    bounded(ticks, tk, e[5])
+            if e.source:
+                tk = identity, e.item, version(e.source[0])
+                if state.last_stop.get(tk, 0) < time.monotonic():
+                    bounded(state.ticks, tk, e.ticks)
         picks = rank(eps)
-        log(event="rank", episodes=[e[1] for e in picks], resume=[bool(e[5]) for e in picks])
+        log(event="rank", episodes=[e.number for e in picks], resume=[bool(e.ticks) for e in picks])
         for e in picks:
-            if not e[3]:
+            if not e.source:
                 continue
-            if playing.get((identity, e[2]), 0) > time.monotonic():
+            if state.playing.get((identity, e.item), 0) > time.monotonic():
                 continue
             await episode_warm(e, identity, ua, headers, q, "series")
     except Exception as exc:
         log(event="series_skip", reason=type(exc).__name__)
     finally:
-        series_tasks.discard((identity, series))
+        state.series_tasks.discard((identity, series))
 
 
 def on_metadata(payload, item, identity, ua, headers, q, why, path):
-    if why != "detail" or payload.get("Type") != "Series" or "senplayer" not in ua.lower():
+    if why != "detail" or payload.get("Type") != "Series" or not is_senplayer(ua):
         observe(payload, item, identity, ua, headers, q, why)
         if payload.get("Type") == "Episode":
             parent = str(payload.get("SeriesId", ""))
@@ -950,34 +859,29 @@ def on_metadata(payload, item, identity, ua, headers, q, why, path):
             sources = payload.get("MediaSources") or []
             pair = eligible_source(sources[0]) if len(sources) == 1 else None
             if pair and parent.isdigit() and all(type(x) == int and x > 0 for x in (season, num)):
-                bounded(positions, (identity, item, mid(pair[0])), (parent, season, num))
+                bounded(state.positions, (identity, item, mid(pair[0])), (parent, season, num), limit=400)
         return
     m = re.search(r"(?i)/users/([a-z0-9_-]{1,80})/items/", path)
     user = m[1] if m else q.get("userid", "")
     key = (identity, item)
     tmdb = str((payload.get("ProviderIds") or {}).get("Tmdb", ""))
     if re.fullmatch("[1-9][0-9]{0,11}", tmdb):
-        bounded(series_ids, key, tmdb)
-    if not re.fullmatch("[a-zA-Z0-9_-]{1,80}", user) or key in series_tasks or len(series_tasks) >= 2:
+        bounded(state.series_ids, key, tmdb)
+    if not re.fullmatch("[a-zA-Z0-9_-]{1,80}", user) or key in state.series_tasks or len(state.series_tasks) >= 2:
         return
-    if series_last.get(key, 0) > time.monotonic():
+    if state.series_last.get(key, 0) > time.monotonic():
         return
-    bounded(series_last, key, time.monotonic() + 25)
-    bounded(views, identity, item)
-    series_tasks.add(key)
+    bounded(state.series_last, key, time.monotonic() + 25)
+    bounded(state.views, identity, item)
+    state.series_tasks.add(key)
     addjob(series_lookup(item, user, identity, ua, warm_headers(headers), q))
 
 
 # Keep actual playback separate from page navigation. No URLs or auth in maps.
-anchors = OrderedDict()
-plans = OrderedDict()
-series_ids = OrderedDict()
-positions = OrderedDict()
-recent_keys = OrderedDict()
 
 
 def live_anchor(identity):
-    a = anchors.get(identity)
+    a = state.anchors.get(identity)
     return a if a and time.monotonic() - a[0] < 30 else None
 
 
@@ -987,21 +891,21 @@ def next_rows(eps):
         key = e[:2]
         unique[key] = None if key in unique else e
     for a in eps:
-        if not a[3] or not unique[a[:2]]:
+        if not a.source or not unique[a[:2]]:
             continue
         targets = []
         for offset in (1, 2):
-            b = unique.get((a[0], a[1] + offset))
-            if not b:
+            b = unique.get((a.season, a.number + offset))
+            if not b or not b.source:
                 break
-            if b[3] and not b[4]:
+            if not b.played:
                 targets.append(b)
         yield a, tuple(targets)
 
 
 def pick_following(identity, a):
     _, item, src = a
-    match = following.get((identity, item, src))
+    match = state.following.get((identity, item, src))
     if match and match[0] > time.monotonic():
         return match[1]
     return None
@@ -1012,43 +916,43 @@ async def play_queue(identity, a, targets, ua, headers, q):
     for ep in targets:
         if live_anchor(identity) != a:
             return
-        if playing.get((identity, ep[2]), 0) > time.monotonic():
+        if state.playing.get((identity, ep.item), 0) > time.monotonic():
             continue
         try:
             await episode_warm(ep, identity, ua, headers, q, "next")
         except Exception as exc:
-            log(event="next_skip", item=ep[2], reason=type(exc).__name__)
+            log(event="next_skip", item=ep.item, reason=type(exc).__name__)
 
 
 def schedule(identity, a, targets, ua, headers, q):
     if not targets or live_anchor(identity) != a:
         return
-    if plans.get(identity, (None,))[0] == a:
+    if state.plans.get(identity, (None,))[0] == a:
         return
-    bounded(plans, identity, (a, tuple(e[2] for e in targets)))
-    log(event="next_plan", item=a[1], episodes=[e[1] for e in targets])
+    bounded(state.plans, identity, (a, tuple(e.item for e in targets)))
+    log(event="next_plan", item=a[1], episodes=[e.number for e in targets])
     addjob(play_queue(identity, a, targets, ua, warm_headers(headers), q))
 
 
 def register_series(identity, series, eps):
     a = live_anchor(identity)
-    ref = positions.get((identity, a[1], a[2])) if a else None
+    ref = state.positions.get((identity, a[1], a[2])) if a else None
     links = list(next_rows(eps))
     for e, targets in links:
-        k = (identity, e[2], mid(e[3][0]))
-        bounded(following, k, (time.monotonic() + 1800, targets))
-        bounded(positions, k, (series, e[0], e[1]))
+        k = (identity, e.item, mid(e.source[0]))
+        bounded(state.following, k, (time.monotonic() + 1800, targets), limit=400)
+        bounded(state.positions, k, (series, e.season, e.number), limit=400)
     if not a:
         return None
     # Prefer exact episode + media source. A different parent is only
     # interchangeable with a verified series TMDB id and season/episode.
     for e, targets in links:
-        if e[2] == a[1] and mid(e[3][0]) == a[2]:
+        if e.item == a[1] and mid(e.source[0]) == a[2]:
             return targets
     if ref:
         old, season, num = ref
-        tmdb = series_ids.get((identity, series))
-        if tmdb and tmdb == series_ids.get((identity, old)):
+        tmdb = state.series_ids.get((identity, series))
+        if tmdb and tmdb == state.series_ids.get((identity, old)):
             for e, targets in links:
                 if e[:2] == (season, num):
                     return targets
@@ -1056,13 +960,13 @@ def register_series(identity, series, eps):
 
 
 def on_start(identity, item, src, ua, headers, q):
-    if not src or "senplayer" not in ua.lower():
+    if not src or not is_senplayer(ua):
         return
     a = live_anchor(identity)
     if a and a[1:] == (item, src):
         return
     a = (time.monotonic(), item, src)
-    bounded(anchors, identity, a)
+    bounded(state.anchors, identity, a)
     targets = pick_following(identity, a)
     if targets is None:
         log(event="await_series", item=item)
@@ -1072,7 +976,7 @@ def on_start(identity, item, src, ua, headers, q):
 
 def observe(payload, item, identity, ua, headers, q, why):
     if why == "detail":
-        bounded(views, identity, item)
+        bounded(state.views, identity, item)
     for source in payload.get("MediaSources") or []:
         pair = eligible_source(source)
         if not pair:
@@ -1080,29 +984,29 @@ def observe(payload, item, identity, ua, headers, q, why):
         src, ext = pair
         d = {"opened": time.monotonic(), "label": "115", "ext": ext}
         key = (identity, item, mid(src))
-        bounded(bound, key, (d, time.monotonic() + 180))
+        bounded(state.bound, key, (d, time.monotonic() + 180))
         stamp = (payload.get("UserData") or {}).get("PlaybackPositionTicks")
         if (
             type(stamp) == int
             and (stamp > 0 or why == "detail" and stamp == 0)
-            and last_stop.get((identity, item, version(src)), 0) < time.monotonic()
+            and state.last_stop.get((identity, item, version(src)), 0) < time.monotonic()
         ):
-            bounded(ticks, (identity, item, version(src)), stamp)
+            bounded(state.ticks, (identity, item, version(src)), stamp)
         log(event="matched", clip=d["label"], item=item, when=why)
-        if why == "info" and len(payload["MediaSources"]) == 1 and key in waiting:
-            waiting[key].set()
+        if why == "info" and len(payload["MediaSources"]) == 1 and key in state.waiting:
+            state.waiting[key].set()
         if (
             len(payload["MediaSources"]) > 2
-            or key in active
+            or key in state.active
             or link_ready(key, 10)
-            or throttle.get(key, 0) > time.monotonic() + 13
-            or len(jobs) >= 6
+            or state.throttle.get(key, 0) > time.monotonic() + 13
+            or len(state.jobs) >= 6
         ):
             continue
-        bounded(throttle, key, time.monotonic() + 15)
+        bounded(state.throttle, key, time.monotonic() + 15)
         gate = None
-        if why == "detail" and len(payload["MediaSources"]) == 2 and jobs:
-            gate = waiting[key] = asyncio.Event()
+        if why == "detail" and len(payload["MediaSources"]) == 2 and state.jobs:
+            gate = state.waiting[key] = asyncio.Event()
 
         async def preflight(src=src, d=d, key=key, gate=gate):
             try:
@@ -1113,20 +1017,15 @@ def observe(payload, item, identity, ua, headers, q, why):
                         await asyncio.wait_for(gate.wait(), 0.85)
                     except asyncio.TimeoutError:
                         pass
-                    if waiting.pop(key, None) is not gate:
+                    if state.waiting.pop(key, None) is not gate:
                         return
-                active.add(key)
+                state.active.add(key)
                 await asyncio.wait_for(warm(item, src, identity, ua, d, headers, q, why), 3)
             finally:
-                active.discard(key)
-                waiting.pop(key, None)
+                state.active.discard(key)
+                state.waiting.pop(key, None)
 
-        job = asyncio.create_task(preflight())
-        jobs.add(job)
-        job.add_done_callback(lambda f: (jobs.discard(f), None if f.cancelled() else f.exception()))
-
-
-inflight = {}
+        addjob(preflight())
 
 
 async def dispatch(request, can_join, ctx):
@@ -1137,16 +1036,16 @@ async def dispatch(request, can_join, ctx):
         return await send()
     # Exact request including forwarded address, auth, session, Range and all validators.
     key = hashlib.sha256(repr((request.method, str(request.url), request.headers.raw)).encode()).digest()
-    existing = inflight.get(key)
+    existing = state.inflight.get(key)
     if existing is not None:
         location = await asyncio.shield(existing)
         if location:
             ctx["joined"] = True
             return httpx.Response(302, headers={"Location": location}, content=b"")
         return await send()
-    if len(inflight) >= 32:
+    if len(state.inflight) >= 32:
         return await send()
-    result = inflight[key] = asyncio.get_running_loop().create_future()
+    result = state.inflight[key] = asyncio.get_running_loop().create_future()
     loc = None
     try:
         response = await send()
@@ -1159,7 +1058,7 @@ async def dispatch(request, can_join, ctx):
                 pass
         return response
     finally:
-        inflight.pop(key, None)
+        state.inflight.pop(key, None)
         result.set_result(loc)
 
 
@@ -1167,22 +1066,20 @@ async def serve(loc, ua, start, stop, t, ctx, identity, session, mime):
     if not signed(loc):
         return
     now = time.monotonic()
-    if start == 0 and len(jobs) < 8:
-        task = asyncio.create_task(resolve(loc, ua, identity, True))
-        jobs.add(task)
-        task.add_done_callback(lambda f: (jobs.discard(f), None if f.cancelled() else f.exception()))
+    if start == 0 and len(state.jobs) < 8:
+        task = addjob(resolve(loc, ua, identity, True))
         known = (identity, hashlib.sha256(loc.encode()).digest())
-        ready = seen.get(known)
+        ready = state.seen.get(known)
         ctx["verified_early"] = bool(ready and ready[0] > now)
         # Bound total wait, including RT time. Join one HEAD for the exact same redirect.
-        recent = recent_keys.get((identity, ctx.get("item"), ctx.get("src")))
-        expected = recent and recent[0] > now and recent[1] in ram
-        deadline = 0.185 if (ctx.get("preparing") or expected or known in pending) else 0.080
+        recent = state.recent_keys.get((identity, ctx.get("item"), ctx.get("src")))
+        expected = recent and recent[0] > now and recent[1] in state.ram
+        deadline = 0.185 if (ctx.get("preparing") or expected or known in state.pending) else 0.080
         timeout = 0.020 if ctx["verified_early"] else max(0.003, deadline - (now - t))
         ctx["head_budget_ms"] = round(timeout * 1000)
         result = await asyncio.wait_for(asyncio.shield(task), timeout)
     else:
-        if (identity, hashlib.sha256(loc.encode()).digest()) not in seen:
+        if (identity, hashlib.sha256(loc.encode()).digest()) not in state.seen:
             return
         result = await asyncio.wait_for(resolve(loc, ua, identity, False), 0.06)
     if not result:
@@ -1190,27 +1087,27 @@ async def serve(loc, ua, start, stop, t, ctx, identity, session, mime):
     size, tag, row = result
     if not start and ctx.get("src"):
         ref = identity, ctx["item"], ctx["src"]
-        bounded(recent_keys, ref, (time.monotonic() + 1800, cachekey(size, tag)))
-        bounded(link_state, ref, (identity, hashlib.sha256(loc.encode()).digest()))
+        bounded(state.recent_keys, ref, (time.monotonic() + 1800, cachekey(size, tag)))
+        bounded(state.link_state, ref, (identity, hashlib.sha256(loc.encode()).digest()))
     first, last, cut = row
     local_mp4 = bool(
         mime == "video/mp4"
         and session
         and ctx.get("bound_version")
-        and "senplayer" in ua.lower()
+        and is_senplayer(ua)
         and mp4(row)
     )
-    if local_mp4 and start == 0 and len(jobs) < 8:
+    if local_mp4 and start == 0 and len(state.jobs) < 8:
         item = ctx["item"]
-        stamp = ticks.get((identity, item, ctx["bound_version"]), 0)
-        if stamp and item not in pending_stop:
-            addjob(prepare_range(loc, ua, item, result, stamp, epoch=generation.get(item, 0)))
+        stamp = state.ticks.get((identity, item, ctx["bound_version"]), 0)
+        if stamp and (identity, item) not in state.pending_stop:
+            addjob(prepare_range(loc, ua, (identity, item), result, stamp, epoch=state.generation.get((identity, item), 0)))
     end = min(stop, size - 1)
     if start > end:
         return
     if start < len(first):
         aligned = bool(
-            not start and end == size - 1 and session and "senplayer" in ua.lower() and cut < len(first)
+            not start and end == size - 1 and session and is_senplayer(ua) and cut < len(first)
         )
         limit = 262144 if local_mp4 and start == 0 and end == size - 1 else cut if aligned else len(first)
         b = memoryview(first)[start : min(limit, end + 1)]
@@ -1218,7 +1115,7 @@ async def serve(loc, ua, start, stop, t, ctx, identity, session, mime):
         aligned = False
         b = memoryview(last)[start + len(last) - size : end + 1 + len(last) - size]
     elif local_mp4:
-        return resume_response(result, start, end, ctx)
+        return resume_response((identity, ctx["item"]), result, start, end, ctx)
     else:
         return
     if not b:
@@ -1240,12 +1137,14 @@ async def serve(loc, ua, start, stop, t, ctx, identity, session, mime):
 
 
 async def proxy(scope, receive, send):
+    if scope["type"] == "lifespan":
+        return await lifespan(receive, send)
     if scope["type"] != "http":
         return
     req = Request(scope, receive)
     ip = req.headers.get("x-real-ip") or "local"
     t = time.monotonic()
-    path = req.url.path
+    path = scope["path"]
     query = parse_qs(scope["query_string"].decode("latin1"))
     q = {k.lower(): v[0] for k, v in query.items() if v}
     ua = req.headers.get("user-agent", "")
@@ -1260,8 +1159,8 @@ async def proxy(scope, receive, send):
         return await Response(status_code=400)(scope, receive, send)
     url = (
         origin
-        + raw.decode("ascii")
-        + ("?" + scope["query_string"].decode("ascii") if scope["query_string"] else "")
+        + quote_from_bytes(raw, safe="/%:@!$&()*+,;=-._~")
+        + ("?" + quote_from_bytes(scope["query_string"], safe="/%?:@!$&()*+,;=-._~") if scope["query_string"] else "")
     )
     headers = {k: v for k, v in req.headers.items() if k.lower() not in drop}
     headers.update(
@@ -1284,7 +1183,7 @@ async def proxy(scope, receive, send):
                     body.get("PositionTicks") or body.get("StartTimeTicks") or q.get("starttimeticks") or 0
                 )
                 if isinfo and stamp > 0 and q.get("mediasourceid"):
-                    bounded(ticks, (identity, item, version(q["mediasourceid"])), stamp)
+                    bounded(state.ticks, (identity, item, version(q["mediasourceid"])), stamp)
                 if event and req.method == "POST":
                     event_data = (item, body, event[0].split("/")[-1].lower(), stamp)
                 log(
@@ -1305,15 +1204,15 @@ async def proxy(scope, receive, send):
         and q.get("playsessionid")
         and not any(h.startswith("if-") for h in req.headers)
     ):
-        clip, expiry = bound.get((identity, media[1], mid(q.get("mediasourceid", ""))), (None, 0))
+        clip, expiry = state.bound.get((identity, media[1], mid(q.get("mediasourceid", ""))), (None, 0))
         if not int(match[1]):
             if clip and expiry > time.monotonic():
-                bounded(playing, (identity, media[1]), time.monotonic() + 25)
+                bounded(state.playing, (identity, media[1]), time.monotonic() + 25)
             selected = (identity, media[1], mid(q.get("mediasourceid", "")))
-            gate = waiting.pop(selected, None)
+            gate = state.waiting.pop(selected, None)
             if gate:
                 gate.set()
-            if selected in active and "senplayer" in ua.lower():
+            if selected in state.active and is_senplayer(ua):
                 ctx["preparing"] = True
         can_join = bool(clip and expiry > time.monotonic() and int(match[1]) < 12 * MIB)
     try:
@@ -1353,9 +1252,9 @@ async def proxy(scope, receive, send):
             await upstream.aclose()
     if media:
         if req.method == "GET" and upstream.status_code == 302:
-            bounded(playing, (identity, media[1]), time.monotonic() + 25)
+            bounded(state.playing, (identity, media[1]), time.monotonic() + 25)
         src = mid(q.get("mediasourceid", ""))
-        d, deadline = bound.get((identity, media[1], src), (None, 0))
+        d, deadline = state.bound.get((identity, media[1], src), (None, 0))
         if deadline < time.monotonic():
             d = None
         if d and upstream.status_code == 302:
@@ -1383,7 +1282,7 @@ async def proxy(scope, receive, send):
                 ctx["src"] = src
                 try:
                     if start == 0 and q.get("playsessionid") and signed(upstream.headers.get("location", "")):
-                        if d and media[2].lower() == "mp4" and "senplayer" in ua.lower():
+                        if d and media[2].lower() == "mp4" and is_senplayer(ua):
                             record_session(identity, media[1], src, q["playsessionid"])
                         on_start(identity, media[1], src, ua, headers, q)
                     res = await serve(
@@ -1426,16 +1325,16 @@ async def proxy(scope, receive, send):
 
 if __name__ == "__main__":
     origin = os.environ["YAMM_115_ORIGIN"].rstrip("/")
-    DB = sys.argv[2]
-    init()
-    rt, cdn = client(), client()
-    log(event="ready")
+    database = sys.argv[2]
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     uvicorn.run(
         proxy,
         uds=sys.argv[1],
         access_log=False,
         proxy_headers=False,
         ws="none",
-        lifespan="off",
+        lifespan="on",
+        timeout_graceful_shutdown=3,
         log_config=None,
     )

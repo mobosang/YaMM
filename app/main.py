@@ -209,7 +209,11 @@ async def lifespan(app):
                 app.state.nova_router._dp_instance_id = inst
                 app.state.nova_router._dp_applied_ver = rt_applied_ver if rt_port_ok else 0
                 app.state.nova_router._dp_bound_target = app.state.nova_router._target_bind(rt_cfg) if rt_port_ok else None
-                if not rt_ok:
+                # A replacement socket needs a newer revision even with unchanged settings.
+                # Keep the main router healthy while the optional worker is backing off.
+                if app.state.nova_router.edge115.needs_apply(rt_cfg, rt_st.get('edge115_socket', '')):
+                    await app.state.nova_router.arefresh_runtime()
+                elif not rt_ok:
                     await app.state.nova_router.apply(rt_cfg, config_ver=rt_ver_now)
             elif rt_running:
                 await app.state.nova_router.apply(rt_cfg, config_ver=rt_ver_now)
@@ -322,7 +326,7 @@ async def state():
         'telegram': {'state': tg.state, 'error': tg.error, 'configured': bool(store.get('telegram')),
                      'qr': qr_image(tg.qr_url), 'proxy': tg.proxy_info()},
         'cloud': {'configured': bool(store.get('cloud_token')), 'error': cloud.login_error, 'expired': cloud.login_expired,
-                  'path_error': cloud.path_error, **app.state.cloud_qr},
+                  'path_error': getattr(app.state.nova_cd2.playback, 'path_error', ''), **app.state.cloud_qr},
         'target': store.get('target', {'id': '', 'name': '/'}),
         'share_size_limit_gb': store.get('share_size_limit_gb', 200),
         'daily_transfer_quota': store.transfer_quota_status(),

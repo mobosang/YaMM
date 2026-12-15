@@ -47,6 +47,7 @@ type Config struct {
 
 // Status reports live state and counters back to the control plane.
 type Status struct {
+	Edge115Socket   string        `json:"edge115_socket,omitempty"`
 	Running         bool          `json:"running"`
 	BoundHost       string        `json:"bound_host"`
 	BoundPort       int           `json:"bound_port"`
@@ -912,7 +913,12 @@ func (s *Service) Stop(ctx context.Context) error {
 func (s *Service) Status() Status {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	var edgeSocket string
+	if s.snap.edge115 != nil {
+		edgeSocket = s.snap.edge115.path
+	}
 	return Status{
+		Edge115Socket:   edgeSocket,
 		Startup:         s.snap.startup.status(),
 		Running:         s.server != nil,
 		BoundHost:       s.boundHost,
