@@ -369,7 +369,8 @@ export function MediaPage() {
               </div>
               <p className="text-muted-foreground leading-relaxed">
                 默认上游请填写 ResourceTool 直连地址。启用后由 Go 分流复用本机文件头、索引和续播片段，并预读后两集。
-                关闭后直接走默认上游，保留磁盘缓存。此开关不影响光鸭。
+                整剧预测、提前校验和 MP4 续播预读需要 SenPlayer。支持 /media/、/media-3d/、/115open/ 和 /CloudNAS/CloudDrive/115open/ 下的片源。
+                其他播放器仍可按请求复用通过校验的普通片段。关闭后直接走默认上游，保留磁盘缓存。此开关不影响光鸭。
               </p>
               {status?.play_router?.startup_115 && (
                 <span role="status">{status.play_router.startup_115_running ? "115 加速运行中" : "115 加速未运行，走默认上游"}</span>
