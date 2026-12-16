@@ -52,6 +52,7 @@ class Cloud:
         self.lock = asyncio.Lock()
         self.request_lock = asyncio.Lock()
         self._receipts = deque()
+        self._native_starts = deque(maxlen=5)
         self._playback = deque()
         self._ordinary = deque()
         self._probe_turns = set()
@@ -82,6 +83,10 @@ class Cloud:
     def busy(self):
         return bool(self._next_queue() or self.request_lock.locked() or self.lock.locked()
                     or self.next_request_at > time.monotonic())
+
+    def native_qps(self):
+        cutoff = time.monotonic() - 1
+        return sum(t > cutoff for t in self._native_starts)
 
     async def raw(self, url, payload, token='', *, before_send=None, prefetch=False, probe=False):
         # One waiter owns the timer. Re-elect at the send slot so a background
@@ -154,6 +159,7 @@ class Cloud:
         if self.proxy_error:
             raise CloudError(self.proxy_error)
         headers = {'Authorization': f'Bearer {token}'} if token else {}
+        self._native_starts.append(time.monotonic())
         response = await self.http.post(url, json=payload, headers=headers)
         if response.status_code == 401:
             raise CloudError('光鸭登录已过期，请重新扫码', login=True)

@@ -30,6 +30,14 @@ export interface OrganizerLive {
       move_capacity?: number
       qps?: { discovery: number; checking: number; moving: number }
       qps_limit?: number
+      native_qps?: number
+      awaiting_recycle?: number
+      recycle_batches?: number
+      recycle_files?: number
+      receipt_seconds?: number
+      recycle_submit_seconds?: number
+      series_wait_seconds?: number
+      identification_seconds?: number
     } | null
     recent: { at: number; message: string }[]
   } | null

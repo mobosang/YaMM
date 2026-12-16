@@ -569,6 +569,18 @@ class TMDB:
                 max_id, count = sig
                 self.evidence_cache[series_folder] = ((max(max_id, record_id), count + 1), parsed)
 
+    def can_pipeline_episode(self, folder, path, clues, previous):
+        # The verified series cache already survives a rejected move. Only skip
+        # waiting for evidence when the preceding item could add no different ID.
+        cached = self.series_cache.get(folder)
+        if (not cached or folder in self.mixed_series_folders or previous.tmdb != cached['tmdb']
+                or not clues.season or clues.season != previous.season or clues.season != cached['season']
+                or memory_key(clues.title) not in cached['names']
+                or (clues.year and clues.year != cached['year'] and clues.year not in cached['years'])):
+            return False
+        confirmed, mixed = self._sibling_status(folder, path)
+        return not mixed and (not confirmed or confirmed['tmdb'] == cached['tmdb'])
+
     def sibling_series_evidence(self, series_folder, current_source):
         """Find unanimous confirmed TV TMDB ID from sibling records in the same profile & show subfolder."""
         evidence, _ = self._sibling_status(series_folder, current_source)

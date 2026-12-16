@@ -877,6 +877,178 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(MOVIE + '/其他.srt', self.drive.entries)
         self.assertFalse(any(w[-1].startswith(RETIRED) for w in self.drive.writes))
 
+    def rejected_siblings(self):
+        cloud = self.native_cloud()
+        self.scan.import_rules('quality:\n  - {id: balanced, exclude: {resolutions: [2160p]}}\n')
+        self.old_movie()
+        for n in range(4):
+            self.drive.add(SOURCE + f'/哥斯拉vs碧奥兰蒂 (1989) 2160p.{n}.mkv', f'new{n}')
+        # Let the checker fill its bounded queue while the native listing is pending.
+        listing = cloud.pages.side_effect
+        async def delayed(*args):
+            for _ in range(100):
+                await asyncio.sleep(0)
+            return await listing(*args)
+        cloud.pages.side_effect = delayed
+        return cloud
+
+    async def test_native_batch_receipt_is_shared_and_durable(self):
+        cloud = self.rejected_siblings()
+        cloud.task.return_value = False
+        await self.stabilize()
+        rows = self.store.rows('SELECT * FROM organizer_files')
+        self.assertEqual([r['state'] for r in rows], ['uncertain'] * 4)
+        self.assertEqual(len({json.loads(r['plan'])['steps'][0]['clear_id'] for r in rows}), 1)
+        cloud.pages.assert_awaited_once()
+        cloud.task.assert_awaited_once()
+        cloud.task.return_value = True
+        await self.scan.scan()
+        self.assertEqual(self.store.rows("SELECT count(*) AS n FROM organizer_files WHERE state='retired'")[0]['n'], 4)
+        cloud.delete_cleanup_targets.assert_awaited_once()
+        self.assertCountEqual(cloud.delete_cleanup_targets.await_args.args[0], [f'new{i}' for i in range(4)])
+        self.assertEqual(cloud.task.await_count, 2)
+
+    async def test_native_batch_pending_recovery_only_polls_once(self):
+        cloud = self.rejected_siblings()
+        cloud.task.return_value = False
+        await self.stabilize()
+        await self.scan.scan()
+        self.assertEqual(cloud.task.await_count, 2)
+        cloud.delete_cleanup_targets.assert_awaited_once()
+        rows = self.store.rows('SELECT state,retry_at FROM organizer_files')
+        self.assertTrue(all(r['state'] == 'uncertain' and r['retry_at'] > time.time() for r in rows))
+
+    async def test_native_batch_partial_stage_rolls_back_claims(self):
+        cloud = self.rejected_siblings()
+        listing = cloud.pages.side_effect
+        async def change(*args):
+            result = await listing(*args)
+            if cloud.pages.await_count == 1:
+                self.store.execute("UPDATE organizer_files SET state='review' WHERE file_id='new1'")
+            return result
+        cloud.pages.side_effect = change
+        await self.stabilize()
+        self.assertFalse(self.store.rows("SELECT 1 FROM directory_clear_claims WHERE file_id IN ('new0','new1')"))
+        self.assertFalse(any('new0' in c.args[0] or 'new1' in c.args[0]
+                             for c in cloud.delete_cleanup_targets.await_args_list))
+
+    async def test_native_batch_unknown_submission_never_repeats(self):
+        cloud = self.rejected_siblings()
+        cloud.delete_cleanup_targets.side_effect = TimeoutError()
+        await self.stabilize()
+        await self.scan.scan()
+        cloud.delete_cleanup_targets.assert_awaited_once()
+        cloud.task.assert_not_awaited()
+        for row in self.store.rows('SELECT * FROM organizer_files'):
+            self.assertEqual(row['state'], 'uncertain')
+            self.assertTrue(json.loads(row['plan'])['receipt_hold'])
+
+    async def test_native_batch_preserves_mismatched_sibling(self):
+        cloud = self.rejected_siblings()
+        listing = cloud.pages.side_effect
+        async def mismatch(*args):
+            rows = await listing(*args)
+            for row in rows:
+                if row['fileId'] == 'new2':
+                    row['fileSize'] += 1
+            return rows
+        cloud.pages.side_effect = mismatch
+        await self.stabilize()
+        self.assertEqual([e.id for e in self.drive.entries.values() if e.id.startswith('new')], ['new2'])
+        self.assertEqual(self.store.rows("SELECT state FROM organizer_files WHERE file_id='new2'")[0]['state'], 'review')
+
+    async def test_native_batch_rechecks_each_archive_and_respects_batch_size(self):
+        cloud = self.rejected_siblings()
+        for n in range(4, 10):
+            self.drive.add(SOURCE + f'/哥斯拉vs碧奥兰蒂 (1989) 2160p.{n}.mkv', f'new{n}')
+        second = ARCHIVE + '/电影/另一部电影 (1990) [tmdbid-999]'
+        self.old_movie(folder=second)
+        identify = self.scan.identify_candidate
+        async def different(*args, **kwargs):
+            result = await identify(*args, **kwargs)
+            if int(args[3].id[-1]) % 2:
+                result = replace(result, relative=second[len(ARCHIVE)+1:], clues=replace(result.clues, tmdb=999))
+            return result
+        children = self.drive.children
+        refreshes = []
+        async def listing(path, refresh=False):
+            if path == SOURCE and refresh:
+                for _ in range(200):
+                    await asyncio.sleep(0)
+            if path in (MOVIE, second) and refresh:
+                refreshes.append(path)
+            return await children(path, refresh)
+        with patch.object(self.scan, 'identify_candidate', different), patch.object(self.drive, 'children', listing):
+            await self.stabilize()
+        self.assertEqual([len(c.args[0]) for c in cloud.delete_cleanup_targets.await_args_list], [8, 2])
+        self.assertEqual(cloud.task.await_count, 2)
+        self.assertEqual(refreshes.count(MOVIE), 4)
+        self.assertEqual(refreshes.count(second), 4)
+
+    async def test_native_batch_changed_archive_never_deletes_candidate(self):
+        cloud = self.rejected_siblings()
+        listing = cloud.pages.side_effect
+        async def changed(*args):
+            rows = await listing(*args)
+            self.drive.entries.pop(MOVIE + '/现存版本 1080p.mkv', None)
+            return rows
+        cloud.pages.side_effect = changed
+        await self.stabilize()
+        self.assertEqual(self.store.rows("SELECT state FROM organizer_files WHERE file_id='new0'")[0]['state'], 'review')
+        self.assertTrue(any(v.id == 'new0' for v in self.drive.entries.values()))
+        for c in cloud.delete_cleanup_targets.await_args_list:
+            self.assertNotIn('new0', c.args[0])
+
+    async def test_native_batch_overlaps_independent_folder_with_receipt(self):
+        cloud = self.rejected_siblings()
+        folder = SOURCE + '/另一目录'
+        self.drive.add_folder(folder)
+        self.drive.add(folder + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv', 'other')
+        other_started = asyncio.Event()
+        overlap = []
+        submit = cloud.delete_cleanup_targets.side_effect
+        async def observed(ids, **kwargs):
+            if 'other' in ids:
+                other_started.set()
+            return await submit(ids, **kwargs)
+        async def receipt(task):
+            if not overlap:
+                try:
+                    await asyncio.wait_for(other_started.wait(), 1)
+                    overlap.append(True)
+                except TimeoutError:
+                    overlap.append(False)
+            return True
+        cloud.delete_cleanup_targets.side_effect = observed
+        cloud.task.side_effect = receipt
+        await self.stabilize()
+        self.assertEqual(overlap, [True])
+        self.assertEqual(self.store.rows("SELECT count(*) AS n FROM organizer_files WHERE state='retired'")[0]['n'], 5)
+
+    async def test_native_batch_tv_episodes_are_verified_individually(self):
+        cloud = self.native_cloud()
+        self.scan.save({'stable_seconds': 0})
+        self.scan.import_rules('quality:\n  - {id: balanced, exclude: {resolutions: [2160p]}}\n')
+        folder = SOURCE + '/样本剧 (2024) [tmdbid-241]'
+        season = ARCHIVE + '/电视剧/样本剧 (2024) [tmdbid-241]/Season 02'
+        for path in (folder, dirname(dirname(season)), dirname(season), season):
+            self.drive.add_folder(path)
+        for n in (1, 2, 9):
+            name = f'样本剧.S02E{n:02d}'
+            self.drive.add(folder + '/' + name + '.2160p.mkv', f'new{n}')
+            self.drive.add(season + '/' + name + '.1080p.mkv', f'old{n}')
+        listing = cloud.pages.side_effect
+        async def delayed(*args):
+            for _ in range(100):
+                await asyncio.sleep(0)
+            return await listing(*args)
+        cloud.pages.side_effect = delayed
+        await self.scan.scan()
+        states = {r['file_id']: r['state'] for r in self.store.rows('SELECT file_id,state FROM organizer_files')}
+        self.assertEqual(states, {'new1': 'retired', 'new2': 'retired', 'new9': 'review'})
+        cloud.delete_cleanup_targets.assert_awaited_once()
+        self.assertCountEqual(cloud.delete_cleanup_targets.await_args.args[0], ['new1', 'new2'])
+
     async def test_native_rejection_waits_for_receipt_without_resubmitting(self):
         cloud = self.native_cloud()
         cloud.task.side_effect = [False, True]
@@ -1225,6 +1397,69 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(new, self.drive.entries)
         self.assertEqual([m[1] for m in self.drive.writes if m[0] == 'move'], [candidate, new])
 
+    async def test_unmarked_sdr_competes_with_explicit_sdr_without_changing_metadata(self):
+        self.scan.save({'wash': True, 'stable_seconds': 0})
+        self.scan.import_rules("""
+quality:
+  - id: balanced
+    version:
+      enabled: true
+      unmatched: skip
+      slots:
+        - match: {hdr: [SDR]}
+    scoring:
+      resolution: {enabled: true, weight: 10, priority: [2160p, 1080p]}
+""")
+        old = self.old_movie('现存版本 1080p SDR.mkv')
+        self.drive.add(SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv', 'new')
+        await self.scan.scan()
+        row = self.store.rows("SELECT state,plan FROM organizer_files WHERE file_id='new'")[0]
+        self.assertEqual(row['state'], 'done')
+        self.assertNotIn(old, self.drive.entries)
+        plan = json.loads(row['plan'])
+        self.assertTrue(plan['wash_assumed_sdr'])
+        self.assertFalse(plan['quality']['hdr'])
+        self.assertFalse(plan['quality']['dynamicRange'])
+
+    async def test_unmarked_resident_and_incoming_share_sdr_slot(self):
+        self.scan.save({'wash': True, 'stable_seconds': 0})
+        self.scan.import_rules("""
+quality:
+  - id: balanced
+    version:
+      enabled: true
+      unmatched: skip
+      slots:
+        - match: {resolution: [1080p], hdr: [SDR]}
+    min_score_diff: 2
+    scoring:
+      resolution: {enabled: true, weight: 10, priority: [2160p, 1080p]}
+""")
+        old = self.old_movie()
+        self.drive.add(SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 1080p.mkv', 'same')
+        await self.scan.scan()
+        row = self.store.rows("SELECT state,message FROM organizer_files WHERE file_id='same'")[0]
+        self.assertEqual(row['state'], 'retired')
+        self.assertIn('最低分差', row['message'])
+        self.assertIn(old, self.drive.entries)
+
+    def test_sdr_fallback_preserves_explicit_and_measured_range(self):
+        from app.organizer import wash_scoring_facts
+        rules = self.scan.rules(self.scan.config())
+        for tag in ('SDR', 'HDR', 'HDR10', 'HDR10+', 'HLG', 'Dolby Vision', 'DoVi.P8'):
+            facts = filename_quality('片名.2160p.' + tag + '.mkv', rules)
+            self.assertTrue(facts['hdr'])
+            self.assertEqual(wash_scoring_facts(facts)['hdr'], facts['hdr'])
+        candidate = Entry('/样本.mkv', 'id', size=9000, optical_hash=(3, 'c' * 40))
+        self.scan.om_cache = Mock()
+        info = {'Size': 9000, 'MediaStreams': [{'Type': 'Video', 'Width': 3840, 'Height': 2160,
+                                               'VideoRangeType': 'Dolby Vision'}]}
+        self.scan.om_cache.lookup_mediainfo.return_value = json.dumps([{'MediaSourceInfo': info}])
+        measured = self.scan.wash_facts(candidate, {'hdr': '', 'dynamicRange': ''})
+        scored = wash_scoring_facts(measured)
+        self.assertEqual((scored['hdr'], scored['dynamicRange']), ('Dolby Vision', 'Dolby Vision'))
+        self.assertEqual(wash_scoring_facts({}), {'hdr': 'SDR', 'dynamicRange': 'SDR'})
+
     async def test_previous_slot_rejection_is_reconsidered_and_logged(self):
         self.scan.save({'wash': True})
         self.scan.import_rules('''
@@ -1252,7 +1487,7 @@ quality:
         await self.scan.execute_run(self.store.rows('SELECT * FROM organizer_runs WHERE id=?', (run_id,))[0])
         logs = self.scan.logs(1, 1, run_id, 1)
         self.assertIn('已淘汰 1 个', logs['run']['message'])
-        reason = '洗版未通过 · 杜比视界收藏 · 候选文件未命中洗版版本槽位 · 分辨率 2160p · 动态范围 未知'
+        reason = '洗版未通过 · 杜比视界收藏 · 候选文件未命中洗版版本槽位 · 分辨率 2160p · 动态范围 SDR（默认）'
         self.assertTrue(any(event['message'] == f'已淘汰 {src} → {dest} · {reason}' for event in logs['events']))
         row = self.store.rows('SELECT state,cursor,plan FROM organizer_files')[0]
         self.assertEqual((row['state'], row['cursor']), ('retired', 1))

@@ -170,6 +170,24 @@ class ReadyMove:
     completed: asyncio.Event
 
 
+WASH_BATCH_LIMIT = 8
+
+
+class MoveQueue(asyncio.Queue):
+    """The single writer can inspect the FIFO prefix without freeing queue capacity."""
+
+    def upcoming(self):
+        return tuple(islice(self._queue, WASH_BATCH_LIMIT - 1))
+
+
+@dataclass
+class WashBatch:
+    context: 'ScanContext'
+    queue: MoveQueue
+    first: ReadyMove
+    members: list[tuple[ReadyMove, dict]] = field(default_factory=list)
+
+
 RUN_PHASE_LABELS = {
     'scanning': '扫描目录',
     'resuming': '续跑未完成任务',
@@ -197,6 +215,13 @@ class ScanProgress:
     rechecking_stability: bool = False
     moving_file: str = ''
     recycling_folder: str = ''
+    awaiting_recycle: int = 0
+    receipt_seconds: float = 0
+    identification_seconds: float = 0
+    series_wait_seconds: float = 0
+    recycle_submit_seconds: float = 0
+    recycle_batches: int = 0
+    recycle_files: int = 0
 
     def queue_at_capacity(self, stage):
         if self.queues is None:
@@ -228,6 +253,12 @@ class ScanProgress:
                 'checking_file': self.checking_file, 'checking_action': checking_action,
                 'moving_file': self.moving_file or recycling_file,
                 'waiting_check': checks.qsize(), 'check_capacity': checks.maxsize,
+                'awaiting_recycle': self.awaiting_recycle,
+                'recycle_batches': self.recycle_batches, 'recycle_files': self.recycle_files,
+                'receipt_seconds': round(self.receipt_seconds, 1),
+                'recycle_submit_seconds': round(self.recycle_submit_seconds, 1),
+                'series_wait_seconds': round(self.series_wait_seconds, 1),
+                'identification_seconds': round(self.identification_seconds, 1),
                 'waiting_move': moves.qsize(), 'move_capacity': moves.maxsize,
             }
             if cd2:
@@ -573,7 +604,7 @@ def measured_quality(raw, size):
     hdr = video.get('VideoRangeType')
     depth = video.get('BitDepth')
     fields = {'resolution': resolution, 'video_codec': codec, 'audio_codec': sound,
-              'hdr': hdr if hdr in ('HDR10', 'HDR10+', 'HLG', 'SDR', 'Dolby Vision') else None,
+              'hdr': hdr if hdr in ('HDR', 'HDR10', 'HDR10+', 'HLG', 'SDR', 'Dolby Vision') else None,
               'color_depth': f'{depth}-bit' if depth in (8, 10, 12) else None}
     return {key: value for key, value in fields.items() if value}
 
@@ -785,8 +816,15 @@ def mp_handoff_plan(config, entry):
     return clues, {'title': title}, rel_dir, entry.name, category
 
 
+def wash_scoring_facts(facts):
+    # Keep assumptions out of measured metadata and future OM enrichment.
+    hdr = facts.get('hdr') or facts.get('dynamicRange') or 'SDR'
+    return {**facts, 'hdr': hdr, 'dynamicRange': hdr}
+
+
 def wash_rule_key(rule_id, rule):
-    return hashlib.sha256(json.dumps([rule_id, rule], sort_keys=True).encode()).hexdigest()
+    # Replan pending retirements made before the SDR fallback was introduced.
+    return hashlib.sha256(json.dumps([rule_id, rule, 'unknown-range-as-sdr-v1'], sort_keys=True).encode()).hexdigest()
 
 
 def archive_video_key(entries):
@@ -1579,6 +1617,8 @@ class Organizer:
         by_id = {p['id']: p for p in profiles}
         run = self.active_run
         running = run.status(by_id.get(run.profile_id, {})) if run is not None else None
+        if running and running.get('pipeline') and self.directory_clear and self.native_recycle(running['source']):
+            running['pipeline']['native_qps'] = self.directory_clear.cloud.native_qps()
         queued_rows = self.store.rows(
             "SELECT id, profile_id, started, message FROM organizer_runs WHERE state='queued' ORDER BY id"
         )
@@ -1994,7 +2034,7 @@ class Organizer:
         profile_id = state.profile_id
         progress = state.progress
         checks = asyncio.Queue(DISCOVERY_QUEUE_SIZE)
-        moves = asyncio.Queue(MOVE_QUEUE_SIZE)
+        moves = MoveQueue(MOVE_QUEUE_SIZE)
         progress.queues = (checks, moves)
         progress.discovery_done = False
         rate_queue = (guangya_request_queue()
@@ -2218,9 +2258,12 @@ class Organizer:
                 previous = series_moves.get(series)
                 if previous is not None:
                     clues = rules.name_rules(splitext(entry.name)[0], basename(parent), basename(dirname(parent)))
-                    if clues.episodes and not clues.tmdb:
+                    if (clues.episodes and not clues.tmdb
+                            and not (lookup and lookup.can_pipeline_episode(series, entry.path, clues, previous.identified.clues))):
                         progress.checking_action = '等待同剧前一项确认'
-                        await state.wait_interruptible(previous.wait())
+                        started = time.monotonic()
+                        await state.wait_interruptible(previous.completed.wait())
+                        progress.series_wait_seconds += time.monotonic() - started
                 if run:
                     self.note(run, f'核对 {entry.path}')
                 progress.checking_action = '正在识别资源'
@@ -2228,16 +2271,20 @@ class Organizer:
                     identification = self.identify_candidate(lookup, rules, config, entry, refresh_identity=True)
                 else:
                     identification = self.identify_candidate(lookup, rules, config, entry)
-                identified = await state.wait_interruptible(identification)
-                completed = asyncio.Event()
+                started = time.monotonic()
+                try:
+                    identified = await state.wait_interruptible(identification)
+                finally:
+                    progress.identification_seconds += time.monotonic() - started
+                ready = ReadyMove(entry, record, identified, series, asyncio.Event())
                 if lookup and series.count('/') >= 3 and identified.clues.kind == 'tv':
-                    series_moves[series] = completed
+                    series_moves[series] = ready
                 moving_paths.add(entry.path)
                 video_moves_idle.clear()
                 # From here the writer owns completion and the checkpoint retains the source entry.
                 if moves.full():
                     progress.checking_action = '等待移动队列腾出位置'
-                await state.wait_interruptible(moves.put(ReadyMove(entry, record, identified, series, completed)))
+                await state.wait_interruptible(moves.put(ready))
                 if rate_queue is not None and progress.queue_at_capacity('moving'):
                     rate_queue.wake()
             except (Review, ValueError) as error:
@@ -2338,14 +2385,36 @@ class Organizer:
             except ScanStopped:
                 pass
 
+        def finish_move(move):
+            pending.pop(move.entry.path, None)
+            moving_paths.discard(move.entry.path)
+            if not moving_paths:
+                video_moves_idle.set()
+            move.completed.set()
+            if series_moves.get(move.series) is move:
+                series_moves.pop(move.series)
+            moves.task_done()
+            writer_progress.set()
+            discovery_capacity_changed.set()
+
+        async def finish_receipt(batch):
+            with cd2_read_lane('receipt'):
+                await self.confirm_wash_batch(batch)
+            for member, _ in batch.members:
+                finish_move(member)
+
         async def move_files():
+            receipt = None
+            receipt_parent = None
+            recovery_receipts = {}
             try:
                 for record in recovery:
                     state.check()
                     progress.moving_file = basename(record['source'])
                     state.set_stage('resuming', f'续跑未完成移动：{progress.moving_file}', progress.moving_file)
                     with cd2_read_lane('status', borrow_idle=True):
-                        may_be_empty = await self.apply(drive, record, config, run, lookup=lookup)
+                        may_be_empty = await self.apply(drive, record, config, run, lookup=lookup,
+                                                        recovery_receipts=recovery_receipts)
                     self.log_result(run, record['id'])
                     if record['review_action'] != 'remove' or native_empty_folders:
                         self.note_touched_folder(state, config, record['source'], may_be_empty)
@@ -2358,26 +2427,37 @@ class Organizer:
                     video_moves_idle.set()
                 writer_progress.set()
                 while True:
+                    # At most one outstanding receipt. Only an already queued,
+                    # independent source folder can overlap its native status wait.
+                    if receipt is not None:
+                        upcoming = moves.upcoming()
+                        if (not upcoming or upcoming[0] is None
+                                or dirname(upcoming[0].entry.path) == receipt_parent or receipt.done()):
+                            await receipt
+                            receipt = None
                     move = await state.wait_interruptible(moves.get())
                     if move is None:
                         moves.task_done()
                         return
+                    state.check()
+                    progress.moving_file = move.entry.name
                     try:
-                        state.check()
-                        progress.moving_file = move.entry.name
-                        await self.move_candidate(context, move)
-                        pending.pop(move.entry.path, None)
+                        batch = await self.move_candidate(context, move, moves)
                     finally:
                         progress.moving_file = ''
-                        moving_paths.discard(move.entry.path)
-                        if not moving_paths:
-                            video_moves_idle.set()
-                        move.completed.set()
-                        if series_moves.get(move.series) is move.completed:
-                            series_moves.pop(move.series)
-                        moves.task_done()
-                        writer_progress.set()
-                        discovery_capacity_changed.set()
+                    if batch:
+                        for member, _ in batch.members[1:]:
+                            if moves.get_nowait() is not member:
+                                raise RuntimeError('整理队列顺序异常')
+                        if receipt is not None:
+                            await receipt
+                        receipt_parent = dirname(move.entry.path)
+                        receipt = asyncio.create_task(finish_receipt(batch))
+                    else:
+                        finish_move(move)
+                        if receipt is not None:
+                            await receipt
+                            receipt = None
             except ScanStopped:
                 state.stop.set()
                 return
@@ -2385,6 +2465,13 @@ class Organizer:
                 failures.append(error)
                 state.stop.set()
             finally:
+                if receipt is not None:
+                    try:
+                        await receipt
+                    except Exception as error:
+                        if error not in failures:
+                            failures.append(error)
+                        state.stop.set()
                 video_moves_idle.set()
                 discovery_capacity_changed.set()
 
@@ -2466,7 +2553,7 @@ class Organizer:
             if may_be_empty:
                 state.touched_folders.add(folder)
 
-    async def move_candidate(self, context: ScanContext, move: ReadyMove):
+    async def move_candidate(self, context: ScanContext, move: ReadyMove, queue=None):
         drive, lookup, rules = context.write_drive, context.lookup, context.rules
         config, scope, state, run = context.config, context.scope, context.state, context.run
         entry, record, identified = move.entry, move.record, move.identified
@@ -2502,13 +2589,25 @@ class Organizer:
                 mode_text = '模糊召回' if mh.get('mode') == 'fuzzy' else '精确命中'
                 self.note(run, f'命中识别记忆库（{mode_text}）：「{mh["raw_alias"]}」→《{mh["title"]}》(TMDB {mh["tmdb"]}) · {entry.path}')
             payload = json.dumps(plan, ensure_ascii=False)
-            self.update(jid, state='planned', message=plan['message'], destination=plan['destination'], plan=payload)
+            # A queued sibling may have changed while the previous batch was
+            # being verified. Never overwrite a newer review or submitted plan.
+            with self.store.db as db:
+                changed = db.execute("""UPDATE organizer_files SET state='planned',message=?,destination=?,plan=?,
+                    retry_at=0,retry_count=0,updated=? WHERE id=? AND state='waiting' AND cursor=0
+                    AND scope=? AND source=? AND file_id=? AND size=? AND modified=? AND review_action=?""",
+                    (plan['message'], plan['destination'], payload, time.time(), jid, scope,
+                     entry.path, *entry.fingerprint, record['review_action']))
+                if not changed.rowcount:
+                    return None
             return {**record, 'state': 'planned', 'plan': payload}
 
         try:
             state.set_stage('applying', f'正在核对归档目标：{entry.name}', entry.name)
             with cd2_read_lane('status', borrow_idle=True):
-                may_be_empty = await self.apply(drive, record, config, run, lookup=lookup, prepare=prepare)
+                batch = WashBatch(context, queue, move) if queue is not None and not record['review_action'] else None
+                may_be_empty = await self.apply(drive, record, config, run, lookup=lookup, prepare=prepare, batch=batch)
+                if isinstance(may_be_empty, WashBatch):
+                    return may_be_empty
             self.note_touched_folder(state, config, entry.path, may_be_empty)
         except (Review, ValueError) as error:
             self.update(jid, state='review', message=str(error))
@@ -3023,6 +3122,9 @@ class Organizer:
         if config['wash'] and old:
             facts = self.wash_facts(entry, facts)
             plan['quality'] = facts
+            if not (facts.get('hdr') or facts.get('dynamicRange')):
+                plan['wash_assumed_sdr'] = True
+            facts = wash_scoring_facts(facts)
             quality = rules.quality_rule(config['quality'])
             plan['wash_rule'] = wash_rule_key(config['quality'], quality)
 
@@ -3036,14 +3138,17 @@ class Organizer:
 
             if not rules.eligible(quality, facts):
                 resolution, codec, hdr = (facts.get(k) or '未知' for k in ('resolution', 'video_codec', 'hdr'))
+                if plan.get('wash_assumed_sdr'):
+                    hdr += '（默认）'
                 return reject(f'{WASH_EXCLUDED} · {resolution} / {codec} / {hdr}')
             version = rules.version(quality, facts)
             if version is None:
-                return reject(f'{WASH_NO_SLOT} · 分辨率 {facts["resolution"] or "未知"} · 动态范围 {facts["hdr"] or "未知"}')
+                hdr = 'SDR（默认）' if plan.get('wash_assumed_sdr') else facts['hdr']
+                return reject(f'{WASH_NO_SLOT} · 分辨率 {facts["resolution"] or "未知"} · 动态范围 {hdr}')
             existing_slots = set()
             for resident in old:
                 resident_facts = self.recorded_quality(scope, resident) or filename_quality(resident.name, rules)
-                resident_facts = self.wash_facts(resident, resident_facts)
+                resident_facts = wash_scoring_facts(self.wash_facts(resident, resident_facts))
                 resident_facts['file_size'] = resident.size
                 if resident_facts.get('om_fields'):
                     plan.setdefault('om_residents', []).append(resident.name)
@@ -3196,7 +3301,128 @@ class Organizer:
             except (OSError, sqlite3.Error, ValueError, TypeError):
                 logger.warning('Unable to save confirmed OM archive metadata', exc_info=True)
 
-    async def recycle_video(self, drive, record, config, plan, cursor, run, unknown):
+    async def collect_wash_siblings(self, batch, entries, fresh_dirs, *, late=False):
+        """Look ahead without consuming anything. Never plan across a move or rename."""
+        ctx = batch.context
+        ids = {move.entry.id for move, _ in batch.members}
+        for move in batch.queue.upcoming()[len(batch.members) - 1:]:
+            if (move is None or dirname(move.entry.path) != dirname(batch.first.entry.path)
+                    or move.record['review_action'] or move.record['cursor']
+                    or move.record['source'] != move.entry.path or move.entry.id in ids):
+                break
+            # New arrivals during the native listing can reuse the first archive
+            # snapshot. Do not start a new directory walk after reading native IDs.
+            if late and (move.identified.relative != batch.first.identified.relative
+                         or move.identified.clues.tmdb != batch.first.identified.clues.tmdb):
+                break
+            ctx.state.check()
+            try:
+                current = find_exact(entries, move.entry.name)
+                if not self.recyclable_video(current, asdict(move.entry)):
+                    break
+                if self.store.rows('SELECT 1 FROM directory_clear_claims WHERE file_id=?', (current.id,)):
+                    break
+                other = await self.plan(ctx.write_drive, ctx.lookup, ctx.rules, ctx.config, move.entry,
+                                        ctx.scope, identified=move.identified, fresh_dirs=fresh_dirs)
+            except (Review, DriveError, LookupError, ValueError):
+                break
+            if (not other.get('wash_rejection') or self.memory_conflict(other)
+                    or len(other['steps']) != 1 or other['steps'][0]['mode'] != 'recycle'
+                    or other['steps'][0]['source'] != current.path):
+                break
+            ids.add(current.id)
+            batch.members.append((move, other))
+
+    async def verify_wash_batch(self, batch, files, items, parent_id):
+        """Use a separate final archive snapshot per folder, never the planning cache."""
+        ctx = batch.context
+        first_folder = batch.members[0][1]['wash_basis']['folder']
+        verified = {}
+        for move, plan in batch.members[1:]:
+            ctx.state.check()
+            basis = plan['wash_basis']
+            folder = basis['folder']
+            try:
+                if move.entry.id == parent_id:
+                    break
+                item = self.native_video(files, move.entry)
+                if folder != first_folder:
+                    if folder not in verified:
+                        verified[folder] = archive_video_key(await ctx.write_drive.children(folder, refresh=True))
+                    if verified[folder] != basis['videos']:
+                        break
+                elif basis != batch.members[0][1]['wash_basis']:
+                    break
+            except (Review, DriveError):
+                break
+            items.append(item)
+        # Leave the entire unverified suffix queued. The first folder is
+        # checked by recycle_video immediately before the transaction.
+        del batch.members[len(items):]
+
+    @staticmethod
+    def recyclable_video(current, identity):
+        return (matches(current, identity) and current.id and not current.read_only and video(current)
+                and current.path == identity['path'] and current.modified == identity['modified']
+                and same_trusted_sha1(current, identity) is not False)
+
+    @staticmethod
+    def native_video(files, entry):
+        found = [f for f in files if f['name'] == entry.name or f['id'] == entry.id]
+        if (len(found) != 1 or found[0]['id'] != entry.id or found[0]['name'] != entry.name
+                or found[0]['kind'] != 1 or str(found[0]['size']) != str(entry.size)):
+            raise Review('光鸭与 CD2 文件身份不一致，未提交回收')
+        return found[0]
+
+    async def confirm_wash_batch(self, batch):
+        ctx = batch.context
+        step = batch.members[0][1]['steps'][0]
+        token = step['clear_id']
+        parent = dirname(step['source'])
+        progress = ctx.state.progress
+        progress.awaiting_recycle = len(batch.members)
+        started = time.monotonic()
+        try:
+            try:
+                confirmed = await self.directory_clear.file_receipt(token, step['owner'])
+                outcome = 'retired' if confirmed else 'uncertain'
+            except TaskFailed:
+                outcome = 'review'
+        finally:
+            progress.receipt_seconds += time.monotonic() - started
+            progress.awaiting_recycle = 0
+        async with self.operation_lock:
+            hold = outcome == 'uncertain' and self.store.rows("""SELECT 1 FROM directory_clear_parts
+                WHERE clear_id=? AND state IN ('deleting','uncertain') AND task=''""", (token,))
+            with self.store.db as db:
+                for move, plan in batch.members:
+                    if hold:
+                        plan['receipt_hold'] = True
+                        message = '光鸭回收已记录提交但未取得任务 ID，请人工核对回收站，不重复删除'
+                    elif outcome == 'review':
+                        message = '光鸭原生回收失败，请核对原任务'
+                    elif outcome == 'uncertain':
+                        message = '光鸭原生回收结果待核对，不重复删除'
+                    else:
+                        message = plan['message']
+                    db.execute("""UPDATE organizer_files SET state=?,cursor=?,plan=?,message=?,updated=?
+                        WHERE id=? AND state='moving' AND cursor=0 AND json_extract(plan,'$.steps[0].clear_id')=?""",
+                        (outcome, int(outcome == 'retired'), json.dumps(plan, ensure_ascii=False), message,
+                         time.time(), move.record['id'], token))
+            if outcome == 'retired':
+                try:
+                    await ctx.write_drive.children(parent, refresh=True)
+                except DriveError:
+                    if ctx.run:
+                        self.note(ctx.run, f'光鸭已回收，CD2 父目录刷新失败：{parent}', 'warning')
+        for move, plan in batch.members:
+            if ctx.run and outcome == 'retired':
+                self.note(ctx.run, f'已移入光鸭原生回收站：{move.entry.path}')
+            self.note_touched_folder(ctx.state, ctx.config, move.entry.path, outcome == 'retired')
+            ctx.state.processed += 1
+            self.log_result(ctx.run, move.record['id'])
+
+    async def recycle_video(self, drive, record, config, plan, cursor, run, unknown, batch=None, fresh_dirs=None, recovery_receipts=None):
         """The caller holds the shared cloud write lock across verification and submission."""
         clear = self.directory_clear
         step = plan['steps'][cursor]
@@ -3219,9 +3445,7 @@ class Organizer:
             entries = await drive.children(parent_path, refresh=True)
             current = find_exact(entries, basename(path))
             identity = step['entry']
-            if (not matches(current, identity) or not current.id or current.read_only or not video(current)
-                    or current.path != identity['path'] or current.modified != identity['modified']
-                    or same_trusted_sha1(current, identity) is False):
+            if not self.recyclable_video(current, identity):
                 raise Review('待回收视频身份已变化，保留原文件')
             targets = [current]
             if not incoming:
@@ -3239,6 +3463,10 @@ class Organizer:
                     or any(self.store.rows('SELECT 1 FROM directory_clear_claims WHERE file_id=?', (fid,))
                            for fid in ids)):
                 raise Review('光鸭回收目标重复或已有提交记录，请核对原回执')
+            if batch:
+                batch.members.append((batch.first, plan))
+                await self.collect_wash_siblings(batch, entries, fresh_dirs)
+                batch.context.state.check()
             try:
                 rows = await clear.cloud.pages('/file/get_file_list', {'parentId': parent.id})
                 files = [file_spec(row) for row in rows]
@@ -3246,12 +3474,13 @@ class Organizer:
                 raise Review('光鸭目录读取失败，未提交回收') from error
             items = []
             for entry in targets + ([] if incoming else [replacement]):
-                found = [f for f in files if f['name'] == entry.name or f['id'] == entry.id]
-                if (len(found) != 1 or found[0]['id'] != entry.id or found[0]['name'] != entry.name
-                        or found[0]['kind'] != 1 or str(found[0]['size']) != str(entry.size)):
-                    raise Review('光鸭与 CD2 文件身份不一致，未提交回收')
+                item = self.native_video(files, entry)
                 if entry.id in ids:
-                    items.append(found[0])
+                    items.append(item)
+            if batch:
+                await self.collect_wash_siblings(batch, entries, fresh_dirs, late=True)
+                await self.verify_wash_batch(batch, files, items, parent.id)
+                batch.context.state.check()
             if plan.get('wash_rejection'):
                 basis = plan['wash_basis']
                 if archive_video_key(await drive.children(basis['folder'], refresh=True)) != basis['videos']:
@@ -3268,10 +3497,25 @@ class Organizer:
             def stage_recycle():
                 moved = self.store.db.execute("""UPDATE organizer_files SET state='moving',plan=?,
                     message='等待光鸭原生回收回执',retry_at=0,retry_count=0,updated=?
-                    WHERE id=? AND state='planned' AND cursor=?""",
-                    (json.dumps(plan, ensure_ascii=False), time.time(), jid, cursor))
+                    WHERE id=? AND state='planned' AND cursor=? AND (? IS NULL OR plan=?)""",
+                    (json.dumps(plan, ensure_ascii=False), time.time(), jid, cursor,
+                     record['plan'] if batch else None, record['plan']))
                 if not moved.rowcount:
                     raise Review('回收步骤已变化，未提交删除')
+                if batch:
+                    for member, other in batch.members[1:]:
+                        if (not self.current_wash_rule(latest, other) or self.memory_conflict(other)
+                                or self.active_deletion(member.entry.path) or self.active_deletion(other['destination'])):
+                            raise Review('同批回收条件已变化，未提交回收')
+                        other['steps'][0].update(clear_id=step['clear_id'], owner=owner)
+                        changed = self.store.db.execute("""UPDATE organizer_files SET state='moving',plan=?,
+                            destination=?,message='等待光鸭原生回收回执',retry_at=0,retry_count=0,updated=?
+                            WHERE id=? AND state='waiting' AND cursor=0 AND profile_id=? AND scope=? AND source=?
+                              AND file_id=? AND size=? AND modified=? AND review_action=''""",
+                            (json.dumps(other, ensure_ascii=False), other['destination'], time.time(), member.record['id'],
+                             record['profile_id'], record['scope'], member.entry.path, *member.entry.fingerprint))
+                        if not changed.rowcount:
+                            raise Review('同批回收步骤已变化，未提交回收')
                 clear.queue_files(step['clear_id'], parent.id, parent_path[len(self.guangya_mount()):],
                                   items, run.id if run else None)
 
@@ -3280,6 +3524,11 @@ class Organizer:
                                         organizer_owner=owner, stage=stage_recycle)
             except ValueError as error:
                 raise Review(str(error)) from error
+            if batch:
+                progress = batch.context.state.progress
+                progress.recycle_batches += 1
+                progress.recycle_files += len(items)
+                return batch
         elif clear.unsent_files(step['clear_id']):
             # Older builds could crash before committing the submission marker.
             with self.store.db as db:
@@ -3289,10 +3538,22 @@ class Organizer:
                     plan=CASE WHEN cursor=0 THEN '' ELSE plan END, retry_at=0,retry_count=0,updated=?
                     WHERE id=? AND state IN ('moving','uncertain') AND cursor=?""", (time.time(), jid, record['cursor']))
             return False
-        try:
-            confirmed = await clear.file_receipt(step['clear_id'], step['owner'])
-        except TaskFailed as error:
-            raise Review('光鸭原生回收失败，请核对原任务') from error
+        # A recovered batch may span multiple rows. Poll its task once per
+        # scan, including a still-pending result. Never reuse across accounts.
+        shared = recovery_receipts if unknown and plan.get('wash_rejection') and owner == step['owner'] else None
+        key = step['clear_id'], step['owner'], parent_path
+        reused = shared is not None and key in shared
+        if reused:
+            confirmed = shared[key]
+        else:
+            try:
+                confirmed = await clear.file_receipt(step['clear_id'], step['owner'])
+            except TaskFailed:
+                confirmed = None
+            if shared is not None:
+                shared[key] = confirmed
+        if confirmed is None:
+            raise Review('光鸭原生回收失败，请核对原任务')
         if not confirmed:
             if self.store.rows("""SELECT 1 FROM directory_clear_parts
                     WHERE clear_id=? AND state IN ('deleting','uncertain') AND task=''""", (step['clear_id'],)):
@@ -3309,6 +3570,8 @@ class Organizer:
             return False
         if run:
             self.note(run, f'已移入光鸭原生回收站：{path}')
+        if reused:
+            return True
         with cd2_read_lane('receipt'):
             try:
                 await drive.children(parent_path, refresh=True)
@@ -3319,7 +3582,7 @@ class Organizer:
                     raise
         return True
 
-    async def apply(self, drive, record, config, run=None, lookup=None, refreshed_parents=None, *, prepare=None):
+    async def apply(self, drive, record, config, run=None, lookup=None, refreshed_parents=None, *, prepare=None, batch=None, recovery_receipts=None):
         jid = record['id']
         checked_receipt = False
         profile_id = record['profile_id']
@@ -3418,7 +3681,17 @@ class Organizer:
                         if not matches(find_exact(children, basename(replacement_path)), plan['incoming']):
                             raise Review('新版本在归档目录中无法核实，旧版本需保留')
                     if step['mode'] == 'recycle':
-                        if not await self.recycle_video(drive, record, config, plan, cursor, run, unknown):
+                        grouped = batch if rejection and unsubmitted and len(plan['steps']) == 1 else None
+                        started = time.monotonic()
+                        try:
+                            result = await self.recycle_video(drive, record, config, plan, cursor, run, unknown,
+                                                              grouped, fresh_dirs, recovery_receipts)
+                        finally:
+                            if grouped:
+                                grouped.context.state.progress.recycle_submit_seconds += time.monotonic() - started
+                        if isinstance(result, WashBatch):
+                            return result
+                        if not result:
                             return
                         fresh_dirs.clear()
                         if incoming_retirement:

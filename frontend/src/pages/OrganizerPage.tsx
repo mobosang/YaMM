@@ -522,6 +522,9 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
             )}
           </div>
           <div className="flex shrink-0 flex-col items-end gap-1 text-xs text-muted-foreground">
+            {!progress.failed && pipeline?.native_qps !== undefined && (
+              <span className="tabular-nums">光鸭原生（全局） {pipeline.native_qps} QPS</span>
+            )}
             {totalQps !== undefined && pipeline?.qps_limit !== undefined && (
               <span className="tabular-nums">CD2 合计 {totalQps} / {pipeline.qps_limit} QPS</span>
             )}
@@ -582,7 +585,10 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
                     </span>
                     <StageQps value={progress.failed ? undefined : pipeline.qps?.moving} />
                   </dt>
-                  <dd className="mt-0.5 break-all text-muted-foreground">{pipeline.moving_file || "空闲"}</dd>
+                  <dd className="mt-0.5 break-all text-muted-foreground">
+                    {pipeline.moving_file || (!pipeline.awaiting_recycle && "空闲")}
+                    {!!pipeline.awaiting_recycle && <span className="block">等待光鸭回收回执 · {pipeline.awaiting_recycle} 个文件</span>}
+                  </dd>
                 </div>
               </dl>
             )}
@@ -607,6 +613,17 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
                 <span>已略过历史记录 {liveRunning.history_skipped ?? 0} 条</span>
                 {liveRunning.backlog_queued !== undefined && <span>已补入登记候选 {liveRunning.backlog_queued} 条</span>}
                 <span>待稳定 {liveRunning.counts.unstable ?? 0} 个</span>
+              </div>
+            )}
+            {pipeline?.identification_seconds !== undefined && (
+              <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs tabular-nums text-muted-foreground">
+                <span>本轮识别 {pipeline.identification_seconds} 秒</span>
+                <span>同剧等待 {pipeline.series_wait_seconds} 秒</span>
+                {pipeline.native_qps !== undefined && <>
+                  <span>洗版候选回收 {pipeline.recycle_files} 个文件 / {pipeline.recycle_batches} 批</span>
+                  <span>核验与提交 {pipeline.recycle_submit_seconds} 秒</span>
+                  <span>等待回执 {pipeline.receipt_seconds} 秒</span>
+                </>}
               </div>
             )}
             {liveRunning.recent.length > 0 && (

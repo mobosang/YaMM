@@ -426,7 +426,7 @@ class OrganizerPerformanceTests(unittest.IsolatedAsyncioTestCase):
                 'retired': [], 'message': 'ok', 'steps': [],
             }
 
-        async def fake_apply(drv, rec, cfg, run=None, lookup=None, refreshed_parents=None, *, prepare=None):
+        async def fake_apply(drv, rec, cfg, run=None, lookup=None, refreshed_parents=None, *, prepare=None, batch=None, recovery_receipts=None):
             await prepare({})
             events.append(('apply', rec['source']))
             if rec['source'] == first:
