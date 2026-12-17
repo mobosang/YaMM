@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 from . import cd2_pb2 as wire
 from .cd2 import DriveError, cd2_read_lane, drive_path, path_segment
+from .organizer_discovery import DirectoryObservation, ScanCursor, conflict_key
 
 
 logger = logging.getLogger(__name__)
@@ -52,7 +53,8 @@ class OrganizerTriggers:
         self.next_merge = None
 
     def reset(self, profile_id):
-        for table in ('organizer_changes', 'organizer_batches', 'organizer_trigger_state', 'organizer_transfer_sources'):
+        for table in ('organizer_changes', 'organizer_batches', 'organizer_trigger_state',
+                      'organizer_transfer_sources', 'organizer_directory_index'):
             self.store.db.execute(f'DELETE FROM {table} WHERE profile_id=?', (profile_id,))
         self.health.pop(profile_id, None)
 
@@ -239,15 +241,15 @@ class OrganizerTriggers:
             maintenance_at=excluded.maintenance_at""",
             (run.profile_id, now + 60 if state in ('failed', 'stopped') else 0, now + 30))
 
-    async def resolve(self, drive, source, run):
-        """Refresh each affected parent once, seed DFS with real CD2 entries."""
+    async def resolve(self, drive, source, run) -> ScanCursor | None:
+        """Return a scoped cursor, or None when compensation requires a full scan."""
         groups = {}
         for item in run.batch:
             path = item['path']
             if item['reason'] == 'compensate':
                 path = dirname(path) if item['attempts'] else path
                 if path == source.path:
-                    return [source]
+                    return None
             if not inside(source.path, path):
                 continue
             parent = dirname(path)
@@ -257,12 +259,13 @@ class OrganizerTriggers:
                 groups.setdefault(parent, {})[''] = item
             else:
                 groups.setdefault(parent, {})[path] = item
-        selected = {}
+        cursor = ScanCursor([], {source.id})
+        selected, directories, conflicts = set(), set(), set()
         for parent in sorted(groups, key=lambda p: (p.count('/'), p)):
             ancestor = parent
-            while ancestor != source.path and ancestor not in selected:
+            while ancestor != source.path and ancestor not in directories:
                 ancestor = dirname(ancestor)
-            if ancestor in selected and selected[ancestor].directory:
+            if ancestor in directories:
                 continue
             run.check()
             run.progress.current_directory = parent
@@ -274,18 +277,26 @@ class OrganizerTriggers:
                     raise
                 entries = []
             wanted = groups[parent]
+            # The hint may select just one spelling of a conflicting name.
+            ambiguous = DirectoryObservation.conflicts(entries)
             for entry in entries:
                 if dirname(entry.path) != parent or not inside(source.path, entry.path):
                     continue
                 if entry.path in wanted or ('' in wanted and not entry.directory):
-                    selected[entry.path] = entry
+                    selected.add(entry.path)
+                    if entry.directory:
+                        directories.add(entry.path)
+                    cursor.entries.append(entry)
+                    if ambiguous and (key := conflict_key(entry)) in ambiguous:
+                        conflicts.add(key)
             for path, item in wanted.items():
                 # A stale push for a file that has already left must not cause
                 # a recursive source scan. Only a transfer confirms a deposit.
                 if (path and path not in selected and item['reason'] != 'compensate'
                         and (item['reason'] == 'transfer' or not item['attempts'])):
                     run.missing_hints.add(path)
-        return list(selected.values())
+        cursor.ambiguous = frozenset(conflicts)
+        return cursor
 
     def active(self, key, kind):
         profile_id, source, address, token = key

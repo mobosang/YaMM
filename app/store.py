@@ -87,6 +87,10 @@ class Store(NameMemory):
         CREATE TABLE IF NOT EXISTS organizer_scan_checkpoints (
           profile_id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, payload TEXT NOT NULL,
           scanned INTEGER NOT NULL, processed INTEGER NOT NULL, paused INTEGER NOT NULL, updated REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS organizer_directory_index (
+          profile_id INTEGER NOT NULL, path TEXT NOT NULL, scope TEXT NOT NULL,
+          directory_id TEXT NOT NULL, modified TEXT NOT NULL, videos TEXT NOT NULL,
+          PRIMARY KEY(profile_id,path)) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS organizer_changes (
           profile_id INTEGER NOT NULL, path TEXT NOT NULL, reason TEXT NOT NULL, revision TEXT NOT NULL,
           first_at REAL, updated REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
@@ -469,6 +473,18 @@ class Store(NameMemory):
             WHERE s.profile_id=? AND s.path IN ({','.join('?' for _ in paths)})
             ORDER BY length(s.path) DESC LIMIT 1""", (profile_id, *paths)).fetchone()
         return row[0].strip()[:240] if row else ''
+
+    def organizer_history_candidates(self, scope, profile_id, candidates):
+        """Match complete fingerprints without masking open work on the same file ID."""
+        return self.db.execute("""SELECT f.source,f.file_id,f.size,f.modified,f.state,f.destination,f.message,f.plan='' AS no_plan
+            FROM json_each(?) AS item CROSS JOIN organizer_files AS f
+            WHERE f.scope=? AND f.profile_id=? AND f.source=json_extract(item.value,'$[0]')
+              AND f.file_id=json_extract(item.value,'$[1]') AND f.size=json_extract(item.value,'$[2]')
+              AND f.modified=json_extract(item.value,'$[3]') AND f.review_action=''
+              AND f.state IN ('review','skipped','retired','done')
+              AND NOT EXISTS (SELECT 1 FROM organizer_files p WHERE p.scope=f.scope AND p.source=f.source
+                  AND p.file_id=f.file_id AND p.state IN ('moving','uncertain','planned','waiting'))""",
+            (json.dumps(candidates, ensure_ascii=False), scope, profile_id))
 
     def rows(self, sql, params=()):
         return [dict(x) for x in self.db.execute(sql, params).fetchall()]

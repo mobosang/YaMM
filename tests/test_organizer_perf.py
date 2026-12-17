@@ -9,82 +9,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from app.cd2 import Entry
-from app.organizer import PLAN_SETTINGS, CachedDrive, Organizer, find_exact
+from app.organizer import ApplyResult, CachedDrive, Organizer, find_exact
 from app.organizer_lookup import TMDB
 from app.organizer_rules import Clues, Review, parse_name
 from app.store import Store
-
-
-class CountingFakeDrive:
-    def __init__(self, tree):
-        # tree: dict[dir_path, list[Entry]]
-        self.tree = {k: list(v) for k, v in tree.items()}
-        self.children_calls = []
-        self.stat_calls = []
-        self.move_calls = []
-        self.rename_calls = []
-        self.directory_bytes = 0
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *args):
-        pass
-
-    async def stat(self, path):
-        self.stat_calls.append(path)
-        if path in self.tree:
-            return Entry(path, f'dir-{path}', True, 0, '2026-01-01T00:00:00Z', False, 'acc1', None)
-        parent = dirname(path)
-        for e in self.tree.get(parent, []):
-            if e.path == path:
-                return e
-        return None
-
-    async def children(self, path, refresh=False):
-        self.children_calls.append((path, refresh))
-        self.directory_bytes += 128
-        return list(self.tree.get(path, []))
-
-    async def mkdir(self, parent, name):
-        full = parent.rstrip('/') + '/' + name
-        self.tree.setdefault(full, [])
-        entry = Entry(full, f'dir-{full}', True, 0, '2026-01-01T00:00:00Z', False, 'acc1', None)
-        self.tree.setdefault(parent, []).append(entry)
-        return entry
-
-    async def move(self, source, dest_dir, *, before_send=None):
-        if before_send is not None:
-            before_send()
-        self.move_calls.append((source, dest_dir))
-        src_parent = dirname(source)
-        moved = None
-        for i, e in enumerate(self.tree.get(src_parent, [])):
-            if e.path == source:
-                moved = self.tree[src_parent].pop(i)
-                break
-        if moved is None:
-            return False
-        new_entry = Entry(
-            dest_dir.rstrip('/') + '/' + moved.name, moved.id, moved.directory,
-            moved.size, moved.modified, moved.read_only, moved.account, moved.optical_hash,
-        )
-        self.tree.setdefault(dest_dir, []).append(new_entry)
-        return True
-
-    async def rename(self, source, new_name, *, before_send=None):
-        if before_send is not None:
-            before_send()
-        self.rename_calls.append((source, new_name))
-        parent = dirname(source)
-        for i, e in enumerate(self.tree.get(parent, [])):
-            if e.path == source:
-                self.tree[parent][i] = Entry(
-                    parent.rstrip('/') + '/' + new_name, e.id, e.directory,
-                    e.size, e.modified, e.read_only, e.account, e.optical_hash,
-                )
-                return True
-        return False
+from tests.organizer_fixtures import CountingFakeDrive, configure_pipeline
 
 
 class OrganizerPerformanceTests(unittest.IsolatedAsyncioTestCase):
@@ -431,6 +360,7 @@ class OrganizerPerformanceTests(unittest.IsolatedAsyncioTestCase):
             events.append(('apply', rec['source']))
             if rec['source'] == first:
                 first_archived.set()
+            return ApplyResult()
 
         self.organizer.plan = fake_plan
         self.organizer.identify_candidate = identify
@@ -438,30 +368,6 @@ class OrganizerPerformanceTests(unittest.IsolatedAsyncioTestCase):
         await self.organizer.scan(preview=False, profile_id=1)
 
         self.assertEqual(events, [('plan', first), ('apply', first), ('plan', second), ('apply', second)])
-
-    def configure_pipeline(self, drive, source, archive, stable_seconds):
-        self.organizer.save_recognition({'tmdb_token': 'tmdb-tok'})
-        self.organizer.save({
-            'enabled': True, 'stable_seconds': stable_seconds,
-            'cd2_url': 'http://127.0.0.1:19798', 'cd2_token': 'tok', 'source': source, 'archive': archive,
-        })
-        self.organizer.drive = lambda addr, tok: drive
-        self.organizer.rules = lambda cfg: SimpleNamespace(naming={'standard': {}})
-
-        async def identify(lookup, rules, config, entry):
-            return SimpleNamespace(clues=Clues(entry.name, None, 'movie', None, None, ()))
-
-        async def plan(drv, lookup, rules, config, entry, scope, *, identified=None, fresh_dirs=None):
-            destination = f'{archive}/{entry.name}'
-            item = {'path': entry.path, 'id': entry.id, 'size': entry.size, 'modified': entry.modified}
-            step = {'mode': 'move', 'source': entry.path, 'destination': destination, 'entry': item, 'retire': False}
-            return {
-                'title': entry.name, 'tmdb': None, 'destination': destination, 'retired': [], 'message': 'ok',
-                'settings': {key: config[key] for key in PLAN_SETTINGS}, 'incoming': item, 'steps': [step],
-            }
-
-        self.organizer.plan = plan
-        self.organizer.identify_candidate = identify
 
     async def test_registered_videos_keep_feeding_moves_while_discovery_continues(self):
         source, archive = '/光鸭云盘/in', '/光鸭云盘/Media'
@@ -493,7 +399,7 @@ class OrganizerPerformanceTests(unittest.IsolatedAsyncioTestCase):
                 return moved
 
         drive = BlockedDiscoveryDrive({source: [Entry(d, d, directory=True) for d in registered], archive: [], **registered})
-        self.configure_pipeline(drive, source, archive, 300)
+        configure_pipeline(self.organizer, drive, source, archive, 300)
         await self.organizer.scan()
         self.assertEqual(self.store.rows('SELECT COUNT(*) AS n FROM organizer_files')[0]['n'], 68)
         self.organizer.save({'stable_seconds': 0})
@@ -553,7 +459,7 @@ class OrganizerPerformanceTests(unittest.IsolatedAsyncioTestCase):
             source: [Entry(folder, 'folder', directory=True)], archive: [],
             folder: [Entry(path, path, size=5000, modified='1') for path in order],
         })
-        self.configure_pipeline(raw, source, archive, 0)
+        configure_pipeline(self.organizer, raw, source, archive, 0)
         self.organizer.rules = lambda cfg: SimpleNamespace(naming={'standard': {}}, name_rules=parse_name)
 
         async def identify(lookup, rules, config, entry):
@@ -610,7 +516,7 @@ class OrganizerPerformanceTests(unittest.IsolatedAsyncioTestCase):
             archive: [], slow: [],
         })
         self.assertEqual(self.organizer.config()['stable_seconds'], 5)
-        self.configure_pipeline(drive, source, archive, 1)
+        configure_pipeline(self.organizer, drive, source, archive, 1)
         run_id = self.organizer.start(1)
         task = asyncio.create_task(self.organizer.execute_run(self.organizer.ready_run()))
 
@@ -648,7 +554,7 @@ class OrganizerPerformanceTests(unittest.IsolatedAsyncioTestCase):
             source: [Entry(first, 'first', size=5000, modified='1'), Entry(next_dir, 'next', directory=True)],
             archive: [], next_dir: [Entry(second, 'second', size=5000, modified='1')],
         })
-        self.configure_pipeline(drive, source, archive, 0)
+        configure_pipeline(self.organizer, drive, source, archive, 0)
         run_id = self.organizer.start(1, 'scheduled')
         task = asyncio.create_task(self.organizer.execute_run(self.organizer.ready_run()))
         try:
@@ -669,7 +575,7 @@ class OrganizerPerformanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.organizer.profile(1)['next_scan'])
         await self.organizer.close()
         self.organizer = Organizer(self.store, asyncio.Lock())
-        self.configure_pipeline(drive, source, archive, 0)
+        configure_pipeline(self.organizer, drive, source, archive, 0)
         before = drive.children_calls.count((source, True))
         self.assertEqual(self.organizer.start(1), run_id)
         self.assertEqual(self.organizer.ready_run()['trigger'], 'manual')
@@ -697,7 +603,7 @@ class OrganizerPerformanceTests(unittest.IsolatedAsyncioTestCase):
         drive = SlowMoveDrive({
             source: [Entry(first, first, size=5000, modified='1')], archive: [],
         })
-        self.configure_pipeline(drive, source, archive, 1)
+        configure_pipeline(self.organizer, drive, source, archive, 1)
         await self.organizer.scan()
         self.store.execute('UPDATE organizer_files SET created=0 WHERE source=?', (first,))
         drive.tree[source].append(Entry(second, second, size=5000, modified='1'))
@@ -741,7 +647,7 @@ class OrganizerPerformanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([entry['path'] for entry in checkpoint['pending_entries']], [second])
         await self.organizer.close()
         self.organizer = Organizer(self.store, asyncio.Lock())
-        self.configure_pipeline(drive, source, archive, 1)
+        configure_pipeline(self.organizer, drive, source, archive, 1)
         self.assertEqual(self.organizer.start(1), run_id)
         await self.organizer.execute_run(self.organizer.ready_run())
         self.assertEqual(drive.move_calls, [(first, archive), (second, archive)])

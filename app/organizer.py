@@ -25,6 +25,12 @@ from .cd2 import (
 from .cleanup import cleanup_file_paths, file_spec
 from .cloud import TaskFailed
 from .om_cache import fingerprint_sha1, identity_key
+from .organizer_checks import Check, CheckInput, OrderedChecks
+from .organizer_discovery import (
+    DirectoryReads, ScanCursor, ScanStopped, VIDEO_EXTENSIONS, checkpoint_entry, video, walk, walk_targeted,
+)
+from .organizer_index import DirectoryIndex
+from .organizer_moves import ArchiveBatch, BatchChanged, batch_prefix, eligible_sibling, simple_move, reserve_members, record_receipts
 from .organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB, TMDBRequestPool
 from .organizer_retirement import next_retirement_cleanup, retirement_status
 from .organizer_triggers import OrganizerTriggers, TriggerSettings, TRIGGER_LABELS, automatic
@@ -34,7 +40,7 @@ from .organizer_rules import (RULE_SIZE, RULE_URLS, SEASON, TMDB_TAG, Clues, Rev
 
 
 logger = logging.getLogger(__name__)
-VIDEO_EXTENSIONS = {'.mkv', '.mp4', '.m4v', '.avi', '.mov', '.webm', '.ts', '.m2ts', '.wmv', '.iso'}
+
 SUBTITLE_EXTENSIONS = {'.srt', '.ass', '.ssa', '.vtt', '.sub', '.idx', '.sup', '.smi', '.lrc'}
 SUBTITLE_DIR_NAMES = {'sub', 'subs', 'subtitle', 'subtitles', '字幕'}
 SUBTITLE_TAG_RE = re.compile(
@@ -114,41 +120,12 @@ class OrganizerSettings(OrganizerRecognition, TriggerSettings):
     categories: str = Field(default='', max_length=RULE_SIZE)
 
 
-class ScanStopped(Exception):
-    pass
-
-
 class CheckpointChanged(ValueError):
     pass
 
 
 def checkpoint_settings(config):
     return [config.get(key) for key in ('cd2_url', 'source', 'archive', 'retired', 'processed_dir', 'mode')]
-
-
-def checkpoint_entry(data):
-    return Entry(**{**data, 'optical_hash': tuple(data['optical_hash']) if data.get('optical_hash') else None})
-
-
-@dataclass
-class ScanCursor:
-    pending: list
-    visited: set
-    entries: list = field(default_factory=list)
-    offset: int = 0
-    counted: bool = False
-    pending_directory_ids: dict[str, str] = field(default_factory=dict)
-
-    def snapshot(self):
-        return {'pending': self.pending, 'visited': sorted(self.visited),
-                'entries': [asdict(entry) for entry in self.entries[self.offset:]], 'counted': self.counted,
-                'pending_directory_ids': self.pending_directory_ids}
-
-    @classmethod
-    def restore(cls, data):
-        return cls(data['pending'], set(data['visited']),
-                   [checkpoint_entry(entry) for entry in data['entries']], counted=data['counted'],
-                   pending_directory_ids=data.get('pending_directory_ids', {}))
 
 
 @dataclass(frozen=True)
@@ -170,22 +147,28 @@ class ReadyMove:
     completed: asyncio.Event
 
 
-WASH_BATCH_LIMIT = 8
+MOVE_BATCH_LIMIT = 8
 
 
 class MoveQueue(asyncio.Queue):
     """The single writer can inspect the FIFO prefix without freeing queue capacity."""
 
     def upcoming(self):
-        return tuple(islice(self._queue, WASH_BATCH_LIMIT - 1))
+        return tuple(islice(self._queue, MOVE_BATCH_LIMIT - 1))
 
 
 @dataclass
-class WashBatch:
+class MoveBatchContext:
     context: 'ScanContext'
     queue: MoveQueue
     first: ReadyMove
     members: list[tuple[ReadyMove, dict]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ApplyResult:
+    may_be_empty: bool = False
+    batch: MoveBatchContext | ArchiveBatch | None = None
 
 
 RUN_PHASE_LABELS = {
@@ -210,8 +193,7 @@ class ScanProgress:
     queues: tuple[asyncio.Queue, asyncio.Queue] | None = field(default=None, repr=False)
     discovery_done: bool = False
     discovery_blocked: bool = False
-    checking_file: str = ''
-    checking_action: str = ''
+    active_checks: tuple[Check, ...] = ()
     rechecking_stability: bool = False
     moving_file: str = ''
     recycling_folder: str = ''
@@ -227,9 +209,10 @@ class ScanProgress:
         if self.queues is None:
             return False
         checks, moves = self.queues
-        queue, active = (checks, self.checking_file) if stage == 'checking' else (moves, self.moving_file)
+        queue = checks if stage == 'checking' else moves
         # Dequeuing one item shouldn't remove pressure while that item still needs requests.
-        return queue.qsize() + bool(active) >= queue.maxsize
+        count = len(self.active_checks) if stage == 'checking' else int(bool(self.moving_file))
+        return queue.qsize() + count >= queue.maxsize
 
     def status(self, cd2: CD2 | None, qps_limit: int | None = None):
         phase, current_action, current_file = self.phase, self.current_action, self.current_file
@@ -246,11 +229,13 @@ class ScanProgress:
             elif self.discovery_blocked or (not self.discovery_done and self.queue_at_capacity('checking')):
                 directory_action = '等待核对队列腾出位置'
             checks, moves = self.queues
-            checking_action = self.checking_action or ('正在复查文件稳定性' if self.rechecking_stability else '')
+            head = self.active_checks[0] if self.active_checks else None
+            checking_action = head.action if head else ('正在复查文件稳定性' if self.rechecking_stability else '')
             recycling_file = f'清理空目录 · {basename(self.recycling_folder)}' if self.recycling_folder else ''
             pipeline = {
                 'directory_action': directory_action or ('本轮目录读取结束' if self.discovery_done else '准备读取目录'),
-                'checking_file': self.checking_file, 'checking_action': checking_action,
+                'checking_file': head.filename if head else '', 'checking_action': checking_action,
+                'active_checks': len(self.active_checks),
                 'moving_file': self.moving_file or recycling_file,
                 'waiting_check': checks.qsize(), 'check_capacity': checks.maxsize,
                 'awaiting_recycle': self.awaiting_recycle,
@@ -266,7 +251,7 @@ class ScanProgress:
             if qps_limit is not None:
                 pipeline['qps_limit'] = qps_limit
             if not self.moving_file:
-                current_file = self.checking_file
+                current_file = pipeline['checking_file']
                 if checking_action:
                     phase = 'planning'
                     current_action = f'{checking_action}：{current_file}' if current_file else checking_action
@@ -307,6 +292,7 @@ class ScanRun:
     touched_folders: set = field(default_factory=set)
     ai_timeouts: list = field(default_factory=list)
     history_skipped: int = 0
+    index_counts: Counter = field(default_factory=Counter)
     history_seconds: float = 0
     directory_metrics: DirectoryMetrics = field(default_factory=DirectoryMetrics)
     drive: CD2 | None = field(default=None, repr=False)
@@ -334,6 +320,7 @@ class ScanRun:
             'ai_timeouts': [(record_id, asdict(entry)) for record_id, entry in self.ai_timeouts],
             'elapsed': max(0, time.time() - self.started), 'recent': self.recent,
             'history_skipped': self.history_skipped, 'history_seconds': self.history_seconds,
+            'directory_index': dict(self.index_counts),
             **asdict(self.directory_metrics),
         }, ensure_ascii=False)
 
@@ -357,6 +344,7 @@ class ScanRun:
         self.recent = data['recent']
         self.started = time.time() - data['elapsed']
         self.history_skipped, self.history_seconds = data['history_skipped'], data['history_seconds']
+        self.index_counts = Counter(data.get('directory_index', {}))
         self.directory_metrics = DirectoryMetrics(
             data['directory_requests'], data['directory_throttle_seconds'], data['directory_rpc_seconds'],
         )
@@ -402,6 +390,7 @@ class ScanRun:
             'scanned': self.scanned, 'processed': self.processed, 'pausing': self.pausing,
             'backlog_queued': self.backlog_queued,
             'history_skipped': self.history_skipped, 'history_seconds': round(self.history_seconds, 1),
+            'directory_index': dict(self.index_counts),
             'directory_requests': metrics.directory_requests,
             'directory_throttle_seconds': round(metrics.directory_throttle_seconds, 1),
             'directory_rpc_seconds': round(metrics.directory_rpc_seconds, 1),
@@ -503,6 +492,17 @@ class CachedDrive:
         finally:
             self._invalidate(dirname(source), dest_dir, source, dest_dir.rstrip('/') + '/' + basename(source))
 
+    @property
+    def supports_move_many(self):
+        return callable(getattr(self._inner, "move_many", None))
+
+    async def move_many(self, sources, dest_dir, *, before_send=None):
+        try:
+            return await self._inner.move_many(sources, dest_dir, before_send=before_send)
+        finally:
+            for source in sources:
+                self._invalidate(dirname(source), dest_dir, source, dest_dir.rstrip('/') + '/' + basename(source))
+
     async def rename(self, source, new_name, *, before_send=None):
         try:
             return await self._inner.rename(source, new_name, before_send=before_send)
@@ -536,11 +536,6 @@ def overlaps(a, b):
     return a == b or a.startswith(b + '/') or b.startswith(a + '/')
 
 
-def video(entry):
-    return (not entry.directory and entry.size > 0 and not entry.name.startswith('.')
-            and splitext(entry.name)[1].lower() in VIDEO_EXTENSIONS)
-
-
 def find_exact(entries, name):
     key = name.casefold()
     if isinstance(entries, DirectorySnapshot):
@@ -556,6 +551,10 @@ def find_exact(entries, name):
 
 def matches(entry, identity):
     return bool(entry and not entry.directory and entry.id == identity['id'] and entry.size == identity['size'])
+
+
+def retry_wash_review(reason):
+    return reason in (WASH_EXCLUDED, WASH_NO_SLOT, WASH_SLOT_LIMIT) or reason.startswith(WASH_SCORE + ' · ')
 
 
 def organizer_scope(config, source, profile_id):
@@ -1992,7 +1991,7 @@ class Organizer:
                     self.note(run, f'{action}文件重新进入待整理目录 · {entry.path}')
         if config['wash'] and record['state'] == 'review' and not record['plan']:
             reason = record['message']
-            if reason in (WASH_EXCLUDED, WASH_NO_SLOT, WASH_SLOT_LIMIT) or reason.startswith(WASH_SCORE + ' · '):
+            if retry_wash_review(reason):
                 self.update(record['id'], state='waiting')
                 record['state'] = 'waiting'
         if record['state'] != 'waiting':
@@ -2088,19 +2087,50 @@ class Organizer:
                 if walking:
                     progress.discovery_blocked = False
 
-        async def enqueue(entry, *, fresh=False, backlog=False):
+        def can_skip(row):
+            if row['state'] in ('done', 'retired'):
+                # Other destinations must still be checked for files returned to source.
+                return row['destination'] == NATIVE_RECYCLE
+            return not (row['state'] == 'review' and config['wash'] and row['no_plan']
+                        and retry_wash_review(row['message']))
+
+        index = DirectoryIndex(
+            self.store, scope, profile_id, source, state.index_counts, can_skip,
+            refresh_new_media=not config['stable_seconds'] and source.path.startswith(self.guangya_mount() + '/'),
+        )
+
+        def conflicting(entry, observation):
+            if not observation.conflicts_with(entry):
+                return False
+            # A path-keyed queue would collapse two distinct file IDs.
+            # Never replace a pending receipt, manual action or completed history.
+            row = self.discover(scope, entry, profile_id, ambiguous=True)
+            if row['state'] == 'waiting' and not row['review_action'] and not row['plan']:
+                self.update(row['id'], state='review', message=f'存在重名或大小写冲突：{entry.name}')
+                self.log_result(run, row['id'])
+            return True
+
+        async def enqueue(entry, observation, *, backlog=False):
             state.check()
             if not backlog and not only_paths and not state.cursor.counted:
                 state.scanned += 1
                 state.cursor.counted = True
+            if conflicting(entry, observation):
+                return
             if entry.path not in pending:
-                self.discover(scope, entry, profile_id)
                 if lookup:
                     lookup.observe_filename(entry)
+                if ((entry.path, entry.fingerprint) in observation.skippable
+                        and entry.path not in recovering and entry.path not in moving_paths):
+                    state.history_skipped += 1
+                    state.index_counts['skipped'] += 1
+                    return
+                self.discover(scope, entry, profile_id)
                 pending[entry.path] = entry
                 if backlog:
                     state.backlog_queued += 1
-                await put_check((entry, fresh, dirname(entry.path) == saved_directory), walking=not backlog)
+                fresh = observation.fresh or (state.batch is not None and not state.resumed)
+                await put_check(CheckInput(entry, fresh, dirname(entry.path) == saved_directory), walking=not backlog)
 
         def enqueue_empty_folder(folder, folder_id):
             empty_folders[folder] = folder_id
@@ -2158,26 +2188,29 @@ class Organizer:
             finally:
                 progress.recycling_folder = ''
 
+        # Scope coalescing to discovery. Rechecks, mutations and receipts always use the raw drive.
+        discovery = DirectoryReads(read_drive)
+
         async def discover_files():
             try:
                 for entry in replay:
-                    await put_check((entry, False, True))
+                    await put_check(CheckInput(entry, False, True))
                 if state.batch is not None and state.cursor is None:
                     state.missing_hints.clear()
-                    seeds = await self.triggers.resolve(read_drive, source, state)
-                    if seeds == [source]:
+                    state.cursor = await self.triggers.resolve(discovery, source, state)
+                    if state.cursor is None:
                         self.note(state, '转存线索不足，补查源目录', 'warning')
                     else:
-                        state.cursor = ScanCursor([], {source.id}, entries=seeds)
+                        index.seed(state.cursor.entries)
                     if state.missing_hints:
                         self.note(state, f'CD2 暂未列出 {len(state.missing_hints)} 个路径，稍后定向复查', 'warning')
-                walker = (self.walk_targeted(read_drive, source, only_paths, state, failures=directory_failures)
-                          if only_paths else self.walk(read_drive, source, state, concurrency=config['scan_concurrency'],
-                                                       before_listing=wait_for_discovery_capacity,
+                walker = (self.walk_targeted(discovery, source, only_paths, state, failures=directory_failures, observed=True)
+                          if only_paths else self.walk(discovery, source, state, concurrency=config['scan_concurrency'],
+                                                       before_listing=wait_for_discovery_capacity, index=index,
                                                        on_empty=enqueue_empty_folder if config['retired'] or native_empty_folders else None))
                 async with aclosing(walker):
-                    async for entry in walker:
-                        await enqueue(entry, fresh=bool(only_paths) or (state.batch is not None and not state.resumed))
+                    async for entry, observation in walker:
+                        await enqueue(entry, observation)
             except ScanStopped:
                 return
             except Exception as error:
@@ -2206,17 +2239,17 @@ class Organizer:
                                if path not in pending and (row['review_action'] == 'reprocess' or row['id'] not in state.results)}
                     if records:
                         errors = []
-                        walker = self.walk_targeted(read_drive, source, records, state, failures=errors, report_directory=False)
+                        walker = self.walk_targeted(discovery, source, records, state, failures=errors, report_directory=False, observed=True)
                         checked_at = time.time()
                         missing = set(records)
                         async with aclosing(walker):
-                            async for entry in walker:
+                            async for entry, observation in walker:
                                 row = records[entry.path]
                                 if row['review_action'] == 'reprocess':
                                     if entry.fingerprint != (row['file_id'], row['size'], row['modified']):
                                         continue
                                 missing.discard(entry.path)
-                                await enqueue(entry, fresh=True, backlog=True)
+                                await enqueue(entry, observation, backlog=True)
                         self.remember_recheck_failures(errors, scope, state, run, retry_delay=None, backlog=records)
                         if not errors:
                             self.close_missing_waiters(scope, missing, checked_at)
@@ -2234,19 +2267,23 @@ class Organizer:
             except ScanStopped:
                 pass
 
-        async def check_one(entry, fresh, replayed):
+        verification_lock = asyncio.Lock()
+
+        async def check_one(check, entry, fresh, replayed):
             if pending.get(entry.path) is not entry:
                 return
-            progress.checking_file = entry.name
             record = None
             finished = False
             try:
                 if entry.path in recovering:
-                    progress.checking_action = '等待上次移动回执'
+                    check.action = '等待上次移动回执'
                     await state.wait_interruptible(recovering[entry.path].wait())
-                progress.checking_action = '正在核对文件状态'
-                checked = await state.wait_interruptible(
-                    self.verify_entry(context, entry, refreshed, fresh=fresh, replay=replayed))
+                check.action = '正在核对文件状态'
+                # Source verification mutates the shared parent snapshot and history.
+                async with verification_lock:
+                    state.check()
+                    checked = await state.wait_interruptible(
+                        self.verify_entry(context, entry, refreshed, fresh=fresh, replay=replayed))
                 if checked is None:
                     finished = True
                     return
@@ -2254,19 +2291,19 @@ class Organizer:
                 pending[entry.path] = current
                 entry = current
                 parent = dirname(entry.path)
-                series = series_directory(entry.path, config['source'])
+                series = check.series
                 previous = series_moves.get(series)
                 if previous is not None:
                     clues = rules.name_rules(splitext(entry.name)[0], basename(parent), basename(dirname(parent)))
                     if (clues.episodes and not clues.tmdb
                             and not (lookup and lookup.can_pipeline_episode(series, entry.path, clues, previous.identified.clues))):
-                        progress.checking_action = '等待同剧前一项确认'
+                        check.action = '等待同剧前一项确认'
                         started = time.monotonic()
                         await state.wait_interruptible(previous.completed.wait())
                         progress.series_wait_seconds += time.monotonic() - started
                 if run:
                     self.note(run, f'核对 {entry.path}')
-                progress.checking_action = '正在识别资源'
+                check.action = '正在识别资源'
                 if record.get('review_action') == 'reprocess':
                     identification = self.identify_candidate(lookup, rules, config, entry, refresh_identity=True)
                 else:
@@ -2276,6 +2313,8 @@ class Organizer:
                     identified = await state.wait_interruptible(identification)
                 finally:
                     progress.identification_seconds += time.monotonic() - started
+                await check.wait_turn()
+                state.check()
                 ready = ReadyMove(entry, record, identified, series, asyncio.Event())
                 if lookup and series.count('/') >= 3 and identified.clues.kind == 'tv':
                     series_moves[series] = ready
@@ -2283,11 +2322,13 @@ class Organizer:
                 video_moves_idle.clear()
                 # From here the writer owns completion and the checkpoint retains the source entry.
                 if moves.full():
-                    progress.checking_action = '等待移动队列腾出位置'
+                    check.action = '等待移动队列腾出位置'
                 await state.wait_interruptible(moves.put(ready))
                 if rate_queue is not None and progress.queue_at_capacity('moving'):
                     rate_queue.wake()
             except (Review, ValueError) as error:
+                await check.wait_turn()
+                state.check()
                 if record is None:
                     record = self.discover(scope, entry, profile_id)
                     if record['state'] != 'waiting':
@@ -2300,30 +2341,47 @@ class Organizer:
                 self.log_result(run, record['id'])
                 finished = True
             except (DriveError, LookupError) as error:
+                await check.wait_turn()
+                state.check()
                 if record is not None:
                     self.update(record['id'], message=str(error))
                     self.log_result(run, record['id'])
                 raise
             finally:
-                progress.checking_file = ''
-                progress.checking_action = ''
-                discovery_capacity_changed.set()
                 if finished:
                     pending.pop(entry.path, None)
+
+        def report_checks(active):
+            progress.active_checks = active
+            discovery_capacity_changed.set()
+
+        window = OrderedChecks(config['source'], check_one, report_checks,
+                               limit=2 if lookup and not only_paths else 1)
 
         async def recheck_paths(paths):
             checked_at = time.time()
             missing = set(paths)
             errors = []
-            walker = self.walk_targeted(read_drive, source, paths, state, failures=errors, report_directory=False)
+            walker = self.walk_targeted(read_drive, source, paths, state, failures=errors, report_directory=False, observed=True)
             progress.rechecking_stability = True
             try:
                 async with aclosing(walker):
-                    async for entry in walker:
+                    async for entry, observation in walker:
+                        if conflicting(entry, observation):
+                            missing.discard(entry.path)
+                            state.stability_due.pop(entry.path, None)
+                            continue
+                        if entry.path not in missing:
+                            continue
                         missing.discard(entry.path)
+                        # Let the writer absorb one ready pair before adding more overlap.
+                        if moves.qsize() >= window.limit:
+                            await window.drain()
                         pending[entry.path] = entry
                         state.stability_due.pop(entry.path, None)
-                        await check_one(entry, True, False)
+                        await window.submit(CheckInput(entry, True, False))
+                    # Only settle missing paths after all yielded checks have finished.
+                    await window.drain()
             finally:
                 progress.rechecking_stability = False
             for _, failed_paths, _ in errors:
@@ -2337,10 +2395,14 @@ class Organizer:
             try:
                 while True:
                     state.check()
+                    await window.reap()
                     now = time.time()
                     ready_paths = list(islice((path for path, due in state.stability_due.items()
                                                if due <= now and path not in moving_paths), DISCOVERY_QUEUE_SIZE))
                     if ready_paths and not only_paths:
+                        await window.drain()
+                        ready_paths = [path for path in ready_paths if path not in moving_paths
+                                       and state.stability_due.get(path, float('inf')) <= now]
                         await recheck_paths(ready_paths)
                     try:
                         item = await state.wait_interruptible(asyncio.wait_for(checks.get(), timeout=1))
@@ -2349,7 +2411,10 @@ class Organizer:
                     discovery_capacity_changed.set()
                     if item is None:
                         break
-                    await check_one(*item)
+                    if moves.full():
+                        await window.drain()
+                    await window.submit(item)
+                await window.drain()
                 if finish_stability and not only_paths:
                     checked_paths = set()
                     while True:
@@ -2380,6 +2445,8 @@ class Organizer:
             except Exception as error:
                 failures.append(error)
                 producer.cancel()
+            finally:
+                await window.close()
             try:
                 await state.wait_interruptible(moves.put(None))
             except ScanStopped:
@@ -2413,11 +2480,11 @@ class Organizer:
                     progress.moving_file = basename(record['source'])
                     state.set_stage('resuming', f'续跑未完成移动：{progress.moving_file}', progress.moving_file)
                     with cd2_read_lane('status', borrow_idle=True):
-                        may_be_empty = await self.apply(drive, record, config, run, lookup=lookup,
-                                                        recovery_receipts=recovery_receipts)
+                        outcome = await self.apply(drive, record, config, run, lookup=lookup,
+                                                   recovery_receipts=recovery_receipts)
                     self.log_result(run, record['id'])
                     if record['review_action'] != 'remove' or native_empty_folders:
-                        self.note_touched_folder(state, config, record['source'], may_be_empty)
+                        self.note_touched_folder(state, config, record['source'], outcome.may_be_empty)
                     recovery_counts[record['source']] -= 1
                     if not recovery_counts[record['source']]:
                         recovering[record['source']].set()
@@ -2445,7 +2512,28 @@ class Organizer:
                         batch = await self.move_candidate(context, move, moves)
                     finally:
                         progress.moving_file = ''
-                    if batch:
+                    if isinstance(batch, ArchiveBatch):
+                        for index, member in enumerate(batch.moves):
+                            if index and moves.get_nowait() is not member:
+                                raise RuntimeError('批量归档队列顺序异常')
+                            state.check()
+                            jid = member.record['id']
+                            if jid in batch.confirmed:
+                                row = self.store.rows('SELECT * FROM organizer_files WHERE id=?', (jid,))[0]
+                                if row['state'] != 'planned' or row['cursor'] != 1:
+                                    raise ScanStopped
+                                progress.moving_file = member.entry.name
+                                try:
+                                    with cd2_read_lane('status', borrow_idle=True):
+                                        outcome = await self.apply(drive, row, config, run, lookup=lookup)
+                                finally:
+                                    progress.moving_file = ''
+                                self.note_touched_folder(state, config, member.entry.path,
+                                                         outcome.may_be_empty and all(is_subtitle(e) for e in batch.source_entries))
+                            state.processed += 1
+                            self.log_result(run, jid)
+                            finish_move(member)
+                    elif batch:
                         for member, _ in batch.members[1:]:
                             if moves.get_nowait() is not member:
                                 raise RuntimeError('整理队列顺序异常')
@@ -2487,10 +2575,12 @@ class Organizer:
             await asyncio.gather(*tasks, return_exceptions=True)
         finally:
             progress.queues = None
-            progress.checking_file = progress.moving_file = progress.current_directory = ''
+            progress.moving_file = progress.current_directory = ''
         if failures:
             raise failures[0]
         state.check()
+        if not only_paths and state.batch is None and not state.resumed:
+            index.finish_full_scan()
         if directory_failures:
             self.remember_recheck_failures(directory_failures, scope, state, run)
             summary = '；'.join(f'{directory}（{reason}）' for directory, _, reason in directory_failures[:3])
@@ -2553,6 +2643,17 @@ class Organizer:
             if may_be_empty:
                 state.touched_folders.add(folder)
 
+    def note_identification(self, run, entry, plan):
+        if run and plan.get('reused_evidence'):
+            ev = plan['reused_evidence']
+            refs = ', '.join(f'#{rid}' for rid in ev['records'][:6])
+            eps = '-'.join(f'E{ep:02d}' for ep in (ev['episodes'][0], ev['episodes'][-1])) if len(ev['episodes']) > 1 else f'E{ev["episodes"][0]:02d}'
+            self.note(run, f'复用同批已确认记录 {refs} 的 TMDB {ev["tmdb"]} 核对 S{ev["season"]:02d}{eps} · {entry.path}')
+        if run and plan.get('memory_hit'):
+            mh = plan['memory_hit']
+            mode_text = '模糊召回' if mh.get('mode') == 'fuzzy' else '精确命中'
+            self.note(run, f'命中识别记忆库（{mode_text}）：「{mh["raw_alias"]}」→《{mh["title"]}》(TMDB {mh["tmdb"]}) · {entry.path}')
+
     async def move_candidate(self, context: ScanContext, move: ReadyMove, queue=None):
         drive, lookup, rules = context.write_drive, context.lookup, context.rules
         config, scope, state, run = context.config, context.scope, context.state, context.run
@@ -2579,15 +2680,6 @@ class Organizer:
             state.check()
             if not self.config(state.profile_id)['enabled']:
                 raise ScanStopped
-            if run and plan.get('reused_evidence'):
-                ev = plan['reused_evidence']
-                refs = ', '.join(f'#{rid}' for rid in ev['records'][:6])
-                eps = '-'.join(f'E{ep:02d}' for ep in (ev['episodes'][0], ev['episodes'][-1])) if len(ev['episodes']) > 1 else f'E{ev["episodes"][0]:02d}'
-                self.note(run, f'复用同批已确认记录 {refs} 的 TMDB {ev["tmdb"]} 核对 S{ev["season"]:02d}{eps} · {entry.path}')
-            if run and plan.get('memory_hit'):
-                mh = plan['memory_hit']
-                mode_text = '模糊召回' if mh.get('mode') == 'fuzzy' else '精确命中'
-                self.note(run, f'命中识别记忆库（{mode_text}）：「{mh["raw_alias"]}」→《{mh["title"]}》(TMDB {mh["tmdb"]}) · {entry.path}')
             payload = json.dumps(plan, ensure_ascii=False)
             # A queued sibling may have changed while the previous batch was
             # being verified. Never overwrite a newer review or submitted plan.
@@ -2599,16 +2691,17 @@ class Organizer:
                      entry.path, *entry.fingerprint, record['review_action']))
                 if not changed.rowcount:
                     return None
+            self.note_identification(run, entry, plan)
             return {**record, 'state': 'planned', 'plan': payload}
 
         try:
             state.set_stage('applying', f'正在核对归档目标：{entry.name}', entry.name)
             with cd2_read_lane('status', borrow_idle=True):
-                batch = WashBatch(context, queue, move) if queue is not None and not record['review_action'] else None
-                may_be_empty = await self.apply(drive, record, config, run, lookup=lookup, prepare=prepare, batch=batch)
-                if isinstance(may_be_empty, WashBatch):
-                    return may_be_empty
-            self.note_touched_folder(state, config, entry.path, may_be_empty)
+                batch = MoveBatchContext(context, queue, move) if queue is not None and not record['review_action'] else None
+                outcome = await self.apply(drive, record, config, run, lookup=lookup, prepare=prepare, batch=batch)
+                if outcome.batch is not None:
+                    return outcome.batch
+            self.note_touched_folder(state, config, entry.path, outcome.may_be_empty)
         except (Review, ValueError) as error:
             self.update(jid, state='review', message=str(error))
         except (DriveError, LookupError) as error:
@@ -2647,11 +2740,11 @@ class Organizer:
                     self.note(run, f'本轮定向补核：复用同批已确认记录 {refs} 的 TMDB {ev["tmdb"]} 核对 S{ev["season"]:02d}{eps} · {entry.path}')
                 self.update(record_id, state='planned', message=plan['message'],
                             destination=plan['destination'], plan=json.dumps(plan, ensure_ascii=False))
-                may_be_empty = await self.apply(
+                outcome = await self.apply(
                     drive, {**record, 'state': 'planned', 'plan': json.dumps(plan)}, config, run, lookup=lookup,
                 )
                 self.log_result(run, record_id)
-                self.note_touched_folder(context.state, config, entry.path, may_be_empty)
+                self.note_touched_folder(context.state, config, entry.path, outcome.may_be_empty)
             except (Review, ValueError) as error:
                 self.update(record_id, state='review', message=str(error))
                 self.log_result(run, record_id)
@@ -2841,124 +2934,13 @@ class Organizer:
             raise DriveError(f'CD2 将目录标记为只读 {path}')
         return folder
 
-    async def walk(self, drive, root, run=None, concurrency=1, *, before_listing=None, on_empty=None):
-        limit = max(1, int(concurrency or 1))
-        cursor = run.cursor if run and run.cursor else ScanCursor([root.path], {root.id})
-        if run:
-            run.cursor = cursor
+    def walk(self, drive, root, run=None, concurrency=1, *, before_listing=None, on_empty=None, index=None):
+        return walk(drive, root, run, concurrency, before_listing=before_listing, on_empty=on_empty,
+                    note=self.note, index=index)
 
-        # Concurrent prefetch with strictly deterministic DFS yield order (identical to serial walk)
-        # so wash/max_versions decisions never depend on CD2 response timing.
-        stop_task = asyncio.create_task(run.stop.wait()) if run else None
-        tasks = {}  # path -> asyncio.Task
-        current_task = None
+    walk_targeted = staticmethod(walk_targeted)
 
-        async def _fetch_dir(directory):
-            if before_listing is not None:
-                await before_listing()
-            with cd2_read_lane('directory', borrow_idle=True):
-                return await drive.children(directory, refresh=(directory == root.path or
-                                                                 (run is not None and run.batch is not None)))
-
-        def _schedule_prefetch():
-            # Prefetch from the top of the DFS stack (end of pending list) up to concurrency limit.
-            for directory in reversed(cursor.pending):
-                if len(tasks) >= limit:
-                    break
-                if directory not in tasks:
-                    tasks[directory] = asyncio.create_task(_fetch_dir(directory))
-
-        try:
-            while cursor.pending or cursor.offset < len(cursor.entries):
-                if run:
-                    run.check()
-                if cursor.offset == len(cursor.entries):
-                    directory = cursor.pending[-1]
-                    if run:
-                        run.progress.current_directory = directory
-                        run.progress.directory_lane = 'directory'
-                    if directory not in tasks and len(tasks) >= limit:
-                        speculative = tasks.pop(next(iter(tasks)))
-                        speculative.cancel()
-                        await asyncio.gather(speculative, return_exceptions=True)
-                    _schedule_prefetch()
-                    current_task = tasks.pop(directory)
-                    if stop_task is not None:
-                        done, _ = await asyncio.wait({current_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
-                        if stop_task in done:
-                            raise ScanStopped
-                    try:
-                        entries = await current_task
-                    except DriveError as error:
-                        if (not run or run.batch is None or directory == root.path
-                                or error.operation != 'GetSubFiles' or error.grpc_code != 'NOT_FOUND'):
-                            raise
-                        # A folder may leave the source after the parent was read.
-                        # Never send it to empty-directory cleanup or pin a failed cursor.
-                        self.note(run, f'增量目录已不在原位置，跳过 · {directory}')
-                        cursor.pending.pop()
-                        cursor.pending_directory_ids.pop(directory, None)
-                        current_task = None
-                        continue
-                    current_task = None
-                    if not entries and on_empty is not None and directory != root.path:
-                        on_empty(directory, cursor.pending_directory_ids.get(directory))
-                    cursor.entries = entries
-                    cursor.pending.pop()
-                    cursor.pending_directory_ids.pop(directory, None)
-                    cursor.offset = 0
-                    cursor.counted = False
-                    if not cursor.entries:
-                        continue
-                entry = cursor.entries[cursor.offset]
-                if entry.directory and entry.id not in cursor.visited and not entry.name.startswith('.'):
-                    cursor.visited.add(entry.id)
-                    cursor.pending.append(entry.path)
-                    cursor.pending_directory_ids[entry.path] = entry.id
-                elif video(entry):
-                    yield entry
-                cursor.offset += 1
-                cursor.counted = False
-        finally:
-            if stop_task is not None and not stop_task.done():
-                stop_task.cancel()
-            cleanup = list(tasks.values())
-            if current_task is not None and current_task not in cleanup:
-                cleanup.append(current_task)
-            for t in cleanup:
-                if not t.done():
-                    t.cancel()
-            if stop_task is not None:
-                cleanup.append(stop_task)
-            if cleanup:
-                await asyncio.gather(*cleanup, return_exceptions=True)
-
-    async def walk_targeted(self, drive, root, only_paths, run=None, failures=None, *, report_directory=True):
-        by_parent = {}
-        for p in only_paths:
-            if p.startswith(root.path + '/'):
-                by_parent.setdefault(dirname(p), []).append(p)
-        for directory in sorted(by_parent):
-            if run:
-                run.check()
-                if report_directory:
-                    run.progress.current_directory = directory
-                    run.progress.directory_lane = 'status'
-            try:
-                request = drive.children(directory, refresh=True)
-                with cd2_read_lane('status'):
-                    entries = await (run.wait_interruptible(request) if run else request)
-            except DriveError as error:
-                if failures is None:
-                    raise
-                failures.append((directory, sorted(by_parent[directory]), error))
-                continue
-            target_set = set(by_parent[directory])
-            for entry in entries:
-                if entry.path in target_set and video(entry):
-                    yield entry
-
-    def discover(self, scope, entry, profile_id=1):
+    def discover(self, scope, entry, profile_id=1, *, ambiguous=False):
         # A changing timestamp does not release an outstanding write on this file ID.
         if entry.id:
             pending = self.store.rows("""SELECT * FROM organizer_files
@@ -2978,7 +2960,7 @@ class Organizer:
             inserted = self.store.db.execute("""INSERT OR IGNORE INTO organizer_files(scope,source,file_id,size,modified,profile_id,created,updated)
                 VALUES (?,?,?,?,?,?,?,?)""", (*identity, profile_id, now, now))
             row = self.store.rows(query, identity)[0]
-            if inserted.rowcount:
+            if inserted.rowcount and not ambiguous:
                 self.store.db.execute("""UPDATE organizer_files SET state='skipped',message='源文件已变化，使用新记录',updated=?
                     WHERE scope=? AND source=? AND state='waiting' AND id!=?""", (now, scope, entry.path, row['id']))
         return row
@@ -3240,9 +3222,10 @@ class Organizer:
         return path.startswith(mount + '/') and self.cloud_busy(
             dirname(path[len(mount):]), include_uncertain=True)
 
-    def suspend_cleanup(self, step):
+    def suspend_cleanup(self, step, *, transaction=None):
         if step['source'].startswith(self.guangya_mount() + '/'):
-            self.store.execute("""UPDATE jobs SET cleanup_state='blocked', cleanup_error='原文件已由自动整理登记移动'
+            writer = self.store if transaction is None else transaction
+            writer.execute("""UPDATE jobs SET cleanup_state='blocked', cleanup_error='原文件已由自动整理登记移动'
                 WHERE cleanup_state='pending' AND id IN (SELECT job_id FROM cleanup_claims WHERE file_id=?)""",
                 (step['entry']['id'],))
 
@@ -3301,14 +3284,99 @@ class Organizer:
             except (OSError, sqlite3.Error, ValueError, TypeError):
                 logger.warning('Unable to save confirmed OM archive metadata', exc_info=True)
 
+    async def submit_moves(self, context, group):
+        drive, state, db = context.write_drive, context.state, self.store.db
+        folder = dirname(group[0][1]['destination'])
+        sources = [move.entry.path for move, _ in group]
+        payloads = [json.dumps(dict(plan, batch_move=True), ensure_ascii=False) for _, plan in group]
+        sent = False
+
+        def reserve():
+            nonlocal sent
+            state.check()
+            latest = self.config(state.profile_id)
+            if not latest['enabled'] or any(latest[k] != context.config[k] for k in PLAN_SETTINGS):
+                raise BatchChanged
+            with db:
+                reserve_members(db, context, group, payloads)
+                for move, plan in group:
+                    if (self.memory_conflict(plan) or self.active_deletion(move.entry.path)
+                            or self.active_deletion(plan['destination'])):
+                        raise BatchChanged
+                    self.suspend_cleanup(plan['steps'][0], transaction=db)
+            sent = True
+            state.set_stage('applying', f'正在批量移动 {len(group)} 集到 {folder}')
+
+        try:
+            await drive.move_many(sources, folder, before_send=reserve)
+        except BatchChanged:
+            # No RPC was sent. Leave the first plan for normal reconciliation and
+            # the remaining queue untouched, including any new manual review.
+            return None
+        except DriveError:
+            if not sent:
+                raise
+            # A transport timeout can still have moved some or all of the inputs.
+        if not sent:
+            raise RuntimeError('批量移动未登记提交状态')
+
+        state.set_stage('checking_receipt', f'正在核对 {len(group)} 集的移动回执')
+        snapshots, confirmed = {}, set()
+        with cd2_read_lane('receipt'):
+            for move, plan in group:
+                try:
+                    source, target = await self.applying_entries(drive, plan['steps'][0], reused_dirs=snapshots)
+                except Review:
+                    continue  # ambiguous name affects only this member
+                except DriveError:
+                    break
+                if (source is None and target and not target.directory and target.id == move.entry.id
+                        and target.size == move.entry.size and same_trusted_sha1(target, move.entry) is not False):
+                    confirmed.add(move.record['id'])
+        recorded = record_receipts(db, group, payloads, confirmed)
+        for move, plan in group[1:]:
+            self.note_identification(context.run, move.entry, plan)
+        return ArchiveBatch(tuple(move for move, _ in group), frozenset(recorded),
+                            tuple(snapshots.get(dirname(sources[0]), ())))
+
+    async def archive_siblings(self, batch, first_plan, fresh_dirs):
+        """Plan only a contiguous group whose landings and final names are independent."""
+        ctx = batch.context
+        folder = dirname(first_plan['destination'])
+        source = dirname(batch.first.entry.path)
+        if (not batch.queue.upcoming() or not ctx.write_drive.supports_move_many
+                or not self.native_recycle(source) or not self.native_recycle(folder)
+                or source == folder or source not in fresh_dirs or folder not in fresh_dirs):
+            return None
+        group, reserved = [], set()
+        for move in batch_prefix(batch):
+            entry = move.entry
+            try:
+                current = find_exact(fresh_dirs[source], entry.name)
+                if not self.recyclable_video(current, asdict(entry)):
+                    break
+                plan = first_plan if not group else await self.plan(
+                    ctx.write_drive, ctx.lookup, ctx.rules, ctx.config, entry, ctx.scope,
+                    identified=move.identified, fresh_dirs=fresh_dirs)
+                if not simple_move(plan, entry, folder) or self.memory_conflict(plan):
+                    break
+                names = {entry.name, basename(plan['destination'])}
+                folded = {name.casefold() for name in names}
+                if (len(folded) != len(names) or reserved.intersection(folded)
+                        or any(find_exact(fresh_dirs[folder], name) for name in names)):
+                    break
+            except (Review, DriveError, LookupError, ValueError):
+                break
+            reserved.update(folded)
+            group.append((move, plan))
+        return group if len(group) > 1 else None
+
     async def collect_wash_siblings(self, batch, entries, fresh_dirs, *, late=False):
         """Look ahead without consuming anything. Never plan across a move or rename."""
         ctx = batch.context
         ids = {move.entry.id for move, _ in batch.members}
         for move in batch.queue.upcoming()[len(batch.members) - 1:]:
-            if (move is None or dirname(move.entry.path) != dirname(batch.first.entry.path)
-                    or move.record['review_action'] or move.record['cursor']
-                    or move.record['source'] != move.entry.path or move.entry.id in ids):
+            if not eligible_sibling(batch.first, move, ids):
                 break
             # New arrivals during the native listing can reuse the first archive
             # snapshot. Do not start a new directory walk after reading native IDs.
@@ -3582,7 +3650,8 @@ class Organizer:
                     raise
         return True
 
-    async def apply(self, drive, record, config, run=None, lookup=None, refreshed_parents=None, *, prepare=None, batch=None, recovery_receipts=None):
+    async def apply(self, drive, record, config, run=None, lookup=None, refreshed_parents=None, *,
+                    prepare=None, batch=None, recovery_receipts=None) -> ApplyResult:
         jid = record['id']
         checked_receipt = False
         profile_id = record['profile_id']
@@ -3613,7 +3682,7 @@ class Organizer:
                 if prepare is not None:
                     record = await prepare(fresh_dirs)
                     if record is None:
-                        return
+                        return ApplyResult()
                 plan = json.loads(record['plan'])
                 if (prepare is None and any(s['mode'] == 'recycle' for s in plan['steps'])
                         and not self.store.rows("""SELECT 1 FROM organizer_files
@@ -3633,17 +3702,17 @@ class Organizer:
                                     message='方案已变化，请重新确认淘汰' if manual_remove else '整理配置有变化，将重新识别')
                     else:
                         self.update(jid, message='整理目录或洗版设置已有变化，请按记录核对原操作')
-                    return
+                    return ApplyResult()
                 retired_folder = config['retired']
                 if unsubmitted and any(step['retire'] and step['mode'] != 'recycle' and dirname(step['destination']) != retired_folder
                                        for step in plan['steps']):
                     self.update(jid, state='review' if manual_remove else 'waiting', plan='', destination='',
                                 message='淘汰目录已变化，请重新确认' if manual_remove else '淘汰目录规则已变化，将重新核对')
-                    return
+                    return ApplyResult()
                 if unsubmitted and self.memory_conflict(plan):
                     self.update(jid, state='waiting' if plan.get('memory_hit') else 'review',
                                 plan='', destination='', message='片名记忆已变化或冲突，请重新核对')
-                    return
+                    return ApplyResult()
                 basis = plan.get('wash_basis')
                 if basis and unsubmitted and prepare is None and basis['folder'] not in fresh_dirs:
                     if rejection:
@@ -3653,7 +3722,7 @@ class Organizer:
                     entries = await self.fresh_children(drive, folder.path, fresh_dirs) if folder and folder.directory else []
                     if archive_video_key(entries) != basis['videos']:
                         self.update(jid, state='waiting', plan='', destination='', message='归档目录的版本已变化，将重新核对')
-                        return
+                        return ApplyResult()
                 reserved_retire_names = set()
                 latest_src_entries = None
                 src_dir = dirname(record['source'])
@@ -3663,7 +3732,7 @@ class Organizer:
                         run.check()
                     latest = self.config(profile_id)
                     if not latest['enabled'] or any(latest[k] != config[k] for k in PLAN_SETTINGS):
-                        return
+                        return ApplyResult()
                     unknown = cursor == record['cursor'] and record['state'] in ('moving', 'uncertain')
                     # Confirm in-flight operations regardless of newer rules. Once the cursor
                     # advances, re-check authorization before any further replacement writes.
@@ -3673,7 +3742,7 @@ class Organizer:
                     source, destination = step['source'], step['destination']
                     if not unknown and (self.active_deletion(source) or self.active_deletion(destination)):
                         self.update(jid, message='相关目录仍有云端转存或清理任务，稍后继续')
-                        return
+                        return ApplyResult()
                     if step['retire'] and step['mode'] != 'recycle' and not incoming_retirement and not unknown:
                         replacement_path = plan['replacement']
                         replacement_parent = dirname(replacement_path)
@@ -3689,10 +3758,10 @@ class Organizer:
                         finally:
                             if grouped:
                                 grouped.context.state.progress.recycle_submit_seconds += time.monotonic() - started
-                        if isinstance(result, WashBatch):
-                            return result
+                        if isinstance(result, MoveBatchContext):
+                            return ApplyResult(batch=result)
                         if not result:
-                            return
+                            return ApplyResult()
                         fresh_dirs.clear()
                         if incoming_retirement:
                             latest_src_entries = None
@@ -3707,7 +3776,7 @@ class Organizer:
                             self.update(jid, state='waiting', plan='', destination='', message='淘汰方式已变化，将重新核对')
                         else:
                             raise Review('旧版移动计划未执行，请核对后重新确认回收')
-                        return
+                        return ApplyResult()
                     if step['mode'] == 'move' and not unknown:
                         if step['retire']:
                             await self.require_folder(drive, '/' + config['retired'].split('/')[1], False)
@@ -3806,12 +3875,17 @@ class Organizer:
                     with cd2_read_lane('receipt' if unknown else 'status', borrow_idle=not unknown):
                         checked_receipt = unknown and record['state'] == 'uncertain'
                         current, target = await self.applying_entries(drive, step, reused_dirs=fresh_dirs if not unknown else None)
+                    if batch and unsubmitted and not cursor and step['mode'] == 'move' and not step['retire']:
+                        group = await self.archive_siblings(batch, plan, fresh_dirs)
+                        if group:
+                            return ApplyResult(batch=await self.submit_moves(batch.context, group))
                     fresh_dirs = {}
                     identity = step['entry']
-                    if not (matches(target, identity) and current is None):
+                    if not (matches(target, identity) and current is None and
+                            (not plan.get('batch_move') or same_trusted_sha1(target, identity) is not False)):
                         if unknown:
                             self.update(jid, state='uncertain', message=f'CD2 操作结果待核对：{destination}')
-                            return
+                            return ApplyResult()
                         if step['retire'] and target is not None:
                             raise Review('淘汰目录已存在同名文件')
                         if not matches(current, identity) or current.read_only or target is not None:
@@ -3832,7 +3906,7 @@ class Organizer:
                                 if run:
                                     run.stability_due[source] = time.time() + config.get('stable_seconds', STABLE_SECONDS)
                                     self.note(run, f'{source} · 仅写入时间变化（ID/大小/SHA-1 一致），等待稳定后重新核对')
-                                return
+                                return ApplyResult()
                             if sha_check is False:
                                 raise Review('核对后源文件 SHA-1 已变化，文件可能已被替换')
                             raise Review('核对后源文件写入时间变化，且缺少可信 SHA-1 无法确认内容一致')
@@ -3840,12 +3914,12 @@ class Organizer:
                             run.check()
                         latest = self.config(profile_id)
                         if not latest['enabled'] or any(latest[k] != config[k] for k in PLAN_SETTINGS):
-                            return
+                            return ApplyResult()
                         if not self.current_wash_rule(latest, plan) and any(s['retire'] for s in plan['steps'][cursor:]):
                             if cursor:
                                 raise Review('洗版评分规则已变化，保留旧版，请核对')
                             self.update(jid, state='waiting', plan='', destination='', message='洗版评分规则已变化，将重新核对')
-                            return
+                            return ApplyResult()
                         action = '移动' if step['mode'] == 'move' else '重命名'
                         if run:
                             run.set_stage('applying', f'等待提交 CD2 {action}：{destination}', basename(source))
@@ -3873,7 +3947,7 @@ class Organizer:
                                     check_cur, check_tgt = await self.applying_entries(drive, step)
                                 if not matches(check_cur, identity) or check_tgt is not None:
                                     self.update(jid, state='uncertain', message=f'RenameFile 166 后状态待核对：{destination}')
-                                    return
+                                    return ApplyResult()
                                 if plan.get('fallback_name_tried'):
                                     raise Review(f'RenameFile 光鸭 166 回退仍失败（原名：{old_name}，上游：{error.detail or error}）') from None
                                 plan['fallback_name_tried'] = True
@@ -3921,7 +3995,7 @@ class Organizer:
                             if not accepted and matches(current, identity) and target is None:
                                 raise Review(f'CD2 拒绝操作，文件仍位于 {source}')
                             self.update(jid, state='uncertain', message=f'CD2 操作结果待核对：{destination}')
-                            return
+                            return ApplyResult()
                     cursor += 1
                     self.update(jid, state='planned', cursor=cursor, destination=plan['destination'],
                                 plan=json.dumps(plan, ensure_ascii=False), message=plan['message'])
@@ -3970,7 +4044,8 @@ class Organizer:
                     with self.store.db as db:
                         strm_queue.handoff(db, profile_id, plan['destination'])
             # A completed move with an empty receipt or only companion subtitles may leave an empty folder.
-            return latest_src_entries is None or all(is_subtitle(item) for item in latest_src_entries)
+            return ApplyResult(may_be_empty=latest_src_entries is None or
+                               all(is_subtitle(item) for item in latest_src_entries))
         except Review as error:
             if record.get('review_action') == 'remove' and self.store.rows(
                 "SELECT 1 FROM organizer_files WHERE id=? AND state='planned' AND cursor=0", (jid,)
@@ -3988,6 +4063,7 @@ class Organizer:
             if checked_receipt:
                 with self.store.db:
                     self.defer_recheck(record, 'uncertain', time.time())
+        return ApplyResult()
 
     async def retire_companion_subtitles(self, drive, old_video_path, retired_dir, job_id, run=None, *,
                                         archive_entries=None, retired_entries=None):

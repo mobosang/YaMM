@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 from app.cd2 import DriveError, Entry
 from app.cd2_pb2 import FileSystemChange as Change
-from app.organizer import Organizer, organizer_scope
+from app.organizer import ApplyResult, Organizer, organizer_scope
 from tests import test_organizer as fixtures
 from tests.test_organizer import SOURCE, ARCHIVE
 
@@ -477,7 +477,7 @@ class OrganizerTriggersTests(unittest.IsolatedAsyncioTestCase):
         self.store.execute('UPDATE organizer_files SET retry_at=1')
         self.assertFalse(self.scan.schedule_due(time.time()))
         self.store.execute("UPDATE organizer_files SET plan='{}'")
-        with patch.object(self.scan, 'apply', new=AsyncMock(return_value=False)) as apply:
+        with patch.object(self.scan, 'apply', new=AsyncMock(return_value=ApplyResult())) as apply:
             self.assertEqual((await self.execute())['trigger'], 'maintenance')
             apply.assert_awaited_once()
         self.scan.update(row['id'], state='review', plan='')

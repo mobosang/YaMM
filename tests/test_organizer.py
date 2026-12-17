@@ -4337,13 +4337,16 @@ class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(starts, [('initial', 0), ('preflight', 200_000_000), ('ordinary', 400_000_000)])
 
     async def test_full_pipeline_queues_get_extra_sends_until_they_drain(self):
+        from app.organizer_checks import Check
+
         clock = CD2TestClock()
         starts = []
         requests = GuangyaRequestQueue()
         checks, moves = asyncio.Queue(2), asyncio.Queue(2)
         checks.put_nowait('check queued')
         moves.put_nowait('move queued')
-        progress = ScanProgress(queues=(checks, moves), checking_file='active check', moving_file='active move')
+        progress = ScanProgress(queues=(checks, moves), active_checks=(Check('active check', '', None),),
+                                moving_file='active move')
 
         async def send(lane):
             async with CD2.request_slot(lane, regulated=True):
@@ -4362,7 +4365,8 @@ class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 ('mutation', 600_000_000), ('status', 800_000_000), ('directory', 1_000_000_000),
             ])
 
-            progress.checking_file = progress.moving_file = ''
+            progress.active_checks = ()
+            progress.moving_file = ''
             clock.now_ns = 2_000_000_000
             starts.clear()
             for lane in lanes:
@@ -4470,6 +4474,12 @@ class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(api.stop, 0)
         async with CD2(f'http://127.0.0.1:{port}', 'test') as drive:
             self.assertTrue(await drive.move('/115/a.mkv', '/115/movies'))
+            paths = ['/光鸭云盘/in/1.mkv', '/光鸭云盘/in/2.mkv']
+            self.assertTrue(await drive.move_many(paths, '/光鸭云盘/Media'))
+        grouped, _ = received[1]
+        self.assertEqual(list(grouped.theFilePaths), paths)
+        self.assertEqual(grouped.conflictPolicy, wire.MoveFileRequest.Skip)
+        self.assertFalse(grouped.moveAcrossClouds)
         request, headers = received[0]
         self.assertEqual((list(request.theFilePaths), request.destPath), (['/115/a.mkv'], '/115/movies'))
         self.assertEqual(request.conflictPolicy, wire.MoveFileRequest.Skip)

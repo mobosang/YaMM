@@ -735,9 +735,15 @@ class CD2:
         return response.result.success
 
     async def move(self, source, destination, *, before_send=None):
-        request = wire.MoveFileRequest(theFilePaths=[source], destPath=destination,
+        return await self.move_many([source], destination, before_send=before_send)
+
+    async def move_many(self, sources, destination, *, before_send=None):
+        paths = tuple(sources)
+        if not paths or len(set(paths)) != len(paths):
+            raise ValueError('移动列表为空或含重复路径')
+        request = wire.MoveFileRequest(theFilePaths=paths, destPath=destination,
                                        conflictPolicy=wire.MoveFileRequest.Skip, moveAcrossClouds=False)
-        return (await self.unary('MoveFile', request, wire.FileOperationResult, paths=(source, destination),
+        return (await self.unary('MoveFile', request, wire.FileOperationResult, paths=(*paths, destination),
                                  before_send=before_send)).success
 
     async def rename(self, source, name, *, before_send=None):
