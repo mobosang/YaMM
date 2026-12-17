@@ -31,7 +31,7 @@ from .organizer_discovery import (
 )
 from .organizer_index import DirectoryIndex
 from .organizer_moves import ArchiveBatch, BatchChanged, batch_prefix, eligible_sibling, simple_move, reserve_members, record_receipts
-from .organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB, TMDBRequestPool
+from .organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB, TMDBRequestPool, TMDBUnavailable
 from .organizer_retirement import next_retirement_cleanup, retirement_status
 from .organizer_triggers import OrganizerTriggers, TriggerSettings, TRIGGER_LABELS, automatic
 from . import strm_queue
@@ -1713,6 +1713,9 @@ class Organizer:
             raise
         except CheckpointChanged as error:
             state, message = 'paused', str(error)
+        except TMDBUnavailable as error:
+            attempts = len(TMDB.ORGANIZER_RETRY_DELAYS) + 1
+            state, message = 'paused', f'{error}，连续 {attempts} 次失败，已暂停并保存断点'
         except (ValueError, Review, DriveError, LookupError) as error:
             state, message = 'failed', str(error)
         except Exception:
@@ -1898,7 +1901,8 @@ class Organizer:
                 raise ValueError('请先同步 MediaTidy 规则并选择命名规则')
             lookup = None if mode == 'mp_wash' else TMDB(
                 self.http, config, rules, store=self.store, profile_id=profile_id,
-                run_id=run.id if run else None, preview=preview, pool=self.tmdb_pool)
+                run_id=run.id if run else None, preview=preview, pool=self.tmdb_pool,
+                on_retry=(lambda message: self.note(run, message, 'warning')) if run else None)
             async with self.scan_drive(config, run, request_rate=self.request_rate(profile_id, config)) as read_drive:
                 # Keep archive snapshots on the writer side when directory reads overlap a move.
                 drive = CachedDrive(read_drive)
@@ -2732,7 +2736,13 @@ class Organizer:
             record = rows[0]
             try:
                 self.update(record_id, state='waiting', message='')
-                plan = await self.plan(drive, lookup, rules, config, entry, scope)
+                try:
+                    plan = await context.state.wait_interruptible(
+                        self.plan(drive, lookup, rules, config, entry, scope))
+                except (TMDBUnavailable, ScanStopped, asyncio.CancelledError):
+                    # A resumed backfill selects the original AI timeout marker.
+                    self.update(record_id, state='review', message=AI_TIMEOUT_REVIEW)
+                    raise
                 if run and plan.get('reused_evidence'):
                     ev = plan['reused_evidence']
                     refs = ', '.join(f'#{rid}' for rid in ev['records'][:6])
@@ -2745,6 +2755,8 @@ class Organizer:
                 )
                 self.log_result(run, record_id)
                 self.note_touched_folder(context.state, config, entry.path, outcome.may_be_empty)
+            except TMDBUnavailable:
+                raise
             except (Review, ValueError) as error:
                 self.update(record_id, state='review', message=str(error))
                 self.log_result(run, record_id)
@@ -3365,6 +3377,8 @@ class Organizer:
                 if (len(folded) != len(names) or reserved.intersection(folded)
                         or any(find_exact(fresh_dirs[folder], name) for name in names)):
                     break
+            except TMDBUnavailable:
+                raise
             except (Review, DriveError, LookupError, ValueError):
                 break
             reserved.update(folded)
@@ -3392,6 +3406,8 @@ class Organizer:
                     break
                 other = await self.plan(ctx.write_drive, ctx.lookup, ctx.rules, ctx.config, move.entry,
                                         ctx.scope, identified=move.identified, fresh_dirs=fresh_dirs)
+            except TMDBUnavailable:
+                raise
             except (Review, DriveError, LookupError, ValueError):
                 break
             if (not other.get('wash_rejection') or self.memory_conflict(other)

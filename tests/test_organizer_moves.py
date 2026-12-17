@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from app.cd2 import DriveError, Entry
 from app.organizer import Organizer, ScanRun, ScanStopped
+from app.organizer_lookup import TMDBUnavailable
 from app.store import Store
 from tests.organizer_fixtures import EpisodeDrive, configure, SOURCE, TARGET
 
@@ -53,6 +54,26 @@ class EpisodeMoveTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len({row['message'] for row in rows}), 4)
             self.assertEqual(len(rows), 4)
         self.assertEqual(len(self.drive.batches), 1)
+
+    async def test_archive_lookahead_tmdb_failure_pauses_before_move(self):
+        original = self.org.plan
+        attempts = []
+
+        async def plan(*args, **kwargs):
+            if args[4].id == '2':
+                attempts.append(args[4].id)
+                raise TMDBUnavailable('TMDB 请求超时')
+            return await original(*args, **kwargs)
+
+        run_id = self.org.start(1)
+        with patch.object(self.org, 'plan', plan):
+            await self.org.execute_run(self.org.ready_run())
+        self.assertEqual(attempts, ['2'])
+        self.assertFalse(self.drive.batches)
+        self.assertNotIn('done', self.states())
+        self.assertEqual(self.org.start(1), run_id)
+        await self.org.execute_run(self.org.ready_run())
+        self.assertEqual(self.states(), ['done'] * 4)
 
     async def test_batch_move_then_individual_rename(self):
         configure(self.org, self.drive, rename=True)

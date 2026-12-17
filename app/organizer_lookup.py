@@ -66,6 +66,14 @@ class LookupError(Exception):
     pass
 
 
+class TMDBUnavailable(LookupError):
+    """A TMDB connection failed or timed out."""
+
+
+class TMDBHTTPTimeout(TMDBUnavailable):
+    """Only organizer runs retry HTTP 408 and 504 responses."""
+
+
 class UnconfirmedTitle(Review):
     """The model already abstained. Never start another round for this file."""
 
@@ -150,8 +158,10 @@ class TMDBRequestPool:
 
 
 class TMDB:
+    ORGANIZER_RETRY_DELAYS = (10, 30)
+
     def __init__(self, http, config, rules, *, store=None, profile_id=1, run_id=None, preview=False, pool=None,
-                 strm_plan_id=None):
+                 strm_plan_id=None, on_retry=None):
         self.http, self.config, self.rules = http, config, rules
         self.pool = pool if pool is not None else TMDBRequestPool()
         self.cache = {}
@@ -164,6 +174,11 @@ class TMDB:
         self.store = store
         self.profile_id, self.run_id, self.preview = profile_id, run_id, preview
         self.strm_plan_id = strm_plan_id
+        self.on_retry = on_retry
+
+    @property
+    def is_organizer_run(self):
+        return self.run_id is not None and not self.preview and self.strm_plan_id is None
 
     def ai_providers(self):
         providers = []
@@ -230,6 +245,22 @@ class TMDB:
             tokens = (self.config['tmdb_token'],)
         if not tokens:
             raise LookupError('请先配置 TMDB 凭据')
+        delays = iter(self.ORGANIZER_RETRY_DELAYS if self.is_organizer_run else (0.5,))
+        while True:
+            try:
+                return await self._shared_fetch(path, filename, expected_id, parameters, tokens, key)
+            except TMDBUnavailable as error:
+                delay = next(delays, None)
+                if delay is None or (not self.is_organizer_run and isinstance(error, TMDBHTTPTimeout)):
+                    raise
+                if self.on_retry:
+                    self.on_retry(f'{error}，{delay} 秒后重试')
+                await asyncio.sleep(delay)
+                if key in self.cache:
+                    return self.cache[key]
+
+    async def _shared_fetch(self, path, filename, expected_id, parameters, tokens, key):
+        # Share the HTTP attempt, not the caller's timeout policy or delay.
         # Only overlap identical requests on the same credential pool. The owner
         # logs the actual HTTP call. A cancelled owner lets a waiter take over.
         flight = key, tokens
@@ -239,7 +270,8 @@ class TMDB:
                 continue
             data, failure = result
             if failure is not None:
-                raise LookupError(failure)
+                error_type, message = failure
+                raise error_type(message)
             self.cache[key] = deepcopy(data)
             return self.cache[key]
         ready = self.pool.inflight[flight] = asyncio.get_running_loop().create_future()
@@ -248,7 +280,7 @@ class TMDB:
             ready.set_result((data, None))
             return data
         except LookupError as error:
-            ready.set_result((None, str(error)))
+            ready.set_result((None, (type(error), str(error))))
             raise
         finally:
             self.pool.inflight.pop(flight)
@@ -269,13 +301,22 @@ class TMDB:
                 result.request_payload = _truncate_detail({'path': path, 'params': parameters})
                 try:
                     response = await self.http.get('https://api.themoviedb.org/3' + path, params=params, headers=headers)
+                except (httpx.TimeoutException, TimeoutError) as error:
+                    result.state, result.response_detail = 'timeout', type(error).__name__
+                    raise TMDBUnavailable('TMDB 请求超时') from None
+                except httpx.ConnectError as error:
+                    result.state, result.response_detail = 'network_error', type(error).__name__
+                    raise TMDBUnavailable('TMDB 连接失败') from None
                 except httpx.HTTPError as error:
-                    result.state = 'timeout' if isinstance(error, httpx.TimeoutException) else 'network_error'
+                    result.state = 'network_error'
                     result.response_detail = type(error).__name__
                     if not retry:
                         raise LookupError('连接 TMDB 失败或超时') from None
                 else:
                     result.http_status = response.status_code
+                    if response.status_code in (408, 504):
+                        result.state, result.response_detail = 'timeout', f'HTTP {response.status_code}'
+                        raise TMDBHTTPTimeout(f'TMDB 请求超时（HTTP {response.status_code}）')
                     if response.status_code == 404:
                         result.state, result.response_detail = 'no_result', 'HTTP 404 Not Found'
                         self.cache[key] = None

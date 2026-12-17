@@ -25,7 +25,7 @@ from app.directory_clear import DirectoryClear
 from app.om_cache import OMCache
 from app.om_remote import OMRemote
 from app.organizer import Organizer, ScanProgress, ScanRun, ScanStopped, organizer_scope
-from app.organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB, TMDBRequestPool
+from app.organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB, TMDBRequestPool, TMDBUnavailable
 from app.organizer_rules import Review, Rules, filename_quality, name_key, parse_name
 from app.store import Store
 from app.strm_metadata import StrmMetadata
@@ -891,6 +891,26 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
             return await listing(*args)
         cloud.pages.side_effect = delayed
         return cloud
+
+    async def test_wash_lookahead_tmdb_failure_pauses_before_recycling(self):
+        cloud = self.rejected_siblings()
+        await self.scan.scan()
+        self.store.execute('UPDATE organizer_files SET created=created-60')
+        original = self.scan.plan
+        attempts = []
+
+        async def plan(*args, **kwargs):
+            if args[4].id == 'new1':
+                attempts.append(args[4].id)
+                raise TMDBUnavailable('TMDB 请求超时')
+            return await original(*args, **kwargs)
+
+        run_id = self.scan.start(1)
+        with patch.object(self.scan, 'plan', plan):
+            await self.scan.execute_run(self.scan.ready_run())
+        self.assertEqual(attempts, ['new1'])
+        cloud.delete_cleanup_targets.assert_not_awaited()
+        self.assertEqual(self.scan.live_status()['resumable'][0]['run_id'], run_id)
 
     async def test_native_batch_receipt_is_shared_and_durable(self):
         cloud = self.rejected_siblings()
@@ -1965,6 +1985,75 @@ tv:
         self.assertTrue(all(row['run_id'] is None and row['elapsed_ms'] >= 0 for row in combined['items']))
         self.assertNotIn('private-', str(combined))
         self.assertNotIn('https://model.example', str(combined))
+
+    async def test_tmdb_timeout_retries_then_pauses_and_resumes_same_run(self):
+        self.scan.save({'stable_seconds': 0})
+        self.drive.add(SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv', 'new')
+        run_id = self.scan.start(1)
+        with patch.object(self.tmdb, 'get', side_effect=httpx.ReadTimeout('secret')) as request, \
+                patch('app.organizer_lookup.asyncio.sleep', new_callable=AsyncMock) as wait:
+            await self.scan.execute_run(self.scan.ready_run())
+        self.assertEqual(request.await_count, 3)
+        self.assertEqual([c for c in wait.await_args_list if c.args[0]], [call(10), call(30)])
+        row = self.store.rows('SELECT state,message FROM organizer_runs WHERE id=?', (run_id,))[0]
+        self.assertEqual(row['state'], 'paused')
+        self.assertIn('TMDB', row['message'])
+        self.assertEqual(self.store.rows('SELECT paused FROM organizer_scan_checkpoints WHERE run_id=?',
+                                         (run_id,))[0]['paused'], 1)
+        self.assertFalse(self.drive.writes)
+        self.assertEqual(self.scan.start(1), run_id)
+        await self.scan.execute_run(self.scan.ready_run())
+        self.assertEqual(self.store.rows('SELECT state FROM organizer_files')[0]['state'], 'done')
+
+    async def test_tmdb_retry_recovers_per_request_and_logs_attempts(self):
+        lookup = TMDB(self.tmdb, self.scan.config(), None, run_id=42, store=self.store)
+        ok = httpx.Response(200, json={'id': 1})
+        with patch.object(self.tmdb, 'get', side_effect=[httpx.ConnectTimeout('slow'), httpx.Response(504),
+                                                         ok, httpx.Response(408), ok]), \
+                patch('app.organizer_lookup.asyncio.sleep', new_callable=AsyncMock) as wait:
+            for path in ('/movie/1', '/tv/1'):
+                self.assertEqual(await lookup.request(path), {'id': 1})
+        self.assertEqual(wait.await_args_list, [call(10), call(30), call(10)])
+        rows = self.store.rows('SELECT state FROM organizer_lookup_calls ORDER BY id')
+        self.assertEqual([r['state'] for r in rows], ['timeout', 'timeout', 'success', 'timeout', 'success'])
+
+    async def test_tmdb_http_timeout_outside_organizer_does_not_retry(self):
+        for options in ({'preview': True}, {'strm_plan_id': 1}):
+            for status in (408, 504):
+                lookup = TMDB(self.tmdb, self.scan.config(), None, run_id=42, **options)
+                with self.subTest(options=options, status=status), \
+                        patch.object(self.tmdb, 'get', return_value=httpx.Response(status)) as request, \
+                        patch('app.organizer_lookup.asyncio.sleep') as wait:
+                    with self.assertRaises(LookupError):
+                        await lookup.request('/movie/1')
+                    request.assert_awaited_once()
+                    wait.assert_not_awaited()
+
+    async def test_tmdb_connect_error_backoff_is_interruptible(self):
+        self.scan.save({'stable_seconds': 0})
+        self.drive.add(SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv', 'new')
+        run_id = self.scan.start(1)
+        started = asyncio.Event()
+        original_note = self.scan.note
+
+        def note(run, message, level='info'):
+            original_note(run, message, level)
+            if 'TMDB 连接失败，10 秒后重试' in message:
+                started.set()
+
+        with patch.object(self.tmdb, 'get', side_effect=httpx.ConnectError('secret')) as request, \
+                patch.object(self.scan, 'note', note):
+            task = asyncio.create_task(self.scan.execute_run(self.scan.ready_run()))
+            try:
+                await asyncio.wait_for(started.wait(), 3)
+                self.scan.stop(1, pause=True)
+                await asyncio.wait_for(task, 3)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(request.await_count, 1)
+        self.assertFalse(self.scan.tmdb_pool.inflight)
+        self.assertEqual(self.scan.live_status()['resumable'][0]['run_id'], run_id)
 
     async def test_call_history_counts_transport_requests_and_keeps_timeout_result(self):
         def respond(request):
@@ -3356,6 +3445,12 @@ tv:
             self.assertIsNone(lookup.sibling_series_evidence(folder, ep166))
 
     async def test_ai_timeout_continues_scan_and_backfills_once_sibling_confirms(self):
+        await self.check_ai_backfill(pause=False)
+
+    async def test_ai_backfill_tmdb_pause_preserves_marker_and_resumes(self):
+        await self.check_ai_backfill(pause=True)
+
+    async def check_ai_backfill(self, *, pause):
         self.scan.save({'mode': 'builtin', 'enabled': True, 'rename': False, 'wash': False,
                         'source': SOURCE, 'archive': ARCHIVE, 'retired': ''})
         self.scan.save_recognition({'ai_url': 'http://ai.local/v1/chat/completions', 'ai_model': 'qwen', 'ai_token': ''})
@@ -3393,6 +3488,19 @@ tv:
         await self.scan.scan()
         self.store.execute('UPDATE organizer_files SET created=created-60')
         run_id = self.scan.start(1)
+        if pause:
+            original = self.scan.plan
+
+            async def plan(*args, **kwargs):
+                if args[4].path == ep166 and not kwargs.get('identified'):
+                    raise TMDBUnavailable('TMDB 请求超时')
+                return await original(*args, **kwargs)
+
+            with patch.object(self.scan, 'plan', plan):
+                await self.scan.execute_run(self.scan.ready_run())
+            row = self.store.rows('SELECT state,message FROM organizer_files WHERE source=?', (ep166,))[0]
+            self.assertEqual((row['state'], row['message']), ('review', AI_TIMEOUT_REVIEW))
+            self.assertEqual(self.scan.start(1), run_id)
         await self.scan.execute_run(self.scan.ready_run())
 
         items = {row['source']: row for row in self.scan.status()['items']}
