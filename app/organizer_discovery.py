@@ -107,6 +107,30 @@ class DirectoryReads:
                     listing.task.exception()
 
 
+def _missing_listing(error):
+    return error.operation == 'GetSubFiles' and error.grpc_code == 'NOT_FOUND'
+
+
+async def _confirmed_missing(drive, root, directory, run):
+    # A saved DFS path can outlive its parent. Only a successful fresh listing
+    # can confirm the gap. Never infer that the configured source disappeared.
+    child = directory
+    while child.startswith(root.rstrip('/') + '/') and child != root:
+        parent = dirname(child)
+        if parent == child:
+            return False
+        try:
+            with cd2_read_lane('directory', borrow_idle=True):
+                entries = await run.wait_interruptible(drive.children(parent, refresh=True))
+        except DriveError as error:
+            if parent == root or not _missing_listing(error):
+                raise
+            child = parent
+            continue
+        return not any(entry.path == child for entry in entries)
+    return False
+
+
 async def walk(drive, root, run=None, concurrency=1, *, before_listing=None, on_empty=None, note, index=None):
     limit = max(1, int(concurrency or 1))
     cursor = run.cursor if run and run.cursor else ScanCursor([root.path], {root.id})
@@ -160,12 +184,15 @@ async def walk(drive, root, run=None, concurrency=1, *, before_listing=None, on_
                 try:
                     entries, previous, force_listing = await current_task
                 except DriveError as error:
-                    if (not run or run.batch is None or directory == root.path
-                            or error.operation != 'GetSubFiles' or error.grpc_code != 'NOT_FOUND'):
+                    if not run or directory == root.path or not _missing_listing(error):
+                        raise
+                    if run.batch is None and not await _confirmed_missing(drive, root.path, directory, run):
                         raise
                     # A folder may leave the source after the parent was read.
                     # Never send it to empty-directory cleanup or pin a failed cursor.
-                    note(run, f'增量目录已不在原位置，跳过 · {directory}')
+                    if index:
+                        index.forget(directory, cursor.pending_directory_ids.get(directory))
+                    note(run, f'{"增量" if run.batch is not None else "扫描"}目录已不在原位置，跳过 · {directory}')
                     cursor.pending.pop()
                     cursor.pending_directory_ids.pop(directory, None)
                     current_task = None

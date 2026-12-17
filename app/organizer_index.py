@@ -35,6 +35,10 @@ class DirectoryIndex:
             if entry.directory:
                 self.parents[entry.path] = (entry.id, entry.modified)
 
+    def forget(self, path, directory_id):
+        self.parents.pop(path, None)
+        self.store.forget_organizer_directory(self.profile_id, self.scope, path, directory_id)
+
     def observe(self, path, entries, previous, fresh):
         ambiguous = DirectoryObservation.conflicts(entries)
         self.visited.add(path)

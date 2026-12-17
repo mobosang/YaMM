@@ -176,6 +176,18 @@ class OrganizerEmptyClearTests(unittest.IsolatedAsyncioTestCase):
     def queue(self):
         self.clear.queue_organizer_empty(self.run_id, self.path, 'folder-id', self.source, 'scope', self.config['cd2_url'])
 
+    async def test_confirmed_empty_receipt_invalidates_only_matching_directory_index(self):
+        await self.clear.step_organizer_empty(self.organizer)
+        self.cloud.task = AsyncMock(return_value=True)
+        self.store.execute("UPDATE directory_clear_parts SET next_at=0")
+        for profile, fid in [(1, 'folder-id'), (2, 'other')]:
+            self.store.execute("INSERT INTO organizer_directory_index VALUES(?,?,'scope',?,'','{}')",
+                               (profile, self.path, fid))
+        with patch.object(self.organizer, 'scan_drive', side_effect=RuntimeError('parent unavailable')):
+            await self.clear.step_organizer_empty(self.organizer)
+        self.assertEqual(self.store.rows('SELECT directory_id FROM organizer_directory_index'),
+                         [{'directory_id': 'other'}])
+
     async def test_blocks_replaced_id_without_opening_its_contents(self):
         self.live[self.source.id][0]['id'] = 'replacement'
         await self.clear.step_organizer_empty(self.organizer)

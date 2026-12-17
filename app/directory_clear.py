@@ -342,6 +342,7 @@ class DirectoryClear:
             self.store.execute("UPDATE directory_clear_parts SET state='done' WHERE clear_id=?", (token,))
             self.reconcile_completed(job['parent_id'], [item['id']])
             self.cloud.history_cache.clear()
+        self.store.forget_organizer_directory(job['profile_id'], item['scope'], item['path'], item['id'])
         config = self.organizer_empty_config(organizer, job, item)
         if config:
             run = organizer.active_run

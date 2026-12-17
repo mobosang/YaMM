@@ -474,6 +474,13 @@ class Store(NameMemory):
             ORDER BY length(s.path) DESC LIMIT 1""", (profile_id, *paths)).fetchone()
         return row[0].strip()[:240] if row else ''
 
+    def forget_organizer_directory(self, profile_id, scope, path, directory_id):
+        # A delayed receipt must not erase a replacement folder at the same path.
+        if directory_id:
+            self.execute("""DELETE FROM organizer_directory_index
+                WHERE profile_id=? AND scope=? AND path=? AND directory_id=?""",
+                (profile_id, scope, path, directory_id))
+
     def organizer_history_candidates(self, scope, profile_id, candidates):
         """Match complete fingerprints without masking open work on the same file ID."""
         return self.db.execute("""SELECT f.source,f.file_id,f.size,f.modified,f.state,f.destination,f.message,f.plan='' AS no_plan

@@ -25,6 +25,7 @@ from app.directory_clear import DirectoryClear
 from app.om_cache import OMCache
 from app.om_remote import OMRemote
 from app.organizer import Organizer, ScanProgress, ScanRun, ScanStopped, organizer_scope
+from app.organizer_discovery import ScanCursor
 from app.organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB, TMDBRequestPool, TMDBUnavailable
 from app.organizer_rules import Review, Rules, filename_quality, name_key, parse_name
 from app.store import Store
@@ -146,6 +147,49 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         self.store.set('organizer_remote_rules', {'texts': [RULES], 'at': 1})
         self.scan.save({'enabled': True, 'cd2_url': 'http://cd2:19798', 'cd2_token': 'private-cd2',
                         'tmdb_token': 'private-tmdb', 'source': SOURCE, 'archive': ARCHIVE, 'retired': RETIRED})
+
+    async def test_resume_full_scan_skips_confirmed_missing_directories_only(self):
+        root = self.drive.entries[SOURCE]
+        good = SOURCE + '/good'
+        self.drive.add_folder(good)
+        self.drive.add(good + '/movie.mkv', 'video')
+        gone = [SOURCE + '/' + name for name in ('stale1', 'stale2', 'stale3')]
+        pending = [good, *gone]
+        cursor = ScanCursor(pending, {root.id}, pending_directory_ids={p: p+'-folder' for p in pending})
+        run = ScanRun(self.scan.start(1), 1, cursor=ScanCursor.restore(cursor.snapshot()), resumed=True)
+        reads, empty = [], []
+
+        async def children(path, refresh=False):
+            reads.append((path, refresh))
+            if path in gone:
+                raise DriveError('gone', operation='GetSubFiles', grpc_code='NOT_FOUND')
+            return await self.drive.children(path, refresh=refresh)
+
+        entries = [e.id async for e in self.scan.walk(SimpleNamespace(children=children), root, run,
+                   concurrency=3, on_empty=lambda path, fid: empty.append(path))]
+        self.assertEqual(entries, ['video'])
+        self.assertEqual(reads.count((SOURCE, True)), 3)
+        self.assertFalse(empty)
+        self.assertEqual(run.cursor.pending, [])
+        self.assertEqual(run.cursor.pending_directory_ids, {})
+        self.assertFalse(self.drive.writes)
+
+    async def test_full_scan_preserves_cursor_on_unconfirmed_missing_or_drive_error(self):
+        root = self.drive.entries[SOURCE]
+        folder = SOURCE + '/still-here'
+        self.drive.add_folder(folder)
+        for target, code in [(SOURCE, 'NOT_FOUND'), (folder, 'NOT_FOUND'), (folder, 'UNAVAILABLE'),
+                             (folder, 'UNAUTHENTICATED')]:
+            with self.subTest(target=target, code=code):
+                run = ScanRun(1, 1, cursor=ScanCursor([target], {root.id}))
+                async def children(path, refresh=False):
+                    if path == target:
+                        raise DriveError('failure', operation='GetSubFiles', grpc_code=code)
+                    return await self.drive.children(path, refresh=refresh)
+                with self.assertRaises(DriveError):
+                    async for _ in self.scan.walk(SimpleNamespace(children=children), root, run):
+                        self.fail('unverified listing')
+                self.assertEqual(run.cursor.pending, [target])
 
     def test_folder_range_and_archive_quality_are_scope_and_identity_specific(self):
         folder = '/光鸭云盘/电影/_%📺'
