@@ -432,11 +432,14 @@ func (t *playTrace) request(r *http.Request, kind, item, source string, start ti
 	}
 	e := PlayEvent{ID: t.sequence.Add(1), At: start.UnixMilli(), Item: strings.Clone(item), Kind: kind,
 		Client: t.tag(ExtractClientToken(r)), Session: t.tag(session), Variant: t.tag(source), Method: r.Method, Route: "default"}
-	if start, end, ok := singleRange(r.Header); ok {
+	if span := parseStartupRange(r.Header); span.reason == "" && span.suffix == 0 {
+		start, end := span.start, span.end
 		e.Range = strconv.FormatInt(start, 10) + "-"
 		if end >= 0 {
 			e.Range += strconv.FormatInt(end, 10)
 		}
+	} else if span.suffix > 0 {
+		e.Range = "-" + strconv.FormatInt(span.suffix, 10)
 	} else if r.Header.Get("Range") != "" {
 		e.Range = "other"
 	}

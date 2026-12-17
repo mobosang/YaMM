@@ -58,8 +58,27 @@ const detailDelay = 75 * time.Millisecond
 
 func (c *startupCache) cancelDetail() {
 	c.mu.Lock()
-	c.detailSeq++
+	c.invalidateDetailLocked()
 	c.mu.Unlock()
+}
+
+func (c *startupCache) invalidateDetailLocked() {
+	c.detailSeq++
+	if c.seriesCancel != nil {
+		c.seriesCancel()
+		c.seriesCancel = nil
+		c.seriesAt = time.Time{}
+	}
+}
+
+func (c *startupCache) beginDetail(item string) (uint64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.invalidateDetailLocked()
+	now := time.Now()
+	burst := c.detailItem != item && now.Sub(c.detailAt) < detailDelay
+	c.detailAt, c.detailItem = now, item
+	return c.detailSeq, burst
 }
 
 // Some clients open a burst of unrelated details on returning to the list.
@@ -69,11 +88,8 @@ func (s *Service) detailWarm(snap snapshot, entry cacheEntry, item, token string
 	if token == "" || !startupItem.MatchString(item) {
 		return
 	}
+	seq, burst := c.beginDetail(item)
 	c.mu.Lock()
-	c.detailSeq++
-	seq := c.detailSeq
-	burst := c.detailItem != item && time.Since(c.detailAt) < detailDelay
-	c.detailAt, c.detailItem = time.Now(), item
 	pref := c.preferred[sha256.Sum256([]byte(token+"\x00"+item))]
 	c.mu.Unlock()
 	hint, reason := versionHint{id: entry.sourceID}, "single"
@@ -109,7 +125,7 @@ func (s *Service) detailWarm(snap snapshot, entry cacheEntry, item, token string
 			}
 		}
 		scope := sha256.Sum256([]byte(token + "\x00" + item + "\x00" + hint.id))
-		if !c.beginWarm(scope) {
+		if !c.beginDetailWarm(scope, seq) {
 			return
 		}
 		child := trace.child("warm_head", "HEAD", "direct", time.Now())

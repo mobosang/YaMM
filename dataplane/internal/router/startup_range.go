@@ -55,31 +55,77 @@ func (b *mediaBlock) matchesHead(head *mediaBlock, start int64) bool {
 	return b.etag == head.etag
 }
 
-var byteRange = regexp.MustCompile(`^bytes=([0-9]+)-([0-9]*)$`)
+var byteRange = regexp.MustCompile(`(?i)^bytes=([0-9]*)-([0-9]*)$`)
 var strongTag = regexp.MustCompile(`^"[!#-~]{1,240}"$`)
 
-func singleRange(h http.Header) (int64, int64, bool) {
-	if len(h.Values("Range")) != 1 {
-		return 0, 0, false
-	}
+type startupRange struct {
+	start, end int64
+	suffix     int64
+	reason     string
+}
+
+// Only fixed reason codes and parsed offsets may enter the playback trace.
+func parseStartupRange(h http.Header) startupRange {
 	for _, name := range []string{"If-Range", "If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since"} {
 		if len(h.Values(name)) != 0 {
-			return 0, 0, false
+			if name == "If-Range" {
+				return startupRange{reason: "range_if_range"}
+			}
+			return startupRange{reason: "range_conditional"}
 		}
 	}
-	parts := byteRange.FindStringSubmatch(h.Get("Range"))
+	if len(h.Values("Range")) == 0 {
+		return startupRange{reason: "range_absent"}
+	}
+	raw := h.Get("Range")
+	if len(h.Values("Range")) > 1 || strings.Contains(raw, ",") {
+		return startupRange{reason: "range_multiple"}
+	}
+	parts := byteRange.FindStringSubmatch(strings.Trim(raw, " \t"))
 	if parts == nil {
-		return 0, 0, false
+		return startupRange{reason: "range_invalid"}
+	}
+	if parts[1] == "" {
+		if n, err := strconv.ParseInt(parts[2], 10, 64); err == nil && n > 0 {
+			return startupRange{suffix: n}
+		}
+		return startupRange{reason: "range_invalid"}
 	}
 	start, err := strconv.ParseInt(parts[1], 10, 64)
 	if err != nil {
-		return 0, 0, false
+		return startupRange{reason: "range_invalid"}
 	}
 	if parts[2] == "" {
-		return start, -1, true
+		return startupRange{start: start, end: -1}
 	}
 	end, err := strconv.ParseInt(parts[2], 10, 64)
-	return start, end, err == nil && end >= start
+	if err != nil || end < start {
+		return startupRange{reason: "range_invalid"}
+	}
+	return startupRange{start: start, end: end}
+}
+
+// A suffix never initiates a read. Require the entire requested tail in
+// the same authorized cache, including a matching version and file size.
+func (c *startupCache) serveSuffix(resp *http.Response, key [32]byte, size int64, trace *traceSpan) bool {
+	if size <= 0 || size > startupIndex || c.ctx.Err() != nil {
+		return false
+	}
+	c.mu.Lock()
+	head := c.cachedLocked(blockKey{key, 0})
+	var tail *mediaBlock
+	if head != nil && !head.p2 && head.index > 0 && head.index <= head.total-size {
+		tail = c.cachedLocked(blockKey{key, head.index})
+	}
+	c.mu.Unlock()
+	if tail == nil || !tail.matchesHead(head, head.index) || int64(len(tail.data)) != head.total-head.index {
+		return false
+	}
+	offset := int64(len(tail.data)) - size
+	if trace != nil {
+		trace.OMBytes = max(0, tail.omBytes-offset)
+	}
+	return c.respondRange(resp, tail, io.NopCloser(bytes.NewReader(tail.data[offset:])), head.total-size, head.total-1, rangeOutcome{hit: true, result: "suffix_hit", trace: trace})
 }
 
 func (c *startupCache) cachedLocked(key blockKey) *mediaBlock {

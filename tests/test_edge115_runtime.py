@@ -44,6 +44,16 @@ class EdgeTests(unittest.IsolatedAsyncioTestCase):
                                                 database=self.path, origin="http://rt"))
         self.stack.enter_context(patch.object(edge, "state", edge.WorkerState()))
 
+    async def test_hills_reuses_original_115_bytes_without_senplayer_cut(self):
+        result = (4096, '"v1"', (b"abcdefgh", b"end", 4))
+        ctx = {"item": "42", "src": "movie"}
+        with patch.object(edge, "resolve", AsyncMock(return_value=result)):
+            resp = await edge.serve("https://fixture.115cdn.net/movie", "Hills/1.10.1",
+                                    0, 4095, edge.time.monotonic(), ctx, "viewer", "session", "video/mp4")
+        self.assertEqual(ctx["route"], "original-bytes")
+        self.assertEqual(bytes(resp.body), b"abcdefgh")
+        self.assertEqual(resp.headers["content-range"], "bytes 0-7/4096")
+
     def test_sqlite_close_rollback_lru_and_integrity(self):
         with self.assertRaises(ValueError):
             with self.cache.connect() as db:

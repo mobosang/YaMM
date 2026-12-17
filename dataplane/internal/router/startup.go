@@ -43,19 +43,22 @@ type startupCache struct {
 	local, cdn                 http.RoundTripper
 	links, hits, reads, bypass atomic.Int64
 
-	mu         sync.Mutex
-	entries    map[blockKey]*mediaBlock
-	loading    map[blockKey]*blockLoad
-	size       int
-	lastWarm   time.Time
-	warming    bool
-	recent     map[[32]byte]time.Time
-	preferred  map[[32]byte]versionPreference
-	detailSeq  uint64
-	detailAt   time.Time
-	detailItem string
-	probeToken string
-	probeSlots chan struct{}
+	mu           sync.Mutex
+	entries      map[blockKey]*mediaBlock
+	loading      map[blockKey]*blockLoad
+	size         int
+	lastWarm     time.Time
+	warming      bool
+	recent       map[[32]byte]time.Time
+	preferred    map[[32]byte]versionPreference
+	detailSeq    uint64
+	detailAt     time.Time
+	detailItem   string
+	seriesCancel context.CancelFunc
+	seriesLast   [32]byte
+	seriesAt     time.Time
+	probeToken   string
+	probeSlots   chan struct{}
 }
 
 func newStartupCache(port int, local http.RoundTripper) *startupCache {
@@ -180,12 +183,18 @@ func (c *startupCache) handle(r *http.Request, resp *http.Response, base, item, 
 	if trace != nil && c.probeToken != "" {
 		trace.probe = &probeRef{key, sha256.Sum256([]byte(location))}
 	}
-	start, end, ok := singleRange(r.Header)
-	if !ok {
-		trace.result("range_passthrough")
+	span := parseStartupRange(r.Header)
+	if span.reason != "" {
+		trace.result(span.reason)
 		return
 	}
-	if !c.serveRange(trace.context(r.Context()), resp, key, location, start, end) {
+	if span.suffix > 0 {
+		if !c.serveSuffix(resp, key, span.suffix, trace) {
+			trace.result("range_suffix")
+		}
+		return
+	}
+	if !c.serveRange(trace.context(r.Context()), resp, key, location, span.start, span.end) {
 		c.bypass.Add(1)
 	}
 }
@@ -196,8 +205,15 @@ func fileKey(scope [32]byte, location string) [32]byte {
 
 // Coalesce detail and PlaybackInfo. Browsing a list must not fill a work queue.
 func (c *startupCache) beginWarm(scope [32]byte) bool {
+	return c.beginDetailWarm(scope, 0)
+}
+
+func (c *startupCache) beginDetailWarm(scope [32]byte, seq uint64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if seq != 0 && seq != c.detailSeq {
+		return false
+	}
 	now := time.Now()
 	if c.ctx.Err() != nil || c.warming || now.Sub(c.lastWarm) < 2*time.Second || now.Before(c.recent[scope]) {
 		return false
@@ -306,7 +322,7 @@ func (c *startupCache) warm(base, item, source, token string, scope [32]byte, tr
 		}
 		c.saveLayout(ctx, location, head)
 	}
-	if trace != nil && trace.Hint != "" && c.probeToken != "" {
+	if trace != nil && trace.Hint != "" && trace.Hint != seriesHint && c.probeToken != "" {
 		c.offerProbe("detail", probeRef{key, sha256.Sum256([]byte(location))})
 	}
 }

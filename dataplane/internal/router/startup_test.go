@@ -386,3 +386,8 @@ func TestStartupLoopbackAdmissionUsesEmptyPost(t *testing.T) {
 		t.Fatal("admission failed")
 	}
 }
+
+func singleRange(h http.Header) (int64, int64, bool) {
+	span := parseStartupRange(h)
+	return span.start, span.end, span.reason == "" && span.suffix == 0
+}

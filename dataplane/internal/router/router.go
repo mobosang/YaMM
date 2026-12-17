@@ -69,6 +69,7 @@ type cacheKey struct {
 
 type cacheEntry struct {
 	direct    bool
+	series    bool
 	sourceID  string
 	hints     []versionHint
 	expiresAt time.Time
@@ -522,6 +523,7 @@ func (s *Service) resolveStreamUpstream(ctx context.Context, snap snapshot, item
 
 	entry := cacheEntry{direct: matched, expiresAt: time.Now().Add(s.cacheTTL)}
 	if matched && itemObj.ID == itemID && snap.startup != nil {
+		entry.series = strings.EqualFold(itemObj.Type, "Series")
 		entry.sourceID = itemObj.startupSource(mediaSourceID, snap.prefixes)
 		if mediaSourceID == "" && len(itemObj.MediaSources) > 1 {
 			entry.hints = itemObj.versionHints(snap.prefixes)
@@ -566,6 +568,10 @@ func (s *Service) handleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	// Reserve the arrival sequence before a slow lookup can reorder two GETs.
 	trace := snap.trace.request(r, kind, itemID, source, start)
+	if snap.startup != nil && (kind == "playback_info" || kind == "stream") && r.Method != http.MethodHead {
+		// Stop speculative lookups before waiting for the real stream upstream.
+		snap.startup.cancelDetail()
+	}
 	if itemID != "" {
 		entry = s.resolveStreamUpstream(r.Context(), snap, itemID, source, r)
 		if entry.direct {
@@ -647,8 +653,13 @@ func (s *Service) handleProxy(w http.ResponseWriter, r *http.Request) {
 			}
 			if accelerate {
 				if kind == "detail" && resp.StatusCode == http.StatusOK {
-					s.detailWarm(snap, entry, itemID, ExtractClientToken(r), trace)
+					if user := hillsSeriesUser(r, entry); user != "" {
+						snap.startup.seriesWarm(snap.directBase, snap.prefixes, itemID, user, ExtractClientToken(r), trace)
+					} else {
+						s.detailWarm(snap, entry, itemID, ExtractClientToken(r), trace)
+					}
 				} else if kind != "detail" {
+					// Also invalidate details that arrived while the upstream was in flight.
 					snap.startup.cancelDetail()
 					if entry.sourceID != "" {
 						snap.startup.handle(r, resp, snap.directBase, itemID, entry.sourceID, kind != "stream", trace)

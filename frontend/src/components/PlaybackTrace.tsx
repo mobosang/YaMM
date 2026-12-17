@@ -28,7 +28,7 @@ type PlayEvent = {
   om_bytes?: number
   attachment_bytes?: number
   layout?: "early" | "saved"
-  hint?: "first" | "previous" | "single"
+  hint?: "first" | "previous" | "single" | "series"
   first_byte_ms?: number
   elapsed_ms: number
   info_to_play_ms?: number
@@ -36,14 +36,20 @@ type PlayEvent = {
 }
 
 const stages: Record<string, string> = {
+  series_lookup: "查询追剧进度",
   detail: "打开详情", playback_info: "播放信息", warm_head: "提前取链", stream: "视频请求",
   cdn_head: "预读文件头", cdn_index: "预读索引", cdn_subtitle: "读取字幕块", cdn_continue: "接续读取",
   playing: "开始播放上报", progress: "首次进度上报", stopped: "停止上报",
 }
 const decisions: Record<string, string> = {
+  series_pending: "等待确认整剧浏览", series_unknown: "未确定唯一可预热剧集",
+  range_absent: "无 Range，保留直连", range_multiple: "多段请求直连", range_invalid: "无法解析范围",
+  range_if_range: "If-Range 条件直连", range_conditional: "其他条件请求直连",
+  range_suffix: "片尾范围直连", suffix_hit: "片尾范围命中",
   warm_started: "启动预取", warm_skipped: "预取已合并或限频", link_ready: "直链就绪",
   gate_denied: "未获请求额度", invalid_request: "无法构造请求", upstream_error: "上游请求失败",
-  canceled: "已取消", no_link: "未取得可预读直链", range_passthrough: "保留原请求",
+  canceled: "已取消", no_link: "未取得可预读直链",
+  series_timeout: "追剧进度查询超时", series_oversize: "剧集响应超过上限", series_invalid: "剧集响应无法解析",
   loading: "分段预读中", cold: "分段未缓存", no_index: "未找到尾部索引", passthrough: "直连读取",
   head_hit: "文件头命中", index_hit: "索引命中", subtitle_hit: "字幕块命中", subtitle_read: "字幕块回源",
   attachment_direct: "大附件直连", cluster_hit: "首个音视频块命中", p2_hit: "P2 已复用精简字体",
@@ -52,7 +58,7 @@ const decisions: Record<string, string> = {
 }
 const routes = { direct: "NovaEmby 直连", default: "默认上游", cdn: "光鸭 CDN" }
 const ms = (n?: number) => n == null ? "—" : n + " ms"
-const hints = { first: "首个版本", previous: "上次播放版本", single: "指定版本" }
+const hints = { first: "首个版本", previous: "上次播放版本", single: "指定版本", series: "整剧详情预热" }
 function bytes(n?: number) {
   if (n == null) return "—"
   if (n < 1024) return n + " B"
