@@ -190,6 +190,12 @@ class GuangyaRequestQueue:
         self.pump = None
         self.changed = Event()
 
+    def detail_blocker(self):
+        for lane in ('playback', 'receipt'):
+            if self.pending[lane] or self.active[lane]:
+                return lane
+        return None
+
     def next_request(self, now):
         for lane in ('playback', 'prefetch'):
             queue = self.pending[lane]

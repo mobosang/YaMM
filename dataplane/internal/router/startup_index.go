@@ -68,33 +68,43 @@ func tailIndex(head []byte, total int64) int64 {
 	case hasElementID32(head, ebmlHeaderID):
 		segment, base := element(head, mkvSegment)
 		seekHead, _ := element(segment, mkvSeekHead)
-		for len(seekHead) > 0 {
-			seek, n := element(seekHead, mkvSeek)
-			if n == 0 {
-				break
-			}
-			id, _ := element(seek, mkvSeekID)
-			if len(id) == 4 && hasElementID32(id, mkvCues) {
-				offset, _ := element(seek, mkvSeekPosition)
-				if len(offset) == 0 || len(offset) > 8 {
-					return 0
-				}
-				for _, v := range offset {
-					idx = idx<<8 | int64(v)
-				}
-				if idx <= 0 || idx > total-int64(base) {
-					return 0
-				}
-				idx += int64(base)
-				break
-			}
-			seekHead = seekHead[n+len(seek):]
-		}
+		idx = seekOffset(seekHead, mkvCues, base, int64(len(head)), total)
 	}
 	if idx < int64(len(head)) || idx >= total || total-idx > 16<<20 {
 		return 0
 	}
 	return idx
+}
+
+// Ignore bad positions when the next Seek entry is still safely delimited.
+func seekOffset(table []byte, wanted uint32, base int, lower, limit int64) int64 {
+	for len(table) > 0 {
+		id, n, size := ebmlHeader(table)
+		if n == 0 || size < 0 || size > int64(len(table)-n) {
+			return 0
+		}
+		entry := table[n : n+int(size)]
+		table = table[n+int(size):]
+		if id != mkvSeek {
+			continue
+		}
+		target, _ := element(entry, mkvSeekID)
+		if len(target) != 4 || !hasElementID32(target, wanted) {
+			continue
+		}
+		offset, _ := element(entry, mkvSeekPosition)
+		if len(offset) == 0 || len(offset) > 8 {
+			continue
+		}
+		var pos int64
+		for _, v := range offset {
+			pos = pos<<8 | int64(v)
+		}
+		if pos > 0 && pos >= lower-int64(base) && pos < limit-int64(base) {
+			return pos + int64(base)
+		}
+	}
+	return 0
 }
 
 // Decode the declared length separately from the available bytes. A large

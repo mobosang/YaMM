@@ -9,6 +9,7 @@ from .cd2 import DriveError, wait_guangya_send
 from .proxy import validate_http_environment, ProxyConfigError
 
 ACCOUNT = 'https://account.guangyapan.com/v1'
+NATIVE_INTERVAL_SECONDS = 2
 API = 'https://api.guangyapan.com/userres/v1'
 DOWNLOAD_API = 'https://api.guangyapan.com/nd.bizuserres.s/v1/get_res_download_url'
 CLIENT_ID = 'aMe-8VSlkrbQXpUR'
@@ -84,6 +85,18 @@ class Cloud:
         return bool(self._next_queue() or self.request_lock.locked() or self.lock.locked()
                     or self.next_request_at > time.monotonic())
 
+    def detail_blocker(self):
+        # Normal two-second pacing is enforced inside raw(), after admission.
+        if self._playback:
+            return 'native_playback'
+        if self._receipts:
+            return 'native_receipt'
+        if self.lock.locked():
+            return 'auth_refresh'
+        if self.next_request_at > time.monotonic() + NATIVE_INTERVAL_SECONDS:
+            return 'native_backoff'
+        return None
+
     def native_qps(self):
         cutoff = time.monotonic() - 1
         return sum(t > cutoff for t in self._native_starts)
@@ -146,7 +159,7 @@ class Cloud:
                     try:
                         return await self._raw(url, payload, token)
                     finally:
-                        self.next_request_at = max(self.next_request_at, time.monotonic() + 2)
+                        self.next_request_at = max(self.next_request_at, time.monotonic() + NATIVE_INTERVAL_SECONDS)
         finally:
             # Cancellation can happen before the wake-up, during pacing, or in
             # flight. Only the current timer owner passes on the next turn.

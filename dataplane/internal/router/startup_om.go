@@ -16,6 +16,20 @@ import (
 func (c *startupCache) localBlock(ctx context.Context, location string, start, length int64, validator string) *mediaBlock {
 	ctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 	defer cancel()
+	b := c.readLocalBlock(ctx, location, start, length, validator)
+	if start == 0 && b != nil && !b.p2 && b.index == 0 && b.attachments.size == 0 && b.validatedMKV() {
+		segment, base := element(b.data, mkvSegment)
+		primary, _ := element(segment, mkvSeekHead)
+		lower := max(int64(len(b.data)), b.total-startupBlock)
+		if pos := seekOffset(primary, mkvSeekHead, base, lower, b.total); pos > 0 {
+			b.index = c.secondaryIndex(ctx, location, b, base, pos)
+			b.secondaryMiss = b.index == 0
+		}
+	}
+	return b
+}
+
+func (c *startupCache) readLocalBlock(ctx context.Context, location string, start, length int64, validator string) *mediaBlock {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.gate+"block", nil)
 	if err != nil {
 		return nil
@@ -62,4 +76,24 @@ func (c *startupCache) localBlock(ctx context.Context, location string, start, l
 		}
 	}
 	return b
+}
+
+// Follow one explicit SeekHead pointer within the original loopback deadline.
+// A missing tail must never cause a CDN search or another pointer traversal.
+func (c *startupCache) secondaryIndex(ctx context.Context, location string, head *mediaBlock, base int, start int64) int64 {
+	tail := c.readLocalBlock(ctx, location, start, head.total-start, head.etag)
+	if tail == nil || tail.total != head.total {
+		return 0
+	}
+	id, n, size := ebmlHeader(tail.data)
+	if id != mkvSeekHead || size <= 0 || size > int64(len(tail.data)-n) {
+		return 0
+	}
+	lower := max(int64(len(head.data)), head.total-startupIndex)
+	table := tail.data[n:n+int(size)]
+	// Cues may precede or follow this table, never point into the table itself.
+	if index := seekOffset(table, mkvCues, base, lower, start); index != 0 {
+		return index
+	}
+	return seekOffset(table, mkvCues, base, start+int64(n)+size, head.total)
 }

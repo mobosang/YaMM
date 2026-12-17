@@ -301,6 +301,37 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await http.post(url + 'GetDownloadUrlPath', content=request())).status_code, 503)
         self.assertEqual(self.calls, [])
 
+    async def test_detail_admission_during_scan_still_yields_to_foreground(self):
+        queue = GuangyaRequestQueue()
+        queue.pending['directory'].append(object())
+        self.cloud.next_request_at = time.monotonic() + 1.9
+        with patch('app.playback.guangya_request_queue', return_value=queue), \
+                patch('app.playback.wait_guangya_send', new_callable=AsyncMock) as gate:
+            self.assertTrue(await self.links.startup_slot('idle'))
+            for lane in ('receipt', 'playback'):
+                queue.pending[lane].append(object())
+                self.assertFalse(await self.links.startup_slot('idle'))
+                queue.pending[lane].clear()
+                queue.active[lane] = 1
+                self.assertFalse(await self.links.startup_slot('idle'))
+                queue.active[lane] = 0
+            async with self.cloud.lock:
+                self.assertFalse(await self.links.startup_slot('idle'))
+            self.cloud._receipts.append(object())
+            self.assertFalse(await self.links.startup_slot('idle'))
+            self.cloud._receipts.clear()
+            async with self.links.locks[0]:
+                self.cloud._playback.append(object())
+                with self.assertLogs('app.playback', level='INFO') as logs:
+                    self.assertFalse(await self.links.startup_slot('idle'))
+                    self.cloud._playback.clear()
+                    self.assertFalse(await self.links.startup_slot('idle'))
+                    self.cloud.next_request_at = time.monotonic() + 60
+                    self.assertFalse(await self.links.startup_slot('idle'))
+                self.assertEqual([record.getMessage().split()[-1] for record in logs.records],
+                                 ['native_playback', 'link_inflight', 'native_backoff'])
+            gate.assert_not_awaited()
+
     async def test_startup_gate_requires_enabled_compat_and_uses_shared_queue(self):
         url = f'http://127.0.0.1:{self.links.port}/internal/startup/'
         async with httpx.AsyncClient(trust_env=False) as http:

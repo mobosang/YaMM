@@ -28,14 +28,15 @@ func newBlockLoad() *blockLoad {
 }
 
 type mediaBlock struct {
-	data         []byte
-	total, index int64
-	attachments  attachmentRegion
-	layout       string
-	p2           bool
-	omBytes      int64
-	mime, etag   string
-	expires      time.Time
+	data          []byte
+	total, index  int64
+	attachments   attachmentRegion
+	layout        string
+	p2            bool
+	omBytes       int64
+	secondaryMiss bool
+	mime, etag    string
+	expires       time.Time
 	// The P2 probe is scoped to a single playback. Protected by startupCache.mu.
 	probeUntil   time.Time
 	probeSession string
@@ -296,11 +297,27 @@ func (c *startupCache) cachedProbe(ctx context.Context, key [32]byte, location s
 	return b
 }
 
+const minLocalMKVHead = 32 << 10
+
+func (b *mediaBlock) validatedMKV() bool {
+	return hasElementID32(b.data, ebmlHeaderID) && strongTag.MatchString(b.etag)
+}
+
+func (b *mediaBlock) skipHeadPadding() bool {
+	// Padding the prefix cannot recover a missing table at the end of the file.
+	return b.secondaryMiss || (b.omBytes >= minLocalMKVHead && b.validatedMKV() &&
+		b.index > 0 && b.total-b.index <= startupIndex)
+}
+
 func (c *startupCache) fetchBlock(ctx context.Context, location string, start, length int64, lane, validator string, publish func(*mediaBlock)) *mediaBlock {
 	local := c.localBlock(ctx, location, start, length, validator)
 	// Once an authorized local prefix identifies a large attachment, filling
 	// the rest of the head would read font bytes only to return a redirect.
 	if lane == "local" || local != nil && (local.omBytes == length || local.attachments.size > 0) {
+		return local
+	}
+	// A validated MKV prefix already locating Cues needs no padding request.
+	if lane == "warm" && start == 0 && local != nil && local.skipHeadPadding() {
 		return local
 	}
 	var prefix, total int64
@@ -365,6 +382,11 @@ func (c *startupCache) fetchBlock(ctx context.Context, location string, start, l
 	b := &mediaBlock{data: data, total: total, omBytes: prefix, etag: tag, mime: resp.Header.Get("Content-Type"), expires: time.Now().Add(startupTTL)}
 	if start == 0 {
 		b.parseHead()
+		// parseHead only sees the prefix, not the verified secondary SeekHead.
+		if b.index == 0 && b.attachments.size == 0 && local != nil && local.index >= int64(len(b.data)) &&
+			b.total == local.total && b.etag == local.etag && local.validatedMKV() {
+			b.index = local.index
+		}
 	}
 	trace.result("block_read")
 	return b

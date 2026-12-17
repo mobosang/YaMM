@@ -362,7 +362,13 @@ class PlaybackLinks:
         if action == 'idle':
             # A speculative HEAD still goes through NovaEmby authentication
             # and the normal signing limiter. Never reserve a second slot here.
-            return not self.cloud.busy() and not any(guangya_request_queue().pending.values())
+            blocker = (self.cloud.detail_blocker()
+                       or ('link_inflight' if self.resolving() else None)
+                       or guangya_request_queue().detail_blocker())
+            if blocker:
+                log.info('Startup detail HEAD skipped: %s', blocker)
+                return False
+            return True
         try:
             async with asyncio.timeout(.45 if action == 'warm' else 3):
                 await wait_guangya_send('prefetch' if action == 'warm' else 'playback')

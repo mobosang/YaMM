@@ -223,6 +223,11 @@ func (c *startupCache) warm(base, item, source, token string, scope [32]byte, tr
 		trace.GateMS = time.Since(trace.start).Milliseconds()
 	}
 	if !admitted {
+		// No HEAD was sent. Keep the global throttle, but let a later
+		// PlaybackInfo try again once foreground work has cleared.
+		c.mu.Lock()
+		delete(c.recent, scope)
+		c.mu.Unlock()
 		trace.result("gate_denied")
 		trace.finish()
 		return
