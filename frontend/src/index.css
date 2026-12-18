@@ -324,16 +324,36 @@
   }
 }
 
+.timeline-bubble-selected {
+  border-color: rgba(16, 185, 129, 0.92) !important;
+  box-shadow:
+    0 0 36px rgba(16, 185, 129, 0.45),
+    0 0 0 4px rgba(212, 152, 42, 0.34),
+    inset 0 1.5px 3px rgba(255, 252, 240, 0.96) !important;
+}
+
+.dark .timeline-bubble-selected {
+  border-color: rgba(110, 231, 183, 0.95) !important;
+  box-shadow:
+    0 0 44px rgba(52, 211, 153, 0.52),
+    0 0 0 4px rgba(255, 206, 114, 0.36),
+    inset 0 1.5px 3px rgba(255, 252, 236, 0.8) !important;
+}
+
 /* Liquid-bloom floating workspace entrance */
-@keyframes workspaceBloom {
-  from {
+@keyframes workspacePortalOpen {
+  0% {
     opacity: 0;
-    transform: scale(0.84) translateY(10px);
-    filter: blur(8px);
+    transform: scale(0.58) rotate(-5deg);
+    filter: blur(14px);
   }
-  to {
+  65% {
     opacity: 1;
-    transform: scale(1) translateY(0);
+    filter: blur(0);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) rotate(0deg);
     filter: blur(0);
   }
 }
@@ -347,12 +367,12 @@
   }
 }
 
-.workspace-bloom-enter {
-  animation: workspaceBloom 360ms var(--ease-out-expo) both;
+.workspace-portal-enter {
+  animation: workspacePortalOpen 580ms var(--ease-out-expo) 90ms both;
 }
 
 .workspace-backdrop-enter {
-  animation: workspaceBackdrop 280ms ease-out both;
+  animation: workspaceBackdrop 360ms ease-out both;
 }
 
 @keyframes pageEnter {
@@ -368,6 +388,22 @@
 
 .page-enter {
   animation: pageEnter 220ms var(--ease-out-expo) both;
+}
+
+/* Hide native scrollbars inside the circular Sacred Timeline portal while preserving smooth wheel/touch scroll */
+.scrollbar-none {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.scrollbar-none::-webkit-scrollbar {
+  display: none;
+}
+
+/* Soft top/bottom fade mask inside the circular portal safe-zone */
+.portal-scroll-mask {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0px, black 16px, black calc(100% - 22px), transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0px, black 16px, black calc(100% - 22px), transparent 100%);
 }
 
 @media (prefers-reduced-motion: reduce) {

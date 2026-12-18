@@ -63,9 +63,12 @@ const DEFAULT_TILT_X = 0.305 // ~17.5 deg grazing elevation -> cinematic wide 3D
 const MIN_TILT_X = 0.12
 const MAX_TILT_X = 1.15
 const ROLL_Z = -0.175 // ~-10 deg diagonal sweep (lower-left to upper-right)
-const COS_Z = Math.cos(ROLL_Z)
-const SIN_Z = Math.sin(ROLL_Z)
 const FOV = 1100
+
+/** Shared circular portal radius used by both the top-down Sacred Timeline ring and FloatingWorkspace */
+export function getPortalRadius(w: number, h: number): number {
+  return Math.max(230, Math.min(w, h) * 0.46)
+}
 
 function project3D(
   x: number,
@@ -74,14 +77,16 @@ function project3D(
   cx: number,
   cy: number,
   cosX: number,
-  sinX: number
+  sinX: number,
+  cosZ: number,
+  sinZ: number
 ): { sx: number; sy: number; pz: number; scale: number } {
-  // Pitch around X axis (controlled by vertical drag)
+  // Pitch around X axis (controlled by vertical drag or top-down portal morph)
   const y1 = y * cosX - z * sinX
   const z1 = y * sinX + z * cosX
-  // Roll around Z axis
-  const x2 = x * COS_Z - y1 * SIN_Z
-  const y2 = x * SIN_Z + y1 * COS_Z
+  // Roll around Z axis (morphs smoothly to 0 in top-down portal view)
+  const x2 = x * cosZ - y1 * sinZ
+  const y2 = x * sinZ + y1 * cosZ
 
   const scale = FOV / (FOV + z1)
   return {
@@ -202,6 +207,8 @@ export function SacredTimelineStage({
   const velocityRef = React.useRef(0)
   const tiltXRef = React.useRef(DEFAULT_TILT_X)
   const tiltVelRef = React.useRef(0)
+  // Smooth camera morph progress: 0 = 3D tilted home view, 1 = top-down circular portal border
+  const portalProgressRef = React.useRef(activePage ? 1 : 0)
   const hoveredRef = React.useRef<PageId | null>(null)
   const pausedRef = React.useRef(false)
   const activePageRef = React.useRef<PageId | null>(activePage)
@@ -290,8 +297,18 @@ export function SacredTimelineStage({
       const isDragging = dragStateRef.current.active
       const isHovering = hoveredRef.current !== null
 
-      // Smooth time & orbital rotation
-      const timeScale = modalOpen ? 0.25 : 1
+      // Smooth camera morph between 3D tilted home view (0) and top-down circular portal border (1)
+      const targetPortal = modalOpen ? 1 : 0
+      const morphRate = modalOpen ? 5.2 : 5.8
+      portalProgressRef.current += (targetPortal - portalProgressRef.current) * (1 - Math.exp(-morphRate * dt))
+      if (Math.abs(targetPortal - portalProgressRef.current) < 0.0008) {
+        portalProgressRef.current = targetPortal
+      }
+      const pT = portalProgressRef.current
+      const easedT = pT * pT * (3 - 2 * pT)
+
+      // Smooth time & orbital rotation (continues rotating in top-down portal mode!)
+      const timeScale = 1 - easedT * 0.28
       elapsed += dt * timeScale
 
       if (!isDragging) {
@@ -300,7 +317,7 @@ export function SacredTimelineStage({
           ringAngleRef.current += velocityRef.current * dt
           velocityRef.current *= Math.pow(0.06, dt)
         }
-        if (Math.abs(tiltVelRef.current) > 0.0001) {
+        if (Math.abs(tiltVelRef.current) > 0.0001 && !modalOpen) {
           const nextTilt = tiltXRef.current + tiltVelRef.current * dt
           if (nextTilt < MIN_TILT_X || nextTilt > MAX_TILT_X) {
             tiltXRef.current = Math.max(MIN_TILT_X, Math.min(MAX_TILT_X, nextTilt))
@@ -310,25 +327,38 @@ export function SacredTimelineStage({
             tiltVelRef.current *= Math.pow(0.04, dt)
           }
         }
-        // Gentle automatic orbital revolution (slows to a gentle stop when hovering a bubble)
-        if (!isPaused && !modalOpen) {
-          const baseSpeed = isHovering ? 0.008 : 0.075
+        // Continuous orbital revolution on both home ring and top-down portal border
+        if (!isPaused) {
+          const homeSpeed = isHovering ? 0.008 : 0.075
+          const portalSpeed = isHovering ? 0.008 : 0.045
+          const baseSpeed = homeSpeed * (1 - easedT) + portalSpeed * easedT
           ringAngleRef.current += baseSpeed * dt
         }
       }
 
-      const cosX = Math.cos(tiltXRef.current)
-      const sinX = Math.sin(tiltXRef.current)
+      // Morph pitch -> PI/2 (pure top-down circle) and roll -> 0
+      const effectiveTiltX = tiltXRef.current * (1 - easedT) + (Math.PI / 2) * easedT
+      const effectiveRollZ = ROLL_Z * (1 - easedT)
+      const cosX = Math.cos(effectiveTiltX)
+      const sinX = Math.sin(effectiveTiltX)
+      const cosZ = Math.cos(effectiveRollZ)
+      const sinZ = Math.sin(effectiveRollZ)
 
       const w = window.innerWidth
       const h = window.innerHeight
       const cx = w * 0.5
-      const cy = h * 0.50
-      // Dynamically fit both width and height when user tilts the ring vertically
-      const maxRxByHeight = (h * 0.38) / Math.max(0.32, Math.abs(sinX))
-      const ringRx = Math.min(w * 0.355, maxRxByHeight, 515)
-      const ringRz = ringRx * 0.92
-      const bubbleOrbitFactor = w < 768 ? 0.96 : 1.02
+      const cy = h * 0.5
+      // Dynamically fit both width and height in 3D home view, morph to true circle in portal view
+      const homeMaxRxByHeight = (h * 0.38) / Math.max(0.32, Math.abs(Math.sin(tiltXRef.current)))
+      const homeRx = Math.min(w * 0.355, homeMaxRxByHeight, 515)
+      const homeRz = homeRx * 0.92
+      const portalR = getPortalRadius(w, h)
+      const ringRx = homeRx * (1 - easedT) + portalR * easedT
+      const ringRz = homeRz * (1 - easedT) + portalR * easedT
+      const homeOrbitFactor = w < 768 ? 0.96 : 1.02
+      const bubbleOrbitFactor = homeOrbitFactor * (1 - easedT) + 1.012 * easedT
+      const strandSpread = 1 - easedT * 0.54
+      const ySpread = 1 - easedT * 0.84
 
       // 1. Background Atmosphere
       ctx.globalCompositeOperation = "source-over"
@@ -389,13 +419,16 @@ export function SacredTimelineStage({
       const evalStrand = (strand: Strand, theta: number) => {
         const t = theta + ringAngleRef.current
         const wave =
-          Math.sin(theta * strand.freq1 + elapsed * strand.speed + strand.phase) * strand.ampR +
-          Math.cos(theta * strand.freq2 - elapsed * strand.speed * 0.6) * (strand.ampR * 0.42)
+          (Math.sin(theta * strand.freq1 + elapsed * strand.speed + strand.phase) * strand.ampR +
+            Math.cos(theta * strand.freq2 - elapsed * strand.speed * 0.6) * (strand.ampR * 0.42)) *
+          strandSpread
         const rX = ringRx + wave
-        const rZ = ringRz + wave * 0.9
+        const rZ = ringRz + wave * (0.9 + 0.1 * easedT)
         const yOff =
-          Math.cos(theta * strand.freq1 + elapsed * strand.speed * 0.9 + strand.phase) * strand.ampY
-        return project3D(Math.cos(t) * rX, yOff, Math.sin(t) * rZ, cx, cy, cosX, sinX)
+          Math.cos(theta * strand.freq1 + elapsed * strand.speed * 0.9 + strand.phase) *
+          strand.ampY *
+          ySpread
+        return project3D(Math.cos(t) * rX, yOff, Math.sin(t) * rZ, cx, cy, cosX, sinX, cosZ, sinZ)
       }
 
       // Draw braided strands (pass: "back" for pz >= 0, "front" for pz < 0)
@@ -406,45 +439,49 @@ export function SacredTimelineStage({
 
         const segments = 96
         const step = (Math.PI * 2) / segments
+        const fullRingPortal = easedT > 0.65
 
         // Soft glowing core ribbon under the foreground/background strands
-        ctx.beginPath()
-        let started = false
-        for (let s = 0; s <= segments; s++) {
-          const theta = s * step
-          const t = theta + ringAngleRef.current
-          const p = project3D(Math.cos(t) * ringRx, 0, Math.sin(t) * ringRz, cx, cy, cosX, sinX)
-          const inPass = pass === "back" ? p.pz >= 0 : p.pz < 0
-          if (inPass) {
-            if (!started) {
-              ctx.moveTo(p.sx, p.sy)
-              started = true
+        if (!fullRingPortal || pass === "front") {
+          ctx.beginPath()
+          let started = false
+          for (let s = 0; s <= segments; s++) {
+            const theta = s * step
+            const t = theta + ringAngleRef.current
+            const p = project3D(Math.cos(t) * ringRx, 0, Math.sin(t) * ringRz, cx, cy, cosX, sinX, cosZ, sinZ)
+            const inPass = fullRingPortal ? true : pass === "back" ? p.pz >= 0 : p.pz < 0
+            if (inPass) {
+              if (!started) {
+                ctx.moveTo(p.sx, p.sy)
+                started = true
+              } else {
+                ctx.lineTo(p.sx, p.sy)
+              }
             } else {
-              ctx.lineTo(p.sx, p.sy)
+              started = false
             }
-          } else {
-            started = false
           }
+          ctx.strokeStyle = isDark
+            ? pass === "front"
+              ? "rgba(255, 194, 96, 0.24)"
+              : "rgba(186, 165, 255, 0.08)"
+            : pass === "front"
+              ? "rgba(206, 152, 56, 0.22)"
+              : "rgba(148, 163, 210, 0.12)"
+          ctx.lineWidth = pass === "front" ? 26 - easedT * 6 : 14
+          ctx.filter = "blur(10px)"
+          ctx.stroke()
+          ctx.filter = "none"
         }
-        ctx.strokeStyle = isDark
-          ? pass === "front"
-            ? "rgba(255, 194, 96, 0.22)"
-            : "rgba(186, 165, 255, 0.08)"
-          : pass === "front"
-            ? "rgba(206, 152, 56, 0.20)"
-            : "rgba(148, 163, 210, 0.12)"
-        ctx.lineWidth = pass === "front" ? 26 : 14
-        ctx.filter = "blur(10px)"
-        ctx.stroke()
-        ctx.filter = "none"
 
         for (const strand of strandsRef.current) {
+          if (fullRingPortal && pass === "back") continue
           ctx.beginPath()
           let penDown = false
           for (let s = 0; s <= segments; s++) {
             const theta = s * step
             const p = evalStrand(strand, theta)
-            const inPass = pass === "back" ? p.pz >= -12 : p.pz <= 12
+            const inPass = fullRingPortal ? true : pass === "back" ? p.pz >= -12 : p.pz <= 12
             if (inPass) {
               if (!penDown) {
                 ctx.moveTo(p.sx, p.sy)
@@ -456,9 +493,9 @@ export function SacredTimelineStage({
               penDown = false
             }
           }
-          const depthBoost = pass === "front" ? 1.18 : 0.48
+          const depthBoost = fullRingPortal ? 1.12 : pass === "front" ? 1.18 : 0.48 + easedT * 0.52
           ctx.strokeStyle = strandColor(strand.hueType, isDark, strand.alpha * depthBoost)
-          ctx.lineWidth = strand.width * (pass === "front" ? 1.25 : 0.8)
+          ctx.lineWidth = strand.width * (fullRingPortal ? 1.15 : pass === "front" ? 1.25 : 0.8)
           ctx.stroke()
         }
         ctx.restore()
@@ -472,26 +509,31 @@ export function SacredTimelineStage({
         branchAngles.forEach((baseA, idx) => {
           const t = baseA + ringAngleRef.current
           const dir = idx % 2 === 0 ? 1 : -1
-          const root = project3D(Math.cos(t) * ringRx, 0, Math.sin(t) * ringRz, cx, cy, cosX, sinX)
+          const root = project3D(Math.cos(t) * ringRx, 0, Math.sin(t) * ringRz, cx, cy, cosX, sinX, cosZ, sinZ)
           const midA = t + 0.12 * dir
           const tipA = t + 0.28 * dir
+          const branchReach = 1 - easedT * 0.32
           const mid = project3D(
-            Math.cos(midA) * (ringRx * 1.14),
-            dir * 18,
-            Math.sin(midA) * (ringRz * 1.14),
+            Math.cos(midA) * (ringRx * (1 + 0.14 * branchReach)),
+            dir * 18 * ySpread,
+            Math.sin(midA) * (ringRz * (1 + 0.14 * branchReach)),
             cx,
             cy,
             cosX,
-            sinX
+            sinX,
+            cosZ,
+            sinZ
           )
           const tip = project3D(
-            Math.cos(tipA) * (ringRx * 1.24),
-            dir * 38,
-            Math.sin(tipA) * (ringRz * 1.24),
+            Math.cos(tipA) * (ringRx * (1 + 0.24 * branchReach)),
+            dir * 38 * ySpread,
+            Math.sin(tipA) * (ringRz * (1 + 0.24 * branchReach)),
             cx,
             cy,
             cosX,
-            sinX
+            sinX,
+            cosZ,
+            sinZ
           )
           const grad = ctx.createLinearGradient(root.sx, root.sy, tip.sx, tip.sy)
           if (idx === 3) {
@@ -514,35 +556,42 @@ export function SacredTimelineStage({
 
       // Draw orbiting luminous particles
       const drawParticles = (pass: "back" | "front") => {
+        const fullRingPortal = easedT > 0.65
+        if (fullRingPortal && pass === "back") return
         ctx.save()
         ctx.globalCompositeOperation = isDark ? "lighter" : "source-over"
         const strands = strandsRef.current
         for (const pt of particlesRef.current) {
-          if (!isPaused) {
+          if (!isPaused && (pass === "back" || fullRingPortal)) {
             pt.angle += pt.speed * dt * timeScale
           }
           const strand = strands[pt.strandIdx]
           const theta = pt.angle
           const t = theta + ringAngleRef.current
           const wave =
-            Math.sin(theta * strand.freq1 + elapsed * strand.speed + strand.phase) * strand.ampR
-          const rX = ringRx + wave + pt.radialJitter
-          const rZ = ringRz + (wave + pt.radialJitter) * 0.9
+            Math.sin(theta * strand.freq1 + elapsed * strand.speed + strand.phase) *
+            strand.ampR *
+            strandSpread
+          const rX = ringRx + wave + pt.radialJitter * strandSpread
+          const rZ = ringRz + (wave + pt.radialJitter * strandSpread) * (0.9 + 0.1 * easedT)
           const yOff =
-            Math.cos(theta * strand.freq1 + elapsed * strand.speed * 0.9 + strand.phase) *
+            (Math.cos(theta * strand.freq1 + elapsed * strand.speed * 0.9 + strand.phase) *
               strand.ampY +
-            pt.yJitter
-          const p = project3D(Math.cos(t) * rX, yOff, Math.sin(t) * rZ, cx, cy, cosX, sinX)
-          const inPass = pass === "back" ? p.pz >= 0 : p.pz < 0
+              pt.yJitter) *
+            ySpread
+          const p = project3D(Math.cos(t) * rX, yOff, Math.sin(t) * rZ, cx, cy, cosX, sinX, cosZ, sinZ)
+          const inPass = fullRingPortal ? true : pass === "back" ? p.pz >= 0 : p.pz < 0
           if (!inPass) continue
 
-          const depthNorm = Math.max(0.2, Math.min(1, (ringRz - p.pz) / (ringRz * 2)))
+          const depthNorm = fullRingPortal
+            ? 0.85
+            : Math.max(0.2, Math.min(1, (ringRz - p.pz) / (ringRz * 2)))
           const twinkle = 0.55 + 0.45 * Math.sin(elapsed * 2.8 + pt.twinklePhase)
           const radius = pt.size * p.scale * (0.65 + depthNorm * 0.85)
           const alpha = (0.3 + depthNorm * 0.7) * twinkle
 
           // Outer halo for larger foreground sparks
-          if (pass === "front" && radius > 1.45) {
+          if ((pass === "front" || fullRingPortal) && radius > 1.45) {
             ctx.fillStyle = strandColor(pt.hueType, isDark, alpha * 0.28)
             ctx.beginPath()
             ctx.arc(p.sx, p.sy, radius * 3.1, 0, Math.PI * 2)
@@ -562,18 +611,20 @@ export function SacredTimelineStage({
       for (let i = 0; i < count; i++) {
         const baseAngle = (i / count) * Math.PI * 2
         const t = baseAngle + ringAngleRef.current
-        // Gentle vertical breathing bob
-        const bob = Math.sin(elapsed * 1.15 + i * 0.9) * 5.5
+        // Gentle vertical breathing bob (dampened in top-down portal mode so bubbles hug the circular ring cleanly)
+        const bob = Math.sin(elapsed * 1.15 + i * 0.9) * 5.5 * (1 - easedT * 0.85)
         const p = project3D(
           Math.cos(t) * (ringRx * bubbleOrbitFactor),
-          bob - 10,
+          bob - 10 * (1 - easedT),
           Math.sin(t) * (ringRz * bubbleOrbitFactor),
           cx,
           cy,
           cosX,
-          sinX
+          sinX,
+          cosZ,
+          sinZ
         )
-        const anchor = project3D(Math.cos(t) * ringRx, 0, Math.sin(t) * ringRz, cx, cy, cosX, sinX)
+        const anchor = project3D(Math.cos(t) * ringRx, 0, Math.sin(t) * ringRz, cx, cy, cosX, sinX, cosZ, sinZ)
         const depthNorm = Math.max(0, Math.min(1, (ringRz - p.pz) / (ringRz * 2)))
         positions[i] = {
           x: p.sx,
@@ -661,15 +712,21 @@ export function SacredTimelineStage({
       drawParticles("front")
 
       // Update DOM transforms of the 10 orbiting bubbles directly for zero-lag 60fps
+      const currentActive = activePageRef.current
       for (let i = 0; i < count; i++) {
         const el = bubbleRefs.current[i]
         if (!el) continue
         const bp = positions[i]
         const node = TIMELINE_NODES[i]
         const isHov = hovered === node.id
-        const scale = isHov ? bp.scale * 1.14 : bp.scale
+        const isSelected = currentActive === node.id
+        const homeScale = isHov ? bp.scale * 1.14 : bp.scale
+        const portalScale = isSelected ? 0.80 : isHov ? 0.78 : 0.62
+        const scale = homeScale * (1 - easedT) + portalScale * easedT
         el.style.transform = `translate3d(${bp.x}px, ${bp.y}px, 0) translate(-50%, -50%) scale(${scale.toFixed(3)})`
-        el.style.zIndex = String(isHov ? 40 : Math.round(10 + bp.depthNorm * 20))
+        el.style.zIndex = String(
+          isSelected ? 46 : isHov ? 45 : easedT > 0.3 ? 42 : Math.round(10 + bp.depthNorm * 20)
+        )
       }
 
       rafId = requestAnimationFrame(render)
@@ -736,9 +793,10 @@ export function SacredTimelineStage({
     ringAngleRef.current += delta
   }
 
-  const handleBubbleClick = (id: PageId, idx: number) => {
-    // Ignore click if user just dragged the ring
-    if (dragStateRef.current.moved > 8) return
+  const handleBubbleClick = (e: React.MouseEvent, id: PageId, idx: number) => {
+    e.stopPropagation()
+    // Ignore click only if user just dragged the 3D home ring
+    if (!activePage && dragStateRef.current.moved > 8) return
     const bp = bubblePosRef.current[idx]
     onSelectPage(id, {
       x: bp ? bp.x : window.innerWidth * 0.5,
@@ -747,39 +805,35 @@ export function SacredTimelineStage({
   }
 
   return (
-    <div
-      className={cn(
-        "fixed inset-0 overflow-hidden select-none touch-none",
-        dragging ? "cursor-grabbing" : "cursor-grab"
-      )}
-      onPointerDown={handlePointerDown}
-      onPointerMove={handlePointerMove}
-      onPointerUp={handlePointerUp}
-      onPointerCancel={handlePointerUp}
-      onWheel={handleWheel}
-    >
-      {/* 3D Tilted Sacred Timeline Canvas */}
-      <canvas
-        ref={canvasRef}
-        className={cn(
-          "pointer-events-none fixed inset-0 transition-[filter,transform] duration-500 ease-out",
-          activePage && "scale-[1.03] blur-[10px] brightness-75"
-        )}
-      />
-
-      {/* 10 Equal-Sized Orbiting Magical Optical-Glass Bubbles */}
+    <>
+      {/* Full-screen interactive drag plane (only active on 3D home view; sits at z-0 so it never traps bubbles) */}
       <div
         className={cn(
-          "pointer-events-none fixed inset-0 transition-[opacity,filter] duration-500",
-          activePage && "opacity-35 blur-[8px]"
+          "fixed inset-0 z-0 overflow-hidden select-none touch-none",
+          activePage ? "pointer-events-none" : dragging ? "cursor-grabbing" : "cursor-grab"
         )}
-      >
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        onWheel={handleWheel}
+      />
+
+      {/* 3D Tilted -> Top-Down Circular Portal Sacred Timeline Canvas (stays razor-sharp as living ring border) */}
+      <canvas
+        ref={canvasRef}
+        className="pointer-events-none fixed inset-0 z-10"
+      />
+
+      {/* 10 Orbiting Magical Optical-Glass Bubbles — top-level z-40 so they ALWAYS sit above the circular portal and stay clickable */}
+      <div className={cn("pointer-events-none fixed inset-0", activePage ? "z-40" : "z-20")}>
         {TIMELINE_NODES.map((node, idx) => {
           const Icon = node.icon
           const status = getNodeStatus(node.id, state)
           const isHovered = hoveredId === node.id
-          const isDimmed = Boolean(relatedSet && !relatedSet.has(node.id))
-          const isRelated = Boolean(relatedSet && relatedSet.has(node.id) && !isHovered)
+          const isSelected = activePage === node.id
+          const isDimmed = Boolean(!activePage && relatedSet && !relatedSet.has(node.id))
+          const isRelated = Boolean(!activePage && relatedSet && relatedSet.has(node.id) && !isHovered)
           const isActive = status.tone === "active"
           const isWarn = status.tone === "warn"
 
@@ -792,7 +846,7 @@ export function SacredTimelineStage({
               type="button"
               onMouseEnter={() => setHoveredId(node.id)}
               onMouseLeave={() => setHoveredId((prev) => (prev === node.id ? null : prev))}
-              onClick={() => handleBubbleClick(node.id, idx)}
+              onClick={(e) => handleBubbleClick(e, node.id, idx)}
               className={cn(
                 "pointer-events-auto absolute left-0 top-0 flex size-[104px] sm:size-[114px] flex-col items-center justify-center rounded-full text-center cursor-pointer",
                 "transition-[opacity,box-shadow,border-color,background-color] duration-300 will-change-transform",
@@ -805,9 +859,11 @@ export function SacredTimelineStage({
                 isWarn && "timeline-bubble-warn",
                 isHovered && "timeline-bubble-hover",
                 isRelated && "timeline-bubble-related",
+                isSelected && "timeline-bubble-selected",
                 isDimmed && "opacity-35"
               )}
               aria-label={`${node.label} - ${status.text}`}
+              aria-current={isSelected ? "page" : undefined}
             >
               {/* Subtle specular glass arc highlight */}
               <span className="pointer-events-none absolute inset-[2px] rounded-full timeline-bubble-rim" />
@@ -887,6 +943,6 @@ export function SacredTimelineStage({
           {dark ? <Sun className="size-4" /> : <Moon className="size-4" />}
         </button>
       </div>
-    </div>
+    </>
   )
 }
