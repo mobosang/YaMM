@@ -1,0 +1,892 @@
+import * as React from "react"
+import { Plus, Pause, Play, Sun, Moon } from "lucide-react"
+import { cn } from "@/lib/utils"
+import {
+  TIMELINE_NODES,
+  NODE_BY_ID,
+  getNodeStatus,
+  type PageId,
+} from "@/lib/timeline-nodes"
+
+interface SacredTimelineStageProps {
+  activePage: PageId | null
+  state: any
+  dark: boolean
+  onToggleTheme: () => void
+  onSelectPage: (page: PageId, origin: { x: number; y: number }) => void
+  onOpenManualShare: () => void
+}
+
+interface Strand {
+  phase: number
+  freq1: number
+  freq2: number
+  ampR: number
+  ampY: number
+  speed: number
+  width: number
+  hueType: "gold" | "white" | "cyan" | "violet"
+  alpha: number
+}
+
+interface Particle {
+  angle: number
+  speed: number
+  strandIdx: number
+  radialJitter: number
+  yJitter: number
+  size: number
+  twinklePhase: number
+  hueType: "gold" | "white" | "cyan" | "violet"
+}
+
+interface Star {
+  x: number
+  y: number
+  size: number
+  phase: number
+  speed: number
+}
+
+interface BubblePos {
+  x: number
+  y: number
+  z: number
+  scale: number
+  depthNorm: number // 0 (back) -> 1 (front)
+  anchorX: number
+  anchorY: number
+}
+
+// 3D perspective defaults tuned to match the dramatic low-angle tilted Loki Sacred Timeline
+const DEFAULT_TILT_X = 0.305 // ~17.5 deg grazing elevation -> cinematic wide 3D tilted ellipse
+const MIN_TILT_X = 0.12
+const MAX_TILT_X = 1.15
+const ROLL_Z = -0.175 // ~-10 deg diagonal sweep (lower-left to upper-right)
+const COS_Z = Math.cos(ROLL_Z)
+const SIN_Z = Math.sin(ROLL_Z)
+const FOV = 1100
+
+function project3D(
+  x: number,
+  y: number,
+  z: number,
+  cx: number,
+  cy: number,
+  cosX: number,
+  sinX: number
+): { sx: number; sy: number; pz: number; scale: number } {
+  // Pitch around X axis (controlled by vertical drag)
+  const y1 = y * cosX - z * sinX
+  const z1 = y * sinX + z * cosX
+  // Roll around Z axis
+  const x2 = x * COS_Z - y1 * SIN_Z
+  const y2 = x * SIN_Z + y1 * COS_Z
+
+  const scale = FOV / (FOV + z1)
+  return {
+    sx: cx + x2 * scale,
+    sy: cy + y2 * scale,
+    pz: z1,
+    scale,
+  }
+}
+
+function createStrands(): Strand[] {
+  const strands: Strand[] = []
+  const count = 20
+  for (let i = 0; i < count; i++) {
+    const t = i / count
+    let hueType: Strand["hueType"] = "gold"
+    if (i % 5 === 0) hueType = "white"
+    else if (i % 5 === 3) hueType = "cyan"
+    else if (i === count - 1 || i === count - 2) hueType = "violet"
+
+    strands.push({
+      phase: t * Math.PI * 2 * 1.7,
+      freq1: 2 + (i % 4),
+      freq2: 3 + ((i * 2) % 5),
+      ampR: 12 + (i % 5) * 9,
+      ampY: 6 + (i % 4) * 5,
+      speed: (0.28 + (i % 5) * 0.08) * (i % 2 === 0 ? 1 : -0.7),
+      width: hueType === "white" ? 1.8 : hueType === "gold" ? 1.5 : 1.15,
+      hueType,
+      alpha: hueType === "white" ? 0.62 : hueType === "gold" ? 0.52 : 0.36,
+    })
+  }
+  return strands
+}
+
+function createParticles(strandCount: number): Particle[] {
+  const list: Particle[] = []
+  const count = 340
+  for (let i = 0; i < count; i++) {
+    const r = (i * 0.61803398875) % 1
+    let hueType: Particle["hueType"] = "gold"
+    if (i % 6 === 0) hueType = "white"
+    else if (i % 9 === 0) hueType = "cyan"
+    else if (i % 15 === 0) hueType = "violet"
+    list.push({
+      angle: (i / count) * Math.PI * 2 + r * 0.4,
+      speed: 0.055 + (i % 7) * 0.014,
+      strandIdx: i % strandCount,
+      radialJitter: (Math.sin(i * 12.9898) * 0.5) * 28,
+      yJitter: (Math.cos(i * 78.233) * 0.5) * 16,
+      size: 0.9 + (i % 4) * 0.62,
+      twinklePhase: i * 0.73,
+      hueType,
+    })
+  }
+  return list
+}
+
+function createStars(): Star[] {
+  const stars: Star[] = []
+  for (let i = 0; i < 150; i++) {
+    const h1 = Math.abs(Math.sin(i * 127.1 + 311.7) * 43758.5453) % 1
+    const h2 = Math.abs(Math.sin(i * 269.5 + 183.3) * 43758.5453) % 1
+    stars.push({
+      x: h1,
+      y: h2,
+      size: 0.5 + (i % 3) * 0.55,
+      phase: i * 1.17,
+      speed: 0.6 + (i % 4) * 0.35,
+    })
+  }
+  return stars
+}
+
+function strandColor(hueType: Strand["hueType"], dark: boolean, alpha: number): string {
+  if (dark) {
+    switch (hueType) {
+      case "white":
+        return `rgba(255, 249, 235, ${alpha})`
+      case "gold":
+        return `rgba(255, 196, 102, ${alpha})`
+      case "cyan":
+        return `rgba(130, 212, 255, ${alpha})`
+      case "violet":
+        return `rgba(176, 128, 255, ${alpha})`
+    }
+  } else {
+    switch (hueType) {
+      case "white":
+        return `rgba(255, 255, 255, ${Math.min(1, alpha * 1.25)})`
+      case "gold":
+        return `rgba(196, 134, 34, ${Math.min(0.88, alpha * 1.1)})`
+      case "cyan":
+        return `rgba(56, 146, 214, ${Math.min(0.75, alpha * 1.05)})`
+      case "violet":
+        return `rgba(126, 98, 212, ${Math.min(0.68, alpha)})`
+    }
+  }
+}
+
+export function SacredTimelineStage({
+  activePage,
+  state,
+  dark,
+  onToggleTheme,
+  onSelectPage,
+  onOpenManualShare,
+}: SacredTimelineStageProps) {
+  const canvasRef = React.useRef<HTMLCanvasElement | null>(null)
+  const bubbleRefs = React.useRef<(HTMLButtonElement | null)[]>([])
+
+  const [paused, setPaused] = React.useState(false)
+  const [hoveredId, setHoveredId] = React.useState<PageId | null>(null)
+  const [dragging, setDragging] = React.useState(false)
+
+  // Mutable animation state inside refs for silky 60fps without React re-render overhead
+  const ringAngleRef = React.useRef(-0.42)
+  const velocityRef = React.useRef(0)
+  const tiltXRef = React.useRef(DEFAULT_TILT_X)
+  const tiltVelRef = React.useRef(0)
+  const hoveredRef = React.useRef<PageId | null>(null)
+  const pausedRef = React.useRef(false)
+  const activePageRef = React.useRef<PageId | null>(activePage)
+  const darkRef = React.useRef(dark)
+  const dragStateRef = React.useRef<{
+    active: boolean
+    pointerId: number
+    startX: number
+    startY: number
+    lastX: number
+    lastY: number
+    moved: number
+    lastTime: number
+  }>({ active: false, pointerId: -1, startX: 0, startY: 0, lastX: 0, lastY: 0, moved: 0, lastTime: 0 })
+
+  const strandsRef = React.useRef<Strand[]>(createStrands())
+  const particlesRef = React.useRef<Particle[]>(createParticles(20))
+  const starsRef = React.useRef<Star[]>(createStars())
+  const bubblePosRef = React.useRef<BubblePos[]>(
+    TIMELINE_NODES.map(() => ({
+      x: 0,
+      y: 0,
+      z: 0,
+      scale: 1,
+      depthNorm: 0.5,
+      anchorX: 0,
+      anchorY: 0,
+    }))
+  )
+
+  React.useEffect(() => {
+    hoveredRef.current = hoveredId
+  }, [hoveredId])
+
+  React.useEffect(() => {
+    pausedRef.current = paused
+  }, [paused])
+
+  React.useEffect(() => {
+    activePageRef.current = activePage
+  }, [activePage])
+
+  React.useEffect(() => {
+    darkRef.current = dark
+  }, [dark])
+
+  // Related nodes set for hover highlight
+  const relatedSet = React.useMemo(() => {
+    if (!hoveredId) return null
+    const meta = NODE_BY_ID[hoveredId]
+    const set = new Set<PageId>([hoveredId, ...meta.upstream, ...meta.downstream, ...meta.related])
+    return set
+  }, [hoveredId])
+
+  // Main 60fps Canvas + 3D Orbital Bubble loop
+  React.useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const ctx = canvas.getContext("2d")
+    if (!ctx) return
+
+    let rafId = 0
+    let lastTs = performance.now()
+    let elapsed = 0
+
+    const resize = () => {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2)
+      const w = window.innerWidth
+      const h = window.innerHeight
+      canvas.width = Math.round(w * dpr)
+      canvas.height = Math.round(h * dpr)
+      canvas.style.width = `${w}px`
+      canvas.style.height = `${h}px`
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    }
+    resize()
+    window.addEventListener("resize", resize)
+
+    const render = (now: number) => {
+      const dt = Math.min(0.05, (now - lastTs) / 1000)
+      lastTs = now
+
+      const isDark = darkRef.current
+      const isPaused = pausedRef.current
+      const modalOpen = activePageRef.current !== null
+      const isDragging = dragStateRef.current.active
+      const isHovering = hoveredRef.current !== null
+
+      // Smooth time & orbital rotation
+      const timeScale = modalOpen ? 0.25 : 1
+      elapsed += dt * timeScale
+
+      if (!isDragging) {
+        // Apply drag inertia decay (horizontal spin + vertical tilt)
+        if (Math.abs(velocityRef.current) > 0.0001) {
+          ringAngleRef.current += velocityRef.current * dt
+          velocityRef.current *= Math.pow(0.06, dt)
+        }
+        if (Math.abs(tiltVelRef.current) > 0.0001) {
+          const nextTilt = tiltXRef.current + tiltVelRef.current * dt
+          if (nextTilt < MIN_TILT_X || nextTilt > MAX_TILT_X) {
+            tiltXRef.current = Math.max(MIN_TILT_X, Math.min(MAX_TILT_X, nextTilt))
+            tiltVelRef.current = 0
+          } else {
+            tiltXRef.current = nextTilt
+            tiltVelRef.current *= Math.pow(0.04, dt)
+          }
+        }
+        // Gentle automatic orbital revolution (slows to a gentle stop when hovering a bubble)
+        if (!isPaused && !modalOpen) {
+          const baseSpeed = isHovering ? 0.008 : 0.075
+          ringAngleRef.current += baseSpeed * dt
+        }
+      }
+
+      const cosX = Math.cos(tiltXRef.current)
+      const sinX = Math.sin(tiltXRef.current)
+
+      const w = window.innerWidth
+      const h = window.innerHeight
+      const cx = w * 0.5
+      const cy = h * 0.50
+      // Dynamically fit both width and height when user tilts the ring vertically
+      const maxRxByHeight = (h * 0.38) / Math.max(0.32, Math.abs(sinX))
+      const ringRx = Math.min(w * 0.355, maxRxByHeight, 515)
+      const ringRz = ringRx * 0.92
+      const bubbleOrbitFactor = w < 768 ? 0.96 : 1.02
+
+      // 1. Background Atmosphere
+      ctx.globalCompositeOperation = "source-over"
+      if (isDark) {
+        const bgGrad = ctx.createRadialGradient(cx, cy, 40, cx, cy, Math.max(w, h) * 0.78)
+        bgGrad.addColorStop(0, "#090c18")
+        bgGrad.addColorStop(0.55, "#050710")
+        bgGrad.addColorStop(1, "#020308")
+        ctx.fillStyle = bgGrad
+        ctx.fillRect(0, 0, w, h)
+
+        // Subtle cosmic violet/indigo nebula clouds (top-left & bottom-right, matching reference)
+        const neb1 = ctx.createRadialGradient(w * 0.1, h * 0.12, 10, w * 0.1, h * 0.12, w * 0.34)
+        neb1.addColorStop(0, "rgba(116, 58, 213, 0.17)")
+        neb1.addColorStop(0.5, "rgba(56, 38, 128, 0.07)")
+        neb1.addColorStop(1, "rgba(0, 0, 0, 0)")
+        ctx.fillStyle = neb1
+        ctx.fillRect(0, 0, w, h)
+
+        const neb2 = ctx.createRadialGradient(w * 0.88, h * 0.88, 10, w * 0.88, h * 0.88, w * 0.42)
+        neb2.addColorStop(0, "rgba(98, 66, 232, 0.22)")
+        neb2.addColorStop(0.45, "rgba(44, 62, 178, 0.10)")
+        neb2.addColorStop(1, "rgba(0, 0, 0, 0)")
+        ctx.fillStyle = neb2
+        ctx.fillRect(0, 0, w, h)
+
+        // Distant twinkling starfield
+        for (const star of starsRef.current) {
+          const tw = 0.25 + 0.55 * (0.5 + 0.5 * Math.sin(elapsed * star.speed + star.phase))
+          ctx.fillStyle = `rgba(225, 232, 255, ${tw})`
+          ctx.beginPath()
+          ctx.arc(star.x * w, star.y * h, star.size, 0, Math.PI * 2)
+          ctx.fill()
+        }
+      } else {
+        const bgGrad = ctx.createRadialGradient(cx, cy, 40, cx, cy, Math.max(w, h) * 0.8)
+        bgGrad.addColorStop(0, "#fdfcff")
+        bgGrad.addColorStop(0.5, "#f3f5fb")
+        bgGrad.addColorStop(1, "#e7ecf6")
+        ctx.fillStyle = bgGrad
+        ctx.fillRect(0, 0, w, h)
+
+        // Soft sunlit champagne & lavender pearl mist
+        const mist1 = ctx.createRadialGradient(w * 0.2, h * 0.22, 10, w * 0.2, h * 0.22, w * 0.42)
+        mist1.addColorStop(0, "rgba(246, 206, 134, 0.18)")
+        mist1.addColorStop(1, "rgba(255, 255, 255, 0)")
+        ctx.fillStyle = mist1
+        ctx.fillRect(0, 0, w, h)
+
+        const mist2 = ctx.createRadialGradient(w * 0.82, h * 0.8, 10, w * 0.82, h * 0.8, w * 0.44)
+        mist2.addColorStop(0, "rgba(147, 165, 245, 0.16)")
+        mist2.addColorStop(1, "rgba(255, 255, 255, 0)")
+        ctx.fillStyle = mist2
+        ctx.fillRect(0, 0, w, h)
+      }
+
+      // Helper to evaluate a 3D braided strand point
+      const evalStrand = (strand: Strand, theta: number) => {
+        const t = theta + ringAngleRef.current
+        const wave =
+          Math.sin(theta * strand.freq1 + elapsed * strand.speed + strand.phase) * strand.ampR +
+          Math.cos(theta * strand.freq2 - elapsed * strand.speed * 0.6) * (strand.ampR * 0.42)
+        const rX = ringRx + wave
+        const rZ = ringRz + wave * 0.9
+        const yOff =
+          Math.cos(theta * strand.freq1 + elapsed * strand.speed * 0.9 + strand.phase) * strand.ampY
+        return project3D(Math.cos(t) * rX, yOff, Math.sin(t) * rZ, cx, cy, cosX, sinX)
+      }
+
+      // Draw braided strands (pass: "back" for pz >= 0, "front" for pz < 0)
+      const drawStrands = (pass: "back" | "front") => {
+        ctx.save()
+        ctx.globalCompositeOperation = isDark ? "lighter" : "source-over"
+        ctx.lineCap = "round"
+
+        const segments = 96
+        const step = (Math.PI * 2) / segments
+
+        // Soft glowing core ribbon under the foreground/background strands
+        ctx.beginPath()
+        let started = false
+        for (let s = 0; s <= segments; s++) {
+          const theta = s * step
+          const t = theta + ringAngleRef.current
+          const p = project3D(Math.cos(t) * ringRx, 0, Math.sin(t) * ringRz, cx, cy, cosX, sinX)
+          const inPass = pass === "back" ? p.pz >= 0 : p.pz < 0
+          if (inPass) {
+            if (!started) {
+              ctx.moveTo(p.sx, p.sy)
+              started = true
+            } else {
+              ctx.lineTo(p.sx, p.sy)
+            }
+          } else {
+            started = false
+          }
+        }
+        ctx.strokeStyle = isDark
+          ? pass === "front"
+            ? "rgba(255, 194, 96, 0.22)"
+            : "rgba(186, 165, 255, 0.08)"
+          : pass === "front"
+            ? "rgba(206, 152, 56, 0.20)"
+            : "rgba(148, 163, 210, 0.12)"
+        ctx.lineWidth = pass === "front" ? 26 : 14
+        ctx.filter = "blur(10px)"
+        ctx.stroke()
+        ctx.filter = "none"
+
+        for (const strand of strandsRef.current) {
+          ctx.beginPath()
+          let penDown = false
+          for (let s = 0; s <= segments; s++) {
+            const theta = s * step
+            const p = evalStrand(strand, theta)
+            const inPass = pass === "back" ? p.pz >= -12 : p.pz <= 12
+            if (inPass) {
+              if (!penDown) {
+                ctx.moveTo(p.sx, p.sy)
+                penDown = true
+              } else {
+                ctx.lineTo(p.sx, p.sy)
+              }
+            } else {
+              penDown = false
+            }
+          }
+          const depthBoost = pass === "front" ? 1.18 : 0.48
+          ctx.strokeStyle = strandColor(strand.hueType, isDark, strand.alpha * depthBoost)
+          ctx.lineWidth = strand.width * (pass === "front" ? 1.25 : 0.8)
+          ctx.stroke()
+        }
+        ctx.restore()
+      }
+
+      // Draw subtle Loki-style organic time branch tendrils sprouting off the ring
+      const drawTimeBranches = () => {
+        ctx.save()
+        ctx.globalCompositeOperation = isDark ? "lighter" : "source-over"
+        const branchAngles = [0.4, 1.35, 2.45, 3.6, 4.9, 5.75]
+        branchAngles.forEach((baseA, idx) => {
+          const t = baseA + ringAngleRef.current
+          const dir = idx % 2 === 0 ? 1 : -1
+          const root = project3D(Math.cos(t) * ringRx, 0, Math.sin(t) * ringRz, cx, cy, cosX, sinX)
+          const midA = t + 0.12 * dir
+          const tipA = t + 0.28 * dir
+          const mid = project3D(
+            Math.cos(midA) * (ringRx * 1.14),
+            dir * 18,
+            Math.sin(midA) * (ringRz * 1.14),
+            cx,
+            cy,
+            cosX,
+            sinX
+          )
+          const tip = project3D(
+            Math.cos(tipA) * (ringRx * 1.24),
+            dir * 38,
+            Math.sin(tipA) * (ringRz * 1.24),
+            cx,
+            cy,
+            cosX,
+            sinX
+          )
+          const grad = ctx.createLinearGradient(root.sx, root.sy, tip.sx, tip.sy)
+          if (idx === 3) {
+            // Warm amber prune branch
+            grad.addColorStop(0, isDark ? "rgba(255, 178, 72, 0.55)" : "rgba(212, 134, 32, 0.5)")
+            grad.addColorStop(1, "rgba(255, 178, 72, 0)")
+          } else {
+            grad.addColorStop(0, isDark ? "rgba(140, 212, 255, 0.42)" : "rgba(104, 138, 224, 0.36)")
+            grad.addColorStop(1, "rgba(140, 212, 255, 0)")
+          }
+          ctx.beginPath()
+          ctx.moveTo(root.sx, root.sy)
+          ctx.quadraticCurveTo(mid.sx, mid.sy, tip.sx, tip.sy)
+          ctx.strokeStyle = grad
+          ctx.lineWidth = 1.25 * root.scale
+          ctx.stroke()
+        })
+        ctx.restore()
+      }
+
+      // Draw orbiting luminous particles
+      const drawParticles = (pass: "back" | "front") => {
+        ctx.save()
+        ctx.globalCompositeOperation = isDark ? "lighter" : "source-over"
+        const strands = strandsRef.current
+        for (const pt of particlesRef.current) {
+          if (!isPaused) {
+            pt.angle += pt.speed * dt * timeScale
+          }
+          const strand = strands[pt.strandIdx]
+          const theta = pt.angle
+          const t = theta + ringAngleRef.current
+          const wave =
+            Math.sin(theta * strand.freq1 + elapsed * strand.speed + strand.phase) * strand.ampR
+          const rX = ringRx + wave + pt.radialJitter
+          const rZ = ringRz + (wave + pt.radialJitter) * 0.9
+          const yOff =
+            Math.cos(theta * strand.freq1 + elapsed * strand.speed * 0.9 + strand.phase) *
+              strand.ampY +
+            pt.yJitter
+          const p = project3D(Math.cos(t) * rX, yOff, Math.sin(t) * rZ, cx, cy, cosX, sinX)
+          const inPass = pass === "back" ? p.pz >= 0 : p.pz < 0
+          if (!inPass) continue
+
+          const depthNorm = Math.max(0.2, Math.min(1, (ringRz - p.pz) / (ringRz * 2)))
+          const twinkle = 0.55 + 0.45 * Math.sin(elapsed * 2.8 + pt.twinklePhase)
+          const radius = pt.size * p.scale * (0.65 + depthNorm * 0.85)
+          const alpha = (0.3 + depthNorm * 0.7) * twinkle
+
+          // Outer halo for larger foreground sparks
+          if (pass === "front" && radius > 1.45) {
+            ctx.fillStyle = strandColor(pt.hueType, isDark, alpha * 0.28)
+            ctx.beginPath()
+            ctx.arc(p.sx, p.sy, radius * 3.1, 0, Math.PI * 2)
+            ctx.fill()
+          }
+          ctx.fillStyle = strandColor(pt.hueType, isDark, alpha)
+          ctx.beginPath()
+          ctx.arc(p.sx, p.sy, radius, 0, Math.PI * 2)
+          ctx.fill()
+        }
+        ctx.restore()
+      }
+
+      // Compute 3D positions for all 10 orbiting bubbles
+      const positions = bubblePosRef.current
+      const count = TIMELINE_NODES.length
+      for (let i = 0; i < count; i++) {
+        const baseAngle = (i / count) * Math.PI * 2
+        const t = baseAngle + ringAngleRef.current
+        // Gentle vertical breathing bob
+        const bob = Math.sin(elapsed * 1.15 + i * 0.9) * 5.5
+        const p = project3D(
+          Math.cos(t) * (ringRx * bubbleOrbitFactor),
+          bob - 10,
+          Math.sin(t) * (ringRz * bubbleOrbitFactor),
+          cx,
+          cy,
+          cosX,
+          sinX
+        )
+        const anchor = project3D(Math.cos(t) * ringRx, 0, Math.sin(t) * ringRz, cx, cy, cosX, sinX)
+        const depthNorm = Math.max(0, Math.min(1, (ringRz - p.pz) / (ringRz * 2)))
+        positions[i] = {
+          x: p.sx,
+          y: p.sy,
+          z: p.pz,
+          scale: 0.78 + depthNorm * 0.28,
+          depthNorm,
+          anchorX: anchor.sx,
+          anchorY: anchor.sy,
+        }
+      }
+
+      // Render back half of Sacred Timeline
+      drawStrands("back")
+      drawParticles("back")
+      drawTimeBranches()
+
+      // Draw subtle tethers from ring to each bubble + hover upstream/downstream relationship arcs
+      ctx.save()
+      ctx.globalCompositeOperation = isDark ? "lighter" : "source-over"
+      const hovered = hoveredRef.current
+      for (let i = 0; i < count; i++) {
+        const node = TIMELINE_NODES[i]
+        const bp = positions[i]
+        const isHi = hovered === node.id
+        ctx.beginPath()
+        ctx.moveTo(bp.anchorX, bp.anchorY)
+        ctx.lineTo(bp.x, bp.y)
+        ctx.strokeStyle = isDark
+          ? `rgba(255, 214, 140, ${isHi ? 0.7 : 0.18 + bp.depthNorm * 0.16})`
+          : `rgba(196, 138, 42, ${isHi ? 0.65 : 0.16 + bp.depthNorm * 0.15})`
+        ctx.lineWidth = isHi ? 1.8 : 1
+        ctx.stroke()
+      }
+
+      if (hovered) {
+        const meta = NODE_BY_ID[hovered]
+        const fromIdx = TIMELINE_NODES.findIndex((n) => n.id === hovered)
+        const fromPos = positions[fromIdx]
+        const drawRelArc = (targetId: PageId, kind: "up" | "down" | "rel") => {
+          const toIdx = TIMELINE_NODES.findIndex((n) => n.id === targetId)
+          if (toIdx < 0) return
+          const toPos = positions[toIdx]
+          const midX = (fromPos.x + toPos.x) * 0.5 + (cx - (fromPos.x + toPos.x) * 0.5) * 0.25
+          const midY = (fromPos.y + toPos.y) * 0.5 + (cy - (fromPos.y + toPos.y) * 0.5) * 0.25
+          ctx.beginPath()
+          ctx.moveTo(fromPos.x, fromPos.y)
+          ctx.quadraticCurveTo(midX, midY, toPos.x, toPos.y)
+          ctx.setLineDash(kind === "rel" ? [4, 5] : [])
+          ctx.strokeStyle =
+            kind === "down"
+              ? isDark
+                ? "rgba(255, 206, 110, 0.72)"
+                : "rgba(202, 134, 24, 0.72)"
+              : kind === "up"
+                ? isDark
+                  ? "rgba(125, 211, 252, 0.68)"
+                  : "rgba(38, 132, 204, 0.65)"
+                : isDark
+                  ? "rgba(182, 148, 255, 0.48)"
+                  : "rgba(124, 96, 212, 0.45)"
+          ctx.lineWidth = kind === "rel" ? 1.2 : 2
+          ctx.stroke()
+          ctx.setLineDash([])
+
+          // Traveling directional energy bead along the relationship curve
+          const u = (elapsed * 0.55) % 1
+          const tBead = kind === "up" ? 1 - u : u
+          const inv = 1 - tBead
+          const bx = inv * inv * fromPos.x + 2 * inv * tBead * midX + tBead * tBead * toPos.x
+          const by = inv * inv * fromPos.y + 2 * inv * tBead * midY + tBead * tBead * toPos.y
+          ctx.fillStyle = isDark ? "rgba(255, 246, 218, 0.95)" : "rgba(196, 128, 20, 0.95)"
+          ctx.beginPath()
+          ctx.arc(bx, by, 3, 0, Math.PI * 2)
+          ctx.fill()
+        }
+        meta.upstream.forEach((id) => drawRelArc(id, "up"))
+        meta.downstream.forEach((id) => drawRelArc(id, "down"))
+        meta.related.forEach((id) => drawRelArc(id, "rel"))
+      }
+      ctx.restore()
+
+      // Render front half of Sacred Timeline (sweeping brightly across foreground)
+      drawStrands("front")
+      drawParticles("front")
+
+      // Update DOM transforms of the 10 orbiting bubbles directly for zero-lag 60fps
+      for (let i = 0; i < count; i++) {
+        const el = bubbleRefs.current[i]
+        if (!el) continue
+        const bp = positions[i]
+        const node = TIMELINE_NODES[i]
+        const isHov = hovered === node.id
+        const scale = isHov ? bp.scale * 1.14 : bp.scale
+        el.style.transform = `translate3d(${bp.x}px, ${bp.y}px, 0) translate(-50%, -50%) scale(${scale.toFixed(3)})`
+        el.style.zIndex = String(isHov ? 40 : Math.round(10 + bp.depthNorm * 20))
+      }
+
+      rafId = requestAnimationFrame(render)
+    }
+
+    rafId = requestAnimationFrame(render)
+    return () => {
+      cancelAnimationFrame(rafId)
+      window.removeEventListener("resize", resize)
+    }
+  }, [])
+
+  // Pointer 2-axis 3D drag handlers (horizontal = spin ring, vertical = tilt pitch)
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (activePage) return
+    // Allow dragging from anywhere except bottom-right micro-controls
+    if ((e.target as HTMLElement).closest("[data-timeline-control]")) return
+    dragStateRef.current = {
+      active: true,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      lastX: e.clientX,
+      lastY: e.clientY,
+      moved: 0,
+      lastTime: performance.now(),
+    }
+    velocityRef.current = 0
+    tiltVelRef.current = 0
+    setDragging(true)
+  }
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const ds = dragStateRef.current
+    if (!ds.active || ds.pointerId !== e.pointerId) return
+    const now = performance.now()
+    const dx = e.clientX - ds.lastX
+    const dy = e.clientY - ds.lastY
+    const dt = Math.max(0.008, (now - ds.lastTime) / 1000)
+    ds.moved += Math.hypot(dx, dy)
+    ds.lastX = e.clientX
+    ds.lastY = e.clientY
+    ds.lastTime = now
+
+    const dAngle = dx * 0.0048
+    ringAngleRef.current += dAngle
+    velocityRef.current = dAngle / dt
+
+    const dTilt = dy * 0.0038
+    tiltXRef.current = Math.max(MIN_TILT_X, Math.min(MAX_TILT_X, tiltXRef.current + dTilt))
+    tiltVelRef.current = dTilt / dt
+  }
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const ds = dragStateRef.current
+    if (!ds.active || ds.pointerId !== e.pointerId) return
+    ds.active = false
+    setDragging(false)
+  }
+
+  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (activePage) return
+    const delta = (Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY) * 0.0012
+    ringAngleRef.current += delta
+  }
+
+  const handleBubbleClick = (id: PageId, idx: number) => {
+    // Ignore click if user just dragged the ring
+    if (dragStateRef.current.moved > 8) return
+    const bp = bubblePosRef.current[idx]
+    onSelectPage(id, {
+      x: bp ? bp.x : window.innerWidth * 0.5,
+      y: bp ? bp.y : window.innerHeight * 0.5,
+    })
+  }
+
+  return (
+    <div
+      className={cn(
+        "fixed inset-0 overflow-hidden select-none touch-none",
+        dragging ? "cursor-grabbing" : "cursor-grab"
+      )}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerUp}
+      onWheel={handleWheel}
+    >
+      {/* 3D Tilted Sacred Timeline Canvas */}
+      <canvas
+        ref={canvasRef}
+        className={cn(
+          "pointer-events-none fixed inset-0 transition-[filter,transform] duration-500 ease-out",
+          activePage && "scale-[1.03] blur-[10px] brightness-75"
+        )}
+      />
+
+      {/* 10 Equal-Sized Orbiting Magical Optical-Glass Bubbles */}
+      <div
+        className={cn(
+          "pointer-events-none fixed inset-0 transition-[opacity,filter] duration-500",
+          activePage && "opacity-35 blur-[8px]"
+        )}
+      >
+        {TIMELINE_NODES.map((node, idx) => {
+          const Icon = node.icon
+          const status = getNodeStatus(node.id, state)
+          const isHovered = hoveredId === node.id
+          const isDimmed = Boolean(relatedSet && !relatedSet.has(node.id))
+          const isRelated = Boolean(relatedSet && relatedSet.has(node.id) && !isHovered)
+          const isActive = status.tone === "active"
+          const isWarn = status.tone === "warn"
+
+          return (
+            <button
+              key={node.id}
+              ref={(el) => {
+                bubbleRefs.current[idx] = el
+              }}
+              type="button"
+              onMouseEnter={() => setHoveredId(node.id)}
+              onMouseLeave={() => setHoveredId((prev) => (prev === node.id ? null : prev))}
+              onClick={() => handleBubbleClick(node.id, idx)}
+              className={cn(
+                "pointer-events-auto absolute left-0 top-0 flex size-[104px] sm:size-[114px] flex-col items-center justify-center rounded-full text-center cursor-pointer",
+                "transition-[opacity,box-shadow,border-color,background-color] duration-300 will-change-transform",
+                // Luminous optical-glass bubble shell harmonized with Sacred Timeline palette
+                "timeline-bubble",
+                node.accent === "cyan" && "timeline-bubble-cyan",
+                node.accent === "violet" && "timeline-bubble-violet",
+                node.accent === "amber" && "timeline-bubble-amber",
+                isActive && "timeline-bubble-active",
+                isWarn && "timeline-bubble-warn",
+                isHovered && "timeline-bubble-hover",
+                isRelated && "timeline-bubble-related",
+                isDimmed && "opacity-35"
+              )}
+              aria-label={`${node.label} - ${status.text}`}
+            >
+              {/* Subtle specular glass arc highlight */}
+              <span className="pointer-events-none absolute inset-[2px] rounded-full timeline-bubble-rim" />
+
+              <Icon
+                className={cn(
+                  "relative z-10 size-5 stroke-[1.65] transition-transform duration-300",
+                  isActive
+                    ? "text-amber-700 dark:text-amber-100"
+                    : isWarn
+                      ? "text-amber-700 dark:text-amber-200"
+                      : node.accent === "cyan"
+                        ? "text-sky-700 dark:text-sky-100"
+                        : node.accent === "violet"
+                          ? "text-violet-700 dark:text-violet-100"
+                          : "text-amber-800 dark:text-amber-100",
+                  isHovered && "scale-110"
+                )}
+              />
+              <span className="relative z-10 mt-1.5 text-[13px] font-semibold tracking-tight text-slate-800 dark:text-[#fff9ec] drop-shadow-[0_1px_6px_rgba(0,0,0,0.45)] dark:drop-shadow-[0_1px_8px_rgba(0,0,0,0.65)] leading-none">
+                {node.label}
+              </span>
+              <span
+                className={cn(
+                  "relative z-10 mt-1 max-w-[88px] truncate text-[10.5px] leading-none",
+                  isActive
+                    ? "text-amber-800 dark:text-amber-100 font-medium"
+                    : isWarn
+                      ? "text-amber-700 dark:text-amber-200"
+                      : "text-slate-600 dark:text-amber-100/80"
+                )}
+              >
+                {status.text}
+              </span>
+            </button>
+          )
+        })}
+      </div>
+
+      {/* Ultra-Minimal Floating Micro-Controls (Bottom-Right Corner Only) */}
+      <div
+        data-timeline-control
+        className={cn(
+          "fixed bottom-6 right-6 z-30 flex items-center gap-1 rounded-full p-1.5 backdrop-blur-xl transition-all duration-300",
+          "border border-slate-900/10 bg-white/75 shadow-[0_8px_30px_rgba(15,23,42,0.08)]",
+          "dark:border-white/12 dark:bg-[#0d1222]/75 dark:shadow-[0_10px_34px_rgba(0,0,0,0.48)]",
+          activePage && "opacity-0 pointer-events-none translate-y-2"
+        )}
+      >
+        <button
+          type="button"
+          onClick={onOpenManualShare}
+          title="手动添加光鸭分享"
+          className="grid size-9 place-items-center rounded-full text-slate-700 hover:bg-slate-900/8 dark:text-slate-200 dark:hover:bg-white/10 transition-colors cursor-pointer"
+        >
+          <Plus className="size-4" />
+        </button>
+        <button
+          type="button"
+          onClick={() => setPaused((v) => !v)}
+          title={paused ? "恢复时间线公转" : "暂停时间线公转"}
+          className={cn(
+            "grid size-9 place-items-center rounded-full transition-colors cursor-pointer",
+            paused
+              ? "bg-amber-500/15 text-amber-600 dark:bg-amber-400/20 dark:text-amber-200"
+              : "text-slate-700 hover:bg-slate-900/8 dark:text-slate-200 dark:hover:bg-white/10"
+          )}
+        >
+          {paused ? <Play className="size-4" /> : <Pause className="size-4" />}
+        </button>
+        <button
+          type="button"
+          onClick={onToggleTheme}
+          title={dark ? "切换到浅色珍珠母贝主题" : "切换到深色神圣时间线主题"}
+          className="grid size-9 place-items-center rounded-full text-slate-700 hover:bg-slate-900/8 dark:text-slate-200 dark:hover:bg-white/10 transition-colors cursor-pointer"
+        >
+          {dark ? <Sun className="size-4" /> : <Moon className="size-4" />}
+        </button>
+      </div>
+    </div>
+  )
+}

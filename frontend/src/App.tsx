@@ -1,7 +1,9 @@
 import * as React from "react"
 import { Toaster, toast } from "@/components/ui/toaster"
 import { api } from "@/lib/api"
-import { AppShell, type PageId } from "@/components/AppShell"
+import { type PageId } from "@/lib/timeline-nodes"
+import { SacredTimelineStage } from "@/components/SacredTimelineStage"
+import { FloatingWorkspace } from "@/components/FloatingWorkspace"
 import { Sheet } from "@/components/ui/sheet"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -29,16 +31,23 @@ const VALID_PAGES = new Set<PageId>([
   "media",
 ])
 
-function readHashPage(hash: string): PageId {
+function readHashPage(hash: string): PageId | null {
+  if (!hash || hash === "#" || hash === "#home") return null
   if (hash.startsWith("#organizer/")) return "organizer"
   if (hash.startsWith("#strm/")) return "strm"
   const h = hash.replace(/^#/, "") as PageId
-  return VALID_PAGES.has(h) ? h : "overview"
+  return VALID_PAGES.has(h) ? h : null
 }
 
 export function App() {
   const [route, setRoute] = React.useState(() => window.location.hash)
   const page = readHashPage(route)
+  const [bloomOrigin, setBloomOrigin] = React.useState<{ x: number; y: number } | null>(null)
+  const [dark, setDark] = React.useState(() => {
+    const saved = localStorage.getItem("yamm-theme")
+    return saved ? saved === "dark" : true
+  })
+
   const [jobFilter, setJobFilter] = React.useState<string>("all")
   const [state, setState] = React.useState<any>(null)
   const stateSeqRef = React.useRef(0)
@@ -47,6 +56,12 @@ export function App() {
   const [manualOpen, setManualOpen] = React.useState(false)
   const [manualLink, setManualLink] = React.useState("")
   const [manualSubmitting, setManualSubmitting] = React.useState(false)
+
+  React.useEffect(() => {
+    document.documentElement.classList.toggle("dark", dark)
+    document.documentElement.removeAttribute("data-skin")
+    localStorage.setItem("yamm-theme", dark ? "dark" : "light")
+  }, [dark])
 
   const loadState = React.useCallback(async (): Promise<boolean> => {
     const seq = ++stateSeqRef.current
@@ -119,11 +134,20 @@ export function App() {
     return () => window.removeEventListener("hashchange", onHash)
   }, [])
 
-  const navigate = (nextPage: PageId, nextJobFilter?: string) => {
-    if (nextJobFilter) setJobFilter(nextJobFilter)
-    window.location.hash = nextPage
-    setRoute(window.location.hash)
-  }
+  const navigate = React.useCallback(
+    (nextPage: PageId, nextJobFilter?: string, origin?: { x: number; y: number }) => {
+      if (nextJobFilter) setJobFilter(nextJobFilter)
+      if (origin) setBloomOrigin(origin)
+      window.location.hash = nextPage
+      setRoute(window.location.hash)
+    },
+    []
+  )
+
+  const closeWorkspace = React.useCallback(() => {
+    window.history.replaceState(null, "", window.location.pathname + window.location.search)
+    setRoute("")
+  }, [])
 
   const submitManualShare = async () => {
     if (!manualLink.trim() || manualSubmitting) return
@@ -150,21 +174,44 @@ export function App() {
 
   return (
     <>
-      <AppShell
-        page={page}
-        onPageChange={(p) => navigate(p)}
+      <SacredTimelineStage
+        activePage={page}
         state={state}
+        dark={dark}
+        onToggleTheme={() => setDark((d) => !d)}
+        onSelectPage={(nextPage, origin) => navigate(nextPage, undefined, origin)}
+        onOpenManualShare={() => setManualOpen(true)}
+      />
+
+      <FloatingWorkspace
+        page={page}
+        origin={bloomOrigin}
+        state={state}
+        dark={dark}
+        onToggleTheme={() => setDark((d) => !d)}
+        onSelectPage={(nextPage) => navigate(nextPage)}
+        onClose={closeWorkspace}
         onOpenManualShare={() => setManualOpen(true)}
       >
         {state?.cloud?.expired && (
-          <div role="alert" className="mb-4 rounded-xl border border-red-300 bg-red-50 p-4 text-sm text-red-900">
+          <div
+            role="alert"
+            className="mb-4 rounded-xl border border-red-400/40 bg-red-500/10 p-4 text-sm text-red-700 dark:text-red-200"
+          >
             光鸭授权已失效。播放时将尝试 CD2 取链，转存和原生清理仍需重新授权。
-            <a className="ml-2 font-medium underline" href="#cloud">重新扫码</a>
-            <p className="mt-1">原账号验证通过后自动恢复排队转存，无需重新保存原生取链设置。</p>
+            <a className="ml-2 font-medium underline" href="#cloud">
+              重新扫码
+            </a>
+            <p className="mt-1 opacity-90">
+              原账号验证通过后自动恢复排队转存，无需重新保存原生取链设置。
+            </p>
           </div>
         )}
         {state?.cloud?.path_error && (
-          <div role="alert" className="mb-4 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900">
+          <div
+            role="alert"
+            className="mb-4 rounded-xl border border-amber-400/40 bg-amber-500/10 p-4 text-sm text-amber-800 dark:text-amber-200"
+          >
             最近一次额外目录查询失败。{state.cloud.path_error}。请先检查 CD2 中的光鸭挂载是否需要重新登录，再核对 NovaEmby 调用令牌和 FindFileByPath 权限。
           </div>
         )}
@@ -172,7 +219,7 @@ export function App() {
           <OverviewPage
             state={state}
             onRefresh={loadState}
-            onNavigate={navigate}
+            onNavigate={(p, f) => navigate(p, f)}
             onOpenManualShare={() => setManualOpen(true)}
           />
         )}
@@ -192,7 +239,7 @@ export function App() {
           />
         )}
         {page === "media" && <MediaPage />}
-      </AppShell>
+      </FloatingWorkspace>
 
       <Sheet
         open={manualOpen}
