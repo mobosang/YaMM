@@ -484,6 +484,29 @@ class OMCache:
         media_type = 'image/png' if data.startswith(b'\x89PNG\r\n\x1a\n') else 'image/jpeg'
         return data, media_type
 
+    def random_poster_refs(self, limit: int = 24) -> list[dict]:
+        """Return up to `limit` distinct random entries that have a locally cached poster."""
+        limit = max(1, min(int(limit or 24), 96))
+        rows = self.db.execute(
+            """SELECT sha1, tmdb_id, media_name FROM (
+                   SELECT sha1, tmdb_id, media_name
+                   FROM om_entries
+                   WHERE instr(assets, '"poster"') > 0
+                   GROUP BY COALESCE(NULLIF(tmdb_id, 0), sha1)
+               )
+               ORDER BY RANDOM()
+               LIMIT ?""",
+            (limit,),
+        ).fetchall()
+        return [
+            {
+                'sha1': row['sha1'] or '',
+                'tmdb_id': row['tmdb_id'] if isinstance(row['tmdb_id'], int) and row['tmdb_id'] > 0 else None,
+                'title': row['media_name'] or '',
+            }
+            for row in rows
+        ]
+
     def read_blob(self, digest, *, verify=False):
         if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
             return None

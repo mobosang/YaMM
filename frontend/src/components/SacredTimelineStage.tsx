@@ -1,5 +1,5 @@
 import * as React from "react"
-import { Plus, Pause, Play, Sun, Moon } from "lucide-react"
+import { Plus, Pause, Play, Sun, Moon, Image as ImageIcon, Sparkles } from "lucide-react"
 import { cn } from "@/lib/utils"
 import {
   TIMELINE_NODES,
@@ -12,6 +12,9 @@ interface SacredTimelineStageProps {
   activePage: PageId | null
   state: any
   dark: boolean
+  posterWallActive?: boolean
+  posterWallOpen?: boolean
+  onTogglePosterWall?: () => void
   onToggleTheme: () => void
   onSelectPage: (page: PageId, origin: { x: number; y: number }) => void
   onOpenManualShare: () => void
@@ -191,6 +194,9 @@ export function SacredTimelineStage({
   activePage,
   state,
   dark,
+  posterWallActive = false,
+  posterWallOpen = false,
+  onTogglePosterWall,
   onToggleTheme,
   onSelectPage,
   onOpenManualShare,
@@ -199,6 +205,14 @@ export function SacredTimelineStage({
   const bubbleRefs = React.useRef<(HTMLButtonElement | null)[]>([])
 
   const [paused, setPaused] = React.useState(false)
+  const [branchEnabled, setBranchEnabled] = React.useState(() => {
+    try {
+      const saved = localStorage.getItem("yamm-cursor-branch-v1")
+      return saved ? saved === "1" : true
+    } catch {
+      return true
+    }
+  })
   const [hoveredId, setHoveredId] = React.useState<PageId | null>(null)
   const [dragging, setDragging] = React.useState(false)
 
@@ -211,8 +225,10 @@ export function SacredTimelineStage({
   const portalProgressRef = React.useRef(activePage ? 1 : 0)
   const hoveredRef = React.useRef<PageId | null>(null)
   const pausedRef = React.useRef(false)
+  const branchEnabledRef = React.useRef(branchEnabled)
   const activePageRef = React.useRef<PageId | null>(activePage)
   const darkRef = React.useRef(dark)
+  const posterWallActiveRef = React.useRef(posterWallActive)
   const dragStateRef = React.useRef<{
     active: boolean
     pointerId: number
@@ -227,6 +243,28 @@ export function SacredTimelineStage({
   const strandsRef = React.useRef<Strand[]>(createStrands())
   const particlesRef = React.useRef<Particle[]>(createParticles(20))
   const starsRef = React.useRef<Star[]>(createStars())
+  const mouseRef = React.useRef<{ active: boolean; x: number; y: number }>({
+    active: false,
+    x: 0,
+    y: 0,
+  })
+  const branchAnimRef = React.useRef<{
+    initialized: boolean
+    sourceIdx: number
+    growth: number
+    rootX: number
+    rootY: number
+    tipX: number
+    tipY: number
+  }>({
+    initialized: false,
+    sourceIdx: -1,
+    growth: 0,
+    rootX: 0,
+    rootY: 0,
+    tipX: 0,
+    tipY: 0,
+  })
   const bubblePosRef = React.useRef<BubblePos[]>(
     TIMELINE_NODES.map(() => ({
       x: 0,
@@ -248,12 +286,25 @@ export function SacredTimelineStage({
   }, [paused])
 
   React.useEffect(() => {
+    branchEnabledRef.current = branchEnabled
+    try {
+      localStorage.setItem("yamm-cursor-branch-v1", branchEnabled ? "1" : "0")
+    } catch {
+      // ignore
+    }
+  }, [branchEnabled])
+
+  React.useEffect(() => {
     activePageRef.current = activePage
   }, [activePage])
 
   React.useEffect(() => {
     darkRef.current = dark
   }, [dark])
+
+  React.useEffect(() => {
+    posterWallActiveRef.current = posterWallActive
+  }, [posterWallActive])
 
   // Related nodes set for hover highlight
   const relatedSet = React.useMemo(() => {
@@ -286,6 +337,18 @@ export function SacredTimelineStage({
     }
     resize()
     window.addEventListener("resize", resize)
+
+    const onWindowPointerMove = (e: PointerEvent) => {
+      mouseRef.current.active = true
+      mouseRef.current.x = e.clientX
+      mouseRef.current.y = e.clientY
+    }
+    const onWindowPointerLeave = () => {
+      mouseRef.current.active = false
+    }
+    window.addEventListener("pointermove", onWindowPointerMove, { passive: true })
+    window.addEventListener("pointerleave", onWindowPointerLeave)
+    window.addEventListener("blur", onWindowPointerLeave)
 
     const render = (now: number) => {
       const dt = Math.min(0.05, (now - lastTs) / 1000)
@@ -327,10 +390,10 @@ export function SacredTimelineStage({
             tiltVelRef.current *= Math.pow(0.04, dt)
           }
         }
-        // Continuous orbital revolution on both home ring and top-down portal border
+        // Continuous orbital revolution on both home ring and top-down portal border (pauses smoothly when hovering a bubble so clicking never misses)
         if (!isPaused) {
-          const homeSpeed = isHovering ? 0.008 : 0.075
-          const portalSpeed = isHovering ? 0.008 : 0.045
+          const homeSpeed = isHovering ? 0 : 0.075
+          const portalSpeed = isHovering ? 0 : 0.045
           const baseSpeed = homeSpeed * (1 - easedT) + portalSpeed * easedT
           ringAngleRef.current += baseSpeed * dt
         }
@@ -356,13 +419,24 @@ export function SacredTimelineStage({
       const ringRx = homeRx * (1 - easedT) + portalR * easedT
       const ringRz = homeRz * (1 - easedT) + portalR * easedT
       const homeOrbitFactor = w < 768 ? 0.96 : 1.02
-      const bubbleOrbitFactor = homeOrbitFactor * (1 - easedT) + 1.012 * easedT
+      const bubbleOrbitFactor = homeOrbitFactor * (1 - easedT) + 1.052 * easedT
       const strandSpread = 1 - easedT * 0.54
       const ySpread = 1 - easedT * 0.84
 
-      // 1. Background Atmosphere
+      // 1. Background Atmosphere (transparent when flat Poster Wall is active so posters shine right behind the Sacred Timeline ring)
       ctx.globalCompositeOperation = "source-over"
-      if (isDark) {
+      if (posterWallActiveRef.current) {
+        ctx.clearRect(0, 0, w, h)
+        if (isDark) {
+          for (const star of starsRef.current) {
+            const tw = 0.18 + 0.42 * (0.5 + 0.5 * Math.sin(elapsed * star.speed + star.phase))
+            ctx.fillStyle = `rgba(255, 240, 210, ${tw})`
+            ctx.beginPath()
+            ctx.arc(star.x * w, star.y * h, star.size, 0, Math.PI * 2)
+            ctx.fill()
+          }
+        }
+      } else if (isDark) {
         const bgGrad = ctx.createRadialGradient(cx, cy, 40, cx, cy, Math.max(w, h) * 0.78)
         bgGrad.addColorStop(0, "#090c18")
         bgGrad.addColorStop(0.55, "#050710")
@@ -711,6 +785,200 @@ export function SacredTimelineStage({
       drawStrands("front")
       drawParticles("front")
 
+      // Magnetic Bubble Time-Branch Effect: nearest magic bubble sprouts a wandering luminous time-branch that drifts through space to reach the cursor
+      const mouse = mouseRef.current
+      const ba = branchAnimRef.current
+      let nearestIdx = -1
+      let minD2 = Infinity
+      if (mouse.active) {
+        for (let i = 0; i < count; i++) {
+          const bp = positions[i]
+          const dx = bp.x - mouse.x
+          const dy = bp.y - mouse.y
+          const d2 = dx * dx + dy * dy
+          if (d2 < minD2) {
+            minD2 = d2
+            nearestIdx = i
+          }
+        }
+      }
+
+      const distToBubble = Math.sqrt(minD2)
+      const distFromCenter = mouse.active ? Math.hypot(mouse.x - cx, mouse.y - cy) : 0
+      const shouldAttract =
+        branchEnabledRef.current &&
+        mouse.active &&
+        !isHovering &&
+        nearestIdx >= 0 &&
+        distToBubble > 52 &&
+        distToBubble < Math.min(w, h) * 0.65 &&
+        (!modalOpen || distFromCenter > portalR * 0.90)
+
+      // Compute anchor right on the perimeter of the chosen magic bubble facing the cursor
+      const getBubbleEdgeAnchor = (idx: number, tx: number, ty: number) => {
+        const bp = positions[idx]
+        const dx = tx - bp.x
+        const dy = ty - bp.y
+        const d = Math.max(1, Math.hypot(dx, dy))
+        const bubbleRad = (w < 640 ? 52 : 57) * (bp.scale * (1 - easedT) + 0.62 * easedT)
+        return {
+          x: bp.x + (dx / d) * bubbleRad,
+          y: bp.y + (dy / d) * bubbleRad,
+        }
+      }
+
+      if (shouldAttract) {
+        const anchor = getBubbleEdgeAnchor(nearestIdx, mouse.x, mouse.y)
+        // If starting fresh or switching to a closer bubble, sprout cleanly from that bubble's rim!
+        if (!ba.initialized || ba.sourceIdx !== nearestIdx) {
+          ba.initialized = true
+          ba.sourceIdx = nearestIdx
+          ba.rootX = anchor.x
+          ba.rootY = anchor.y
+          ba.tipX = mouse.x
+          ba.tipY = mouse.y
+          ba.growth = 0
+        } else {
+          // Track the orbiting bubble's edge smoothly while the branch grows
+          ba.rootX = anchor.x
+          ba.rootY = anchor.y
+          ba.tipX += (mouse.x - ba.tipX) * (1 - Math.exp(-3.0 * dt))
+          ba.tipY += (mouse.y - ba.tipY) * (1 - Math.exp(-3.0 * dt))
+        }
+      }
+
+      if (ba.initialized) {
+        const targetGrowth = shouldAttract ? 1 : 0
+        const growthRate = shouldAttract ? 1.45 : 3.6
+        ba.growth += (targetGrowth - ba.growth) * (1 - Math.exp(-growthRate * dt))
+        // Keep root glued to the source bubble even while retracting
+        if (!shouldAttract && ba.sourceIdx >= 0 && ba.sourceIdx < count) {
+          const anchor = getBubbleEdgeAnchor(ba.sourceIdx, ba.tipX, ba.tipY)
+          ba.rootX = anchor.x
+          ba.rootY = anchor.y
+        }
+        if (!shouldAttract && ba.growth < 0.012) {
+          ba.growth = 0
+          ba.initialized = false
+          ba.sourceIdx = -1
+        }
+
+        if (ba.growth > 0.015) {
+          const g = ba.growth
+          const fullVx = ba.tipX - ba.rootX
+          const fullVy = ba.tipY - ba.rootY
+          const fullLen = Math.max(1, Math.hypot(fullVx, fullVy))
+          const nx = -fullVy / fullLen
+          const ny = fullVx / fullLen
+
+          // Graceful S-curve spatial wandering ("经过空间游曳") as the branch travels from the bubble to the cursor
+          const amp = Math.min(72, Math.max(22, fullLen * 0.28))
+          const wave1 = Math.sin(elapsed * 1.35 + ba.sourceIdx * 1.1) * amp
+          const wave2 = Math.cos(elapsed * 1.15 + ba.sourceIdx * 0.7) * amp * 0.85
+          const c1x = ba.rootX + fullVx * 0.32 + nx * wave1
+          const c1y = ba.rootY + fullVy * 0.32 + ny * wave1
+          const c2x = ba.rootX + fullVx * 0.68 - nx * wave2
+          const c2y = ba.rootY + fullVy * 0.68 - ny * wave2
+
+          const evalBranch = (t: number) => {
+            const inv = 1 - t
+            return {
+              x:
+                inv * inv * inv * ba.rootX +
+                3 * inv * inv * t * c1x +
+                3 * inv * t * t * c2x +
+                t * t * t * ba.tipX,
+              y:
+                inv * inv * inv * ba.rootY +
+                3 * inv * inv * t * c1y +
+                3 * inv * t * t * c2y +
+                t * t * t * ba.tipY,
+            }
+          }
+
+          ctx.save()
+          ctx.globalCompositeOperation = isDark ? "lighter" : "source-over"
+          ctx.lineCap = "round"
+
+          // Draw tapered luminous strand strictly from [0 .. g] so it visibly grows OUT from the nearest magic bubble
+          const segs = 22
+          let prev = evalBranch(0)
+          for (let s = 1; s <= segs; s++) {
+            const frac = s / segs
+            const t = frac * g
+            const cur = evalBranch(t)
+            const taper = 1 - frac * 0.68
+            const alphaFade = (1 - frac * 0.25) * Math.min(1, g * 1.5)
+
+            // Soft golden outer halo
+            ctx.beginPath()
+            ctx.moveTo(prev.x, prev.y)
+            ctx.lineTo(cur.x, cur.y)
+            ctx.strokeStyle = isDark
+              ? `rgba(255, 200, 102, ${0.22 * alphaFade})`
+              : `rgba(206, 148, 42, ${0.18 * alphaFade})`
+            ctx.lineWidth = 7.2 * taper
+            ctx.stroke()
+
+            // Core strand: radiant gold at bubble root -> starlight white -> celestial sky-blue tip
+            ctx.beginPath()
+            ctx.moveTo(prev.x, prev.y)
+            ctx.lineTo(cur.x, cur.y)
+            if (isDark) {
+              const rCol = Math.round(255 - frac * 115)
+              const gCol = Math.round(206 + frac * 16)
+              const bCol = Math.round(108 + frac * 147)
+              ctx.strokeStyle = `rgba(${rCol}, ${gCol}, ${bCol}, ${0.9 * alphaFade})`
+            } else {
+              const rCol = Math.round(198 - frac * 136)
+              const gCol = Math.round(138 + frac * 10)
+              const bCol = Math.round(32 + frac * 182)
+              ctx.strokeStyle = `rgba(${rCol}, ${gCol}, ${bCol}, ${0.82 * alphaFade})`
+            }
+            ctx.lineWidth = 2.4 * taper
+            ctx.stroke()
+
+            prev = cur
+          }
+
+          // Luminous sprout flare right on the magic bubble's edge
+          ctx.fillStyle = isDark
+            ? `rgba(255, 224, 150, ${0.48 * g})`
+            : `rgba(208, 150, 42, ${0.38 * g})`
+          ctx.beginPath()
+          ctx.arc(ba.rootX, ba.rootY, 6 * g, 0, Math.PI * 2)
+          ctx.fill()
+
+          // 3 starlight sparks gliding from the magic bubble toward the cursor along the wandering curve
+          for (let k = 0; k < 3; k++) {
+            const u = ((elapsed * 0.48 + k / 3) % 1) * g
+            const sp = evalBranch(u)
+            ctx.fillStyle = isDark
+              ? `rgba(255, 248, 224, ${(0.92 - (u / Math.max(0.01, g)) * 0.35) * g})`
+              : `rgba(204, 142, 32, ${(0.88 - (u / Math.max(0.01, g)) * 0.3) * g})`
+            ctx.beginPath()
+            ctx.arc(sp.x, sp.y, 2.2 - (u / Math.max(0.01, g)) * 0.65, 0, Math.PI * 2)
+            ctx.fill()
+          }
+
+          // Glowing leading starlight bead at the growing tip
+          const tipPt = evalBranch(g)
+          ctx.fillStyle = isDark
+            ? `rgba(148, 222, 255, ${0.28 * g})`
+            : `rgba(56, 146, 214, ${0.22 * g})`
+          ctx.beginPath()
+          ctx.arc(tipPt.x, tipPt.y, 6.2 * g, 0, Math.PI * 2)
+          ctx.fill()
+          ctx.fillStyle = isDark
+            ? `rgba(255, 252, 238, ${0.95 * g})`
+            : `rgba(208, 148, 38, ${0.92 * g})`
+          ctx.beginPath()
+          ctx.arc(tipPt.x, tipPt.y, 2.0 * g, 0, Math.PI * 2)
+          ctx.fill()
+          ctx.restore()
+        }
+      }
+
       // Update DOM transforms of the 10 orbiting bubbles directly for zero-lag 60fps
       const currentActive = activePageRef.current
       for (let i = 0; i < count; i++) {
@@ -736,6 +1004,9 @@ export function SacredTimelineStage({
     return () => {
       cancelAnimationFrame(rafId)
       window.removeEventListener("resize", resize)
+      window.removeEventListener("pointermove", onWindowPointerMove)
+      window.removeEventListener("pointerleave", onWindowPointerLeave)
+      window.removeEventListener("blur", onWindowPointerLeave)
     }
   }, [])
 
@@ -784,6 +1055,7 @@ export function SacredTimelineStage({
     const ds = dragStateRef.current
     if (!ds.active || ds.pointerId !== e.pointerId) return
     ds.active = false
+    ds.moved = 0
     setDragging(false)
   }
 
@@ -795,8 +1067,6 @@ export function SacredTimelineStage({
 
   const handleBubbleClick = (e: React.MouseEvent, id: PageId, idx: number) => {
     e.stopPropagation()
-    // Ignore click only if user just dragged the 3D home ring
-    if (!activePage && dragStateRef.current.moved > 8) return
     const bp = bubblePosRef.current[idx]
     onSelectPage(id, {
       x: bp ? bp.x : window.innerWidth * 0.5,
@@ -846,6 +1116,7 @@ export function SacredTimelineStage({
               type="button"
               onMouseEnter={() => setHoveredId(node.id)}
               onMouseLeave={() => setHoveredId((prev) => (prev === node.id ? null : prev))}
+              onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => handleBubbleClick(e, node.id, idx)}
               className={cn(
                 "pointer-events-auto absolute left-0 top-0 flex size-[104px] sm:size-[114px] flex-col items-center justify-center rounded-full text-center cursor-pointer",
@@ -934,6 +1205,34 @@ export function SacredTimelineStage({
         >
           {paused ? <Play className="size-4" /> : <Pause className="size-4" />}
         </button>
+        <button
+          type="button"
+          onClick={() => setBranchEnabled((v) => !v)}
+          title={branchEnabled ? "关闭鼠标时间分支特效" : "开启鼠标时间分支特效"}
+          className={cn(
+            "grid size-9 place-items-center rounded-full transition-colors cursor-pointer",
+            branchEnabled
+              ? "bg-amber-500/18 text-amber-700 dark:bg-amber-400/22 dark:text-amber-200"
+              : "text-slate-700 hover:bg-slate-900/8 dark:text-slate-200 dark:hover:bg-white/10"
+          )}
+        >
+          <Sparkles className="size-4" />
+        </button>
+        {onTogglePosterWall && (
+          <button
+            type="button"
+            onClick={onTogglePosterWall}
+            title="海报墙背景设置"
+            className={cn(
+              "grid size-9 place-items-center rounded-full transition-colors cursor-pointer",
+              posterWallOpen
+                ? "bg-amber-500/18 text-amber-700 dark:bg-amber-400/22 dark:text-amber-200"
+                : "text-slate-700 hover:bg-slate-900/8 dark:text-slate-200 dark:hover:bg-white/10"
+            )}
+          >
+            <ImageIcon className="size-4" />
+          </button>
+        )}
         <button
           type="button"
           onClick={onToggleTheme}

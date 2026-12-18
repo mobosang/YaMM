@@ -4,6 +4,13 @@ import { api } from "@/lib/api"
 import { type PageId } from "@/lib/timeline-nodes"
 import { SacredTimelineStage } from "@/components/SacredTimelineStage"
 import { FloatingWorkspace } from "@/components/FloatingWorkspace"
+import {
+  PosterWallBackground,
+  PosterWallPopover,
+  loadPosterWallConfig,
+  savePosterWallConfig,
+  type PosterWallConfig,
+} from "@/components/PosterWallBackground"
 import { Sheet } from "@/components/ui/sheet"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -56,6 +63,15 @@ export function App() {
   const [manualOpen, setManualOpen] = React.useState(false)
   const [manualLink, setManualLink] = React.useState("")
   const [manualSubmitting, setManualSubmitting] = React.useState(false)
+  const [posterCfg, setPosterCfg] = React.useState<PosterWallConfig>(() => loadPosterWallConfig())
+  const [posterWallOpen, setPosterWallOpen] = React.useState(false)
+  const [posterRefreshSeq, setPosterRefreshSeq] = React.useState(0)
+  const [hasPosters, setHasPosters] = React.useState(false)
+
+  const updatePosterCfg = React.useCallback((next: PosterWallConfig) => {
+    setPosterCfg(next)
+    savePosterWallConfig(next)
+  }, [])
 
   React.useEffect(() => {
     document.documentElement.classList.toggle("dark", dark)
@@ -174,10 +190,20 @@ export function App() {
 
   return (
     <>
+      <PosterWallBackground
+        config={posterCfg}
+        dark={dark}
+        refreshSeq={posterRefreshSeq}
+        onHasPostersChange={setHasPosters}
+      />
+
       <SacredTimelineStage
         activePage={page}
         state={state}
         dark={dark}
+        posterWallActive={posterCfg.enabled && hasPosters}
+        posterWallOpen={posterWallOpen}
+        onTogglePosterWall={() => setPosterWallOpen((v) => !v)}
         onToggleTheme={() => setDark((d) => !d)}
         onSelectPage={(nextPage, origin) => navigate(nextPage, undefined, origin)}
         onOpenManualShare={() => setManualOpen(true)}
@@ -188,6 +214,8 @@ export function App() {
         origin={bloomOrigin}
         state={state}
         dark={dark}
+        posterWallOpen={posterWallOpen}
+        onTogglePosterWall={() => setPosterWallOpen((v) => !v)}
         onToggleTheme={() => setDark((d) => !d)}
         onSelectPage={(nextPage) => navigate(nextPage)}
         onClose={closeWorkspace}
@@ -273,6 +301,14 @@ export function App() {
           </p>
         </div>
       </Sheet>
+
+      <PosterWallPopover
+        open={posterWallOpen}
+        config={posterCfg}
+        onChange={updatePosterCfg}
+        onRefresh={() => setPosterRefreshSeq((n) => n + 1)}
+        onClose={() => setPosterWallOpen(false)}
+      />
 
       <Toaster />
     </>

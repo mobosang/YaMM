@@ -35,7 +35,7 @@ export function Sheet({ open, onOpenChange, title, description, children, footer
       <div
         onClick={() => onOpenChange(false)}
         className={cn(
-          "fixed inset-0 z-40 bg-black/55 backdrop-blur-[2px] transition-opacity",
+          "fixed inset-0 z-[55] bg-slate-950/30 dark:bg-black/45 backdrop-blur-[3px] transition-opacity",
           open ? "opacity-100 duration-250 pointer-events-auto" : "opacity-0 duration-170 pointer-events-none invisible"
         )}
       />
@@ -46,29 +46,35 @@ export function Sheet({ open, onOpenChange, title, description, children, footer
           transitionTimingFunction: open ? "var(--ease-out-expo)" : "var(--ease-out-quint)",
         }}
         className={cn(
-          "fixed top-2 right-2 bottom-2 z-50 flex w-[min(460px,calc(100vw-16px))] flex-col gap-4 rounded-xl border border-border bg-background p-5 shadow-2xl transition-[transform,opacity,visibility]",
+          "fixed left-1/2 top-1/2 z-[60] flex w-[min(460px,calc(min(100vw,100vh)*0.62))] max-h-[min(580px,calc(min(100vw,100vh)*0.60))] -translate-x-1/2 -translate-y-1/2 flex-col gap-3.5 rounded-[24px] p-5 backdrop-blur-2xl transition-[transform,opacity,visibility]",
+          "border border-amber-500/30 bg-[#fffefb]/95 text-foreground shadow-[0_24px_70px_rgba(15,23,42,0.18)]",
+          "dark:border-amber-200/22 dark:bg-[#0b1022]/94 dark:shadow-[0_28px_80px_rgba(0,0,0,0.72),0_0_40px_rgba(255,198,102,0.10)]",
           open
-            ? "translate-x-0 opacity-100 duration-250 pointer-events-auto visible"
-            : "translate-x-[calc(100%+16px)] opacity-0 duration-170 pointer-events-none invisible",
+            ? "scale-100 opacity-100 duration-250 pointer-events-auto visible"
+            : "scale-95 opacity-0 duration-170 pointer-events-none invisible",
           className
         )}
       >
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <h2 className="text-base font-semibold tracking-tight">{title}</h2>
-            {description && <p className="text-xs text-muted-foreground mt-1">{description}</p>}
+        <div className="flex items-start justify-between gap-3 border-b border-amber-500/15 dark:border-amber-200/12 pb-3">
+          <div className="min-w-0">
+            <h2 className="text-[15px] font-semibold tracking-tight">{title}</h2>
+            {description && <p className="text-xs text-muted-foreground mt-0.5 leading-relaxed">{description}</p>}
           </div>
           <button
             type="button"
             tabIndex={open ? 0 : -1}
             onClick={() => onOpenChange(false)}
-            className="grid size-7 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
+            className="grid size-7 shrink-0 place-items-center rounded-full border border-amber-500/20 dark:border-white/12 text-muted-foreground hover:bg-amber-500/12 hover:text-foreground cursor-pointer"
           >
-            <X className="size-4" />
+            <X className="size-3.5" />
           </button>
         </div>
-        <div className="flex-1 overflow-y-auto pr-1 flex flex-col gap-4">{children}</div>
-        {footer && <div className="flex items-center justify-end gap-2 border-t border-border pt-3">{footer}</div>}
+        <div className="flex-1 min-h-0 overflow-y-auto scrollbar-none pr-0.5 flex flex-col gap-3.5">{children}</div>
+        {footer && (
+          <div className="flex items-center justify-end gap-2 border-t border-amber-500/15 dark:border-amber-200/12 pt-3">
+            {footer}
+          </div>
+        )}
       </aside>
     </>
   )

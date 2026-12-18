@@ -646,6 +646,58 @@ _POSTER_SEM = asyncio.Semaphore(4)
 _POSTER_MISS: dict[int, float] = {}
 
 
+@app.get('/api/om-cache/random-posters')
+async def om_cache_random_posters(count: int = Query(24, ge=4, le=96)):
+    import random as _random
+    items: list[dict] = []
+    seen_keys: set[str] = set()
+    cache = app.state.strm.om
+    if cache is not None:
+        try:
+            refs = cache.random_poster_refs(limit=count)
+        except Exception:
+            refs = []
+        for ref in refs:
+            sha1 = ref.get('sha1') or ''
+            tmdb_id = ref.get('tmdb_id')
+            key = f't:{tmdb_id}' if tmdb_id else f's:{sha1}'
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            q = []
+            if sha1:
+                q.append(f'sha1={sha1}')
+            if tmdb_id:
+                q.append(f'tmdb_id={tmdb_id}')
+            if q:
+                items.append({
+                    'url': f'/api/om-cache/poster?{"&".join(q)}',
+                    'title': ref.get('title') or '',
+                })
+    if len(items) < count:
+        thumb_dir = Path(os.environ.get('DATA_DIR', '/data')) / 'poster_thumbs'
+        if thumb_dir.is_dir():
+            files = [p.name for p in thumb_dir.iterdir() if p.is_file() and p.suffix.lower() in ('.jpg', '.jpeg', '.png')]
+            _random.shuffle(files)
+            for fname in files:
+                if len(items) >= count:
+                    break
+                stem = fname.rsplit('.', 1)[0]
+                parts = stem.split('_', 1)
+                if len(parts) == 2 and parts[0] in ('movie', 'tv') and parts[1].isdigit():
+                    tid = int(parts[1])
+                    key = f't:{tid}'
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    items.append({
+                        'url': f'/api/om-cache/poster?tmdb_id={tid}&media_type={parts[0]}',
+                        'title': '',
+                    })
+    _random.shuffle(items)
+    return {'items': items[:count], 'count': len(items[:count])}
+
+
 @app.get('/api/om-cache/poster')
 async def om_cache_poster(sha1: str = Query('', max_length=40),
                           tmdb_id: int | None = Query(None, ge=1, le=2_147_483_647),

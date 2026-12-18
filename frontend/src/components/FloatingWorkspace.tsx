@@ -8,6 +8,7 @@ import {
   Moon,
   Plus,
   Search,
+  Image as ImageIcon,
 } from "lucide-react"
 import { cn } from "@/lib/utils"
 import {
@@ -23,6 +24,8 @@ interface FloatingWorkspaceProps {
   origin: { x: number; y: number } | null
   state: any
   dark: boolean
+  posterWallOpen?: boolean
+  onTogglePosterWall?: () => void
   onToggleTheme: () => void
   onSelectPage: (page: PageId) => void
   onClose: () => void
@@ -35,6 +38,8 @@ export function FloatingWorkspace({
   origin,
   state,
   dark,
+  posterWallOpen = false,
+  onTogglePosterWall,
   onToggleTheme,
   onSelectPage,
   onClose,
@@ -125,73 +130,171 @@ export function FloatingWorkspace({
                 width: `${portalDiameter}px`,
                 height: `${portalDiameter}px`,
                 transformOrigin,
+                background: dark
+                  ? "radial-gradient(circle at 50% 44%, rgba(12, 17, 34, 0.90) 0%, rgba(7, 11, 24, 0.88) 68%, rgba(4, 7, 16, 0.92) 100%)"
+                  : "radial-gradient(circle at 50% 42%, rgba(255, 254, 250, 0.94) 0%, rgba(251, 248, 242, 0.90) 68%, rgba(246, 241, 232, 0.86) 100%)",
               }}
               className={cn(
-                "pointer-events-auto relative flex flex-col overflow-hidden rounded-full",
+                "pointer-events-auto relative flex flex-col overflow-hidden rounded-full text-foreground backdrop-blur-2xl",
                 "workspace-portal-enter",
-                // Luxury Yggdrasil Emerald × Sacred Timeline Gold optical-glass circular portal
-                "border border-amber-500/30 bg-[#f8fbf9]/92 text-foreground shadow-[0_0_70px_rgba(206,152,56,0.18),inset_0_0_40px_rgba(255,255,255,0.65)] backdrop-blur-2xl",
-                "dark:border-amber-200/22 dark:bg-[#07110e]/90 dark:shadow-[0_0_90px_rgba(255,194,96,0.16),0_0_45px_rgba(16,185,129,0.12),inset_0_0_50px_rgba(16,185,129,0.06)]"
+                "border border-amber-500/30 shadow-[0_0_70px_rgba(206,152,56,0.18),inset_0_0_45px_rgba(255,255,255,0.68)]",
+                "dark:border-amber-200/24 dark:shadow-[0_0_90px_rgba(255,194,96,0.16),0_0_45px_rgba(130,212,255,0.08),inset_0_0_55px_rgba(255,204,112,0.05)]"
               )}
             >
-              {/* Inner Sacred Timeline luminous hairline ring */}
-              <div className="pointer-events-none absolute inset-[3px] rounded-full border border-emerald-500/18 dark:border-amber-200/14" />
+              {/* Astrolabe / Chrono-Dial SVG Overlay: concentric golden hairline rings, 60 radial ticks & upper bezel arc */}
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 1000 1000"
+                className="pointer-events-none absolute inset-0 h-full w-full"
+              >
+                {/* Outer & inner concentric chronometer hairlines */}
+                <circle
+                  cx="500"
+                  cy="500"
+                  r="486"
+                  fill="none"
+                  stroke={dark ? "rgba(255, 212, 134, 0.22)" : "rgba(200, 145, 40, 0.24)"}
+                  strokeWidth="1.2"
+                />
+                <circle
+                  cx="500"
+                  cy="500"
+                  r="462"
+                  fill="none"
+                  stroke={dark ? "rgba(130, 212, 255, 0.14)" : "rgba(74, 155, 224, 0.16)"}
+                  strokeWidth="1"
+                  strokeDasharray="4 6"
+                />
+                <circle
+                  cx="500"
+                  cy="500"
+                  r="438"
+                  fill="none"
+                  stroke={dark ? "rgba(255, 212, 134, 0.10)" : "rgba(200, 145, 40, 0.12)"}
+                  strokeWidth="0.9"
+                />
+                {/* 60 Precision Radial Chronometer Degree Ticks */}
+                {Array.from({ length: 60 }, (_, idx) => {
+                  const angle = (idx / 60) * Math.PI * 2 - Math.PI / 2
+                  const major = idx % 5 === 0
+                  const r1 = major ? 444 : 451
+                  const r2 = 461
+                  const x1 = 500 + Math.cos(angle) * r1
+                  const y1 = 500 + Math.sin(angle) * r1
+                  const x2 = 500 + Math.cos(angle) * r2
+                  const y2 = 500 + Math.sin(angle) * r2
+                  return (
+                    <line
+                      key={idx}
+                      x1={x1}
+                      y1={y1}
+                      x2={x2}
+                      y2={y2}
+                      stroke={
+                        major
+                          ? dark
+                            ? "rgba(255, 206, 114, 0.58)"
+                            : "rgba(200, 145, 40, 0.55)"
+                          : dark
+                            ? "rgba(255, 212, 134, 0.22)"
+                            : "rgba(200, 145, 40, 0.22)"
+                      }
+                      strokeWidth={major ? "2.4" : "1.1"}
+                      strokeLinecap="round"
+                    />
+                  )
+                })}
+                {/* Sweeping Upper Bezel Golden Progress Arc (hugged cleanly to the inner chronometer bezel — never crosses content) */}
+                <path
+                  d="M 272 126 A 438 438 0 0 1 728 126"
+                  fill="none"
+                  stroke={dark ? "rgba(255, 204, 108, 0.20)" : "rgba(200, 145, 40, 0.20)"}
+                  strokeWidth="3.5"
+                  strokeLinecap="round"
+                />
+                <path
+                  d="M 272 126 A 438 438 0 0 1 560 66"
+                  fill="none"
+                  stroke={dark ? "rgba(255, 204, 108, 0.78)" : "rgba(206, 146, 38, 0.74)"}
+                  strokeWidth="3.5"
+                  strokeLinecap="round"
+                  className={status?.tone === "active" ? "animate-pulse" : undefined}
+                />
+              </svg>
 
-              {/* Compact Curved Top Header (mathematically inscribed in upper arc — never clipped) */}
+              {/* Compact Curved Top Arc Header (Astrolabe Bezel Crown) */}
               <header
                 style={{
-                  width: `${Math.round(portalDiameter * 0.56)}px`,
-                  paddingTop: `${Math.round(portalDiameter * 0.068)}px`,
+                  width: `${Math.round(portalDiameter * 0.50)}px`,
+                  paddingTop: `${Math.round(portalDiameter * 0.085)}px`,
                 }}
-                className="relative z-10 mx-auto flex shrink-0 flex-col items-center gap-2 border-b border-emerald-950/8 dark:border-emerald-200/10 pb-2.5"
+                className="relative z-10 mx-auto flex shrink-0 flex-col items-center gap-1.5 pb-2"
               >
-                <div className="flex w-full items-center justify-between gap-2">
-                  {/* Left: Current Node Orb + Title */}
-                  <div className="flex items-center gap-2 min-w-0">
-                    <div
-                      className={cn(
-                        "grid size-7 sm:size-8 shrink-0 place-items-center rounded-full border shadow-sm",
-                        "border-emerald-600/30 bg-gradient-to-br from-emerald-500/15 to-amber-400/15 text-emerald-700",
-                        "dark:border-emerald-300/30 dark:from-emerald-400/20 dark:to-amber-300/20 dark:text-emerald-200 dark:shadow-[0_0_16px_rgba(52,211,153,0.22)]"
-                      )}
-                    >
-                      <Icon className="size-3.5 sm:size-4 stroke-[1.7]" />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <h1 className="text-[13.5px] sm:text-[15px] font-semibold tracking-tight truncate">
-                          {meta.label}
-                        </h1>
-                        {status && (
-                          <span
-                            className={cn(
-                              "hidden md:inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium border shrink-0",
-                              status.tone === "active"
-                                ? "border-amber-500/35 bg-amber-500/12 text-amber-700 dark:text-amber-200"
-                                : status.tone === "warn"
-                                  ? "border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300"
-                                  : "border-border/80 bg-secondary/70 text-muted-foreground"
-                            )}
-                          >
-                            <span
-                              className={cn(
-                                "size-1.5 rounded-full",
-                                status.tone === "active"
-                                  ? "bg-amber-400 animate-pulse"
-                                  : status.tone === "warn"
-                                    ? "bg-amber-500"
-                                    : "bg-emerald-500"
-                              )}
-                            />
-                            {status.text}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  </div>
+                {/* Centered Title Pill */}
+                <div className="inline-flex items-center gap-2 rounded-full border border-amber-500/25 dark:border-amber-200/22 bg-white/75 dark:bg-white/[0.06] px-3.5 py-1 shadow-xs backdrop-blur-md">
+                  <span
+                    className={cn(
+                      "size-2 rounded-full shrink-0",
+                      status?.tone === "active"
+                        ? "bg-amber-500 animate-pulse"
+                        : status?.tone === "warn"
+                          ? "bg-amber-600"
+                          : "bg-sky-500 dark:bg-sky-400"
+                    )}
+                  />
+                  <Icon className="size-3.5 text-amber-700 dark:text-amber-200 shrink-0" />
+                  <h1 className="text-[13.5px] sm:text-[14.5px] font-semibold tracking-tight whitespace-nowrap">
+                    {meta.label}
+                  </h1>
+                  {status && (
+                    <span className="hidden sm:inline text-[11px] text-muted-foreground border-l border-amber-500/20 pl-2 whitespace-nowrap">
+                      {status.text}
+                    </span>
+                  )}
+                </div>
 
-                  {/* Right: Quick Tools & Close back to 3D Tilted Timeline Ring */}
-                  <div className="flex items-center gap-1 shrink-0">
+                {/* Compact Circular Tool Orbs + Cross-Bubble Portal Switcher */}
+                <div className="flex flex-wrap items-center justify-center gap-1.5">
+                  <nav
+                    aria-label="时间线关联传送门"
+                    className="hidden sm:flex items-center gap-1 rounded-full border border-amber-500/18 dark:border-white/10 bg-white/55 dark:bg-white/[0.04] px-1.5 py-0.5"
+                  >
+                    {meta.upstream.slice(0, 1).map((upId) => (
+                      <button
+                        key={`up-${upId}`}
+                        type="button"
+                        onClick={() => onSelectPage(upId)}
+                        className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-amber-500/10 hover:text-foreground transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <ArrowLeft className="size-2.5 opacity-70" />
+                        {NODE_BY_ID[upId].label}
+                      </button>
+                    ))}
+                    {meta.downstream.slice(0, 1).map((downId) => (
+                      <button
+                        key={`down-${downId}`}
+                        type="button"
+                        onClick={() => onSelectPage(downId)}
+                        className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-amber-500/10 hover:text-foreground transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        {NODE_BY_ID[downId].label}
+                        <ArrowRight className="size-2.5 opacity-70" />
+                      </button>
+                    ))}
+                    {meta.related.slice(0, 1).map((relId) => (
+                      <button
+                        key={`rel-${relId}`}
+                        type="button"
+                        onClick={() => onSelectPage(relId)}
+                        className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] text-muted-foreground/85 hover:bg-amber-500/10 hover:text-foreground transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        {NODE_BY_ID[relId].label}
+                        <ArrowUpRight className="size-2.5 opacity-65" />
+                      </button>
+                    ))}
+                  </nav>
+
+                  <div className="flex items-center gap-1">
                     <button
                       type="button"
                       onClick={() => {
@@ -199,100 +302,67 @@ export function FloatingWorkspace({
                         setCmdOpen(true)
                       }}
                       title="快速跳转其他水泡 (Ctrl+K)"
-                      className="grid size-7 place-items-center rounded-full border border-slate-900/10 dark:border-white/10 bg-slate-900/[0.03] dark:bg-white/[0.05] text-muted-foreground hover:text-foreground hover:bg-slate-900/6 dark:hover:bg-white/10 transition-colors cursor-pointer"
+                      className="grid size-6.5 place-items-center rounded-full border border-amber-500/20 dark:border-white/12 bg-white/65 dark:bg-white/[0.06] text-muted-foreground hover:text-foreground hover:bg-amber-500/12 transition-colors cursor-pointer"
                     >
-                      <Search className="size-3.5" />
+                      <Search className="size-3" />
                     </button>
                     <button
                       type="button"
                       onClick={onOpenManualShare}
                       title="手动添加光鸭分享"
-                      className="grid size-7 place-items-center rounded-full border border-slate-900/10 dark:border-white/10 text-muted-foreground hover:text-foreground hover:bg-slate-900/6 dark:hover:bg-white/10 transition-colors cursor-pointer"
+                      className="grid size-6.5 place-items-center rounded-full border border-amber-500/20 dark:border-white/12 bg-white/65 dark:bg-white/[0.06] text-muted-foreground hover:text-foreground hover:bg-amber-500/12 transition-colors cursor-pointer"
                     >
                       <Plus className="size-3.5" />
                     </button>
+                    {onTogglePosterWall && (
+                      <button
+                        type="button"
+                        onClick={onTogglePosterWall}
+                        title="海报墙背景设置"
+                        className={cn(
+                          "grid size-6.5 place-items-center rounded-full border transition-colors cursor-pointer",
+                          posterWallOpen
+                            ? "border-amber-500/45 bg-amber-500/18 text-amber-800 dark:text-amber-200"
+                            : "border-amber-500/20 dark:border-white/12 bg-white/65 dark:bg-white/[0.06] text-muted-foreground hover:text-foreground hover:bg-amber-500/12"
+                        )}
+                      >
+                        <ImageIcon className="size-3" />
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={onToggleTheme}
                       title={dark ? "切换到浅色主题" : "切换到深色主题"}
-                      className="grid size-7 place-items-center rounded-full border border-slate-900/10 dark:border-white/10 text-muted-foreground hover:text-foreground hover:bg-slate-900/6 dark:hover:bg-white/10 transition-colors cursor-pointer"
+                      className="grid size-6.5 place-items-center rounded-full border border-amber-500/20 dark:border-white/12 bg-white/65 dark:bg-white/[0.06] text-muted-foreground hover:text-foreground hover:bg-amber-500/12 transition-colors cursor-pointer"
                     >
-                      {dark ? <Sun className="size-3.5" /> : <Moon className="size-3.5" />}
+                      {dark ? <Sun className="size-3" /> : <Moon className="size-3" />}
                     </button>
                     <button
                       type="button"
                       onClick={onClose}
                       title="收起返回 3D 神圣时间线 (Esc)"
-                      className="grid size-7 place-items-center rounded-full border border-amber-500/25 dark:border-amber-200/25 bg-amber-500/10 dark:bg-amber-300/12 text-foreground hover:bg-amber-500/20 dark:hover:bg-amber-300/22 transition-colors cursor-pointer"
+                      className="grid size-6.5 place-items-center rounded-full border border-amber-500/35 dark:border-amber-200/30 bg-amber-500/14 dark:bg-amber-300/16 text-foreground hover:bg-amber-500/24 transition-colors cursor-pointer"
                     >
                       <X className="size-3.5" />
                     </button>
                   </div>
                 </div>
-
-                {/* Compact Cross-Bubble Timeline Portal Switcher */}
-                <nav
-                  aria-label="时间线关联传送门"
-                  className="hidden sm:flex items-center gap-1 rounded-full border border-slate-900/8 dark:border-white/10 bg-slate-900/[0.03] dark:bg-white/[0.04] px-1.5 py-0.5 max-w-full overflow-x-auto scrollbar-none"
-                >
-                  {meta.upstream.slice(0, 1).map((upId) => (
-                    <button
-                      key={`up-${upId}`}
-                      type="button"
-                      onClick={() => onSelectPage(upId)}
-                      className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-slate-900/6 dark:hover:bg-white/10 hover:text-foreground transition-colors cursor-pointer whitespace-nowrap"
-                    >
-                      <ArrowLeft className="size-2.5 opacity-70" />
-                      {NODE_BY_ID[upId].label}
-                    </button>
-                  ))}
-
-                  <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/12 dark:border-amber-200/30 dark:bg-amber-300/14 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800 dark:text-amber-100 whitespace-nowrap">
-                    <span className="size-1.5 rounded-full bg-amber-500 dark:bg-amber-200" />
-                    {meta.label}
-                  </span>
-
-                  {meta.downstream.slice(0, 1).map((downId) => (
-                    <button
-                      key={`down-${downId}`}
-                      type="button"
-                      onClick={() => onSelectPage(downId)}
-                      className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-slate-900/6 dark:hover:bg-white/10 hover:text-foreground transition-colors cursor-pointer whitespace-nowrap"
-                    >
-                      {NODE_BY_ID[downId].label}
-                      <ArrowRight className="size-2.5 opacity-70" />
-                    </button>
-                  ))}
-
-                  {meta.related.slice(0, 1).map((relId) => (
-                    <button
-                      key={`rel-${relId}`}
-                      type="button"
-                      onClick={() => onSelectPage(relId)}
-                      className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] text-muted-foreground/85 hover:bg-slate-900/6 dark:hover:bg-white/10 hover:text-foreground transition-colors cursor-pointer whitespace-nowrap"
-                    >
-                      {NODE_BY_ID[relId].label}
-                      <ArrowUpRight className="size-2.5 opacity-65" />
-                    </button>
-                  ))}
-                </nav>
               </header>
 
-              {/* Mathematically-Inscribed Safe-Zone Scrollable Body (Zero clipped corners, Zero ugly scrollbar) */}
+              {/* Bubble-Safe Inscribed Scrollable Area (strictly inside chronometer bezel — zero text clipping) */}
               <main
+                data-circular-portal
                 style={{
-                  width: `${Math.round(portalDiameter * 0.715)}px`,
-                  marginBottom: `${Math.round(portalDiameter * 0.145)}px`,
+                  width: `${Math.round(portalDiameter * 0.675)}px`,
+                  marginTop: `${Math.round(portalDiameter * 0.015)}px`,
+                  marginBottom: `${Math.round(portalDiameter * 0.165)}px`,
                 }}
-                className="relative mx-auto flex-1 min-h-0 overflow-y-auto scrollbar-none portal-scroll-mask py-4 px-1"
+                className="relative z-10 mx-auto flex-1 min-h-0 overflow-y-auto scrollbar-none portal-scroll-mask py-3 px-2"
               >
                 <div key={page} className="w-full page-enter">
                   {children}
                 </div>
               </main>
-
-              {/* Soft lower circular arc fade so scrolling content melts into the Sacred Timeline rim */}
-              <div className="pointer-events-none absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-[#f8fbf9] via-[#f8fbf9]/75 to-transparent dark:from-[#07110e] dark:via-[#07110e]/75" />
             </div>
           </div>
         </>
