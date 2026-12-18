@@ -1,6 +1,8 @@
 import * as React from "react"
 import { createPortal } from "react-dom"
-import { ArrowLeft, Plus, FolderCog, Play, Square, Eye, Trash2, RefreshCw, LoaderCircle, ScrollText, Settings2 } from "lucide-react"
+import { ArrowLeft, ArrowUpRight, Plus, FolderCog, Play, Square, Eye, Trash2, RefreshCw, LoaderCircle, ScrollText, Search, Settings2 } from "lucide-react"
+import { MediaPoster } from "@/components/MediaPoster"
+import { Progress } from "@/components/ui/progress"
 import { toast } from "@/components/ui/toaster"
 import { StrmPlanCard, runLabels, type StrmPlan } from "@/components/StrmPlanCard"
 import { TmdbRequestLog } from "@/components/TmdbRequestLog"
@@ -223,6 +225,161 @@ function newPlan(profile?: Profile) {
     nova_series_index: "",
     emby_delay: 10,
   }
+}
+
+type OmQuickItem = {
+  sha1: string
+  media_name: string
+  strm_name: string
+  tmdb_id: number | null
+  assets: string[]
+  startup?: { stored_bytes: number } | null
+}
+type OmQuickPage = {
+  total: number
+  hits: number
+  local_startup?: { files: number; bytes: number; capacity: number }
+  items: OmQuickItem[]
+}
+
+function fmtBinary(size: number) {
+  if (size < 1024) return `${size} B`
+  if (size < 1048576) return `${(size / 1024).toFixed(1)} KiB`
+  if (size >= 1073741824) return `${(size / 1073741824).toFixed(2)} GiB`
+  return `${(size / 1048576).toFixed(2)} MiB`
+}
+
+const quickAssetLabel: Record<string, string> = {
+  nfo: "NFO",
+  mediainfo: "MediaInfo",
+  poster: "Poster",
+  fanart: "Fanart",
+  still: "Still",
+}
+
+function StrmOmSidePanel() {
+  const [query, setQuery] = React.useState("")
+  const [data, setData] = React.useState<OmQuickPage | null>(null)
+
+  const load = React.useCallback(async (q: string) => {
+    try {
+      const params = new URLSearchParams({ page: "1" })
+      if (q.trim()) {
+        if (/^\d+$/.test(q.trim())) params.set("tmdb_id", q.trim())
+        else if (/^[0-9a-fA-F]{40}$/.test(q.trim())) params.set("sha1", q.trim())
+        else params.set("name", q.trim())
+      }
+      const res = await api<OmQuickPage>(`/api/om-cache/entries?${params}`)
+      setData(res)
+    } catch {
+      // ignore if OM cache unavailable
+    }
+  }, [])
+
+  React.useEffect(() => {
+    void load("")
+  }, [load])
+
+  const startup = data?.local_startup
+  const pct = startup && startup.capacity > 0 ? Math.min(100, (startup.bytes / startup.capacity) * 100) : 0
+
+  return (
+    <Card className="min-w-0 gap-3.5">
+      <div className="flex items-center justify-between gap-2">
+        <div className="text-sm font-semibold">本地 Startup Range 缓存</div>
+        <a
+          href="#om-cache"
+          className="inline-flex items-center gap-1 text-xs font-mono text-amber-700 dark:text-amber-300 hover:underline"
+        >
+          累计命中 {(data?.hits ?? 0).toLocaleString("zh-CN")} <ArrowUpRight className="size-3.5" />
+        </a>
+      </div>
+
+      {startup && (
+        <div className="space-y-1.5">
+          <Progress value={pct} />
+          <div className="flex items-center justify-between font-mono text-xs tabular-nums text-muted-foreground">
+            <span>
+              {fmtBinary(startup.bytes)} / {startup.capacity ? fmtBinary(startup.capacity) : "不限"} LRU
+            </span>
+            <span className="text-emerald-600 dark:text-emerald-300">
+              {startup.capacity ? `${pct.toFixed(1)}% 已用` : `${startup.files} 个文件`}
+            </span>
+          </div>
+        </div>
+      )}
+
+      <form
+        className="relative"
+        onSubmit={(e) => {
+          e.preventDefault()
+          void load(query)
+        }}
+      >
+        <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+        <Input
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="搜索缓存条目 / SHA-1 / TMDB…"
+          className="pl-8.5 text-xs"
+        />
+      </form>
+
+      <div className="flex flex-col gap-2">
+        {(data?.items || []).slice(0, 5).map((item) => (
+          <div
+            key={item.sha1}
+            className="flex items-start gap-2.5 rounded-xl border border-border/75 bg-secondary/35 p-2.5 hover:border-emerald-400/35 transition-colors"
+          >
+            <MediaPoster
+              tmdbId={item.tmdb_id}
+              sha1={item.sha1}
+              text={item.strm_name}
+              alt={item.media_name}
+              className="w-8 h-[46px]"
+            />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="truncate text-[13px] font-semibold">{item.media_name}</span>
+                {item.tmdb_id && (
+                  <span className="shrink-0 font-mono text-[11px] text-amber-700 dark:text-amber-300">
+                    TMDB: {item.tmdb_id}
+                  </span>
+                )}
+              </div>
+              <div className="mt-1 flex flex-wrap items-center justify-between gap-1.5">
+                <span className="font-mono text-[11px] text-muted-foreground">
+                  SHA-1: {item.sha1.slice(0, 8)}
+                </span>
+                <div className="flex flex-wrap gap-1">
+                  {item.assets
+                    .map((a) => quickAssetLabel[a])
+                    .filter(Boolean)
+                    .slice(0, 3)
+                    .map((tag) => (
+                      <span
+                        key={tag}
+                        className="rounded border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700 dark:text-emerald-300"
+                      >
+                        {tag}
+                      </span>
+                    ))}
+                  {item.startup && (
+                    <span className="rounded border border-amber-500/30 bg-amber-500/12 px-1.5 py-0.5 font-mono text-[10px] text-amber-700 dark:text-amber-200">
+                      Startup
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        ))}
+        {data && data.items.length === 0 && (
+          <div className="py-6 text-center text-xs text-muted-foreground">暂无匹配的 OM 缓存条目</div>
+        )}
+      </div>
+    </Card>
+  )
 }
 
 export function StrmPage({ route }: { route: string }) {
@@ -593,21 +750,22 @@ export function StrmPage({ route }: { route: string }) {
       )}
       {selected && <RecentItems planId={selected.id} running={activeId === selected.id} lastRunId={selected.last_run?.id} />}
       {!detail && loaded && (
-        <>
-          <section aria-label="STRM 同步方案" className="space-y-3">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+          {/* Left (7 cols): STRM Plans */}
+          <section aria-label="STRM 同步方案" className="lg:col-span-7 space-y-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold">
-                STRM 同步方案
-                <span className="ml-2 text-xs font-normal text-muted-foreground">
-                  共 {plans.length} 个 · 自动 {plans.filter(p => p.mode !== "manual").length} 个
-                </span>
-              </h2>
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-semibold">STRM 同步方案</h2>
+                <Badge variant="success">
+                  {plans.filter(p => p.mode !== "manual").length} ACTIVE · 共 {plans.length} 个
+                </Badge>
+              </div>
               <Button variant="ghost" size="sm" onClick={() => { load(); progress.refresh() }}>
                 <RefreshCw /> 刷新
               </Button>
             </div>
             {plans.length ? (
-              <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,360px),1fr))] gap-4">
+              <div className="flex flex-col gap-3.5">
                 {plans.map(renderPlan)}
               </div>
             ) : (
@@ -617,7 +775,12 @@ export function StrmPage({ route }: { route: string }) {
               </Card>
             )}
           </section>
-        </>
+
+          {/* Right (5 cols): Local Startup Range & OM Cache Telemetry */}
+          <div className="lg:col-span-5">
+            <StrmOmSidePanel />
+          </div>
+        </div>
       )}
 
       <StrmSheet

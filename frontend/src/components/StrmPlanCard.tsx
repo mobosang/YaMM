@@ -1,5 +1,5 @@
 import type { ReactNode } from "react"
-import { CalendarClock, ChevronRight, FolderInput, FolderOpen } from "lucide-react"
+import { CalendarClock, ChevronRight, Clapperboard, FolderInput, FolderOpen } from "lucide-react"
 import { fmtTime } from "@/lib/api"
 import { Badge } from "@/components/ui/badge"
 import { Card } from "@/components/ui/card"
@@ -71,54 +71,83 @@ export function StrmPlanCard({ plan, detail, profileName, running, stopping, pro
   const current = running && last?.state === "running"
 
   return (
-    <Card className={detail ? "min-w-0 gap-4" : "group relative min-w-0 gap-4 transition-colors hover:border-primary/50 focus-within:border-primary/60"}>
-      <div className="flex items-center gap-2">
-        <h2 className={detail ? "min-w-0 flex-1 break-all text-lg font-semibold" : "min-w-0 flex-1 truncate text-base font-semibold tracking-tight"}>
-          {detail ? name : (
-            <a href={`#strm/${plan.id}`} className="after:absolute after:inset-0 after:rounded-xl hover:text-primary" title={name}>
-              {name}
-            </a>
-          )}
-        </h2>
-        <Badge dot variant={stopping ? "warning" : running ? "success" : failed ? "destructive" : "outline"}>
-          {stopping ? "正在停止" : running ? "生成中" : failed ? runLabels[last.state] : mode}
-        </Badge>
-        {!detail && <ChevronRight className="size-4 shrink-0 text-muted-foreground group-hover:text-primary" />}
-      </div>
-
-      <div className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-2 text-[13px]">
-        <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><FolderOpen className="size-3.5" />源目录</span>
-        <span className={detail ? "break-all" : "truncate"} title={plan.source}>{plan.source}</span>
-        <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><FolderInput className="size-3.5" />输出至</span>
-        <span className={detail ? "break-all" : "truncate"} title={plan.output_path}>{plan.output_path}</span>
-        {detail && <>
-          <span className="text-xs text-muted-foreground">关联方案</span>
-          <span className="break-all">{profileName || `方案 #${plan.profile_id}`}</span>
-          <span className="text-xs text-muted-foreground">同步方式</span>
-          <span className="break-all">{[mode, frequency, plan.mode === "push" && plan.connection].filter(Boolean).join(" · ")}</span>
-        </>}
-      </div>
-
-      <div className="rounded-lg bg-secondary/60 px-3 py-2.5">
-        <dl className="grid grid-cols-2 gap-2">
-          <div>
-            <dt className="text-xs text-muted-foreground">{current ? "本轮开始" : "上次运行"}</dt>
-            <dd className="mt-1 text-[13px] font-medium tabular-nums">{fmtTime(last?.started)}</dd>
+    <Card className={detail ? "min-w-0 gap-4" : "group relative min-w-0 gap-3.5 transition-all hover:border-emerald-400/45 focus-within:border-emerald-400/55"}>
+      {/* Plan Header with Glowing Emerald Icon Orb */}
+      <div className="flex items-start gap-3">
+        <div className="grid size-10 shrink-0 place-items-center rounded-xl border border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:border-emerald-400/30 dark:bg-emerald-400/12 dark:text-emerald-300">
+          <Clapperboard className="size-4.5 stroke-[1.7]" />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className={detail ? "min-w-0 break-all text-base font-semibold" : "min-w-0 truncate text-[15px] font-semibold tracking-tight"}>
+              {detail ? name : (
+                <a href={`#strm/${plan.id}`} className="after:absolute after:inset-0 after:rounded-2xl hover:text-emerald-600 dark:hover:text-emerald-300 transition-colors" title={name}>
+                  {name}
+                </a>
+              )}
+            </h2>
+            <Badge dot variant={stopping ? "warning" : running ? "success" : failed ? "destructive" : "success"}>
+              {stopping ? "正在停止" : running ? "生成中" : failed ? runLabels[last.state] : mode}
+            </Badge>
           </div>
-          <div>
-            <dt className="flex items-center gap-1 text-xs text-muted-foreground"><CalendarClock className="size-3.5" />下次同步</dt>
-            <dd className="mt-1 text-[13px] font-medium tabular-nums">{scheduleText(plan, running)}</dd>
-          </div>
-        </dl>
-        <div className="mt-2 space-y-1 border-t border-border/70 pt-2 text-xs text-muted-foreground">
-          {running ? progress : <p className={failed ? "text-destructive" : ""}>{summary}</p>}
-          <div className="flex flex-wrap justify-between gap-x-2 tabular-nums">
-            <span>有效 STRM {plan.total.toLocaleString("zh-CN")}</span>
-            {plan.pending_count > 0 ? <span>待处理推送 {plan.pending_count}</span> : !detail && <span>{frequency}</span>}
+          <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-muted-foreground tabular-nums">
+            <span>{current ? "本轮开始" : "上次运行"}：{fmtTime(last?.started)}</span>
+            <span>·</span>
+            <span className="font-mono text-foreground">{plan.total.toLocaleString("zh-CN")} 个有效 STRM</span>
           </div>
         </div>
+        {!detail && <ChevronRight className="mt-1 size-4 shrink-0 text-muted-foreground group-hover:text-emerald-400 transition-colors" />}
       </div>
-      <div className="relative mt-auto flex flex-wrap items-center gap-x-1 gap-y-2">
+
+      {/* Recessed Yggdrasil Path Panel */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-xl border border-border/75 bg-secondary/45 px-3.5 py-2.5 text-xs">
+        <div className="min-w-0">
+          <div className="flex items-center gap-1 text-[11px] text-muted-foreground">
+            <FolderOpen className="size-3" /> 源归档路径
+          </div>
+          <div className={detail ? "mt-1 font-mono break-all text-foreground" : "mt-1 font-mono truncate text-foreground"} title={plan.source}>
+            {plan.source}
+          </div>
+        </div>
+        <div className="min-w-0">
+          <div className="flex items-center gap-1 text-[11px] text-muted-foreground">
+            <FolderInput className="size-3" /> 本地挂载输出
+          </div>
+          <div className={detail ? "mt-1 font-mono break-all text-emerald-700 dark:text-emerald-300" : "mt-1 font-mono truncate text-emerald-700 dark:text-emerald-300"} title={plan.output_path}>
+            {plan.output_path}
+          </div>
+        </div>
+        {detail && (
+          <>
+            <div className="min-w-0">
+              <div className="text-[11px] text-muted-foreground">关联整理方案</div>
+              <div className="mt-0.5 font-medium break-all">{profileName || `方案 #${plan.profile_id}`}</div>
+            </div>
+            <div className="min-w-0">
+              <div className="text-[11px] text-muted-foreground">同步方式</div>
+              <div className="mt-0.5 break-all">{[mode, frequency, plan.mode === "push" && plan.connection].filter(Boolean).join(" · ")}</div>
+            </div>
+          </>
+        )}
+      </div>
+
+      {/* Status & Schedule Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+        <div className={failed ? "text-destructive" : "min-w-0 flex-1"}>
+          {running ? progress : <span>{summary}</span>}
+        </div>
+        <div className="flex shrink-0 items-center gap-2 tabular-nums">
+          <span className="inline-flex items-center gap-1">
+            <CalendarClock className="size-3.5 text-amber-600 dark:text-amber-300/80" />
+            {scheduleText(plan, running)}
+          </span>
+          {plan.pending_count > 0 && (
+            <Badge variant="warning">待处理 {plan.pending_count}</Badge>
+          )}
+        </div>
+      </div>
+
+      <div className="relative mt-auto flex flex-wrap items-center gap-x-1.5 gap-y-2 border-t border-border/70 pt-3">
         {children}
       </div>
     </Card>

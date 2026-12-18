@@ -106,21 +106,15 @@ export function SourcesPage({ state, onRefresh }: { state: any; onRefresh: () =>
   }
 
   return (
-    <div className="flex flex-col gap-5">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight">监听来源与转存限制</h1>
-        <p className="text-[13px] text-muted-foreground mt-0.5">
-          配置单包大小上限、每日额度、Telegram 监听频道与手动分享提交。
-        </p>
-      </div>
-
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
-        <Card>
+    <div className="flex flex-col gap-4.5">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <Card className="lg:col-span-7">
           <CardHeader>
             <div>
               <CardTitle>转存大小与每日额度</CardTitle>
               <CardDescription>Telegram 监听与手动添加共用此限制，保存后立即生效</CardDescription>
             </div>
+            <Badge variant="success" dot>全局生效</Badge>
           </CardHeader>
           <div className="flex flex-col gap-3">
             <div className="flex items-end gap-2">
@@ -191,12 +185,12 @@ export function SourcesPage({ state, onRefresh }: { state: any; onRefresh: () =>
           </div>
         </Card>
 
-        <Card>
+        <Card className="lg:col-span-5 justify-between">
           <CardHeader>
             <div>
               <CardTitle>手动添加光鸭分享</CardTitle>
               <CardDescription>
-                默认保存到 <span className="font-mono">{state?.target?.name || "/"}</span>
+                默认保存到 <span className="font-mono text-emerald-700 dark:text-emerald-300">{state?.target?.name || "/"}</span>
               </CardDescription>
             </div>
           </CardHeader>

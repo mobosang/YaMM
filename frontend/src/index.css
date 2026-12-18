@@ -32,65 +32,65 @@
   --color-sidebar-border: var(--sidebar-border);
 }
 
-/* Light Theme — Mother-of-Pearl Luminous Mist */
+/* Light Theme — Sunlit Yggdrasil Pearl (Loki S2) */
 :root {
   --radius: 0.75rem;
-  --background: oklch(0.985 0.004 260);
-  --foreground: oklch(0.18 0.02 255);
-  --card: oklch(0.995 0.003 260 / 88%);
-  --card-foreground: oklch(0.18 0.02 255);
-  --popover: oklch(0.995 0.004 260);
-  --popover-foreground: oklch(0.18 0.02 255);
-  --primary: oklch(0.58 0.13 75);
+  --background: oklch(0.978 0.006 162);
+  --foreground: oklch(0.18 0.025 168);
+  --card: oklch(0.996 0.003 162 / 90%);
+  --card-foreground: oklch(0.18 0.025 168);
+  --popover: oklch(0.996 0.004 162);
+  --popover-foreground: oklch(0.18 0.025 168);
+  --primary: oklch(0.56 0.13 78);
   --primary-foreground: oklch(0.99 0 0);
-  --secondary: oklch(0.955 0.008 255);
-  --secondary-foreground: oklch(0.24 0.02 255);
-  --muted: oklch(0.95 0.008 255);
-  --muted-foreground: oklch(0.48 0.02 255);
-  --accent: oklch(0.94 0.015 78);
-  --accent-foreground: oklch(0.22 0.02 255);
+  --secondary: oklch(0.948 0.012 162);
+  --secondary-foreground: oklch(0.24 0.025 168);
+  --muted: oklch(0.942 0.012 162);
+  --muted-foreground: oklch(0.47 0.024 165);
+  --accent: oklch(0.935 0.02 158);
+  --accent-foreground: oklch(0.2 0.03 165);
   --destructive: oklch(0.577 0.245 27.325);
-  --border: oklch(0.89 0.01 255 / 75%);
-  --input: oklch(0.88 0.012 255 / 80%);
-  --ring: oklch(0.66 0.12 75);
-  --sidebar: oklch(0.97 0.006 258);
-  --sidebar-foreground: oklch(0.18 0.02 255);
-  --sidebar-accent: oklch(0.935 0.014 258);
-  --sidebar-accent-foreground: oklch(0.2 0.02 255);
-  --sidebar-border: oklch(0.89 0.01 255);
-  --canvas: oklch(0.975 0.006 258);
+  --border: oklch(0.86 0.018 162 / 72%);
+  --input: oklch(0.85 0.018 162 / 80%);
+  --ring: oklch(0.54 0.14 160);
+  --sidebar: oklch(0.965 0.008 162);
+  --sidebar-foreground: oklch(0.18 0.025 168);
+  --sidebar-accent: oklch(0.93 0.018 160);
+  --sidebar-accent-foreground: oklch(0.2 0.025 168);
+  --sidebar-border: oklch(0.87 0.016 162);
+  --canvas: oklch(0.97 0.007 162);
 
   --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-out-quint: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
-/* Dark Theme — Abyssal Sacred Timeline (Obsidian + Champagne Gold + Celestial Ice) */
+/* Dark Theme — Yggdrasil Sanctum & Sacred Timeline (Loki S2: Obsidian-Pine + Emerald + Champagne Gold) */
 .dark {
-  --background: oklch(0.13 0.02 260);
-  --foreground: oklch(0.96 0.008 85);
-  --card: oklch(0.17 0.022 260 / 74%);
-  --card-foreground: oklch(0.96 0.008 85);
-  --popover: oklch(0.17 0.024 260);
-  --popover-foreground: oklch(0.96 0.008 85);
-  --primary: oklch(0.82 0.125 78);
-  --primary-foreground: oklch(0.15 0.02 260);
-  --secondary: oklch(0.22 0.022 260 / 82%);
-  --secondary-foreground: oklch(0.94 0.008 85);
-  --muted: oklch(0.21 0.02 260 / 75%);
-  --muted-foreground: oklch(0.71 0.018 255);
-  --accent: oklch(0.25 0.03 260 / 85%);
-  --accent-foreground: oklch(0.97 0.008 85);
-  --destructive: oklch(0.68 0.19 22);
-  --border: oklch(0.92 0.03 80 / 12%);
-  --input: oklch(0.92 0.03 80 / 15%);
-  --ring: oklch(0.78 0.12 78);
-  --sidebar: oklch(0.10 0.02 262);
-  --sidebar-foreground: oklch(0.96 0.008 85);
-  --sidebar-accent: oklch(0.20 0.026 260);
-  --sidebar-accent-foreground: oklch(0.96 0.008 85);
-  --sidebar-border: oklch(1 0 0 / 10%);
-  --canvas: oklch(0.11 0.02 262);
+  --background: #060b0a;
+  --foreground: #f4f2ea;
+  --card: rgba(16, 29, 27, 0.72);
+  --card-foreground: #f4f2ea;
+  --popover: #0c1715;
+  --popover-foreground: #f4f2ea;
+  --primary: #f0c264;
+  --primary-foreground: #091311;
+  --secondary: rgba(20, 38, 34, 0.78);
+  --secondary-foreground: #e7ebe6;
+  --muted: rgba(18, 34, 31, 0.74);
+  --muted-foreground: #8ba39b;
+  --accent: rgba(52, 211, 153, 0.11);
+  --accent-foreground: #f4f2ea;
+  --destructive: #f87171;
+  --border: rgba(167, 243, 208, 0.11);
+  --input: rgba(167, 243, 208, 0.14);
+  --ring: #34d399;
+  --sidebar: #060b0a;
+  --sidebar-foreground: #f4f2ea;
+  --sidebar-accent: rgba(52, 211, 153, 0.12);
+  --sidebar-accent-foreground: #f4f2ea;
+  --sidebar-border: rgba(167, 243, 208, 0.10);
+  --canvas: #070e0d;
 }
 
 @layer base {

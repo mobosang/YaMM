@@ -194,8 +194,8 @@ export function JobsPage({ initialFilter = "all" }: { initialFilter?: string }) 
         </div>
       </div>
 
-      {/* Filter Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5">
+      {/* Yggdrasil Filter & Search Ribbon */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-border/80 bg-card/80 px-4 py-3">
         <div className="flex flex-wrap items-center gap-1.5">
           {FILTERS.map((f) => (
             <button
@@ -206,10 +206,10 @@ export function JobsPage({ initialFilter = "all" }: { initialFilter?: string }) 
                 setPage(1)
               }}
               className={cn(
-                "h-7 px-2.5 rounded-md border text-xs transition-colors cursor-pointer",
+                "rounded-full border px-3 py-1 text-xs transition-colors cursor-pointer",
                 filter === f.id
-                  ? "border-primary bg-secondary text-foreground font-medium"
-                  : "border-dashed border-border text-muted-foreground hover:text-foreground"
+                  ? "border-amber-500/45 bg-amber-500/14 font-semibold text-amber-800 dark:border-amber-300/45 dark:bg-amber-400/14 dark:text-amber-100"
+                  : "border-border bg-secondary/35 text-muted-foreground hover:text-foreground hover:border-emerald-400/35"
               )}
             >
               {f.label}
@@ -220,7 +220,7 @@ export function JobsPage({ initialFilter = "all" }: { initialFilter?: string }) 
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           placeholder="当前页搜索资源名 / 频道 / 路径…"
-          className="w-full sm:w-64"
+          className="w-full sm:w-64 text-xs"
         />
       </div>
 
@@ -239,12 +239,12 @@ export function JobsPage({ initialFilter = "all" }: { initialFilter?: string }) 
         </details>
       )}
 
-      {/* Data Table */}
-      <div className="rounded-xl border border-border bg-card overflow-hidden">
+      {/* High-Contrast Yggdrasil Data Table */}
+      <div className="rounded-2xl border border-border bg-card overflow-hidden shadow-[0_6px_24px_rgba(6,24,18,0.04)] dark:shadow-[0_10px_32px_rgba(0,0,0,0.28)]">
         <div className="overflow-x-auto">
           <table className="w-full text-[13px] border-collapse">
             <thead>
-              <tr className="border-b border-border bg-secondary/60 text-xs text-muted-foreground">
+              <tr className="border-b border-border bg-secondary/45 text-xs text-muted-foreground">
                 <th className="py-2.5 px-3.5 text-left font-medium">资源名称 / 来源</th>
                 <th className="py-2.5 px-3.5 text-left font-medium">保存位置</th>
                 <th className="py-2.5 px-3.5 text-left font-medium">大小 / 时间</th>
@@ -261,20 +261,20 @@ export function JobsPage({ initialFilter = "all" }: { initialFilter?: string }) 
                 </tr>
               ) : (
                 items.map((j: any) => (
-                  <tr key={j.id} className="border-b border-border last:border-0 hover:bg-accent/50">
-                    <td className="py-2.5 px-3.5 max-w-[300px]">
-                      <div className="font-medium truncate">{j.resource_name || j.title || j.share_id || "未命名分享"}</div>
-                      <div className="text-xs text-muted-foreground truncate">
+                  <tr key={j.id} className="border-b border-border/80 last:border-0 hover:bg-accent/40 transition-colors">
+                    <td className="py-3 px-3.5 max-w-[320px]">
+                      <div className="font-semibold text-[13.5px] truncate">{j.resource_name || j.title || j.share_id || "未命名分享"}</div>
+                      <div className="mt-0.5 text-xs text-muted-foreground truncate">
                         {j.source_title || j.source_name || "手动添加"}
                         {j.error ? ` · ${j.error}` : ""}
                       </div>
                     </td>
-                    <td className="py-2.5 px-3.5 font-mono text-xs text-muted-foreground max-w-[200px] truncate">
+                    <td className="py-3 px-3.5 font-mono text-xs text-emerald-700 dark:text-emerald-300/90 max-w-[220px] truncate">
                       {j.target_name || "/"}
                     </td>
-                    <td className="py-2.5 px-3.5 text-xs tabular-nums whitespace-nowrap">
+                    <td className="py-3 px-3.5 font-mono text-xs tabular-nums whitespace-nowrap">
                       <div>{fmtBytes(j.size_bytes)}</div>
-                      <div className="text-muted-foreground">{fmtTime(j.created)}</div>
+                      <div className="text-[11px] text-muted-foreground">{fmtTime(j.created)}</div>
                     </td>
                     <td className="py-2.5 px-3.5">{renderStatus(j)}</td>
                     <td className="py-2.5 px-3.5 text-right whitespace-nowrap">

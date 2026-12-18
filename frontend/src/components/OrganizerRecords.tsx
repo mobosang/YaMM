@@ -6,6 +6,7 @@ import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { toast } from "@/components/ui/toaster"
 import { api, fmtTime } from "@/lib/api"
+import { MediaPoster } from "@/components/MediaPoster"
 
 interface RecordsPage<T> {
   items: T[]
@@ -263,15 +264,18 @@ export function OrganizerNameMemory() {
       <ul className="divide-y divide-border rounded-lg border border-border empty:hidden">
         {records.items.map(row => (
           <li key={row.id} className="grid gap-2 px-3 py-2.5 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-center">
-            <div className="min-w-0 break-words">
-              <div className="text-sm">{row.raw_alias}</div>
-              <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                <Badge variant={row.source_kind === "manual" ? "success" : "outline"}>
-                  {row.level} · {row.source_kind === "manual" ? "人工确认" : row.source_kind === "om" ? "OM 命中" : row.source_kind === "verified" ? "识别记录" : "AI 学习"}
-                </Badge>
-                {row.verified_count >= 0 && <span>独立归档 {row.verified_count} 份</span>}
-                命中 {row.hits} 次
-                {row.rejected_titles?.length > 0 && <span>已排除 {row.rejected_titles.join("、")}</span>}
+            <div className="flex items-start gap-3 min-w-0 break-words">
+              <MediaPoster tmdbId={row.tmdb_id} alt={row.title} />
+              <div className="min-w-0 flex-1">
+                <div className="text-sm font-medium">{row.raw_alias}</div>
+                <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                  <Badge variant={row.source_kind === "manual" ? "success" : "outline"}>
+                    {row.level} · {row.source_kind === "manual" ? "人工确认" : row.source_kind === "om" ? "OM 命中" : row.source_kind === "verified" ? "识别记录" : "AI 学习"}
+                  </Badge>
+                  {row.verified_count >= 0 && <span>独立归档 {row.verified_count} 份</span>}
+                  命中 {row.hits} 次
+                  {row.rejected_titles?.length > 0 && <span>已排除 {row.rejected_titles.join("、")}</span>}
+                </div>
               </div>
             </div>
             <WorkTitle work={row} />
@@ -375,19 +379,22 @@ export function OrganizerReviewRecords({ profileId, view }: { profileId: number;
         <ul className="divide-y divide-border rounded-lg border border-border empty:hidden">
           {records.items.map(row => (
             <li key={row.id} className="flex flex-col gap-3 px-3 py-3 md:flex-row md:items-center md:justify-between">
-              <div className="flex min-w-0 flex-col gap-1.5">
-                <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                  <Badge variant={row.state === "review" || row.state === "uncertain" ? "warning" : row.state === "done" || row.state === "retired" ? "success" : "outline"}>
-                    {view === "receipts" ? "回执待核对" : reviewState[row.state] ?? row.state}
-                  </Badge>
-                  {view === "history" && <span>{row.review_action === "remove" ? "丢弃" : "重新整理"}</span>}
-                  <span>#{row.id}</span>
-                  <span>{fmtTime(row.updated)}</span>
+              <div className="flex items-start gap-3 min-w-0">
+                <MediaPoster text={row.destination || row.source} alt={row.source} />
+                <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                    <Badge variant={row.state === "review" || row.state === "uncertain" ? "warning" : row.state === "done" || row.state === "retired" ? "success" : "outline"}>
+                      {view === "receipts" ? "回执待核对" : reviewState[row.state] ?? row.state}
+                    </Badge>
+                    {view === "history" && <span>{row.review_action === "remove" ? "丢弃" : "重新整理"}</span>}
+                    <span className="font-mono">#{row.id}</span>
+                    <span className="font-mono">{fmtTime(row.updated)}</span>
+                  </div>
+                  <div className="break-all text-sm font-medium">{row.source.split("/").pop()}</div>
+                  <div className="break-all font-mono text-xs text-muted-foreground">{row.source}</div>
+                  {row.destination && <div className="break-all font-mono text-xs text-emerald-700 dark:text-emerald-300/90">目标 {row.destination}</div>}
+                  {row.message && <p className="break-all text-xs">{row.message}</p>}
                 </div>
-                <div className="break-all text-sm font-medium">{row.source.split("/").pop()}</div>
-                <div className="break-all text-xs text-muted-foreground">{row.source}</div>
-                {row.destination && <div className="break-all text-xs text-muted-foreground">目标 {row.destination}</div>}
-                {row.message && <p className="break-all text-xs">{row.message}</p>}
               </div>
               {view === "pending" && row.actionable && records.can_process && !records.error && (
                 <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">

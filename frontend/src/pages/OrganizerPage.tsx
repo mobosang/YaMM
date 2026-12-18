@@ -2,6 +2,34 @@ import * as React from "react"
 import { ChevronRight, Eye, Save, RefreshCw, Plus, RotateCcw, KeyRound, Trash2, ScrollText, BookOpen, ClipboardList } from "lucide-react"
 import { toast } from "@/components/ui/toaster"
 import { api, fmtTime } from "@/lib/api"
+import { MediaPoster } from "@/components/MediaPoster"
+import { Progress } from "@/components/ui/progress"
+
+function extractMediaBadges(text: string): string[] {
+  if (!text) return []
+  const badges: string[] = []
+  if (/2160p|4k|uhd/i.test(text)) badges.push("4K")
+  else if (/1080p/i.test(text)) badges.push("1080p")
+  else if (/720p/i.test(text)) badges.push("720p")
+  if (/\b(?:dv|dovi|dolby\.?vision)\b/i.test(text)) badges.push("DV")
+  else if (/hdr10\+/i.test(text)) badges.push("HDR10+")
+  else if (/hdr10|hdr/i.test(text)) badges.push("HDR")
+  else if (/10bit/i.test(text)) badges.push("10bit")
+  return badges
+}
+
+const stateLabels: Record<string, string> = {
+  done: "已归档",
+  success: "已归档",
+  review: "待审核",
+  planned: "待移动",
+  moving: "移动中",
+  waiting: "排队中",
+  retired: "已淘汰",
+  skipped: "已跳过",
+  failed: "失败",
+  uncertain: "待核对",
+}
 import { useLiveStatus } from "@/lib/use-live-status"
 import { OrganizerTrafficCard } from "@/components/OrganizerTrafficCard"
 import { OrganizerNameMemory, OrganizerReviewRecords } from "@/components/OrganizerRecords"
@@ -93,6 +121,7 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
   })
   const [loadedProfileId, setLoadedProfileId] = React.useState<number | null>(null)
   const [events, setEvents] = React.useState<any[]>([])
+  const [recordFilter, setRecordFilter] = React.useState<"all" | "done" | "review" | "retired">("all")
   const progress = useLiveStatus<OrganizerLive>("/api/organizer/live", 1000)
   const [cfgSheetOpen, setCfgSheetOpen] = React.useState(false)
   const changeSettingsSheet = (open: boolean) => {
@@ -428,29 +457,44 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
         <a href="#organizer" className="shrink-0 hover:text-primary">自动整理</a>
         <ChevronRight className="size-3.5" />方案详情
       </nav>
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div className="min-w-0">
-          <h1 className="break-all text-xl font-semibold tracking-tight">{data.profile.name}</h1>
-          <p className="text-[13px] text-muted-foreground mt-0.5">
-            {data.profile.mode === "external" ? "由 MoviePilot 执行整理" :
-              `发现文件、核对与识别、移动与回执共用 ${data.settings?.cd2_request_qps ?? 2} QPS。`}
-          </p>
+      {/* Sleek Yggdrasil Scheme Ribbon + Action Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border/80 bg-card/80 px-4 py-3">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <span className="text-xs font-medium text-muted-foreground">整理方案</span>
+          {(data.profiles || [data.profile]).map((p: any) => {
+            const active = p.id === profileId
+            return (
+              <a
+                key={p.id}
+                href={`#organizer/${p.id}`}
+                className={
+                  active
+                    ? "inline-flex items-center gap-1.5 rounded-full border border-amber-500/45 bg-amber-500/14 px-3 py-1 text-xs font-semibold text-amber-800 dark:border-amber-300/45 dark:bg-amber-400/14 dark:text-amber-100"
+                    : "inline-flex items-center gap-1.5 rounded-full border border-border bg-secondary/45 px-3 py-1 text-xs font-medium text-muted-foreground hover:text-foreground hover:border-emerald-400/35 transition-colors"
+                }
+              >
+                {active && <span className="size-1.5 rounded-full bg-amber-500 dark:bg-amber-300" />}
+                {p.name || `方案 #${p.id}`}
+              </a>
+            )
+          })}
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" disabled={loadedProfileId !== profileId} onClick={() => changeRecognitionSheet(true)}>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button variant="outline" size="sm" disabled={loadedProfileId !== profileId} onClick={() => changeRecognitionSheet(true)}>
             <KeyRound /> 共享 TMDB / AI 凭据
           </Button>
-          <Button variant="outline" disabled={loadedProfileId !== profileId} onClick={() => setTmdbLogOpen(true)}>
+          <Button variant="outline" size="sm" disabled={loadedProfileId !== profileId} onClick={() => setTmdbLogOpen(true)}>
             <ScrollText /> TMDB 请求记录
           </Button>
-          <Button variant="outline" onClick={() => setMemoryOpen(true)}>
+          <Button variant="outline" size="sm" onClick={() => setMemoryOpen(true)}>
             <BookOpen /> 片名记忆
           </Button>
-          <a href={`#organizer/${profileId}/review`} className={buttonVariants({ variant: "outline" })}>
+          <a href={`#organizer/${profileId}/review`} className={buttonVariants({ variant: "outline", size: "sm" })}>
             <ClipboardList /> 待确认资源
           </a>
           <Button
             variant="outline"
+            size="sm"
             disabled={loadedProfileId !== profileId}
             onClick={() => setCfgSheetOpen(true)}
           >
@@ -458,6 +502,7 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
           </Button>
           <Button
             variant="outline"
+            size="sm"
             onClick={async () => {
               try {
                 await api(`/api/organizer/preview?profile_id=${profileId}`, { method: "POST" })
@@ -476,40 +521,66 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
         </div>
       </div>
 
-      {/* Profiles & Runtime Summary */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-3.5">
-        <Card>
-          <CardHeader>
-            <span className="text-xs font-medium text-muted-foreground">运行状态</span>
-            <Badge variant={isRunning ? "success" : "outline"} dot>
-              {selectedStatus}
-            </Badge>
-          </CardHeader>
-          <div className="text-sm font-medium truncate">
-            {liveRunning?.current_action || liveRunning?.phase_label ||
-              (queuePosition ? `排队第 ${queuePosition} 位` : checkpoint?.message || terminalMessage || "等待下一次调度或手动触发")}
-          </div>
-          <div className="text-xs text-muted-foreground font-mono truncate">
-            源目录：{data.settings?.source || "未配置"}
-          </div>
-        </Card>
+      {/* Sleek Horizontal Yggdrasil Telemetry Strip */}
+      <div className="flex flex-wrap items-center gap-x-5 gap-y-2.5 rounded-2xl border border-border/80 bg-card/75 px-4 py-3 text-xs">
+        <div className="flex items-center gap-2">
+          <span className={`size-2 rounded-full ${isRunning ? "bg-emerald-400 animate-pulse shadow-[0_0_8px_rgba(52,211,153,0.8)]" : "bg-emerald-500/50"}`} />
+          <span className="text-muted-foreground">状态</span>
+          <span className="font-medium text-foreground">{selectedStatus}</span>
+          {totalQps !== undefined && pipeline?.qps_limit !== undefined && (
+            <span className="font-mono tabular-nums text-emerald-600 dark:text-emerald-300">
+              · CD2 {totalQps}/{pipeline.qps_limit} QPS
+            </span>
+          )}
+        </div>
 
-        <Card>
-          <CardHeader>
-            <span className="text-xs font-medium text-muted-foreground">归档目标与识别凭据</span>
-            <Badge variant={data.settings?.tmdb_token_set || data.settings?.tmdb_saved ? "success" : "warning"}>
-              {data.settings?.tmdb_token_set || data.settings?.tmdb_saved ? "TMDB 已配置" : "TMDB 未配置"}
-            </Badge>
-          </CardHeader>
-          <div className="text-sm font-mono truncate">{data.settings?.archive || "未配置"}</div>
-          <div className="text-xs text-muted-foreground font-mono truncate">
-            CD2 {data.settings?.cd2_url || "未配置"} · {data.settings?.full_scan === false ? "全量补扫已关闭" : `每 ${data.settings?.minutes ?? 60} 分钟全量补扫`}
-            {data.profile && <span className="mt-1 block">{triggerStatus(data.profile)}</span>}
-          </div>
-        </Card>
+        <span className="hidden sm:inline h-3.5 w-px bg-border" />
 
-        <OrganizerTrafficCard />
+        <div className="flex items-center gap-2.5 min-w-[180px] flex-1 max-w-xs">
+          <span className="shrink-0 text-muted-foreground">归档目标</span>
+          {liveRunning && liveRunning.scanned > 0 ? (
+            <>
+              <Progress
+                value={Math.min(100, ((liveRunning.counts.done + liveRunning.counts.retired + liveRunning.counts.review) / liveRunning.scanned) * 100)}
+                className="flex-1"
+              />
+              <span className="font-mono tabular-nums text-foreground">
+                {liveRunning.counts.done}/{liveRunning.scanned}
+              </span>
+            </>
+          ) : (
+            <span className="font-mono truncate text-emerald-700 dark:text-emerald-300/90">
+              {data.settings?.archive || "未配置"}
+            </span>
+          )}
+        </div>
+
+        <span className="hidden sm:inline h-3.5 w-px bg-border" />
+
+        <div className="flex items-center gap-1.5">
+          <span className="text-muted-foreground">TMDB 凭证池</span>
+          <Badge variant={data.settings?.tmdb_token_set || data.settings?.tmdb_saved ? "success" : "warning"} dot>
+            {data.settings?.tmdb_token_set || data.settings?.tmdb_saved ? "正常" : "未配置"}
+          </Badge>
+        </div>
+
+        <div className="ml-auto flex items-center gap-3">
+          <span className="hidden md:inline font-mono text-muted-foreground truncate max-w-[200px]" title={data.settings?.source || ""}>
+            源：{data.settings?.source || "未配置"}
+          </span>
+          {data.profile && (
+            <span className="hidden xl:inline text-muted-foreground">{triggerStatus(data.profile)}</span>
+          )}
+          <a
+            href={`#organizer/${profileId}/review`}
+            className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/10 px-2.5 py-0.5 font-mono text-amber-700 dark:text-amber-200 hover:bg-amber-500/20 transition-colors"
+          >
+            待审核 {liveRunning?.counts?.review ?? 0}
+          </a>
+        </div>
       </div>
+
+      <OrganizerTrafficCard />
 
       <Card>
         <CardHeader>
@@ -649,12 +720,12 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
         )}
       </Card>
 
-      {/* Recent Organizer Items */}
+      {/* High-Contrast 5-Column Media Archive Table (Loki S2 Yggdrasil) */}
       <Card>
         <CardHeader>
           <div>
             <CardTitle>整理记录</CardTitle>
-            <CardDescription>展示最近整理的媒体文件及归档路径（共 {data.total || 0} 条）</CardDescription>
+            <CardDescription>展示最近整理的媒体文件、TMDB 识别与归档路径（共 {data.total || 0} 条）</CardDescription>
           </div>
           <div className="flex items-center gap-2">
             <Button variant="ghost" size="sm" onClick={() => load(profileId)}>
@@ -663,82 +734,174 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
           </div>
         </CardHeader>
 
-        <div className="rounded-lg border border-border overflow-x-auto">
+        <div className="rounded-xl border border-border overflow-x-auto">
           <table className="w-full text-[13px] border-collapse">
             <thead>
-              <tr className="border-b border-border bg-secondary/60 text-xs text-muted-foreground">
-                <th className="py-2 px-3 text-left font-medium">源文件 / 目标路径</th>
-                <th className="py-2 px-3 text-left font-medium">状态</th>
-                <th className="py-2 px-3 text-left font-medium">时间</th>
-                <th className="py-2 px-3 text-right font-medium">操作</th>
+              <tr className="border-b border-border bg-secondary/45 text-xs text-muted-foreground">
+                <th className="py-2.5 px-3 text-left font-medium">媒体文件</th>
+                <th className="py-2.5 px-3 text-left font-medium hidden md:table-cell">TMDB 识别</th>
+                <th className="py-2.5 px-3 text-left font-medium hidden lg:table-cell">归档目标路径</th>
+                <th className="py-2.5 px-3 text-left font-medium">状态</th>
+                <th className="py-2.5 px-3 text-right font-medium">时间</th>
               </tr>
             </thead>
             <tbody>
-              {(data.items || []).length === 0 ? (
-                <tr>
-                  <td colSpan={4} className="py-8 text-center text-xs text-muted-foreground">
-                    暂无整理记录
-                  </td>
-                </tr>
-              ) : (
-                data.items.slice(0, 20).map((j: any) => (
-                  <tr key={j.id} className="border-b border-border last:border-0 hover:bg-accent/50">
-                    <td className="py-2 px-3 max-w-[380px]">
-                      <div className="font-mono text-xs truncate">{j.source || j.title || j.name}</div>
-                      {j.destination && (
-                        <div className="font-mono text-xs text-muted-foreground truncate">→ {j.destination}</div>
-                      )}
-                      {(j.om_identity || j.om_scored) && (
-                        <div className="text-xs text-muted-foreground">
-                          {[j.om_identity && "OM 身份命中", j.om_scored && "洗版采用 OM 实测资料"].filter(Boolean).join(" · ")}
+              {(() => {
+                const filtered = (data.items || []).filter((j: any) => {
+                  if (recordFilter === "all") return true
+                  if (recordFilter === "done") return j.state === "done" || j.state === "success"
+                  if (recordFilter === "review") return j.state === "review" || j.state === "uncertain" || j.state === "failed"
+                  if (recordFilter === "retired") return j.state === "retired" || (j.destination || "").includes("回收站")
+                  return true
+                })
+                if (filtered.length === 0) {
+                  return (
+                    <tr>
+                      <td colSpan={5} className="py-10 text-center text-xs text-muted-foreground">
+                        暂无匹配的整理记录
+                      </td>
+                    </tr>
+                  )
+                }
+                return filtered.slice(0, 20).map((j: any) => {
+                  const tmdbId = j.tmdb ?? j.tmdb_id ?? null
+                  const qualityTags = extractMediaBadges(`${j.source || ""} ${j.destination || ""}`)
+                  const fileName = j.source ? String(j.source).split("/").pop() : ""
+                  return (
+                    <tr key={j.id} className="border-b border-border/80 last:border-0 hover:bg-accent/40 transition-colors">
+                      <td className="py-3 px-3 max-w-[340px]">
+                        <div className="flex items-start gap-3">
+                          <MediaPoster
+                            tmdbId={tmdbId}
+                            sha1={j.sha1}
+                            text={`${j.destination || ""} ${j.source || ""}`}
+                            alt={j.title || j.name || fileName || ""}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="font-semibold text-[13.5px] leading-snug truncate">
+                              {j.title || j.name || fileName}
+                            </div>
+                            {fileName && (
+                              <div className="mt-0.5 font-mono text-[11.5px] text-muted-foreground truncate" title={j.source}>
+                                {fileName}
+                              </div>
+                            )}
+                            {(j.om_identity || j.om_scored) && (
+                              <div className="mt-1 text-[11px] text-amber-700 dark:text-amber-300/90">
+                                {[j.om_identity && "OM 身份命中", j.om_scored && "洗版采用 OM 实测资料"].filter(Boolean).join(" · ")}
+                              </div>
+                            )}
+                            <ResourceProgress steps={j.strm} />
+                            {j.message && <div className="mt-0.5 text-[11.5px] text-muted-foreground truncate" title={j.message}>{j.message}</div>}
+                          </div>
                         </div>
-                      )}
-                      <ResourceProgress steps={j.strm} />
-                      {j.message && <div className="text-xs text-muted-foreground truncate">{j.message}</div>}
-                    </td>
-                    <td className="py-2 px-3">
-                      <Badge
-                        variant={
-                          j.state === "done" || j.state === "success"
-                            ? "success"
-                            : j.state === "review" || j.state === "failed"
-                              ? "destructive"
-                              : "outline"
-                        }
-                        dot
-                      >
-                        {j.state}
-                      </Badge>
-                    </td>
-                    <td className="py-2 px-3 text-xs tabular-nums text-muted-foreground">
-                      {fmtTime(j.updated || j.created)}
-                    </td>
-                    <td className="py-2 px-3 text-right">
-                      {j.retryable && (
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={async () => {
-                            try {
-                              await api(`/api/organizer/${j.id}/retry?profile_id=${profileId}`, {
-                                method: "POST",
-                              })
-                              toast.success("已提交重新识别")
-                              load(profileId)
-                            } catch (e: any) {
-                              toast.error(e.message)
-                            }
-                          }}
+                      </td>
+                      <td className="py-3 px-3 hidden md:table-cell whitespace-nowrap">
+                        {tmdbId ? (
+                          <div className="flex flex-col gap-1">
+                            <span className="font-mono text-xs text-foreground">TMDB: {tmdbId}</span>
+                            {qualityTags.length > 0 && (
+                              <div className="flex flex-wrap gap-1">
+                                {qualityTags.map((tag) => (
+                                  <span
+                                    key={tag}
+                                    className="inline-flex rounded border border-emerald-500/30 bg-emerald-500/12 px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300"
+                                  >
+                                    {tag}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="font-mono text-xs text-muted-foreground">—</span>
+                        )}
+                      </td>
+                      <td className="py-3 px-3 hidden lg:table-cell max-w-[300px]">
+                        {j.destination ? (
+                          <div
+                            className="font-mono text-xs text-emerald-700 dark:text-emerald-300/90 truncate"
+                            title={j.destination}
+                          >
+                            {j.destination}
+                          </div>
+                        ) : (
+                          <span className="font-mono text-xs text-muted-foreground">—</span>
+                        )}
+                      </td>
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <Badge
+                          variant={
+                            j.state === "done" || j.state === "success"
+                              ? "success"
+                              : j.state === "review" || j.state === "uncertain" || j.state === "planned"
+                                ? "warning"
+                                : j.state === "failed"
+                                  ? "destructive"
+                                  : "outline"
+                          }
+                          dot
                         >
-                          <RotateCcw /> 重试
-                        </Button>
-                      )}
-                    </td>
-                  </tr>
-                ))
-              )}
+                          {stateLabels[j.state] || j.state}
+                        </Badge>
+                      </td>
+                      <td className="py-3 px-3 text-right whitespace-nowrap">
+                        <div className="font-mono text-xs tabular-nums text-muted-foreground">
+                          {fmtTime(j.updated || j.created)}
+                        </div>
+                        {j.retryable && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="mt-1.5"
+                            onClick={async () => {
+                              try {
+                                await api(`/api/organizer/${j.id}/retry?profile_id=${profileId}`, {
+                                  method: "POST",
+                                })
+                                toast.success("已提交重新识别")
+                                load(profileId)
+                              } catch (e: any) {
+                                toast.error(e.message)
+                              }
+                            }}
+                          >
+                            <RotateCcw /> 重试
+                          </Button>
+                        )}
+                      </td>
+                    </tr>
+                  )
+                })
+              })()}
             </tbody>
           </table>
+        </div>
+
+        {/* Compact Footer Filter Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {([
+              ["all", "全部"],
+              ["done", "已归档"],
+              ["review", "待审核"],
+              ["retired", "已淘汰"],
+            ] as const).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setRecordFilter(key)}
+                className={
+                  recordFilter === key
+                    ? "rounded-full border border-amber-500/45 bg-amber-500/14 px-3 py-1 font-medium text-amber-800 dark:border-amber-300/45 dark:bg-amber-400/14 dark:text-amber-100 cursor-pointer"
+                    : "rounded-full border border-border px-3 py-1 text-muted-foreground hover:text-foreground hover:border-emerald-400/35 transition-colors cursor-pointer"
+                }
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <span className="font-mono text-muted-foreground">显示最近 20 条 · 总计 {data.total || 0} 条</span>
         </div>
       </Card>
 

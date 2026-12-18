@@ -168,20 +168,39 @@ export function MediaPage() {
   }
 
   return (
-    <div className="flex flex-col gap-5">
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight">NovaEmby 集成</h1>
-          <p className="text-[13px] text-muted-foreground mt-0.5">
-            选择光鸭取链方式，设置剧集预取和播放路径分流。
-          </p>
+    <div className="flex flex-col gap-4.5">
+      {/* Yggdrasil Live Playback Telemetry Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border/80 bg-card/80 px-4 py-3 text-xs">
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+          <div className="flex items-center gap-2">
+            <span className={`size-2 rounded-full ${status?.cd2_compat?.running ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]" : "bg-muted-foreground/40"}`} />
+            <span className="text-muted-foreground">光鸭取链</span>
+            <span className="font-mono text-foreground">
+              {status?.cd2_compat?.running ? `:${cd2Form.listen_port}` : "未运行"}
+            </span>
+          </div>
+          <span className="hidden sm:inline h-3.5 w-px bg-border" />
+          <div className="flex items-center gap-2">
+            <span className={`size-2 rounded-full ${status?.play_router?.running ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]" : "bg-muted-foreground/40"}`} />
+            <span className="text-muted-foreground">播放分流</span>
+            <span className="font-mono text-foreground">
+              {status?.play_router?.running ? `:${routerForm.listen_port}` : "未运行"}
+            </span>
+          </div>
+          <span className="hidden sm:inline h-3.5 w-px bg-border" />
+          <div className="flex items-center gap-2">
+            <span className="text-muted-foreground">直链缓存</span>
+            <span className="font-mono tabular-nums text-emerald-700 dark:text-emerald-300">
+              {cachePage.total} 条
+            </span>
+          </div>
         </div>
         <Button variant="outline" size="sm" onClick={() => loadAll(cachePage.page || 1)}>
           <RefreshCw /> {!cd2Loaded || !routerLoaded ? "重新加载配置" : "刷新全部"}
         </Button>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <Card>
           <form onSubmit={saveCd2} className="flex flex-col gap-3.5">
             <CardHeader>

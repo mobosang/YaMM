@@ -84,24 +84,17 @@ export function TelegramPage({ state, onRefresh }: { state: any; onRefresh: () =
   }
 
   return (
-    <div className="flex flex-col gap-5">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight">Telegram 连接</h1>
-        <p className="text-[13px] text-muted-foreground mt-0.5">
-          在手机 Telegram 中打开「设置 → 设备 → 扫描二维码」。应用凭据仅需填写一次。
-        </p>
-      </div>
-
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
-        <Card>
+    <div className="flex flex-col gap-4.5">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <Card className="lg:col-span-7">
           <CardHeader>
             <div>
               <CardTitle>账号授权</CardTitle>
               <CardDescription>
-                {tg.configured ? "已保存 API 凭据" : "请先展开并填写 API ID 与 API Hash"}
+                {tg.configured ? "已保存 API 凭据 · 手机 Telegram「设置 → 设备 → 扫描二维码」" : "请先展开并填写 API ID 与 API Hash"}
               </CardDescription>
             </div>
-            <Badge variant={isOnline ? "success" : "outline"} dot>
+            <Badge variant={isOnline ? "success" : "warning"} dot>
               {isOnline ? "在线" : tg.state || "未配置"}
             </Badge>
           </CardHeader>
@@ -167,7 +160,7 @@ export function TelegramPage({ state, onRefresh }: { state: any; onRefresh: () =
           {tg.error && <p className="text-xs text-destructive">{tg.error}</p>}
         </Card>
 
-        <Card>
+        <Card className="lg:col-span-5">
           <CardHeader>
             <div>
               <CardTitle>Telegram 代理（可选）</CardTitle>

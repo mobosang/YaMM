@@ -19,7 +19,9 @@ export function Switch({ checked, onCheckedChange, disabled, className, ...props
       onClick={() => onCheckedChange(!checked)}
       className={cn(
         "relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border border-border transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50",
-        checked ? "bg-primary border-primary" : "bg-input",
+        checked
+          ? "bg-emerald-500 border-emerald-400/80 shadow-[0_0_12px_rgba(16,185,129,0.35)]"
+          : "bg-input",
         className
       )}
       {...props}

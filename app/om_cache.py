@@ -444,6 +444,46 @@ class OMCache:
                 assets[role] = BlobRef(ref.digest, len(data), data)
         return assets
 
+    def lookup_poster(self, *, sha1='', tmdb_id=None):
+        """Return (bytes, media_type) for a locally cached poster by sha1 or tmdb_id, or None."""
+        digest = None
+        fallback_tmdb = tmdb_id if isinstance(tmdb_id, int) and tmdb_id > 0 else None
+        if isinstance(sha1, str) and re.fullmatch(r'[0-9a-fA-F]{40}', sha1):
+            row = self.db.execute(
+                """SELECT assets, tmdb_id FROM om_entries WHERE sha1=?
+                   ORDER BY (instr(assets, '"poster"') > 0) DESC, COALESCE(last_used, created) DESC LIMIT 1""",
+                (sha1.lower(),),
+            ).fetchone()
+            if row:
+                try:
+                    manifest = json.loads(row['assets'])
+                except (TypeError, ValueError):
+                    manifest = None
+                if isinstance(manifest, dict) and isinstance(manifest.get('poster'), str):
+                    digest = manifest['poster']
+                if fallback_tmdb is None and isinstance(row['tmdb_id'], int) and row['tmdb_id'] > 0:
+                    fallback_tmdb = row['tmdb_id']
+        if not digest and fallback_tmdb is not None:
+            row = self.db.execute(
+                """SELECT assets FROM om_entries WHERE tmdb_id=? AND instr(assets, '"poster"')>0
+                   ORDER BY COALESCE(last_used, created) DESC LIMIT 1""",
+                (fallback_tmdb,),
+            ).fetchone()
+            if row:
+                try:
+                    manifest = json.loads(row['assets'])
+                except (TypeError, ValueError):
+                    manifest = None
+                if isinstance(manifest, dict) and isinstance(manifest.get('poster'), str):
+                    digest = manifest['poster']
+        if not digest:
+            return None
+        data = self.read_blob(digest)
+        if not data:
+            return None
+        media_type = 'image/png' if data.startswith(b'\x89PNG\r\n\x1a\n') else 'image/jpeg'
+        return data, media_type
+
     def read_blob(self, digest, *, verify=False):
         if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
             return None

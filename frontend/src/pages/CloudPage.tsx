@@ -45,20 +45,13 @@ export function CloudPage({
   }
 
   return (
-    <div className="flex flex-col gap-5">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight">光鸭云盘</h1>
-        <p className="text-[13px] text-muted-foreground mt-0.5">
-          原账号重新扫码并验证通过后，保留原生取链设置，排队转存自动继续。换号或无法确认身份时，旧任务不会转入新账号。
-        </p>
-      </div>
-
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
-        <Card>
+    <div className="flex flex-col gap-4.5">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <Card className="lg:col-span-7">
           <CardHeader>
             <div>
               <CardTitle>账号授权与保存位置</CardTitle>
-              <CardDescription>到期前 5 分钟尝试续期，授权失效时通知 Telegram 收藏夹</CardDescription>
+              <CardDescription>到期前 5 分钟自动续期，原账号重新扫码后自动恢复排队转存</CardDescription>
             </div>
             <Badge variant={cloud.configured && !cloud.expired ? "success" : "warning"} dot>
               {cloud.expired ? "需重新扫码" : cloud.configured ? "已登录" : "未登录"}
@@ -74,13 +67,13 @@ export function CloudPage({
             </Button>
           </div>
 
-          <div className="rounded-lg border border-border bg-secondary/40 px-3 py-2.5 flex items-center justify-between gap-2 text-xs">
+          <div className="rounded-xl border border-border/80 bg-secondary/45 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
             <span className="text-muted-foreground">当前默认保存位置</span>
-            <span className="font-mono font-semibold truncate">{state?.target?.name || "/"}</span>
+            <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-300 truncate">{state?.target?.name || "/"}</span>
           </div>
 
           {cloud.qr && (
-            <div className="flex flex-col items-center gap-2 rounded-lg border border-border bg-white p-4 w-fit">
+            <div className="flex flex-col items-center gap-2 rounded-xl border border-amber-400/40 bg-white p-4 w-fit shadow-md">
               <img src={cloud.qr} alt="光鸭云盘登录二维码" className="size-44" />
               <span className="text-xs text-zinc-600">使用光鸭云盘 App 扫码授权</span>
             </div>
@@ -89,7 +82,7 @@ export function CloudPage({
           {cloud.error && <p className="text-xs text-destructive">{cloud.error}</p>}
         </Card>
 
-        <Card>
+        <Card className="lg:col-span-5">
           <CardHeader>
             <div>
               <CardTitle>CD2 光雅挂载根路径</CardTitle>

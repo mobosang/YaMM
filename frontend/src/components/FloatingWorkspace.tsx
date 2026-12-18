@@ -102,27 +102,30 @@ export function FloatingWorkspace({
             onClick={onClose}
           />
 
-          {/* Suspended Liquid-Glass Floating Workspace */}
+          {/* Suspended Liquid-Glass Floating Workspace (Loki S2 Yggdrasil × Sacred Timeline) */}
           <div
             key={page}
             style={{ transformOrigin }}
             className={cn(
               "relative z-10 flex h-[90vh] sm:h-[86vh] w-full max-w-[1360px] flex-col overflow-hidden rounded-[26px]",
               "workspace-bloom-enter",
-              // Luxury dual-theme glass shell
-              "border border-slate-900/10 bg-white/86 text-foreground shadow-[0_28px_90px_rgba(15,23,42,0.16)] backdrop-blur-2xl",
-              "dark:border-amber-100/14 dark:bg-[#090d1a]/84 dark:shadow-[0_32px_100px_rgba(0,0,0,0.72),inset_0_1px_0_rgba(255,232,185,0.16)]"
+              // Luxury Yggdrasil Emerald × Sacred Timeline Gold glass shell
+              "border border-emerald-950/12 bg-[#f8fbf9]/90 text-foreground shadow-[0_28px_90px_rgba(12,32,26,0.16)] backdrop-blur-2xl",
+              "dark:border-emerald-200/14 dark:bg-[#091210]/88 dark:shadow-[0_32px_100px_rgba(0,0,0,0.78),0_0_60px_rgba(16,185,129,0.08)]"
             )}
           >
+            {/* Signature Yggdrasil Emerald -> Sacred Timeline Gold top-edge refraction hairline */}
+            <div className="pointer-events-none absolute inset-x-0 top-0 h-[1.5px] bg-gradient-to-r from-transparent via-emerald-400/75 to-amber-300/75 opacity-85 dark:opacity-95" />
+
             {/* Top Glass Header with Cross-Bubble Timeline Portals */}
-            <header className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 border-b border-slate-900/8 dark:border-white/10 px-4 sm:px-6 py-3.5">
+            <header className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 border-b border-emerald-950/8 dark:border-emerald-200/10 px-4 sm:px-6 py-3.5">
               {/* Left: Current Node Orb + Title */}
               <div className="flex items-center gap-3 min-w-0">
                 <div
                   className={cn(
-                    "grid size-9 shrink-0 place-items-center rounded-full border",
-                    "border-amber-500/30 bg-amber-500/10 text-amber-700",
-                    "dark:border-amber-200/30 dark:bg-amber-300/10 dark:text-amber-200"
+                    "grid size-9 shrink-0 place-items-center rounded-full border shadow-sm",
+                    "border-emerald-600/30 bg-gradient-to-br from-emerald-500/15 to-amber-400/15 text-emerald-700",
+                    "dark:border-emerald-300/30 dark:from-emerald-400/20 dark:to-amber-300/20 dark:text-emerald-200 dark:shadow-[0_0_18px_rgba(52,211,153,0.22)]"
                   )}
                 >
                   <Icon className="size-4.5 stroke-[1.7]" />

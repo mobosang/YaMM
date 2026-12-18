@@ -20,15 +20,24 @@ function Summary({ data }: { data: OmStatus }) {
     { label: "未命中", value: number(miss), icon: SearchX, hint: "进入常规识别流程" },
   ]
   return (
-    <section aria-label="本次运行的整理指纹查询统计" className="grid grid-cols-2 gap-2 sm:gap-3.5 lg:grid-cols-4">
-      {stats.map(({ label, value, icon: Icon, hint }) => (
-        <Card key={label} className="min-w-0 gap-2 max-sm:p-3">
-          <div className="flex items-center justify-between text-xs text-muted-foreground">
-            {label}<Icon className="size-4" aria-hidden />
+    <section
+      aria-label="本次运行的整理指纹查询统计"
+      className="flex flex-wrap items-center gap-x-6 gap-y-2.5 rounded-2xl border border-border/80 bg-card/80 px-4 py-3 text-xs"
+    >
+      {stats.map(({ label, value, icon: Icon, hint }, idx) => (
+        <React.Fragment key={label}>
+          {idx > 0 && <span className="hidden md:inline h-5 w-px bg-border" />}
+          <div className="flex items-center gap-2.5 min-w-[120px]">
+            <Icon className="size-4 text-emerald-600 dark:text-emerald-400 shrink-0" aria-hidden />
+            <div>
+              <div className="flex items-baseline gap-2">
+                <span className="text-muted-foreground">{label}</span>
+                <span className="font-mono text-base font-bold tabular-nums text-foreground">{value}</span>
+              </div>
+              <div className="text-[11px] text-muted-foreground">{hint}</div>
+            </div>
           </div>
-          <div className="text-xl font-semibold leading-tight tracking-tight tabular-nums sm:text-[26px]">{value}</div>
-          <span className="text-xs text-muted-foreground">{hint}</span>
-        </Card>
+        </React.Fragment>
       ))}
     </section>
   )

@@ -209,13 +209,14 @@ export function CleanupPage({ state, onRefresh }: { state: any; onRefresh: () =>
         </Card>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
-        <Card>
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <Card className="lg:col-span-5">
           <CardHeader>
             <div>
               <CardTitle>删除时机配置</CardTitle>
               <CardDescription>仅影响尚未提交删除的任务，不突破云盘限速</CardDescription>
             </div>
+            <Badge variant="warning" dot>修剪分支</Badge>
           </CardHeader>
           <div className="flex flex-col gap-3">
             <div className="flex items-end gap-2">
@@ -288,7 +289,7 @@ export function CleanupPage({ state, onRefresh }: { state: any; onRefresh: () =>
           </div>
         </Card>
 
-        <Card>
+        <Card className="lg:col-span-7">
           <CardHeader>
             <div>
               <CardTitle>手动操作与历史清理</CardTitle>

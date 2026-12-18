@@ -7,6 +7,8 @@ import { Input } from "@/components/ui/input"
 import { Sheet } from "@/components/ui/sheet"
 import { toast } from "@/components/ui/toaster"
 import { api, fmtBytes, fmtTime } from "@/lib/api"
+import { MediaPoster } from "@/components/MediaPoster"
+import { Progress } from "@/components/ui/progress"
 
 type CacheQuery = { page: number; filters: URLSearchParams }
 type StartupStats = { files: number; bytes: number; capacity: number; layouts: number }
@@ -346,11 +348,14 @@ export function OmLibrary({ refresh }: { refresh: number }) {
     <Card className="min-w-0">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-sm font-semibold">本地缓存库</h2>
-        {data?.local_startup && <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums text-muted-foreground">
-          <span>本机起播片段 · {data.local_startup.files.toLocaleString("zh-CN")} 个文件 · {binarySize(data.local_startup.bytes)} / {data.local_startup.capacity ? binarySize(data.local_startup.capacity) : "不限容量"}</span>
+        {data?.local_startup && <div className="flex flex-wrap items-center gap-2.5 text-xs tabular-nums text-muted-foreground">
+          <span>本机起播片段 · <span className="font-mono text-foreground">{data.local_startup.files.toLocaleString("zh-CN")}</span> 个文件 · <span className="font-mono text-emerald-600 dark:text-emerald-300">{binarySize(data.local_startup.bytes)}</span> / <span className="font-mono">{data.local_startup.capacity ? binarySize(data.local_startup.capacity) : "不限容量"}</span></span>
           <Button variant="outline" size="sm" onClick={() => setSettings(data.local_startup)}><Settings2 /> 起播缓存设置</Button>
         </div>}
       </div>
+      {data?.local_startup && data.local_startup.capacity > 0 && (
+        <Progress value={(data.local_startup.bytes / data.local_startup.capacity) * 100} />
+      )}
       {settings && <StartupSettings initial={settings} close={() => setSettings(undefined)} refresh={stopped => {
         if (stopped) setBackfillKey(n => n + 1)
         setProgress(n => n + 1)
@@ -408,15 +413,37 @@ export function OmLibrary({ refresh }: { refresh: number }) {
               {data.items.length ? data.items.map(item => (
                 <tr key={item.sha1} className="border-b border-border last:border-0 hover:bg-accent/50 max-lg:flex max-lg:flex-col max-lg:gap-1.5 max-lg:p-3">
                   <td className="break-all lg:px-3 lg:py-2.5">
-                    <div className="font-medium">{item.media_name}</div>
-                    <div className="text-xs text-muted-foreground">{item.strm_name} · <span className="whitespace-nowrap">{fmtBytes(item.size)}</span></div>
+                    <div className="flex items-start gap-3">
+                      <MediaPoster
+                        tmdbId={item.tmdb_id}
+                        sha1={item.sha1}
+                        text={item.strm_name}
+                        alt={item.media_name}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="font-medium leading-snug">{item.media_name}</div>
+                        <div className="mt-0.5 text-xs text-muted-foreground">{item.strm_name} · <span className="font-mono whitespace-nowrap">{fmtBytes(item.size)}</span></div>
+                      </div>
+                    </div>
                   </td>
-                  <td className="tabular-nums max-lg:text-xs lg:px-3 lg:py-2.5"><span className="lg:hidden">TMDB 号 </span>{item.tmdb_id ?? "—"}</td>
+                  <td className="font-mono tabular-nums max-lg:text-xs lg:px-3 lg:py-2.5 text-amber-700 dark:text-amber-300/90"><span className="lg:hidden font-sans text-muted-foreground">TMDB 号 </span>{item.tmdb_id ?? "—"}</td>
                   <td className="lg:w-52 lg:px-3 lg:py-2.5">
                     <span className="select-all break-all font-mono text-xs">{item.sha1}</span>
                     <div className="text-xs text-muted-foreground">{item.hash_type === 3 ? "PikPak SHA-1" : "SHA-1"}</div>
                   </td>
-                  <td className="text-xs lg:px-3 lg:py-2.5">{item.assets.map(asset => assetLabels[asset]).filter(Boolean).join("、") || "仅归档资料"}</td>
+                  <td className="text-xs lg:px-3 lg:py-2.5">
+                    <div className="flex flex-wrap gap-1">
+                      {item.assets.map(asset => assetLabels[asset]).filter(Boolean).length ? (
+                        item.assets.map(asset => assetLabels[asset]).filter(Boolean).map(label => (
+                          <span key={label} className="inline-flex rounded-md border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:border-emerald-400/25 dark:bg-emerald-400/10 dark:text-emerald-300">
+                            {label}
+                          </span>
+                        ))
+                      ) : (
+                        <span className="text-muted-foreground">仅归档资料</span>
+                      )}
+                    </div>
+                  </td>
                   <td className="text-xs tabular-nums lg:whitespace-nowrap lg:px-3 lg:py-2.5">
                     <span className="lg:hidden">本机起播片段 · </span>
                     {item.startup ? <StartupDetails entry={item.startup} /> :

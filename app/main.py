@@ -260,14 +260,16 @@ app.mount('/static', StaticFiles(directory=STATIC), name='static')
 
 @app.middleware('http')
 async def local_api_guard(request: Request, call_next):
+    is_poster = request.method == 'GET' and request.url.path == '/api/om-cache/poster'
     if request.url.path.startswith('/api/'):
         origin = request.headers.get('origin')
-        if (request.headers.get('x-sbtg-client') != 'web'
+        if ((not is_poster and request.headers.get('x-sbtg-client') != 'web')
             or request.headers.get('sec-fetch-site') == 'cross-site'
             or (origin and urlsplit(origin).netloc != request.headers.get('host'))):
             return JSONResponse({'detail': '仅允许从本管理页面访问 API'}, status_code=403)
     response = await call_next(request)
-    response.headers['Cache-Control'] = 'no-store'
+    if not is_poster or response.status_code != 200:
+        response.headers['Cache-Control'] = 'no-store'
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['X-Frame-Options'] = 'DENY'
     response.headers['Content-Security-Policy'] = "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
@@ -638,6 +640,81 @@ async def om_cache_lookup(hash_type: int = Query(..., ge=2, le=3),
     if cache is None:
         raise HTTPException(503, 'OM 缓存库暂不可用')
     return {'resource': await cache.resolve(hash_type, sha1, size, track=False)}
+
+
+_POSTER_SEM = asyncio.Semaphore(4)
+_POSTER_MISS: dict[int, float] = {}
+
+
+@app.get('/api/om-cache/poster')
+async def om_cache_poster(sha1: str = Query('', max_length=40),
+                          tmdb_id: int | None = Query(None, ge=1, le=2_147_483_647),
+                          media_type: str = Query('', max_length=16)):
+    cache = app.state.strm.om
+    if cache is None and tmdb_id is None:
+        raise HTTPException(404, '海报暂未缓存')
+    if cache is not None and (sha1 or tmdb_id is not None):
+        found = cache.lookup_poster(sha1=sha1, tmdb_id=tmdb_id)
+        if found:
+            data, mime = found
+            return Response(content=data, media_type=mime, headers={'Cache-Control': 'public, max-age=86400'})
+    if tmdb_id is None:
+        raise HTTPException(404, '海报暂未缓存')
+    thumb_dir = Path(os.environ.get('DATA_DIR', '/data')) / 'poster_thumbs'
+    kind_hint = 'tv' if media_type == 'tv' else 'movie'
+    thumb_file = thumb_dir / f'{kind_hint}_{tmdb_id}.jpg'
+    alt_file = thumb_dir / f'{"movie" if kind_hint == "tv" else "tv"}_{tmdb_id}.jpg'
+    for candidate in (thumb_file, alt_file):
+        if candidate.is_file():
+            data = candidate.read_bytes()
+            if data.startswith(b'\xff\xd8\xff') or data.startswith(b'\x89PNG\r\n\x1a\n'):
+                mime = 'image/png' if data.startswith(b'\x89PNG\r\n\x1a\n') else 'image/jpeg'
+                return Response(content=data, media_type=mime, headers={'Cache-Control': 'public, max-age=86400'})
+    now = time.monotonic()
+    if now - _POSTER_MISS.get(tmdb_id, 0) < 300:
+        raise HTTPException(404, '海报暂未缓存')
+    org = getattr(app.state, 'organizer', None)
+    token = ''
+    if org is not None:
+        try:
+            cfg = org.config()
+            token = (cfg.get('tmdb_token') or '').strip()
+        except Exception:
+            token = ''
+    if not token:
+        raise HTTPException(404, '海报暂未缓存')
+    async with _POSTER_SEM:
+        if thumb_file.is_file():
+            data = thumb_file.read_bytes()
+            return Response(content=data, media_type='image/jpeg', headers={'Cache-Control': 'public, max-age=86400'})
+        headers = {'Authorization': f'Bearer {token}'} if len(token) > 40 else {}
+        params = {} if len(token) > 40 else {'api_key': token}
+        kinds = ('tv', 'movie') if kind_hint == 'tv' else ('movie', 'tv')
+        poster_path = None
+        matched_kind = kind_hint
+        try:
+            async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+                for k in kinds:
+                    resp = await client.get(f'https://api.themoviedb.org/3/{k}/{tmdb_id}', headers=headers, params=params)
+                    if resp.is_success:
+                        p = (resp.json() or {}).get('poster_path')
+                        if isinstance(p, str) and p.startswith('/'):
+                            poster_path = p
+                            matched_kind = k
+                            break
+                if poster_path:
+                    img_resp = await client.get(f'https://image.tmdb.org/t/p/w185{poster_path}')
+                    if img_resp.is_success and len(img_resp.content) > 256:
+                        data = img_resp.content
+                        if data.startswith(b'\xff\xd8\xff') or data.startswith(b'\x89PNG\r\n\x1a\n'):
+                            thumb_dir.mkdir(parents=True, exist_ok=True)
+                            (thumb_dir / f'{matched_kind}_{tmdb_id}.jpg').write_bytes(data)
+                            mime = 'image/png' if data.startswith(b'\x89PNG\r\n\x1a\n') else 'image/jpeg'
+                            return Response(content=data, media_type=mime, headers={'Cache-Control': 'public, max-age=86400'})
+        except Exception:
+            pass
+        _POSTER_MISS[tmdb_id] = time.monotonic()
+    raise HTTPException(404, '海报暂未缓存')
 
 
 @app.post('/api/strm/preview')
