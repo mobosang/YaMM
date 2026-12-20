@@ -1466,6 +1466,12 @@ class Organizer:
         return {'media_type': media_type, 'tmdb_id': tmdb_id, 'title': title.strip(),
                 'original_title': original_title.strip() if isinstance(original_title, str) else '', 'year': year}
 
+    def _drop_active_run_results(self, profile_id, record_ids):
+        run = self.active_run
+        if run and run.profile_id == profile_id:
+            for rid in record_ids:
+                run.results.pop(rid, None)
+
     def retry(self, job_id, profile_id=1):
         changed = self.store.execute("""UPDATE organizer_files
             SET state='waiting',plan='',destination='',cursor=0,message='',retry_at=?,updated=?
@@ -1474,6 +1480,7 @@ class Organizer:
             (time.time(), time.time(), job_id, profile_id, RETIRE_CONFLICT_ERROR)).rowcount
         if not changed:
             raise ValueError('只有尚未提交移动的记录可以重新识别')
+        self._drop_active_run_results(profile_id, (job_id,))
         self.store.execute('UPDATE organizer_trigger_state SET maintenance_at=0 WHERE profile_id=?', (profile_id,))
         self.wake.set()
 
@@ -1486,18 +1493,19 @@ class Organizer:
         where = (
             f"WHERE profile_id=? AND {REVIEW_OPEN_SQL} AND {REVIEW_ACTIONABLE_SQL}"
         )
-        params = [now, profile_id, RETIRE_CONFLICT_ERROR]
+        select_params = [profile_id, RETIRE_CONFLICT_ERROR]
         if q:
             where += ' AND (instr(lower(source),?)>0 OR instr(lower(message),?)>0)'
-            params.extend((q, q))
+            select_params.extend((q, q))
         with self.store.db:
             self.store.db.execute('BEGIN IMMEDIATE')
+            target_ids = [r[0] for r in self.store.db.execute(f'SELECT id FROM organizer_files {where}', select_params).fetchall()]
             changed = self.store.db.execute(
                 f"""UPDATE organizer_files
                     SET state='waiting',plan='',destination='',cursor=0,retry_count=0,retry_at=0,
                         message='已批量加入重新入库队列',review_action='reprocess',updated=?
                     {where}""",
-                params,
+                [now, *select_params],
             ).rowcount
             if changed:
                 self.store.db.execute('UPDATE organizer_trigger_state SET maintenance_at=0 WHERE profile_id=?', (profile_id,))
@@ -1505,6 +1513,7 @@ class Organizer:
             else:
                 scheduled = False
         if changed:
+            self._drop_active_run_results(profile_id, target_ids)
             self.wake.set()
         msg = (
             f'已将 {changed} 条待确认资源加入重新整理队列' + ('' if scheduled else '，继续整理后执行')
@@ -1609,6 +1618,7 @@ class Organizer:
                                   (scope, entry.modified, state, plan, destination, message, action, now, job_id))
             self.store.db.execute('UPDATE organizer_trigger_state SET maintenance_at=0 WHERE profile_id=?', (profile_id,))
             scheduled = self.automatic_ready(profile_id, config)
+        self._drop_active_run_results(profile_id, (job_id,))
         if action == 'reprocess':
             prio = getattr(self, '_priority_reprocess', None)
             if prio is None:
@@ -1763,6 +1773,17 @@ class Organizer:
                 run.restore(checkpoint[0]['payload'])
                 if run.resume_config != checkpoint_settings(config):
                     raise CheckpointChanged('整理目录或连接已变更，请使用全新整理')
+                # Reconcile restored review counters with live DB state (e.g. after batch retry-all).
+                restored_review = [rid for rid, st in run.results.items() if st == 'review']
+                if restored_review:
+                    still_review = {
+                        r['id'] for r in self.store.rows(
+                            "SELECT id FROM organizer_files WHERE profile_id=? AND state='review'", (run.profile_id,)
+                        )
+                    }
+                    for rid in restored_review:
+                        if rid not in still_review:
+                            run.results.pop(rid, None)
             else:
                 run.resume_config = checkpoint_settings(config)
             guangya = config['source'].startswith(self.guangya_mount() + '/')
