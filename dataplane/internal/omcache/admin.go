@@ -236,8 +236,10 @@ func (s *Store) entry(w http.ResponseWriter, r *http.Request) {
 	canonical := sha
 	if err := s.db.QueryRowContext(ctx, "SELECT hash_type,size FROM om_entries WHERE sha1=?", sha).Scan(&fp.HashType, &fp.Size); err != nil {
 		// Try om_fingerprints alias (supports both 40-char SHA-1 and 64-char head_tail_hash)
-		if err2 := s.db.QueryRowContext(ctx, "SELECT hash_type,size,canonical_sha1 FROM om_fingerprints WHERE digest=? LIMIT 1", sha).Scan(&fp.HashType, &fp.Size, &canonical); err2 == nil {
-			// Found via alias
+		if err2 := s.db.QueryRowContext(ctx, `SELECT e.hash_type,e.size,e.sha1
+			FROM om_fingerprints f JOIN om_entries e ON e.sha1=f.canonical_sha1 AND e.size=f.size
+			WHERE f.digest=? LIMIT 1`, sha).Scan(&fp.HashType, &fp.Size, &canonical); err2 == nil {
+			fp.SHA1 = canonical
 		} else if hashPattern.MatchString(sha) {
 			// Fall back to om_ff_cache
 			var ht int

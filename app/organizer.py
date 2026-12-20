@@ -1597,14 +1597,16 @@ class Organizer:
                 source = await self.require_folder(drive, config['source'], False)
                 try:
                     entry = find_exact(await drive.children(dirname(path), refresh=True), basename(path))
-                except DriveError:
+                except DriveError as error:
+                    if error.grpc_code != 'NOT_FOUND':
+                        raise ValueError('源文件无法核实，请稍后重试') from error
                     entry = None
         missing_or_changed = (
             not entry or not video(entry) or entry.read_only or entry.id != row['file_id'] or entry.size != row['size']
             or (row['modified'] and entry.modified != row['modified'])
         )
         if missing_or_changed:
-            if action == 'remove':
+            if action == 'remove' and entry is None:
                 now = time.time()
                 with self.store.db:
                     self.store.db.execute('BEGIN IMMEDIATE')

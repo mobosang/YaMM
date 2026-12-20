@@ -302,7 +302,10 @@ static List<(long Start, ReadOnlyMemory<byte> Data)> SelectStartupRanges(
 {
     int remaining = ProbeRanges.MaxSpanBytes;
     long headEnd = Math.Min(input.Size, ProbeRanges.HeadBytes);
-    long tailFloor = Math.Max(headEnd, input.Size - (16 << 20));
+    // Even without playback export, forward the cached fingerprint window.
+    // Keep the windows disjoint so a short file is charged only once.
+    int tailBytes = input.ExportRanges ? 16 << 20 : 64 << 10;
+    long tailFloor = Math.Max(headEnd, input.Size - tailBytes);
     var ranges = new List<(long, ReadOnlyMemory<byte>)>();
 
     void Keep(CachedChunk chunk, long low, long high, bool fromEnd = false)
@@ -323,9 +326,7 @@ static List<(long Start, ReadOnlyMemory<byte> Data)> SelectStartupRanges(
             && layout.clusterOffset is long first && first >= headEnd && first < tailFloor)
             Keep(chunk, first, first + Math.Min(tailFloor - first, ProbeRanges.HeadBytes));
     }
-    if (!input.ExportRanges) return ranges;
-
-    // The last 16 MiB are eligible, but the bytes nearest EOF take priority.
+    // The bytes nearest EOF take priority.
     // Select only cached slices, then restore ascending offsets for the receiver.
     int tailIndex = ranges.Count;
     for (int i = cache.Count - 1; i >= 0 && remaining > 0 && ranges.Count < ProbeRanges.MaxSpans; i--)

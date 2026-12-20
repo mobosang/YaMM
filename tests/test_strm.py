@@ -22,7 +22,7 @@ from app.organizer_lookup import TMDBRequestPool
 from app.organizer_rules import Review
 from app.store import Store
 from app.strm import FLAG_FIELDS, Exports, Strm, StrmSettings
-from app.strm_metadata import MIB, Probe, ProbeResult, StrmMetadata, mediainfo
+from app.strm_metadata import MIB, Probe, ProbeResult, StrmMetadata, compute_head_tail_hash, mediainfo
 from app.playback_ranges import ByteSpan, PlaybackRanges
 
 
@@ -123,6 +123,10 @@ class StrmTestCase(unittest.IsolatedAsyncioTestCase):
 
 
 class StrmTests(StrmTestCase):
+    def test_head_tail_size_rejects_boolean(self):
+        self.assertIsNone(compute_head_tail_hash([], True, b'x'))
+        self.assertEqual(compute_head_tail_hash([], 1, b'x'), hashlib.sha256(b'xx').hexdigest())
+
     async def start_file_worker(self):
         client = GoDataplaneClient(self.root / 'links.sqlite3', state_db_path=self.root / 'state.sqlite3')
         self.addCleanup(client.stop)

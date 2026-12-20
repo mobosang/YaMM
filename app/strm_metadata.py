@@ -59,7 +59,7 @@ def _extract_contiguous_window(spans, start, length):
 
 def compute_head_tail_hash(spans, size, complete=None):
     """Compute SHA-256 of head 64 KiB + tail 64 KiB from already-read bytes (zero extra I/O)."""
-    if not isinstance(size, int) or size <= 0:
+    if type(size) is not int or size <= 0:
         return None
     need = min(HEAD_TAIL_WINDOW, size)
     if complete is not None and len(complete) == size:

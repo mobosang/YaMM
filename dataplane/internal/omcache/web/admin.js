@@ -339,7 +339,10 @@ $('filter').onchange = logTable
 /* Cache Library & Inline Rich Media Inspector */
 function sourceTag(c) {
   if (c.source === 'ff') return tag('115 FF 缓存', 'sky')
-  if (c.source === 'alias') return tag('115 跨云别名', 'ok')
+  if (c.source === 'alias') {
+    if (c.hash_type === 10) return tag('首尾 64KB 别名', 'ok')
+    return tag(c.hash_type === 2 ? '115 跨云别名' : '跨云别名', 'ok')
+  }
   return tag(c.hash_type === 2 ? '115 OM' : '光鸭 OM', 'warn')
 }
 
@@ -429,7 +432,7 @@ async function inspectEntry(item) {
     if (orig && orig !== displayName) titleWrap.append(el('small', orig))
 
     const badges = el('div', null, 'insp-badges')
-    badges.append(sourceTag({ source: isFF ? 'ff' : item.source, hash_type: data.hash_type || data.fingerprint?.hash_type || item.hash_type }))
+    badges.append(sourceTag(isFF ? { source: 'ff' } : item))
     if (!isFF && ident.media_type) {
       const typeLabel = ident.media_type === 'movie' ? '电影' : `剧集 · S${String(ident.season ?? 0).padStart(2, '0')}${ident.episodes?.length ? 'E' + ident.episodes.join('-') : ''}`
       badges.append(tag(typeLabel, 'ok'))
@@ -567,7 +570,8 @@ function library(data) {
   // Auto-open inline inspector when search narrows down to 1 exact hit (or keep currently selected hit)
   if (entries.length === 1 && query) {
     inspectEntry(entries[0])
-  } else if (!entries.length) {
+  } else if (!entries.some(item => item.sha1 === selectedSha)) {
+    selectedSha = ''
     $('inspector').hidden = true
     $('inspector').replaceChildren()
   }

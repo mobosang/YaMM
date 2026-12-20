@@ -1231,7 +1231,7 @@ class PlaybackProbeTests(StrmTestCase):
         async def read(*args, **kwargs):
             started.set()
             await release.wait()
-            return ProbeResult({'state':'ok', 'bytes':17}, (ByteSpan(0, b'abc', ''),))
+            return ProbeResult({'state':'ok', 'bytes':17}, (ByteSpan(0, b'abc', ''),), head_tail_hash='b' * 64)
         self.strm.probe.read.side_effect = read
         counts = {'probe_bytes':0, 'probe_unknown':0}
         options = ReadOptions(limit=5, counts=counts, media_kind='movie', plan_id=self.plan)
@@ -1242,6 +1242,7 @@ class PlaybackProbeTests(StrmTestCase):
         release.set()
         result, reused = await asyncio.gather(first, second)
         self.assertEqual(result.spans, reused.spans)
+        self.assertEqual(reused.head_tail_hash, 'b' * 64)
         self.assertEqual(json.loads(json.dumps(result.metadata)), {'state': 'ok', 'bytes': 17})
         self.assertEqual((reused.metadata['bytes'], counts['probe_bytes']), (0, 17))
         self.strm.probe.read.assert_awaited_once()

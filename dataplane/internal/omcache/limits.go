@@ -234,10 +234,13 @@ func (s *Store) observe(w http.ResponseWriter, r *http.Request, c clientInfo, op
 		}
 		resource = fp.SHA1
 	} else if op == publishOp {
-		resource = r.PathValue("sha1")
-		if !hashPattern.MatchString(resource) {
-			failure(w, errInvalid)
-			return
+		// Link and batch POST handlers validate fingerprints in the request body.
+		if r.Method == http.MethodPut {
+			resource = r.PathValue("sha1")
+			if !hashPattern.MatchString(resource) {
+				failure(w, errInvalid)
+				return
+			}
 		}
 	} else {
 		resource = r.PathValue("digest")

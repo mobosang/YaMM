@@ -201,6 +201,25 @@ func TestAdminKeyRotationPermissionsDisableAndExpiry(t *testing.T) {
 	}
 }
 
+func TestManagedFingerprintLinkAndDetail(t *testing.T) {
+	s := openTest(t, t.TempDir(), true)
+	a := apiTest{t, s.Handler("reader", "admin")}
+	client := a.change("POST", "clients", `{"name":"linker","writable":true,"write_qps":3}`, 201)
+	fp := movie().Fingerprint
+	a.call("GET", lookupPath, client.Token, "", 200)
+	a.call("PUT", "resources/"+fp.SHA1, client.Token, manifest(movie()), 204)
+	link := LinkFingerprintRequest{Fingerprint: fp, CanonicalSHA1: fp.SHA1}
+	for _, digest := range []string{"", strings.Repeat("b", 64)} {
+		link.HeadTailHash = digest
+		body, err := json.Marshal(link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.call("POST", "fingerprints/link", client.Token, string(body), 200)
+	}
+	a.call("GET", "admin/entries/"+link.HeadTailHash, "admin", "", 200)
+}
+
 func TestAdminEntriesLogsAndSettings(t *testing.T) {
 	root := t.TempDir()
 	s := openTest(t, root, true)

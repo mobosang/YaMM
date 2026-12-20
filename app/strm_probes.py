@@ -22,7 +22,7 @@ class _MediaRead:
         if analysis is not None:
             analysis = deepcopy(analysis) if export_ranges else analysis.without_bytes()
         return ProbeResult(dict(deepcopy(self.result.metadata), bytes=0),
-                           self.result.spans if export_ranges else (), analysis)
+                           self.result.spans if export_ranges else (), analysis, self.result.head_tail_hash)
 
 
 class ProbeCoordinator:

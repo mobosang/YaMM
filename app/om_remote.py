@@ -143,8 +143,11 @@ class OMRemote:
                 account TEXT NOT NULL, sha1 TEXT NOT NULL, hash_type INTEGER NOT NULL,
                 size INTEGER NOT NULL, identity TEXT NOT NULL, expires REAL NOT NULL,
                 version INTEGER NOT NULL DEFAULT 1, due REAL, attempts INTEGER NOT NULL DEFAULT 0,
+                pending_link TEXT,
                 PRIMARY KEY(account,sha1)
             ) WITHOUT ROWID''')
+            if not any(r['name'] == 'pending_link' for r in cache.db.execute('PRAGMA table_info(om_contributions)')):
+                cache.db.execute('ALTER TABLE om_contributions ADD COLUMN pending_link TEXT')
             cache.db.execute('CREATE INDEX IF NOT EXISTS om_contributions_due ON om_contributions(account,due)')
             cache.db.execute('CREATE INDEX IF NOT EXISTS om_contributions_expiry ON om_contributions(expires)')
         self.client = httpx.AsyncClient(base_url=url.rstrip('/') + '/api/om-cache/', trust_env=False,
@@ -214,7 +217,7 @@ class OMRemote:
                 raise RateLimited
             if method == 'PUT' and response.status_code in (204, 409, 412):
                 return response.status_code, None
-            if method == 'POST' and response.status_code in (404, 405, 409):
+            if method == 'POST' and response.status_code in (400, 401, 403, 404, 405, 409, 413, 415, 422):
                 return response.status_code, None
             if method == 'PUT' and response.status_code in (400, 401, 403, 413, 415, 422):
                 raise InvalidLocalAsset('OM server rejected the record or asset')
@@ -379,7 +382,7 @@ class OMRemote:
         if not self.writable:
             return False
         typ, sha, size, identity = key
-        return self.cache.db.execute('''UPDATE om_contributions SET version=2,due=0,attempts=0
+        return self.cache.db.execute('''UPDATE om_contributions SET version=2,due=0,attempts=0,pending_link=NULL
             WHERE account=? AND sha1=? AND hash_type=? AND size=? AND identity=? AND version=1 AND expires>?''',
                                      (self.limit_key, sha, typ, size, identity, time.time())).rowcount > 0
 
@@ -430,8 +433,8 @@ class OMRemote:
                     'verified_by': 'head_tail',
                 },
             )
-        if status not in (200, 404, 405, 409):
-            log.debug('OM head_tail_hash link returned HTTP %s for %.10s', status, sha1)
+        if status not in (200, 404, 405):
+            log.warning('OM head_tail_hash link returned HTTP %s for %.10s', status, sha1)
 
     async def publish_next(self):
         if not self.writable or self.cache.remote is not self or self.limited_for('publish', 'upload'):
@@ -446,10 +449,10 @@ class OMRemote:
             return False
         guard = self.limit_key, row['sha1'], row['version'], row['expires']
         where = ' WHERE account=? AND sha1=? AND version=? AND expires=?'
-        outcome = 'skipped'
+        outcome = row['pending_link']
         try:
             key = row['hash_type'], row['sha1'], row['size']
-            record = self.cache.lookup_resource(*key, for_upload=True)
+            record = None if row['pending_link'] else self.cache.lookup_resource(*key, for_upload=True)
             if record and _identity_key(record['identity']) == row['identity']:
                 try:
                     record = checked_record({'resource': record}, record['fingerprint'])
@@ -472,8 +475,16 @@ class OMRemote:
                             raise ValueError('OM miss not reconfirmed')
                 self.recent.pop(key, None)
             if outcome in ('sent', 'skipped'):
-                head_tail = self.cache.get_head_tail_hash(*key)
+                head_tail = self.cache.get_head_tail_hash(*key, identity=row['identity'])
+                if row['pending_link'] and not head_tail:
+                    with db:
+                        db.execute('DELETE FROM om_contributions' + where, guard)
+                    return True
                 if head_tail:
+                    # A failed link must not replay the already accepted manifest on restart.
+                    if not row['pending_link']:
+                        with db:
+                            db.execute('UPDATE om_contributions SET pending_link=?' + where, (outcome, *guard))
                     await self._link_head_tail(*key, head_tail)
         except RateLimited:
             delay = self.limited_for('publish', 'upload') or self.limited_for('lookup')
@@ -486,6 +497,7 @@ class OMRemote:
             )
             return False
         except InvalidLocalAsset:
+            outcome = 'failed'
             log.warning('OM publication skipped, invalid or incomplete local entry %.10s', row['sha1'])
             self.cache.record_activity(
                 row['sha1'], hash_type=row['hash_type'], size=row['size'],
@@ -505,7 +517,7 @@ class OMRemote:
         with db:
             if row['version'] == 1 and outcome == 'sent':
                 # The first STRM export can add sidecars after the archive receipt.
-                db.execute('UPDATE om_contributions SET due=NULL,attempts=0' + where, guard)
+                db.execute('UPDATE om_contributions SET due=NULL,attempts=0,pending_link=NULL' + where, guard)
             else:
                 db.execute('DELETE FROM om_contributions' + where, guard)
         if outcome == 'sent':
@@ -518,7 +530,7 @@ class OMRemote:
                 row['sha1'], hash_type=row['hash_type'], size=row['size'],
                 upload_status='conflict', detail='远程已有不同识别记录，双方保留',
             )
-        elif outcome == 'skipped':
+        elif outcome in (None, 'skipped'):
             self.cache.record_activity(
                 row['sha1'], hash_type=row['hash_type'], size=row['size'],
                 upload_status='skipped', detail='远程已存在记录，无需重复上传',

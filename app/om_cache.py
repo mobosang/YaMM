@@ -646,15 +646,17 @@ class OMCache:
             self._shared_files.popitem(last=False)
         return digest
 
-    def get_head_tail_hash(self, hash_type, sha1, size):
+    def get_head_tail_hash(self, hash_type, sha1, size, *, identity=None):
         sha1 = fingerprint_sha1(hash_type, sha1, size)
         if not sha1:
             return None
         row = self.db.execute(
-            'SELECT head_tail_hash FROM om_entries WHERE sha1=? AND hash_type=? AND size=?',
+            'SELECT identity,head_tail_hash FROM om_entries WHERE sha1=? AND hash_type=? AND size=?',
             (sha1, hash_type, size),
         ).fetchone()
-        val = (row['head_tail_hash'] or '').strip().lower() if row else ''
+        if not row or (identity is not None and row['identity'] != identity):
+            return None
+        val = (row['head_tail_hash'] or '').strip().lower()
         return val if SHA256.fullmatch(val) else None
 
     def put(self, key, strm_name, assets, *, shared_paths=None, layout=None, incomplete=None, head_tail_hash=None):

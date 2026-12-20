@@ -62,6 +62,89 @@ class OMRemoteTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(peer.close)
         return peer
 
+    async def test_permanent_link_rejection_does_not_requeue_published_assets(self):
+        def handle(request):
+            if request.method == 'GET':
+                return httpx.Response(200, json={'resource': None})
+            return httpx.Response(204 if request.method == 'PUT' else 400)
+
+        peer = self.connect(handle, writer=True)
+        await confirmed(self.cache)
+        self.cache.put(KEY, 'film.strm', ASSETS, head_tail_hash='b' * 64)
+        self.assertTrue(await peer.publish_next())
+        self.assertEqual(peer.progress()['pending'], 0)
+
+    async def test_pending_link_ignores_reassigned_identity(self):
+        calls = []
+
+        def handle(request):
+            calls.append(request.method)
+            if request.method == 'GET':
+                return httpx.Response(200, json={'resource': None})
+            return httpx.Response(204 if request.method == 'PUT' else 503)
+
+        peer = self.connect(handle, writer=True)
+        await confirmed(self.cache)
+        self.cache.put(KEY, 'film.strm', ASSETS, head_tail_hash='b' * 64)
+        self.assertFalse(await peer.publish_next())
+        self.cache.record_archive((*KEY[:3], '["movie",123,null,[]]'), 'other.strm', {'id': 123})
+        with self.cache.db as db:
+            db.execute('UPDATE om_contributions SET due=0')
+        await peer.publish_next()
+        self.assertEqual(calls, ['GET', 'PUT', 'POST'])
+        self.assertEqual(peer.progress()['pending'], 0)
+
+    async def test_version_one_link_retry_allows_later_sidecars(self):
+        calls = []
+
+        def handle(request):
+            calls.append(request.method)
+            if request.method == 'GET':
+                return httpx.Response(200, json={'resource': None})
+            if request.method == 'PUT':
+                return httpx.Response(204)
+            return httpx.Response(503 if calls.count('POST') == 1 else 200)
+
+        peer = self.connect(handle, writer=True)
+        await confirmed(self.cache)
+        self.cache.put(KEY, 'film.strm', ASSETS, incomplete=True, head_tail_hash='b' * 64)
+        self.assertFalse(await peer.publish_next())
+        with self.cache.db as db:
+            db.execute('UPDATE om_contributions SET due=0')
+        self.assertTrue(await peer.publish_next())
+        self.assertEqual(calls, ['GET', 'PUT', 'POST', 'POST'])
+        self.assertFalse(await peer.publish_next())
+        digest = self.cache.lookup(KEY)['mediainfo']
+        self.assertTrue(self.cache.complete_media(KEY, ASSETS['mediainfo'], digest))
+        self.assertTrue(await peer.publish_next())
+        self.assertEqual(calls.count('PUT'), 2)
+
+    async def test_link_retry_survives_restart_without_republishing(self):
+        calls = []
+
+        def handle(request):
+            calls.append(request.method)
+            if request.method == 'GET':
+                return httpx.Response(200, json={'resource': None})
+            if request.method == 'PUT':
+                return httpx.Response(204)
+            self.assertEqual(request.url.path, '/api/om-cache/fingerprints/link')
+            self.assertEqual(json.loads(request.content)['head_tail_hash'], 'b' * 64)
+            return httpx.Response(503 if calls.count('POST') == 1 else 200)
+
+        peer = self.connect(handle, writer=True)
+        await confirmed(self.cache)
+        self.cache.put(KEY, 'film.strm', ASSETS, head_tail_hash='b' * 64)
+        self.assertFalse(await peer.publish_next())
+        self.assertEqual(peer.progress()['retrying'], 1)
+        await peer.close()
+        peer = self.connect(handle, writer=True)
+        with self.cache.db as db:
+            db.execute('UPDATE om_contributions SET due=0')
+        self.assertTrue(await peer.publish_next())
+        self.assertEqual(calls, ['GET', 'PUT', 'POST', 'POST'])
+        self.assertEqual(peer.progress()['pending'], 0)
+
     async def test_local_first_outage_cooldown_and_read_only(self):
         requests = []
 
@@ -614,7 +697,7 @@ class OMRemoteTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(next(root.rglob('*.nfo')).read_bytes(), ASSETS['nfo'])
             self.assertEqual(next(root.rglob('poster.jpg')).read_bytes(), ASSETS['poster'])
             self.assertEqual(next(root.rglob('*-mediainfo.json')).read_bytes(), ASSETS['mediainfo'])
-            self.assertEqual(next(root.rglob('*.strm')).read_text().strip(),
+            self.assertEqual(next(root.rglob('*.strm')).read_text(encoding='utf-8').strip(),
                              '/library' + item['destination'][len(ARCHIVE):])
         self.assertFalse(calls)
         strm.probe.read.assert_not_awaited()

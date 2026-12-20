@@ -564,6 +564,22 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([write for write in self.drive.writes if write[0] == 'move'], [('move', path, retired)])
         self.assertIn(other, self.drive.entries)
 
+    async def test_review_remove_only_discards_confirmed_missing_source(self):
+        path = f'{SOURCE}/待核实.mkv'
+        self.drive.add(path, 'old')
+        scope = organizer_scope(self.scan.config(), self.drive.entries[SOURCE], 1)
+        row = self.scan.discover(scope, self.drive.entries[path])
+        self.scan.update(row['id'], state='review')
+        snapshot = self.scan.review_records(1, 1, '')['items'][0]
+        args = (row['id'], 1, 'remove', snapshot['updated'])
+        with patch.object(self.drive, 'children', side_effect=DriveError('timeout', grpc_code='UNAVAILABLE')):
+            with self.assertRaisesRegex(ValueError, '无法核实'):
+                await self.scan.queue_review_action(*args)
+        del self.drive.entries[path]
+        receipt = await self.scan.queue_review_action(*args)
+        self.assertEqual(receipt['state'], 'skipped')
+        self.assertFalse(self.drive.writes)
+
     async def test_review_rejects_replaced_source_and_preserves_paused_profile(self):
         path = f'{SOURCE}/后来替换.mkv'
         self.drive.add(path, 'old')

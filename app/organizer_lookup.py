@@ -128,6 +128,10 @@ class LookupError(Exception):
     pass
 
 
+class NoTitleMatch(Review):
+    """TMDB returned no matching title after a completed search."""
+
+
 class TMDBUnavailable(LookupError):
     """A TMDB connection failed or timed out."""
 
@@ -230,6 +234,7 @@ class TMDB:
         self.series_cache = {}
         self.mixed_series_folders = set()
         self.ai_folder_cache = {}
+        self.ai_folder_misses = {}
         self.folder_locks = WeakValueDictionary()
         self.sibling_names = {}
         self.evidence_cache = {}
@@ -594,7 +599,7 @@ class TMDB:
                 picked = await self.ai_disambiguate(filename, clues, top, context)
                 if picked is not None:
                     return picked
-            raise Review('TMDB 暂无唯一的同名同年匹配' if clues.year else 'TMDB 暂无唯一的同名匹配')
+            raise NoTitleMatch('TMDB 暂无唯一的同名同年匹配' if clues.year else 'TMDB 暂无唯一的同名匹配')
         ranked = sorted(scored.items(), key=lambda pair: pair[1], reverse=True)
         if len(ranked) == 1 or ranked[0][1] - ranked[1][1] >= 30:
             return ranked[0][0]
@@ -864,6 +869,7 @@ class TMDB:
         reused_evidence = None
         memory_hit = None
         used_ai = False
+        ai_cache_key = None
         reused_folder = False
         verified_season = False
         season_data = None
@@ -958,6 +964,9 @@ class TMDB:
                         (folder_driven_file or (can_cache_series and from_folder and alias == folder_key))
                         and numbered is None and not edition
                     ) else None
+                    # Bare episode numbers provide no new title evidence. A caption can.
+                    if stem.isdigit() and ai_cache_key in self.ai_folder_misses:
+                        raise NoTitleMatch(self.ai_folder_misses[ai_cache_key])
                     if ai_cache_key is not None and ai_cache_key in self.ai_folder_cache:
                         reused_folder = True
                         suggested = self.ai_folder_cache[ai_cache_key]
@@ -985,10 +994,14 @@ class TMDB:
                             clues = replace(clues, kind='tv')
                     if clues.kind == 'tv' and (clues.season or 0) > 1 and not year_hint:
                         clues = replace(clues, year=None)
-                    kind, fid = await self.match(clues, file.name, source_path=source, detail_parts=detail_parts, context=context)
-                    if ai_cache_key is not None and used_ai:
-                        self.ai_folder_cache[ai_cache_key] = replace(suggested, season=None, episodes=())
+                    try:
+                        kind, fid = await self.match(clues, file.name, source_path=source, detail_parts=detail_parts, context=context)
+                    except NoTitleMatch as error:
+                        if ai_cache_key is not None and stem.isdigit() and used_ai:
+                            self.ai_folder_misses[ai_cache_key] = str(error)
+                        raise
 
+        matched_fid = fid
         clues = replace(clues, kind=kind, tmdb=fid)
         if kind == 'tv' and not verified_season and not edition:
             if not clues.episodes or clues.season is None:
@@ -1074,6 +1087,9 @@ class TMDB:
             }
         if edition:
             raise Review(f'已核实《{title}》(TMDB {fid})，花絮、回放或分段资源待确认，未参与洗版')
+        if ai_cache_key is not None and used_ai and kind == 'tv':
+            self.ai_folder_misses.pop(ai_cache_key, None)
+            self.ai_folder_cache[ai_cache_key] = replace(clues, kind=kind, tmdb=matched_fid, season=None, episodes=())
         return clues, media
 
     async def ai(self, filename, parent, ancestor, operation='文件名辅助识别', *, context=None):
