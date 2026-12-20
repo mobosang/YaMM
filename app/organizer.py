@@ -1477,6 +1477,41 @@ class Organizer:
         self.store.execute('UPDATE organizer_trigger_state SET maintenance_at=0 WHERE profile_id=?', (profile_id,))
         self.wake.set()
 
+    def retry_review_batch(self, profile_id=1, query=''):
+        config = self.validate(self.config(profile_id))
+        if not config['enabled'] or config['mode'] == 'external':
+            raise ValueError('请先启用本机整理方案')
+        now = time.time()
+        q = (query or '').strip().lower()
+        where = (
+            f"WHERE profile_id=? AND {REVIEW_OPEN_SQL} AND {REVIEW_ACTIONABLE_SQL}"
+        )
+        params = [now, profile_id, RETIRE_CONFLICT_ERROR]
+        if q:
+            where += ' AND (instr(lower(source),?)>0 OR instr(lower(message),?)>0)'
+            params.extend((q, q))
+        with self.store.db:
+            self.store.db.execute('BEGIN IMMEDIATE')
+            changed = self.store.db.execute(
+                f"""UPDATE organizer_files
+                    SET state='waiting',plan='',destination='',cursor=0,retry_count=0,retry_at=0,
+                        message='已批量加入重新入库队列',review_action='reprocess',updated=?
+                    {where}""",
+                params,
+            ).rowcount
+            if changed:
+                self.store.db.execute('UPDATE organizer_trigger_state SET maintenance_at=0 WHERE profile_id=?', (profile_id,))
+                scheduled = self.automatic_ready(profile_id, config)
+            else:
+                scheduled = False
+        if changed:
+            self.wake.set()
+        msg = (
+            f'已将 {changed} 条待确认资源加入重新整理队列' + ('' if scheduled else '，继续整理后执行')
+            if changed else '当前没有可重新整理的待确认资源'
+        )
+        return {'queued': changed, 'scheduled': scheduled, 'message': msg}
+
     @staticmethod
     def can_review_action(row):
         return row['state'] == 'review' and (not row['plan'] or (

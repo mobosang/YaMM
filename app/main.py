@@ -964,6 +964,15 @@ async def organizer_review(profile_id: int = Query(1, ge=1), page: int = Query(1
     return app.state.organizer.review_records(profile_id, page, q, view)
 
 
+class OrganizerReviewBatchRetry(BaseModel):
+    q: str = Field(default='', max_length=200)
+
+
+@app.post('/api/organizer/review/retry-all')
+async def organizer_review_retry_all(value: OrganizerReviewBatchRetry, profile_id: int = Query(1, ge=1)):
+    return app.state.organizer.retry_review_batch(profile_id, value.q)
+
+
 @app.post('/api/organizer/review/{job_id}')
 async def organizer_review_action(job_id: int, value: OrganizerReviewAction, profile_id: int = Query(1, ge=1)):
     return await app.state.organizer.queue_review_action(job_id, profile_id, value.action, value.expected_updated)

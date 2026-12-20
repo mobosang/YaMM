@@ -316,6 +316,7 @@ export function OrganizerReviewRecords({ profileId, view }: { profileId: number;
   const href = `#organizer/${profileId}`
   const records = useRecords<ReviewRecord>(`/api/organizer/review?profile_id=${profileId}&view=${view}`)
   const [pending, setPending] = React.useState<number | null>(null)
+  const [batchRetrying, setBatchRetrying] = React.useState(false)
   const pendingRef = React.useRef(false)
   const recycleTarget = records.native_recycle ? "光鸭原生回收站" : records.retired
   const views = [
@@ -345,6 +346,33 @@ export function OrganizerReviewRecords({ profileId, view }: { profileId: number;
     }
   }
 
+  const retryAll = async () => {
+    if (pendingRef.current || batchRetrying) return
+    const activeQuery = (records.query || "").trim()
+    const targetCount = records.total ?? 0
+    if (!targetCount) return
+    const scopeText = activeQuery ? `当前筛选（关键词「${activeQuery}」）的 ${targetCount} 条` : `全部 ${targetCount} 条`
+    if (!window.confirm(`确认一键重新整理${scopeText}待确认资源吗？\n\n它们会重新进入整理队列并按最新识别规则和 AI 提示词重新识别。`)) {
+      return
+    }
+    pendingRef.current = true
+    setBatchRetrying(true)
+    try {
+      const res = await api<{ queued: number; message: string }>(`/api/organizer/review/retry-all?profile_id=${profileId}`, {
+        method: "POST",
+        body: JSON.stringify({ q: activeQuery }),
+        timeoutMs: 30000,
+      })
+      toast.success(res.message)
+    } catch (error) {
+      toast.error((error as Error).message)
+    } finally {
+      records.load()
+      pendingRef.current = false
+      setBatchRetrying(false)
+    }
+  }
+
   return (
     <div className="flex min-w-0 flex-col gap-4">
       <nav aria-label="当前位置" className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
@@ -365,9 +393,25 @@ export function OrganizerReviewRecords({ profileId, view }: { profileId: number;
         </nav>
         {view === "pending" && records.can_process !== undefined && (
           records.can_process ? (
-            <p className="break-all text-xs text-muted-foreground">
-              重新整理会重新识别源文件并核对归档目标。{recycleTarget ? `丢弃会将视频移入${recycleTarget}。` : "配置淘汰目录后可丢弃资源。"}
-            </p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="break-all text-xs text-muted-foreground">
+                重新整理会重新识别源文件并核对归档目标。{recycleTarget ? `丢弃会将视频移入${recycleTarget}。` : "配置淘汰目录后可丢弃资源。"}
+              </p>
+              {(records.total ?? 0) > 0 && !records.error && (
+                <Button
+                  size="sm"
+                  disabled={pending !== null || batchRetrying || records.loading}
+                  onClick={() => void retryAll()}
+                >
+                  <RotateCcw className={batchRetrying ? "animate-spin" : ""} />
+                  {batchRetrying
+                    ? "正在加入队列…"
+                    : records.query?.trim()
+                      ? `一键重新整理（筛选 ${records.total} 条）`
+                      : `一键重新整理（全部 ${records.total} 条）`}
+                </Button>
+              )}
+            </div>
           ) : (
             <p className="text-xs text-muted-foreground">当前方案仅可查看。请在<a href={`${href}/settings`} className="text-primary underline">方案配置</a>中启用本机整理后再处理。</p>
           )
