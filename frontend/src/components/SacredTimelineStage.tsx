@@ -1174,16 +1174,36 @@ export function SacredTimelineStage({
         })}
       </div>
 
-      {/* Ultra-Minimal Floating Micro-Controls (Bottom-Right Corner Only) */}
+      {/* Ultra-Minimal Floating Micro-Controls + Version Pill (Bottom-Right Corner Only) */}
       <div
         data-timeline-control
         className={cn(
-          "fixed bottom-6 right-6 z-30 flex items-center gap-1 rounded-full p-1.5 backdrop-blur-xl transition-all duration-300",
-          "border border-slate-900/10 bg-white/75 shadow-[0_8px_30px_rgba(15,23,42,0.08)]",
-          "dark:border-white/12 dark:bg-[#0d1222]/75 dark:shadow-[0_10px_34px_rgba(0,0,0,0.48)]",
+          "fixed bottom-6 right-6 z-30 flex items-center gap-2 transition-all duration-300",
           activePage && "opacity-0 pointer-events-none translate-y-2"
         )}
       >
+        {state?.version && (
+          <div
+            title={`YaMM ${state.version}`}
+            className={cn(
+              "inline-flex items-center gap-1.5 rounded-full px-3 py-2 text-[11px] font-mono tracking-tight backdrop-blur-xl select-text",
+              "border border-slate-900/10 bg-white/75 text-slate-600 shadow-[0_8px_30px_rgba(15,23,42,0.08)]",
+              "dark:border-white/12 dark:bg-[#0d1222]/75 dark:text-amber-100/80 dark:shadow-[0_10px_34px_rgba(0,0,0,0.48)]"
+            )}
+          >
+            <span className="size-1.5 rounded-full bg-amber-500/85 dark:bg-amber-300/90" />
+            <span>YaMM</span>
+            <span className="opacity-45">·</span>
+            <span className="max-w-[160px] truncate">{state.version}</span>
+          </div>
+        )}
+        <div
+          className={cn(
+            "flex items-center gap-1 rounded-full p-1.5 backdrop-blur-xl",
+            "border border-slate-900/10 bg-white/75 shadow-[0_8px_30px_rgba(15,23,42,0.08)]",
+            "dark:border-white/12 dark:bg-[#0d1222]/75 dark:shadow-[0_10px_34px_rgba(0,0,0,0.48)]"
+          )}
+        >
         <button
           type="button"
           onClick={onOpenManualShare}
@@ -1241,6 +1261,7 @@ export function SacredTimelineStage({
         >
           {dark ? <Sun className="size-4" /> : <Moon className="size-4" />}
         </button>
+        </div>
       </div>
     </>
   )
