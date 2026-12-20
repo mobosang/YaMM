@@ -31,6 +31,32 @@ MEDIA_HEADERS = {'user-agent', 'referer', 'origin', 'cookie'}
 HEAD_TAIL_WINDOW = 64 * 1024
 
 
+def _extract_contiguous_window(spans, start, length):
+    """Assemble an exact [start, start+length) byte window from one or more adjacent/overlapping spans."""
+    end = start + length
+    buf = bytearray(length)
+    covered = []
+    for span in spans or ():
+        offset, data = span[0], span[1]
+        lo = max(start, offset)
+        hi = min(end, offset + len(data))
+        if lo < hi:
+            buf[lo - start:hi - start] = data[lo - offset:hi - offset]
+            covered.append((lo, hi))
+    if not covered:
+        return None
+    covered.sort()
+    cur_lo, cur_hi = covered[0]
+    if cur_lo != start:
+        return None
+    for lo, hi in covered[1:]:
+        if lo > cur_hi:
+            return None
+        if hi > cur_hi:
+            cur_hi = hi
+    return bytes(buf) if cur_hi == end else None
+
+
 def compute_head_tail_hash(spans, size, complete=None):
     """Compute SHA-256 of head 64 KiB + tail 64 KiB from already-read bytes (zero extra I/O)."""
     if not isinstance(size, int) or size <= 0:
@@ -38,18 +64,13 @@ def compute_head_tail_hash(spans, size, complete=None):
     need = min(HEAD_TAIL_WINDOW, size)
     if complete is not None and len(complete) == size:
         return hashlib.sha256(complete[:need] + complete[size - need:]).hexdigest()
-    head = tail = None
-    tail_start = size - need
-    for span in spans or ():
-        offset, data = span[0], span[1]
-        end = offset + len(data)
-        if head is None and offset == 0 and end >= need:
-            head = data[:need]
-        if tail is None and offset <= tail_start and end >= size:
-            tail = data[tail_start - offset:size - offset]
-        if head is not None and tail is not None:
-            return hashlib.sha256(head + tail).hexdigest()
-    return None
+    head = _extract_contiguous_window(spans, 0, need)
+    if head is None:
+        return None
+    tail = _extract_contiguous_window(spans, size - need, need)
+    if tail is None:
+        return None
+    return hashlib.sha256(head + tail).hexdigest()
 
 
 def guangya_source(drive, path):

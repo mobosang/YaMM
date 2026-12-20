@@ -365,6 +365,18 @@ func (s *Store) LinkFingerprint(ctx context.Context, req LinkFingerprintRequest)
 		fp.HashType, fp.SHA1, fp.Size).Scan(&existing)
 	if err == nil {
 		if strings.EqualFold(existing, canonical) {
+			if headTail != "" {
+				now := float64(s.now().UnixNano()) / 1e9
+				res, ierr := s.db.ExecContext(ctx,
+					`INSERT OR IGNORE INTO om_fingerprints(hash_type,digest,size,canonical_sha1,verified_by,created) VALUES(?,?,?,?,?,?)`,
+					HashTypeHeadTail, headTail, fp.Size, canonical, "head_tail", now)
+				if ierr != nil {
+					return "", false, ierr
+				}
+				if n, _ := res.RowsAffected(); n > 0 {
+					return canonical, true, nil
+				}
+			}
 			return canonical, false, nil
 		}
 		return "", false, errConflict

@@ -955,8 +955,9 @@ class TMDB:
                     # Captions may differ. Reuse only a TMDB-verified identity, never
                     # the first caption's unverified suggestion or its episode number.
                     ai_cache_key = (series_folder, parent, ancestor) if (
-                        (folder_driven_file and numbered is None) or (can_cache_series and from_folder and alias == folder_key)
-                    ) and not edition else None
+                        (folder_driven_file or (can_cache_series and from_folder and alias == folder_key))
+                        and numbered is None and not edition
+                    ) else None
                     if ai_cache_key is not None and ai_cache_key in self.ai_folder_cache:
                         reused_folder = True
                         suggested = self.ai_folder_cache[ai_cache_key]
@@ -967,8 +968,6 @@ class TMDB:
                                 or (suggested.episodes and suggested.episodes != clues.episodes)
                                 or suggested.season not in (None, clues.season)):
                             raise Review('文件集号与 AI 识别结果不符，请核对')
-                        if ai_cache_key is not None:
-                            self.ai_folder_cache[ai_cache_key] = replace(suggested, season=None, episodes=())
                     explicit_ep = bool(
                         SEASON_EPISODE.search(stem) or X_EPISODE.search(stem) or EPISODE.search(stem)
                         or BILIBILI_EPISODE.match(stem) or CN_SEASON_GLUED_EP.search(stem)
@@ -987,6 +986,8 @@ class TMDB:
                     if clues.kind == 'tv' and (clues.season or 0) > 1 and not year_hint:
                         clues = replace(clues, year=None)
                     kind, fid = await self.match(clues, file.name, source_path=source, detail_parts=detail_parts, context=context)
+                    if ai_cache_key is not None and used_ai:
+                        self.ai_folder_cache[ai_cache_key] = replace(suggested, season=None, episodes=())
 
         clues = replace(clues, kind=kind, tmdb=fid)
         if kind == 'tv' and not verified_season and not edition:

@@ -150,33 +150,33 @@ func (s *Store) entries(w http.ResponseWriter, r *http.Request) {
 		where := ` FROM om_entries e WHERE ?1='' OR instr(e.search_name,?1)>0 OR e.sha1=?1 OR CAST(e.tmdb_id AS TEXT)=?1
 			OR EXISTS (SELECT 1 FROM om_fingerprints f WHERE f.canonical_sha1=e.sha1 AND f.digest=?1)`
 		countSQL = "SELECT COUNT(*)" + where
-		listSQL = `SELECT e.sha1,e.media_name,e.size,e.tmdb_id,e.assets,json_extract(e.identity,'$[0]'),e.hash_type,'om',e.created` +
+		listSQL = `SELECT e.sha1,e.media_name,e.size,e.tmdb_id,e.assets,json_extract(e.identity,'$[0]'),e.hash_type,'om',e.created,e.sha1` +
 			where + ` ORDER BY e.created DESC,e.sha1 LIMIT ?2 OFFSET ?3`
 	case "alias":
 		where := ` FROM om_fingerprints f JOIN om_entries e ON e.sha1=f.canonical_sha1
 			WHERE ?1='' OR f.digest=?1 OR f.canonical_sha1=?1 OR instr(e.search_name,?1)>0 OR CAST(e.tmdb_id AS TEXT)=?1`
 		countSQL = "SELECT COUNT(*)" + where
-		listSQL = `SELECT f.digest,e.media_name,f.size,e.tmdb_id,e.assets,json_extract(e.identity,'$[0]'),f.hash_type,'alias',f.created` +
+		listSQL = `SELECT f.digest,e.media_name,f.size,e.tmdb_id,e.assets,json_extract(e.identity,'$[0]'),f.hash_type,'alias',f.created,f.canonical_sha1` +
 			where + ` ORDER BY f.created DESC,f.digest LIMIT ?2 OFFSET ?3`
 	case "ff":
 		where := ` FROM om_ff_cache c WHERE ?1='' OR c.sha1=?1 OR instr(lower(c.source_name),?1)>0`
 		countSQL = "SELECT COUNT(*)" + where
-		listSQL = `SELECT c.sha1,CASE WHEN c.source_name!='' THEN c.source_name ELSE c.sha1 END,c.size,0,'{}','ff',c.hash_type,'ff',c.updated` +
+		listSQL = `SELECT c.sha1,CASE WHEN c.source_name!='' THEN c.source_name ELSE c.sha1 END,c.size,0,'{}','ff',c.hash_type,'ff',c.updated,c.sha1` +
 			where + ` ORDER BY c.updated DESC,c.sha1 LIMIT ?2 OFFSET ?3`
 	default: // "all": OM entries (including alias SHA-1 match) + 115 FF cache
 		omWhere := ` WHERE ?1='' OR instr(e.search_name,?1)>0 OR e.sha1=?1 OR CAST(e.tmdb_id AS TEXT)=?1
 			OR EXISTS (SELECT 1 FROM om_fingerprints f WHERE f.canonical_sha1=e.sha1 AND f.digest=?1)`
 		ffWhere := ` WHERE ?1='' OR c.sha1=?1 OR instr(lower(c.source_name),?1)>0`
 		countSQL = `SELECT (SELECT COUNT(*) FROM om_entries e` + omWhere + `) + (SELECT COUNT(*) FROM om_ff_cache c` + ffWhere + `)`
-		listSQL = `SELECT sha1,name,size,tmdb_id,assets,kind,hash_type,source,ts FROM (
+		listSQL = `SELECT sha1,name,size,tmdb_id,assets,kind,hash_type,source,ts,canonical_sha1 FROM (
 			SELECT e.sha1 AS sha1, e.media_name AS name, e.size AS size, e.tmdb_id AS tmdb_id, e.assets AS assets,
 				json_extract(e.identity,'$[0]') AS kind, e.hash_type AS hash_type,
 				CASE WHEN ?1!='' AND EXISTS (SELECT 1 FROM om_fingerprints f WHERE f.canonical_sha1=e.sha1 AND f.digest=?1) THEN 'alias' ELSE 'om' END AS source,
-				e.created AS ts
+				e.created AS ts, e.sha1 AS canonical_sha1
 			FROM om_entries e` + omWhere + `
 			UNION ALL
 			SELECT c.sha1 AS sha1, CASE WHEN c.source_name!='' THEN c.source_name ELSE c.sha1 END AS name,
-				c.size AS size, 0 AS tmdb_id, '{}' AS assets, 'ff' AS kind, c.hash_type AS hash_type, 'ff' AS source, c.updated AS ts
+				c.size AS size, 0 AS tmdb_id, '{}' AS assets, 'ff' AS kind, c.hash_type AS hash_type, 'ff' AS source, c.updated AS ts, c.sha1 AS canonical_sha1
 			FROM om_ff_cache c` + ffWhere + `
 		) ORDER BY ts DESC, sha1 LIMIT ?2 OFFSET ?3`
 	}
@@ -194,11 +194,11 @@ func (s *Store) entries(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	result := []map[string]any{}
 	for rows.Next() {
-		var hash, title, assets, kind, src string
+		var hash, title, assets, kind, src, canonicalSHA string
 		var bytes, id int64
 		var hashType int
 		var ts float64
-		if err := rows.Scan(&hash, &title, &bytes, &id, &assets, &kind, &hashType, &src, &ts); err != nil {
+		if err := rows.Scan(&hash, &title, &bytes, &id, &assets, &kind, &hashType, &src, &ts, &canonicalSHA); err != nil {
 			failure(w, err)
 			return
 		}
@@ -214,7 +214,7 @@ func (s *Store) entries(w http.ResponseWriter, r *http.Request) {
 			assetCount = len(files)
 		}
 		result = append(result, map[string]any{
-			"sha1": hash, "name": title, "size": bytes, "tmdb_id": id,
+			"sha1": hash, "canonical_sha1": canonicalSHA, "name": title, "size": bytes, "tmdb_id": id,
 			"assets": assetCount, "kind": kind, "hash_type": hashType, "source": src,
 		})
 	}
@@ -227,7 +227,7 @@ func (s *Store) entries(w http.ResponseWriter, r *http.Request) {
 
 func (s *Store) entry(w http.ResponseWriter, r *http.Request) {
 	sha := strings.ToLower(strings.TrimSpace(r.PathValue("sha1")))
-	if !hashPattern.MatchString(sha) {
+	if !hashPattern.MatchString(sha) && !digestPattern.MatchString(sha) {
 		failure(w, errInvalid)
 		return
 	}
@@ -235,10 +235,10 @@ func (s *Store) entry(w http.ResponseWriter, r *http.Request) {
 	fp := Fingerprint{SHA1: sha}
 	canonical := sha
 	if err := s.db.QueryRowContext(ctx, "SELECT hash_type,size FROM om_entries WHERE sha1=?", sha).Scan(&fp.HashType, &fp.Size); err != nil {
-		// Try om_fingerprints alias
+		// Try om_fingerprints alias (supports both 40-char SHA-1 and 64-char head_tail_hash)
 		if err2 := s.db.QueryRowContext(ctx, "SELECT hash_type,size,canonical_sha1 FROM om_fingerprints WHERE digest=? LIMIT 1", sha).Scan(&fp.HashType, &fp.Size, &canonical); err2 == nil {
 			// Found via alias
-		} else {
+		} else if hashPattern.MatchString(sha) {
 			// Fall back to om_ff_cache
 			var ht int
 			var sz int64
@@ -254,6 +254,9 @@ func (s *Store) entry(w http.ResponseWriter, r *http.Request) {
 				"source": "ff", "sha1": sha, "hash_type": ht, "size": sz,
 				"name": srcName, "ext": srcExt, "probe": probe,
 			})
+			return
+		} else {
+			w.WriteHeader(404)
 			return
 		}
 	}

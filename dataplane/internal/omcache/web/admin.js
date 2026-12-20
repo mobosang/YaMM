@@ -393,8 +393,12 @@ function renderTracksSection(titleText, tracks, isAudio) {
   return sec
 }
 
+let inspectSeq = 0
+
 async function inspectEntry(item) {
+  const seq = ++inspectSeq
   selectedSha = item.sha1
+  const targetSha = item.canonical_sha1 || item.sha1
   // Highlight selected row
   for (const tr of document.querySelectorAll('#library tbody tr')) {
     tr.classList.toggle('selected-row', tr.dataset.sha1 === item.sha1)
@@ -404,8 +408,8 @@ async function inspectEntry(item) {
   host.replaceChildren(el('p', '正在解析媒体详细信息…', 'muted'))
   const rev = revision
   try {
-    const data = await api('admin/entries/' + item.sha1)
-    if (rev !== revision) return
+    const data = await api('admin/entries/' + targetSha)
+    if (rev !== revision || seq !== inspectSeq || selectedSha !== item.sha1) return
     host.replaceChildren()
 
     const isFF = data.source === 'ff'
@@ -530,7 +534,9 @@ async function inspectEntry(item) {
     rawDet.append(el('summary', '查看原始 JSON 数据'), el('pre', JSON.stringify(data, null, 2)))
     host.append(rawDet)
   } catch (err) {
-    if (token) host.replaceChildren(el('p', err.message || '读取详情失败', 'danger'))
+    if (token && rev === revision && seq === inspectSeq && selectedSha === item.sha1) {
+      host.replaceChildren(el('p', err.message || '读取详情失败', 'danger'))
+    }
   }
 }
 

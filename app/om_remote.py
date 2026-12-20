@@ -204,7 +204,7 @@ class OMRemote:
     async def _request(self, scope, method, path, *, limit=MAX_RECORD, **kwargs):
         if self.client.is_closed:
             raise ValueError('OM connection changed')
-        if method == 'PUT' and not self.writable:
+        if method in ('PUT', 'POST') and not self.writable:
             raise ValueError('read-only OM connection')
         async with self.client.stream(method, path, headers={'Authorization': 'Bearer ' + self.token}, **kwargs) as response:
             if response.status_code == 429:
@@ -213,6 +213,8 @@ class OMRemote:
                 self._throttle(scope, retry_seconds(response.headers.get('Retry-After')))
                 raise RateLimited
             if method == 'PUT' and response.status_code in (204, 409, 412):
+                return response.status_code, None
+            if method == 'POST' and response.status_code in (404, 405, 409):
                 return response.status_code, None
             if method == 'PUT' and response.status_code in (400, 401, 403, 413, 415, 422):
                 raise InvalidLocalAsset('OM server rejected the record or asset')
@@ -416,24 +418,20 @@ class OMRemote:
         return 'sent'
 
     async def _link_head_tail(self, hash_type, sha1, size, head_tail_hash):
-        if not head_tail_hash or self.limited_for('publish'):
+        if not head_tail_hash:
             return
-        try:
-            async with asyncio.timeout(15):
-                response = await self._request(
-                    'POST', '/api/om-cache/fingerprints/link',
-                    json={
-                        'fingerprint': {'hash_type': hash_type, 'sha1': sha1, 'size': size},
-                        'canonical_sha1': sha1,
-                        'head_tail_hash': head_tail_hash,
-                        'verified_by': 'head_tail',
-                    },
-                    timeout=10,
-                )
-            if response.status_code not in (200, 404, 405, 409):
-                log.debug('OM head_tail_hash link returned HTTP %s for %.10s', response.status_code, sha1)
-        except Exception:
-            log.debug('OM head_tail_hash link skipped for %.10s', sha1)
+        async with asyncio.timeout(15):
+            status, _ = await self.request(
+                'POST', 'fingerprints/link',
+                json={
+                    'fingerprint': {'hash_type': hash_type, 'sha1': sha1, 'size': size},
+                    'canonical_sha1': sha1,
+                    'head_tail_hash': head_tail_hash,
+                    'verified_by': 'head_tail',
+                },
+            )
+        if status not in (200, 404, 405, 409):
+            log.debug('OM head_tail_hash link returned HTTP %s for %.10s', status, sha1)
 
     async def publish_next(self):
         if not self.writable or self.cache.remote is not self or self.limited_for('publish', 'upload'):
@@ -473,6 +471,10 @@ class OMRemote:
                         if outcome == 'expired':
                             raise ValueError('OM miss not reconfirmed')
                 self.recent.pop(key, None)
+            if outcome in ('sent', 'skipped'):
+                head_tail = self.cache.get_head_tail_hash(*key)
+                if head_tail:
+                    await self._link_head_tail(*key, head_tail)
         except RateLimited:
             delay = self.limited_for('publish', 'upload') or self.limited_for('lookup')
             with db:
@@ -506,10 +508,6 @@ class OMRemote:
                 db.execute('UPDATE om_contributions SET due=NULL,attempts=0' + where, guard)
             else:
                 db.execute('DELETE FROM om_contributions' + where, guard)
-        if outcome in ('sent', 'skipped'):
-            head_tail = self.cache.get_head_tail_hash(*key)
-            if head_tail:
-                await self._link_head_tail(*key, head_tail)
         if outcome == 'sent':
             self.cache.record_activity(
                 row['sha1'], hash_type=row['hash_type'], size=row['size'],
