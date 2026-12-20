@@ -18,15 +18,20 @@ RULE_FAMILIES = {
 RULE_SIZE = 512_000
 TMDB_TAG = re.compile(r'[\[{](?:tmdbid|tmdb)[-=: ]+(\d+)[\]}]', re.I)
 YEAR = re.compile(r'(?<!\w)(18[8-9]\d|19\d\d|20[0-4]\d)(?!\w)')
+GLUED_CJK_YEAR = re.compile(r'(?<=[\u4e00-\u9fff])(19\d\d|20[0-4]\d)(?!\d)')
 SEASON_EPISODE = re.compile(
     r'(?<![a-z0-9])S(\d{1,3})[ ._-]*E(\d{1,4})(?:[ ._]*(?:E|[-~]E?)(\d{1,4}))?(?!\d)', re.I)
 X_EPISODE = re.compile(
     r'(?<![a-z0-9])(\d{1,2})x(\d{1,4})(?:[-~](\d{1,4}))?(?![a-z0-9])', re.I)
 CN_DIGITS = {'零': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9, '十': 10}
 SEASON = re.compile(r'(?:\bSeason[ ._-]*|\bS)(\d{1,3})(?!\d)|第\s*(\d{1,3}|[一二两三四五六七八九十]{1,3})\s*季', re.I)
+CN_SEASON_GLUED_EP = re.compile(r'第\s*(\d{1,2}|[一二两三四五六七八九十]{1,3})\s*季\s*(\d{1,3})(?!\d)')
+BILIBILI_EPISODE = re.compile(r'^\d{1,4}\s*[-_]\s*第\s*(\d{1,4})\s*[话話集期]')
+SEQUEL_DASH_EP = re.compile(r'^([\u4e00-\u9fff]{2,12})([1-9])\s*[-_]\s*(\d{2,3})(?!\d)')
 SEASON_RANGE = re.compile(r'(?:第|S)?\s*\d{1,3}\s*[-~至到]\s*(?:S)?\d{1,3}\s*季', re.I)
 SEASON_QUALITY = re.compile(r'(?:[ ._-]+(?:[248]K|\d{3,4}p|UHD|HDR|SDR|DV|HEVC|10bit))+$', re.I)
-EDITION = re.compile(r'花絮|先导片|直播回放|陪看|加更版|衍生版|幕后特辑|番外篇|'
+WRAPPER_DIR = re.compile(r'^(?:合并电影版|电影版|正片|全集|高画质|中画质|低画质|原盘|4K|2160p|1080p|国语|粤语|双语)$', re.I)
+EDITION = re.compile(r'花絮|先导片|先导PV|前瞻PV|纯享版|彩蛋|直播回放|陪看|加更版|衍生版|幕后特辑|番外篇|'
                      r'(?:第?[0-9一二三四五六七八九十百]+[期集话話]|(?:EP|E)\d+)[(【\[]?[上中下](?:半|部|篇|集|期|[)】\]]|$|[0-9])', re.I)
 EPISODE = re.compile(r'第\s*(\d{1,4})(?:\s*[-~到至]\s*(\d{1,4}))?\s*[集话話]|(?<![a-z0-9])(?:EP|E)[ ._-]*(\d{1,4})(?:[-~](?:EP|E)?(\d{1,4}))?(?!\d)', re.I)
 FANSUB_EPISODE = re.compile(r'(?:\s+-\s+|\[\s*)(\d{1,4})(?:v\d)?(?:\s*\]|\s+(?=\[|\(|\d{3,4}[pi]|4K|WEB|BDRip|BD|HD|END|完|$)|\s*$)', re.I)
@@ -37,13 +42,18 @@ NUMBERED_RELEASE = re.compile(
     r'(?P<separator>~)?\s*(?P<tags>\[[^\]]+\](?:\s*\[[^\]]+\])*)')
 EPISODE_DATE = re.compile(r'\[\d{4}[.-]\d{2}[.-]\d{2}\]')
 EXTRA_TITLE = re.compile(r'片头|片尾|预告|番外|花絮|特典|特辑|特别篇|剧场版|\b(?:NC)?(?:OP|ED|PV|MV)\d*\b', re.I)
-LEADING_TAGS = re.compile(r'^(?:\s*(?:\[[^\]]{1,48}\]|【[^】]{1,48}】))+\s*')
+LEADING_TAGS = re.compile(r'^(?:\s*(?:\[[^\]]{1,64}\]|【[^】]{1,64}】))+\s*')
+INLINE_TECH_BRACKETS = re.compile(r'[\[【][^\]】]*(?:杜比|视界|全景声|国语|粤语|配音|字幕|中字|双字|简繁|内封|内嵌|4K|2160p|1080p|HDR|SDR|DV|无台标|高码|修复|完整|未删减)[^\]】]*[\]】]', re.I)
+LEADING_QUALITY_PIPE = re.compile(r'^(?:[248]K|\d{3,4}p|UHD|HD)(?:\s+(?:DV|DoVi|SDR|HDR10\+?|HDR|杜比视界|高码))*\s*[｜|]\s*', re.I)
+LEADING_DECOR = re.compile(r'^[\u2600-\u27bf\U0001f000-\U0001ffff\ufe0f\s]+')
+LEADING_INDEX_PREFIX = re.compile(r'^(?:\d{1,3}\.|[A-Z]\s+)(?=[\u4e00-\u9fff])')
+CJK_DOT_OBFUSCATION = re.compile(r'(?:[\u4e00-\u9fff][.·]){2,}[\u4e00-\u9fff]')
 TRAILING_GROUP = re.compile(r'-[A-Za-z0-9@._]{2,24}$')
 RELEASE = re.compile(
     r'(?:^|[ ._\[(\-])(?:\d{3,4}[pi]|4K|UHD|WEB[ ._-]*DL|WEBRip|Blu[ ._-]*Ray|BDRip|Remux|HEVC|AV1|[Hx]\.26[456]|'
     r'HDR10\+?|\bHDR\b|DoVi|Dolby[ ._-]*Vision|Atmos|DDP\d?|DTS(?:[ ._-]*HD)?|TrueHD|AAC\d?|FLAC|10bit|8bit|'
     r'60fps|120fps|HQ|Baha|NF|AMZN|DSNP|ATVP|HMAX|CR|Viu|MyVideo|'
-    r'国粤双语|国语|粤语|双语|多音轨|中字|简繁|内封|内嵌|特效字幕|高码|帧享|杜比视界|杜比全景声|'
+    r'国粤双语|国语|粤语|双语|多音轨|中字|简繁|内封|内嵌|特效字幕|高码|帧享|杜比视界|杜比全景声|蓝光原盘|原盘|高分迷你剧集|'
     r'导演剪辑版|加长版|未删减版?|完整版|合集|全\d+集|完结)\b', re.I)
 CJK_CHAR = re.compile(r'[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]')
 BILINGUAL_SPLIT = re.compile(r'^(.+?[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af][\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af\d：:·！!？?]*)\s+([A-Za-z][A-Za-z0-9\'&,:\- ]{3,})$')
@@ -99,11 +109,11 @@ def _season_from(text):
 
 
 def series_directory(path, root=''):
-    """Peel off structural wrappers such as 1-6季/S01 4K, never a named show."""
+    """Peel off structural wrappers such as 1-6季/S01 4K/合并电影版, never a named show."""
     folder = dirname(path)
     while folder and folder != root and folder != '/':
-        label = SEASON_QUALITY.sub('', TMDB_TAG.sub('', basename(folder)).strip())
-        if not (SEASON.fullmatch(label) or SEASON_RANGE.fullmatch(label)):
+        label = SEASON_QUALITY.sub('', TMDB_TAG.sub('', basename(folder)).strip()).strip()
+        if not (SEASON.fullmatch(label) or SEASON_RANGE.fullmatch(label) or WRAPPER_DIR.fullmatch(label)):
             break
         folder = dirname(folder)
     return folder
@@ -136,25 +146,54 @@ def _split_bilingual(title):
     return cn_part, en_part
 
 
+def _deobfuscate_title(text):
+    """Strip catalog prefixes, quality pipes, inline tech brackets, emojis, and single-char CJK dot obfuscation."""
+    s = LEADING_DECOR.sub('', text)
+    s = LEADING_QUALITY_PIPE.sub('', s)
+    stripped = LEADING_TAGS.sub('', s).strip(' ._-')
+    # Only drop leading 【...】/[...] if meaningful non-release title text remains; otherwise unwrap brackets.
+    if stripped and not RELEASE.match(stripped) and not re.match(r'^(?:蓝光原盘|原盘|REMUX|4K|2160p|1080p|HDR|SDR|DV)', stripped, re.I):
+        s = stripped
+    else:
+        s = re.sub(r'^[\s\[【]+|[\]】]+', ' ', s).strip(' ._-')
+    s = INLINE_TECH_BRACKETS.sub(' ', s)
+    s = LEADING_DECOR.sub('', s)
+    s = LEADING_INDEX_PREFIX.sub('', s)
+    s = CJK_DOT_OBFUSCATION.sub(lambda m: m.group(0).replace('.', '').replace('·', ''), s)
+    return s.strip(' ._-')
+
+
 def _extract_title_year(raw):
     cleaned = TMDB_TAG.sub('', raw).strip(' ._-')
-    cleaned = LEADING_TAGS.sub('', cleaned).strip(' ._-')
-    cleaned = TRAILING_GROUP.sub('', cleaned).strip(' ._-')
-    year_match = next((m for m in YEAR.finditer(cleaned) if m.start() > 0), None)
+    cleaned = _deobfuscate_title(cleaned)
+    cleaned = re.sub(r'(?<!\d)(?:19|20)\d{2}[-.](?:0[1-9]|1[0-2])[-.](?:0[1-9]|[12]\d|3[01])(?!\d)', '', cleaned).strip(' ._-')
+    seq_ep = SEQUEL_DASH_EP.match(cleaned)
+    if not seq_ep:
+        cleaned = TRAILING_GROUP.sub('', cleaned).strip(' ._-')
+    year_matches = [m for m in YEAR.finditer(cleaned) if m.start() > 0]
+    year_match = year_matches[-1] if year_matches else None
+    glued_year_match = None
+    if year_match is None:
+        glued_year_match = GLUED_CJK_YEAR.search(cleaned)
+        year_match = glued_year_match
     sxe = SEASON_EPISODE.search(cleaned)
     xep = X_EPISODE.search(cleaned)
+    bep = BILIBILI_EPISODE.match(cleaned)
+    cn_sep = CN_SEASON_GLUED_EP.search(cleaned)
     ep = EPISODE.search(cleaned)
     sp = SPECIAL_EPISODE.search(cleaned)
-    fep = FANSUB_EPISODE.search(cleaned) if not (sxe or xep or ep or sp) else None
+    fep = FANSUB_EPISODE.search(cleaned) if not (sxe or xep or bep or cn_sep or seq_ep or ep or sp) else None
     rel = RELEASE.search(cleaned)
     season_in_title = SEASON.search(cleaned)
-    markers = [m.start() for m in (sxe, xep, rel, ep, sp, fep, season_in_title) if m]
+    markers = [m.start() for m in (sxe, xep, bep, cn_sep, rel, ep, sp, fep, season_in_title) if m]
+    if seq_ep:
+        markers.append(seq_ep.start(2))
     if year_match:
         markers.append(year_match.start())
     end = min(markers, default=len(cleaned))
-    raw_title = re.sub(r'[._]+', ' ', cleaned[:end]).strip(' ()-[]【】')
+    raw_title = re.sub(r'[._]+', ' ', cleaned[:end]).strip(' ()-[]【】｜|•')
     title, en_title = _split_bilingual(raw_title)
-    year = int(year_match[0]) if year_match else None
+    year = int(year_match[1] if glued_year_match else year_match[0]) if year_match else None
     return title, en_title, year
 
 
@@ -163,22 +202,39 @@ def parse_name(stem, parent='', ancestor=''):
     parent = unicodedata.normalize('NFKC', parent)
     ancestor = unicodedata.normalize('NFKC', ancestor)
     clean = TMDB_TAG.sub('', stem).strip(' ._-')
-    clean_no_prefix = LEADING_TAGS.sub('', clean).strip(' ._-')
+    clean_no_prefix = _deobfuscate_title(clean)
     sxe = SEASON_EPISODE.search(clean_no_prefix)
     xep = X_EPISODE.search(clean_no_prefix) if not sxe else None
-    ep = EPISODE.search(clean_no_prefix) if not (sxe or xep) else None
-    sp = SPECIAL_EPISODE.search(clean_no_prefix) if not (sxe or xep or ep) else None
-    fep = FANSUB_EPISODE.search(clean_no_prefix) if not (sxe or xep or ep or sp) else None
-    nep = LEADING_NUMERIC_EP.match(clean_no_prefix) if not (sxe or xep or ep or sp or fep) else None
+    bep = BILIBILI_EPISODE.match(clean_no_prefix) if not (sxe or xep) else None
+    cn_sep = CN_SEASON_GLUED_EP.search(clean_no_prefix) if not (sxe or xep or bep) else None
+    seq_ep = SEQUEL_DASH_EP.match(clean_no_prefix) if not (sxe or xep or bep or cn_sep) else None
+    ep = EPISODE.search(clean_no_prefix) if not (sxe or xep or bep or cn_sep or seq_ep) else None
+    sp = SPECIAL_EPISODE.search(clean_no_prefix) if not (sxe or xep or bep or cn_sep or seq_ep or ep) else None
+    fep = FANSUB_EPISODE.search(clean_no_prefix) if not (sxe or xep or bep or cn_sep or seq_ep or ep or sp) else None
+    nep = LEADING_NUMERIC_EP.match(clean_no_prefix) if not (sxe or xep or bep or cn_sep or seq_ep or ep or sp or fep) else None
 
     season = None
     episodes = ()
+    alternatives = []
     if sxe:
         season, start = (int(v) for v in sxe.groups()[:2])
         episodes = episode_range(start, int(sxe[3]) if sxe[3] else start)
     elif xep:
         season, start = int(xep[1]), int(xep[2])
         episodes = episode_range(start, int(xep[3]) if xep[3] else start)
+    elif bep:
+        ep_num = int(bep[1])
+        season = _season_from(parent) or _season_from(ancestor) or 1
+        episodes = episode_range(ep_num, ep_num)
+    elif cn_sep:
+        season = _parse_season_num(cn_sep[1]) or 1
+        ep_num = int(cn_sep[2])
+        episodes = episode_range(ep_num, ep_num)
+    elif seq_ep:
+        season = int(seq_ep[2])
+        ep_num = int(seq_ep[3])
+        episodes = episode_range(ep_num, ep_num)
+        alternatives.append(seq_ep[1] + seq_ep[2])
     elif ep:
         start = int(ep[1] or ep[3])
         end_ep = int(ep[2] or ep[4]) if (ep[2] or ep[4]) else start
@@ -200,11 +256,16 @@ def parse_name(stem, parent='', ancestor=''):
             episodes = (ep_num,)
 
     title, en_title, year = _extract_title_year(stem)
+    # Preserve glued-year full title (e.g. 请回答1994 / 神奇女侠1984) as a fallback alternative.
+    if title and year and GLUED_CJK_YEAR.search(clean_no_prefix):
+        glued_full = f'{title}{year}'
+        if glued_full not in alternatives:
+            alternatives.append(glued_full)
     for folder in (parent, ancestor):
         if not folder:
             continue
         folder_clean = TMDB_TAG.sub('', folder).strip()
-        if SEASON.fullmatch(folder_clean):
+        if SEASON.fullmatch(folder_clean) or WRAPPER_DIR.fullmatch(folder_clean):
             continue
         f_title, f_en, f_year = _extract_title_year(folder)
         if not title or name_key(title).isdigit():
@@ -217,7 +278,7 @@ def parse_name(stem, parent='', ancestor=''):
     ids = {int(value) for value in TMDB_TAG.findall('/'.join(filter(None, (stem, parent, ancestor))))}
     if len(ids) > 1:
         raise Review('文件名和目录给出了不同的 TMDB 编号')
-    return Clues(title, year, 'tv' if episodes else '', next(iter(ids), None), season, episodes, en_title)
+    return Clues(title, year, 'tv' if episodes else '', next(iter(ids), None), season, episodes, en_title, tuple(alternatives))
 
 
 def numbered_release_clues(stem, parent, ancestor):
