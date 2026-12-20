@@ -3068,6 +3068,51 @@ class Organizer:
             relative, final_name, category = rules.destination(config['naming'], clues.kind, media, clues, entry.name, facts, config['rename'])
         return IdentifiedCandidate(clues, media, relative, final_name, category, facts)
 
+    async def _find_cross_dir_duplicate(self, drive, archive_root, folder_path, entry, incoming_fp):
+        """Check strm_items for an existing archived copy in another folder and verify it live on cloud."""
+        if not getattr(self, '_strm_om_hash_indexed', False):
+            try:
+                self.store.db.execute(
+                    "CREATE INDEX IF NOT EXISTS strm_items_om_hash ON strm_items(om_hash) "
+                    "WHERE state='done' AND om_hash IS NOT NULL AND om_hash != ''"
+                )
+            except sqlite3.Error:
+                pass
+            self._strm_om_hash_indexed = True
+        prefix = archive_root.rstrip('/') + '/'
+        spaced = json.dumps([incoming_fp[0], incoming_fp[1]])
+        compact = json.dumps([incoming_fp[0], incoming_fp[1]], separators=(',', ':'))
+        try:
+            rows = self.store.db.execute(
+                "SELECT source, fingerprint FROM strm_items WHERE state='done' AND (om_hash=? OR om_hash=?) LIMIT 10",
+                (spaced, compact),
+            ).fetchall()
+        except sqlite3.Error:
+            return None
+        checked = 0
+        for row in rows:
+            candidate = row['source'] or ''
+            if not candidate or candidate == entry.path or not candidate.startswith(prefix):
+                continue
+            if dirname(candidate) == folder_path:
+                continue
+            try:
+                fp = json.loads(row['fingerprint'] or '[]')
+            except (TypeError, ValueError):
+                continue
+            if not (isinstance(fp, list) and len(fp) >= 2 and fp[1] == entry.size):
+                continue
+            checked += 1
+            if checked > 3:
+                break
+            try:
+                live = await drive.stat(candidate)
+            except Exception:
+                continue
+            if live is not None and live.size == entry.size and _trusted_sha1(live.optical_hash) == incoming_fp:
+                return candidate[len(prefix):]
+        return None
+
     async def plan(self, drive, lookup, rules, config, entry, scope, *, identified=None, fresh_dirs=None):
         if identified is None:
             identified = await self.identify_candidate(lookup, rules, config, entry)
@@ -3115,12 +3160,19 @@ class Organizer:
             plan['wash_basis'] = {'folder': folder_path, 'videos': archive_video_key(children)}
         incoming_fp = _trusted_sha1(entry.optical_hash)
         if incoming_fp and entry.size:
+            dup_label = None
             dup_resident = next(
                 (r for r in filter(video, children)
                  if r.path != entry.path and r.size == entry.size and _trusted_sha1(r.optical_hash) == incoming_fp),
                 None,
             )
             if dup_resident is not None:
+                dup_label = f'目标目录已存在相同 SHA-1 文件：{dup_resident.name}'
+            else:
+                cross_dup = await self._find_cross_dir_duplicate(drive, archive, folder_path, entry, incoming_fp)
+                if cross_dup is not None:
+                    dup_label = f'归档库其他目录已存在相同 SHA-1 文件：{cross_dup}'
+            if dup_label is not None:
                 if config['wash']:
                     destination = self.retirement_target(config, entry.path)
                     move = {'source': entry.path, 'destination': destination}
@@ -3135,9 +3187,9 @@ class Organizer:
                             'retire': True,
                         }],
                         'wash_rejection': 'duplicate_sha1',
-                        'message': f'重复文件淘汰 · 目标目录已存在相同 SHA-1 文件：{dup_resident.name}',
+                        'message': f'重复文件淘汰 · {dup_label}',
                     }
-                raise Review(f'目标目录已存在相同 SHA-1 的重复文件：{dup_resident.name}')
+                raise Review(dup_label)
         if config['wash'] and old:
             facts = self.wash_facts(entry, facts)
             plan['quality'] = facts
