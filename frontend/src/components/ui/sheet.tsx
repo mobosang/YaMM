@@ -24,10 +24,15 @@ export function Sheet({ open, onOpenChange, title, description, children, footer
   React.useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onOpenChange(false)
+      if (e.key === "Escape") {
+        e.preventDefault()
+        e.stopImmediatePropagation()
+        onOpenChange(false)
+      }
     }
-    window.addEventListener("keydown", onKey)
-    return () => window.removeEventListener("keydown", onKey)
+    // Register in capture phase so Escape closes only the top-most Sheet and does not also close FloatingWorkspace
+    window.addEventListener("keydown", onKey, true)
+    return () => window.removeEventListener("keydown", onKey, true)
   }, [open, onOpenChange])
 
   return (

@@ -121,12 +121,16 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, s.Traffic.Status())
 	})
 	mux.HandleFunc("POST /control/strm/download-to-file", func(w http.ResponseWriter, r *http.Request) {
+		if token == "" || subtle.ConstantTimeCompare([]byte(token), []byte(r.Header.Get("X-STRM-Token"))) != 1 {
+			writeJSON(w, http.StatusForbidden, map[string]string{"detail": "流式下载未授权"})
+			return
+		}
 		if s.Downloader == nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"detail": "流式下载模块未启用"})
 			return
 		}
 		var req strmio.DownloadRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"detail": "下载参数格式无效"})
 			return
 		}
@@ -157,7 +161,7 @@ func (s *Server) Handler() http.Handler {
 			writeJSON(w, http.StatusOK, map[string]any{"events": map[string]any{}, "connections": map[string]any{}})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"connections": s.Watchers.Connections()})
+		writeJSON(w, http.StatusOK, map[string]any{"events": map[string]any{}, "connections": s.Watchers.Connections()})
 	})
 	return mux
 }

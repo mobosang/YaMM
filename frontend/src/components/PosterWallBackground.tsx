@@ -75,19 +75,22 @@ export function PosterWallBackground({
       return
     }
     let alive = true
-    api<{ items?: PosterItem[] }>(`/api/om-cache/random-posters?count=${config.count}`)
-      .then((res) => {
-        if (!alive) return
-        const list = Array.isArray(res?.items) ? res.items : []
-        setItems(list)
-        onHasPostersChange?.(list.length > 0)
-      })
-      .catch(() => {
-        if (!alive) return
-        onHasPostersChange?.(false)
-      })
+    const timer = window.setTimeout(() => {
+      api<{ items?: PosterItem[] }>(`/api/om-cache/random-posters?count=${config.count}`)
+        .then((res) => {
+          if (!alive) return
+          const list = Array.isArray(res?.items) ? res.items : []
+          setItems(list)
+          onHasPostersChange?.(list.length > 0)
+        })
+        .catch(() => {
+          if (!alive) return
+          onHasPostersChange?.(false)
+        })
+    }, 180)
     return () => {
       alive = false
+      window.clearTimeout(timer)
     }
   }, [config.enabled, config.count, refreshSeq, onHasPostersChange])
 
@@ -162,6 +165,21 @@ export function PosterWallPopover({
   onRefresh,
   onClose,
 }: PosterWallPopoverProps) {
+  const [draftCount, setDraftCount] = React.useState(String(config.count))
+
+  React.useEffect(() => {
+    setDraftCount(String(config.count))
+  }, [config.count])
+
+  const commitDraftCount = React.useCallback(() => {
+    const parsed = Number.parseInt(draftCount.trim(), 10)
+    const clamped = Number.isFinite(parsed) ? Math.max(4, Math.min(96, parsed)) : config.count
+    setDraftCount(String(clamped))
+    if (clamped !== config.count) {
+      onChange({ ...config, count: clamped })
+    }
+  }, [draftCount, config, onChange])
+
   if (!open) return null
 
   return (
@@ -227,10 +245,14 @@ export function PosterWallPopover({
               type="number"
               min={4}
               max={96}
-              value={config.count}
-              onChange={(e) => {
-                const v = Math.max(4, Math.min(96, Number(e.target.value) || 4))
-                onChange({ ...config, count: v })
+              value={draftCount}
+              onChange={(e) => setDraftCount(e.target.value)}
+              onBlur={commitDraftCount}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault()
+                  commitDraftCount()
+                }
               }}
               className="w-full rounded-lg border border-border/80 bg-background/60 px-2 py-1 text-[11px] font-mono tabular-nums outline-none focus:border-amber-500/60"
             />

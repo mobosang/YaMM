@@ -85,7 +85,7 @@ export function CloudPage({
         <Card className="lg:col-span-5">
           <CardHeader>
             <div>
-              <CardTitle>CD2 光雅挂载根路径</CardTitle>
+              <CardTitle>CD2 光鸭挂载根路径</CardTitle>
               <CardDescription>
                 该挂载下的 CD2 文件请求共用每秒 5 次的发起上限，默认 <span className="font-mono">/光鸭云盘</span>
               </CardDescription>

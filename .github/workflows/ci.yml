@@ -33,3 +33,5 @@ jobs:
         run: python -m unittest discover -s tests -p "test_*.py"
       - name: Run frontend UI tests
         run: node tests/test_clear_ui.cjs
+      - name: Verify formal_spec sync
+        run: python -B formal_spec/check.py

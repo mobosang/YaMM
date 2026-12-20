@@ -64,7 +64,7 @@ export function OverviewPage({ state, onRefresh, onNavigate, onOpenManualShare }
 
   React.useEffect(() => {
     loadExtras()
-  }, [loadExtras, state])
+  }, [loadExtras])
 
   const counts = state?.counts || {}
   const queued = counts.queued || 0
@@ -76,6 +76,9 @@ export function OverviewPage({ state, onRefresh, onNavigate, onOpenManualShare }
   const quota = state?.daily_transfer_quota || {}
   const usedBytes = quota.used_bytes || 0
   const limitBytes = quota.limit_bytes ?? (quota.limit_gb ? quota.limit_gb * 1_000_000_000 : 0)
+  const remainingBytes =
+    quota.remaining_bytes ?? (limitBytes > 0 ? Math.max(0, limitBytes - usedBytes) : 0)
+  const completedBytes = quota.completed_bytes || 0
   const pct = limitBytes > 0 ? Math.min(100, (usedBytes / limitBytes) * 100) : 0
 
   const tgOnline = state?.telegram?.state === "connected" || state?.telegram?.state === "authorized"
@@ -265,6 +268,10 @@ export function OverviewPage({ state, onRefresh, onNavigate, onOpenManualShare }
               </span>
             </div>
             <Progress value={pct} />
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground font-mono tabular-nums">
+              <span>剩余 {limitBytes > 0 ? fmtBytes(remainingBytes) : "不限"}</span>
+              <span>今日成功合计 {fmtBytes(completedBytes)}</span>
+            </div>
           </div>
 
           <div className="grid grid-cols-2 gap-3 border-t border-border/80 pt-3 text-xs">
