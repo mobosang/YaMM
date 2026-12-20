@@ -1,5 +1,5 @@
 import * as React from "react"
-import { Trash2, Save, History } from "lucide-react"
+import { Trash2, Save, History, Copy } from "lucide-react"
 import { toast } from "@/components/ui/toaster"
 import { api } from "@/lib/api"
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -8,8 +8,10 @@ import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Badge } from "@/components/ui/badge"
 import { Sheet } from "@/components/ui/sheet"
+import { ArchiveDedup } from "@/components/ArchiveDedup"
 
 export function CleanupPage({ state, onRefresh }: { state: any; onRefresh: () => Promise<unknown> }) {
+  const [tab, setTab] = React.useState<"auto" | "dedup">("auto")
   const [delay, setDelay] = React.useState(String(state?.cleanup_minutes ?? 60))
   const [intervalSec, setIntervalSec] = React.useState(String(state?.cleanup_interval_seconds ?? 30))
   const [dirtyDelay, setDirtyDelay] = React.useState(false)
@@ -167,19 +169,58 @@ export function CleanupPage({ state, onRefresh }: { state: any; onRefresh: () =>
     <div className="flex flex-col gap-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight">自动清理</h1>
+          <h1 className="text-xl font-semibold tracking-tight">淘汰清理</h1>
           <p className="text-[13px] text-muted-foreground mt-0.5">
-            达到等待时间后自动将转存源移入回收站。存在文件新增、修改或移动时会自动停止清理。
+            {tab === "auto"
+              ? "达到等待时间后自动将转存源移入回收站。存在文件新增、修改或移动时会自动停止清理。"
+              : "按完全相同 SHA-1 + 文件大小检测已入库重复资源，保留 1 份后将其余移入光鸭回收站并清理本地 STRM。"}
           </p>
         </div>
-        <div className="flex items-center gap-3 rounded-lg border border-border bg-card px-3 py-2">
-          <span className="text-xs font-medium">自动清理开关</span>
-          <Switch checked={enabled} onCheckedChange={toggleCleanup} />
-          <Badge variant={enabled ? "success" : "outline"} dot>
-            {enabled ? "已启用" : "已关闭"}
-          </Badge>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div role="tablist" aria-label="淘汰清理功能切换" className="inline-flex rounded-xl border border-border bg-card/80 p-1 text-xs">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "auto"}
+              onClick={() => setTab("auto")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition-colors ${
+                tab === "auto"
+                  ? "bg-primary/15 text-primary shadow-xs"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              <Trash2 className="size-3.5" /> 自动清理与目录清空
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "dedup"}
+              onClick={() => setTab("dedup")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition-colors ${
+                tab === "dedup"
+                  ? "bg-primary/15 text-primary shadow-xs"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              <Copy className="size-3.5" /> 已入库去重
+            </button>
+          </div>
+          {tab === "auto" && (
+            <div className="flex items-center gap-3 rounded-lg border border-border bg-card px-3 py-2">
+              <span className="text-xs font-medium">自动清理开关</span>
+              <Switch checked={enabled} onCheckedChange={toggleCleanup} />
+              <Badge variant={enabled ? "success" : "outline"} dot>
+                {enabled ? "已启用" : "已关闭"}
+              </Badge>
+            </div>
+          )}
         </div>
       </div>
+
+      {tab === "dedup" ? (
+        <ArchiveDedup />
+      ) : (
+        <>
 
       {dirClear && (dirClear.error || dirClear.state === "failed" || dirClear.state === "uncertain") && (
         <div className="rounded-lg border border-red-500/35 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-500">
@@ -500,6 +541,8 @@ export function CleanupPage({ state, onRefresh }: { state: any; onRefresh: () =>
           )}
         </div>
       </Sheet>
+        </>
+      )}
     </div>
   )
 }

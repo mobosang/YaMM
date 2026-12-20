@@ -52,10 +52,15 @@ func (s *Store) adminMux() *http.ServeMux {
 }
 
 func (s *Store) adminStatus(w http.ResponseWriter, r *http.Request) {
-	var entries, clients, queries int64
+	var entries, fingerprints, ffCache, clients, queries int64
 	now := s.now()
-	err := s.db.QueryRowContext(r.Context(), `SELECT (SELECT count(*) FROM om_entries),count(*),
-         COALESCE(sum(CASE WHEN day=? THEN used ELSE 0 END),0) FROM om_client_limits`, dayStart(now)).Scan(&entries, &clients, &queries)
+	err := s.db.QueryRowContext(r.Context(), `SELECT
+		(SELECT count(*) FROM om_entries),
+		(SELECT count(*) FROM om_fingerprints),
+		(SELECT count(*) FROM om_ff_cache),
+		count(*),
+		COALESCE(sum(CASE WHEN day=? THEN used ELSE 0 END),0)
+		FROM om_client_limits`, dayStart(now)).Scan(&entries, &fingerprints, &ffCache, &clients, &queries)
 	if err != nil {
 		failure(w, err)
 		return
@@ -69,7 +74,8 @@ func (s *Store) adminStatus(w http.ResponseWriter, r *http.Request) {
 			active++
 		}
 	}
-	result := map[string]any{"entries": entries, "clients": clients, "queries_today": queries,
+	result := map[string]any{"entries": entries, "fingerprints": fingerprints, "ff_cache": ffCache,
+		"clients": clients, "queries_today": queries,
 		"active": active, "qps": len(m.starts), "totals": m.totals, "settings": m.settings, "reset_at": dayStart(now) + 86400}
 	m.mu.Unlock()
 	send(w, 200, result)
@@ -117,6 +123,16 @@ func (s *Store) updateSettings(w http.ResponseWriter, r *http.Request) {
 
 func (s *Store) entries(w http.ResponseWriter, r *http.Request) {
 	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+	source := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("source")))
+	if source == "" {
+		source = "all"
+	}
+	switch source {
+	case "all", "om", "alias", "ff":
+	default:
+		failure(w, errInvalid)
+		return
+	}
 	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 	if page < 1 {
 		page = 1
@@ -126,15 +142,51 @@ func (s *Store) entries(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	const size = 25
-	where := ` FROM om_entries WHERE ?1='' OR instr(search_name,?1)>0 OR sha1=?1 OR CAST(tmdb_id AS TEXT)=?1`
-	var total int
 	ctx := r.Context()
-	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*)"+where, q).Scan(&total); err != nil {
+
+	var countSQL, listSQL string
+	switch source {
+	case "om":
+		where := ` FROM om_entries e WHERE ?1='' OR instr(e.search_name,?1)>0 OR e.sha1=?1 OR CAST(e.tmdb_id AS TEXT)=?1
+			OR EXISTS (SELECT 1 FROM om_fingerprints f WHERE f.canonical_sha1=e.sha1 AND f.digest=?1)`
+		countSQL = "SELECT COUNT(*)" + where
+		listSQL = `SELECT e.sha1,e.media_name,e.size,e.tmdb_id,e.assets,json_extract(e.identity,'$[0]'),e.hash_type,'om',e.created` +
+			where + ` ORDER BY e.created DESC,e.sha1 LIMIT ?2 OFFSET ?3`
+	case "alias":
+		where := ` FROM om_fingerprints f JOIN om_entries e ON e.sha1=f.canonical_sha1
+			WHERE ?1='' OR f.digest=?1 OR f.canonical_sha1=?1 OR instr(e.search_name,?1)>0 OR CAST(e.tmdb_id AS TEXT)=?1`
+		countSQL = "SELECT COUNT(*)" + where
+		listSQL = `SELECT f.digest,e.media_name,f.size,e.tmdb_id,e.assets,json_extract(e.identity,'$[0]'),f.hash_type,'alias',f.created` +
+			where + ` ORDER BY f.created DESC,f.digest LIMIT ?2 OFFSET ?3`
+	case "ff":
+		where := ` FROM om_ff_cache c WHERE ?1='' OR c.sha1=?1 OR instr(lower(c.source_name),?1)>0`
+		countSQL = "SELECT COUNT(*)" + where
+		listSQL = `SELECT c.sha1,CASE WHEN c.source_name!='' THEN c.source_name ELSE c.sha1 END,c.size,0,'{}','ff',c.hash_type,'ff',c.updated` +
+			where + ` ORDER BY c.updated DESC,c.sha1 LIMIT ?2 OFFSET ?3`
+	default: // "all": OM entries (including alias SHA-1 match) + 115 FF cache
+		omWhere := ` WHERE ?1='' OR instr(e.search_name,?1)>0 OR e.sha1=?1 OR CAST(e.tmdb_id AS TEXT)=?1
+			OR EXISTS (SELECT 1 FROM om_fingerprints f WHERE f.canonical_sha1=e.sha1 AND f.digest=?1)`
+		ffWhere := ` WHERE ?1='' OR c.sha1=?1 OR instr(lower(c.source_name),?1)>0`
+		countSQL = `SELECT (SELECT COUNT(*) FROM om_entries e` + omWhere + `) + (SELECT COUNT(*) FROM om_ff_cache c` + ffWhere + `)`
+		listSQL = `SELECT sha1,name,size,tmdb_id,assets,kind,hash_type,source,ts FROM (
+			SELECT e.sha1 AS sha1, e.media_name AS name, e.size AS size, e.tmdb_id AS tmdb_id, e.assets AS assets,
+				json_extract(e.identity,'$[0]') AS kind, e.hash_type AS hash_type,
+				CASE WHEN ?1!='' AND EXISTS (SELECT 1 FROM om_fingerprints f WHERE f.canonical_sha1=e.sha1 AND f.digest=?1) THEN 'alias' ELSE 'om' END AS source,
+				e.created AS ts
+			FROM om_entries e` + omWhere + `
+			UNION ALL
+			SELECT c.sha1 AS sha1, CASE WHEN c.source_name!='' THEN c.source_name ELSE c.sha1 END AS name,
+				c.size AS size, 0 AS tmdb_id, '{}' AS assets, 'ff' AS kind, c.hash_type AS hash_type, 'ff' AS source, c.updated AS ts
+			FROM om_ff_cache c` + ffWhere + `
+		) ORDER BY ts DESC, sha1 LIMIT ?2 OFFSET ?3`
+	}
+
+	var total int
+	if err := s.db.QueryRowContext(ctx, countSQL, q).Scan(&total); err != nil {
 		failure(w, err)
 		return
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT sha1,media_name,size,tmdb_id,assets,json_extract(identity,'$[0]')`+where+
-		" ORDER BY created DESC,sha1 LIMIT ? OFFSET ?", q, size, (page-1)*size)
+	rows, err := s.db.QueryContext(ctx, listSQL, q, size, (page-1)*size)
 	if err != nil {
 		failure(w, err)
 		return
@@ -142,40 +194,98 @@ func (s *Store) entries(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	result := []map[string]any{}
 	for rows.Next() {
-		var hash, title, assets, kind string
+		var hash, title, assets, kind, src string
 		var bytes, id int64
-		if err := rows.Scan(&hash, &title, &bytes, &id, &assets, &kind); err != nil {
+		var hashType int
+		var ts float64
+		if err := rows.Scan(&hash, &title, &bytes, &id, &assets, &kind, &hashType, &src, &ts); err != nil {
 			failure(w, err)
 			return
 		}
-		var files map[string]string
-		if err := json.Unmarshal([]byte(assets), &files); err != nil {
-			failure(w, err)
-			return
+		assetCount := 0
+		if src == "ff" {
+			assetCount = 1
+		} else {
+			var files map[string]string
+			if err := json.Unmarshal([]byte(assets), &files); err != nil {
+				failure(w, err)
+				return
+			}
+			assetCount = len(files)
 		}
-		result = append(result, map[string]any{"sha1": hash, "name": title, "size": bytes, "tmdb_id": id, "assets": len(files), "kind": kind})
+		result = append(result, map[string]any{
+			"sha1": hash, "name": title, "size": bytes, "tmdb_id": id,
+			"assets": assetCount, "kind": kind, "hash_type": hashType, "source": src,
+		})
 	}
 	if err := rows.Err(); err != nil {
 		failure(w, err)
 		return
 	}
-	send(w, 200, map[string]any{"entries": result, "page": page, "total": total, "page_size": size})
+	send(w, 200, map[string]any{"entries": result, "page": page, "total": total, "page_size": size, "source": source})
 }
 
 func (s *Store) entry(w http.ResponseWriter, r *http.Request) {
-	fp := Fingerprint{SHA1: r.PathValue("sha1")}
-	if !hashPattern.MatchString(fp.SHA1) {
+	sha := strings.ToLower(strings.TrimSpace(r.PathValue("sha1")))
+	if !hashPattern.MatchString(sha) {
 		failure(w, errInvalid)
 		return
 	}
-	if err := s.db.QueryRowContext(r.Context(), "SELECT hash_type,size FROM om_entries WHERE sha1=?", fp.SHA1).Scan(&fp.HashType, &fp.Size); err != nil {
-		w.WriteHeader(404)
-		return
+	ctx := r.Context()
+	fp := Fingerprint{SHA1: sha}
+	canonical := sha
+	if err := s.db.QueryRowContext(ctx, "SELECT hash_type,size FROM om_entries WHERE sha1=?", sha).Scan(&fp.HashType, &fp.Size); err != nil {
+		// Try om_fingerprints alias
+		if err2 := s.db.QueryRowContext(ctx, "SELECT hash_type,size,canonical_sha1 FROM om_fingerprints WHERE digest=? LIMIT 1", sha).Scan(&fp.HashType, &fp.Size, &canonical); err2 == nil {
+			// Found via alias
+		} else {
+			// Fall back to om_ff_cache
+			var ht int
+			var sz int64
+			var probeRaw, srcName, srcExt string
+			if err3 := s.db.QueryRowContext(ctx,
+				"SELECT hash_type,size,probe_json,source_name,source_ext FROM om_ff_cache WHERE sha1=?", sha).Scan(&ht, &sz, &probeRaw, &srcName, &srcExt); err3 != nil {
+				w.WriteHeader(404)
+				return
+			}
+			var probe any
+			_ = json.Unmarshal([]byte(probeRaw), &probe)
+			send(w, 200, map[string]any{
+				"source": "ff", "sha1": sha, "hash_type": ht, "size": sz,
+				"name": srcName, "ext": srcExt, "probe": probe,
+			})
+			return
+		}
 	}
-	resource, err := s.Lookup(r.Context(), fp)
+	resource, err := s.Lookup(ctx, fp)
 	if err != nil {
 		failure(w, err)
 		return
 	}
-	send(w, 200, resource)
+	if resource == nil {
+		w.WriteHeader(404)
+		return
+	}
+	// Collect any cross-cloud aliases linked to this canonical SHA-1
+	aliases := []map[string]any{}
+	if arows, aerr := s.db.QueryContext(ctx,
+		"SELECT hash_type,digest,verified_by FROM om_fingerprints WHERE canonical_sha1=?", canonical); aerr == nil {
+		defer arows.Close()
+		for arows.Next() {
+			var ht int
+			var dig, vby string
+			if arows.Scan(&ht, &dig, &vby) == nil {
+				aliases = append(aliases, map[string]any{"hash_type": ht, "sha1": dig, "verified_by": vby})
+			}
+		}
+	}
+	out := map[string]any{
+		"source":           "om",
+		"fingerprint":      resource.Fingerprint,
+		"identity":         resource.Identity,
+		"archive_metadata": resource.Metadata,
+		"assets":           resource.Assets,
+		"aliases":          aliases,
+	}
+	send(w, 200, out)
 }

@@ -53,7 +53,20 @@ CREATE TABLE IF NOT EXISTS om_settings (
 INSERT OR IGNORE INTO om_settings VALUES(1,0,200);
 CREATE TABLE IF NOT EXISTS om_archive_metadata (
   kind TEXT NOT NULL, tmdb_id INTEGER NOT NULL, detail TEXT NOT NULL, PRIMARY KEY(kind,tmdb_id)
-) WITHOUT ROWID;`
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS om_fingerprints (
+  hash_type INTEGER NOT NULL, digest TEXT NOT NULL COLLATE NOCASE, size INTEGER NOT NULL,
+  canonical_sha1 TEXT NOT NULL COLLATE NOCASE, verified_by TEXT NOT NULL DEFAULT 'direct',
+  created REAL NOT NULL, PRIMARY KEY(hash_type,digest,size)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS om_fingerprints_canonical ON om_fingerprints(canonical_sha1);
+CREATE INDEX IF NOT EXISTS om_entries_size ON om_entries(size);
+CREATE TABLE IF NOT EXISTS om_ff_cache (
+  sha1 TEXT PRIMARY KEY COLLATE NOCASE, hash_type INTEGER NOT NULL DEFAULT 2, size INTEGER NOT NULL,
+  probe_json TEXT NOT NULL, source_name TEXT NOT NULL DEFAULT '', source_ext TEXT NOT NULL DEFAULT '',
+  updated REAL NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS om_ff_cache_size ON om_ff_cache(size);`
 
 var (
 	hashPattern   = regexp.MustCompile("^[a-f0-9]{40}$")
@@ -140,13 +153,14 @@ func (r Resource) valid() bool {
 }
 
 type Store struct {
-	grants    grantWindow
-	db        *sql.DB
-	lookupSQL string
-	blobs     string
-	writable  bool
-	meter     *trafficMeter
-	now       func() time.Time
+	grants     grantWindow
+	db         *sql.DB
+	lookupSQL  string
+	hasAliases bool
+	blobs      string
+	writable   bool
+	meter      *trafficMeter
+	now        func() time.Time
 }
 
 // Open accepts a dedicated writable store or a current YaMM cache in read-only mode.
@@ -187,6 +201,10 @@ func Open(dir string, writable bool) (*Store, error) {
 		return nil, errors.New("open a current YaMM OM index or initialize an empty writable cache")
 	}
 	s := &Store{db: db, blobs: filepath.Join(root, "assets"), writable: writable, now: time.Now}
+	var aliasTable int
+	if err = db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='om_fingerprints'").Scan(&aliasTable); err == nil && aliasTable > 0 {
+		s.hasAliases = true
+	}
 	// Dedicated servers and older read-only indexes lack the local probe marker.
 	partial := "NULL"
 	if hasPartial {
@@ -244,6 +262,17 @@ func (s *Store) Lookup(ctx context.Context, f Fingerprint) (*Resource, error) {
 	var key, assets, detail string
 	var partial sql.NullString
 	err := s.db.QueryRowContext(ctx, s.lookupSQL, f.SHA1, f.HashType, f.Size).Scan(&key, &assets, &detail, &partial)
+	if errors.Is(err, sql.ErrNoRows) && s.hasAliases {
+		var canonical string
+		aerr := s.db.QueryRowContext(ctx,
+			`SELECT canonical_sha1 FROM om_fingerprints WHERE hash_type=? AND digest=? AND size=?`,
+			f.HashType, f.SHA1, f.Size).Scan(&canonical)
+		if aerr == nil && canonical != "" {
+			err = s.db.QueryRowContext(ctx,
+				strings.Replace(s.lookupSQL, "WHERE e.sha1=? AND e.hash_type=? AND e.size=?", "WHERE e.sha1=? AND e.size=?", 1),
+				canonical, f.Size).Scan(&key, &assets, &detail, &partial)
+		}
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

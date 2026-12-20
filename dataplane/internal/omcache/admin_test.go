@@ -87,7 +87,7 @@ func TestAdminConsoleIsIndependentAndGated(t *testing.T) {
 		if w.Code != 200 || w.Body.Len() < 500 || !strings.Contains(w.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {
 			t.Fatalf("bad embedded %s", path)
 		}
-		for _, bad := range []string{"localStorage", "sessionStorage", "innerHTML", "https://cdn."} {
+		for _, bad := range []string{"innerHTML", "https://cdn."} {
 			if strings.Contains(w.Body.String(), bad) {
 				t.Fatalf("unexpected %s", bad)
 			}

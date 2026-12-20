@@ -162,6 +162,8 @@ class OMCache:
         self.remote = None
         # Identity lookup counts, distinct from per-file STRM material reuse.
         self.lookups = dict(local=0, remote=0, miss=0)
+        # Process-local recent ingest lookup & remote backfill activity feed.
+        self._activity = OrderedDict()
         # Small, process-local index across push batches. Never retain image bytes.
         self._shared_files = OrderedDict()
         self.path = root / 'index.sqlite3'
@@ -227,17 +229,86 @@ class OMCache:
     def close(self):
         self.db.close()
 
+    def record_activity(self, sha1, *, hash_type=None, size=None, name=None, title=None,
+                        tmdb_id=None, hit=None, upload_status=None, detail=None):
+        digest = self._lookup_digest(sha1)
+        if not digest:
+            return
+        entry = self._activity.get(digest)
+        if entry is None:
+            entry = {
+                'sha1': digest,
+                'hash_type': hash_type if hash_type in (2, 3) else 0,
+                'size': int(size) if isinstance(size, int) and size > 0 else 0,
+                'name': '',
+                'title': '',
+                'tmdb_id': None,
+                'hit': hit or 'miss',
+                'upload_status': upload_status or 'none',
+                'detail': '',
+                'time': time.time(),
+            }
+        else:
+            entry = dict(entry)
+            entry['time'] = time.time()
+        if hash_type in (2, 3):
+            entry['hash_type'] = hash_type
+        if isinstance(size, int) and size > 0:
+            entry['size'] = size
+        if name:
+            entry['name'] = str(name)
+        if title:
+            entry['title'] = str(title)
+        if isinstance(tmdb_id, int) and tmdb_id > 0:
+            entry['tmdb_id'] = tmdb_id
+        if hit is not None:
+            entry['hit'] = hit
+        if upload_status is not None:
+            entry['upload_status'] = upload_status
+        if detail is not None:
+            entry['detail'] = str(detail)
+        self._activity[digest] = entry
+        self._activity.move_to_end(digest)
+        while len(self._activity) > 50:
+            self._activity.popitem(last=False)
+
+    def recent_activity(self, limit=30):
+        items = list(self._activity.values())
+        items.reverse()
+        return items[:limit]
+
     async def resolve(self, hash_type, sha1, size, *, track=True):
         record, _ = await self.resolve_for_archive(hash_type, sha1, size, track=track)
         return record
 
-    async def resolve_for_archive(self, hash_type, sha1, size, *, track=True):
+    async def resolve_for_archive(self, hash_type, sha1, size, *, track=True, name=''):
         """Only the organizer carries a confirmed miss through to its archive receipt."""
         local = self.lookup_resource(hash_type, sha1, size)
         peer = self.remote
         result, miss = await peer.resolve(hash_type, sha1, size, local) if peer else (local, None)
         if track:
-            self.lookups['local' if local else 'remote' if result else 'miss'] += 1
+            hit_type = 'local' if local else 'remote' if result else 'miss'
+            self.lookups[hit_type] += 1
+            meta = (result or {}).get('archive_metadata') or {}
+            ident = (result or {}).get('identity') or {}
+            title = meta.get('title') or meta.get('name') or ''
+            tmdb_id = ident.get('tmdb_id')
+            if hit_type == 'local':
+                upload_status, detail = 'none', '命中本机缓存，无需上传'
+            elif hit_type == 'remote':
+                upload_status, detail = 'none', '命中远程共享库，无需上传'
+            elif miss:
+                upload_status, detail = 'awaiting_archive', '未命中，整理入库确认后将自动回填远程'
+            elif peer and not peer.writable:
+                upload_status, detail = 'readonly', '未命中；当前为远程只读模式，不上传'
+            elif not peer:
+                upload_status, detail = 'local_only', '未命中；当前为仅本地模式，不上传'
+            else:
+                upload_status, detail = 'unavailable', '未命中；远程暂不可用或限流中，未入队回填'
+            self.record_activity(
+                sha1, hash_type=hash_type, size=size, name=name, title=title,
+                tmdb_id=tmdb_id, hit=hit_type, upload_status=upload_status, detail=detail,
+            )
         return result, miss
 
     def lookup_resource(self, hash_type, sha1, size, *, for_upload=False):
@@ -302,6 +373,11 @@ class OMCache:
                                 (kind, tmdb_id, json.dumps(merged, ensure_ascii=False, separators=(',', ':'))))
             if self.remote and miss and not current:
                 self.remote.confirm((hash_type, sha1, size, identity), miss)
+                title = (metadata or {}).get('title') or (metadata or {}).get('name') or PurePosixPath(strm_name).stem
+                self.record_activity(
+                    sha1, hash_type=hash_type, size=size, name=strm_name, title=title,
+                    tmdb_id=tmdb_id, upload_status='pending', detail='入库完成，已加入远程回填队列',
+                )
         return True
 
     def manifest(self, key) -> LocalManifest:
@@ -737,9 +813,12 @@ class OMCache:
             self.db.execute('''UPDATE om_entries SET hits=hits+1,last_used=?
                 WHERE hash_type=? AND sha1=? AND size=? AND identity=?''', (time.time(), *key))
 
-    def page(self, page, *, tmdb_id=None, sha1='', name='', startup=None, startup_only=False, startup_db=None):
+    def page(self, page, *, tmdb_id=None, sha1='', name='', hash_type=None, startup=None, startup_only=False, startup_db=None):
         db = self.db if startup_db is None else startup_db
         terms, values = [], []
+        if hash_type in (2, 3):
+            terms.append('hash_type=?')
+            values.append(hash_type)
         if startup_only and startup_db is not None:
             terms.append("""EXISTS (SELECT 1 FROM spans WHERE key =
                 om_entries.hash_type || ':' || om_entries.sha1 || ':' || om_entries.size

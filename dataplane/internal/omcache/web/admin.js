@@ -16,7 +16,7 @@ const views = {
   settings: ['系统设置','管理用户共享的请求上限和日志保留数量。']
 }
 let token = '', view = '', revision = 0, loading = false, busy = false
-let users = [], logs = [], page = 1, query = '', editing, settingsLoaded = false, toastTimer
+let users = [], logs = [], page = 1, query = '', cacheSource = 'all', editing, settingsLoaded = false, toastTimer
 
 function el(tag, text, cls) {
   const node = document.createElement(tag)
@@ -73,7 +73,9 @@ function toast(msg){
   $('toast').hidden=false
   toastTimer=setTimeout(()=>$('toast').hidden=true,2800)
 }
+const STORAGE_KEY = 'yamm_om_admin_token'
 function logout(message=''){
+  try{localStorage.removeItem(STORAGE_KEY)}catch{}
   revision++
   token=''
   users=[]
@@ -115,7 +117,7 @@ function overview(s){
   val('count',num(s.clients))
   val('today','当前用户今日查询 '+num(s.queries_today)+' 次')
   val('entries',num(s.entries))
-  val('volume','已传输 '+bytes(t.downloaded+t.uploaded))
+  val('volume','跨云别名 '+num(s.fingerprints||0)+' · 115 FF '+num(s.ff_cache||0))
   val('accepted','已接受 '+num(t.requests)+' 次')
   val('blocked','限流 '+num(t.limited)+' 次')
   val('traffic','上传 '+bytes(t.uploaded)+' · 下载 '+bytes(t.downloaded))
@@ -237,6 +239,11 @@ $('add').onclick=()=>{if(!busy)edit(null)}
 $('user-query').oninput=renderUsers
 $('log-query').oninput=logTable
 $('filter').onchange=logTable
+function sourceTag(c){
+  if(c.source==='ff') return tag('115 FF 缓存','warn')
+  if(c.source==='alias') return tag('115 跨云别名','ok')
+  return tag(c.hash_type===2?'115 OM':'光鸭 OM','')
+}
 async function detail(item){
   showDialog(item.name)
   const rev=revision
@@ -244,21 +251,44 @@ async function detail(item){
     const data=await api('admin/entries/'+item.sha1)
     if(rev!==revision||!$('modal').open)return
     const host=$('result')
+    if(data.source==='ff'){
+      host.append(
+        el('p','来源'),sourceTag({source:'ff',hash_type:data.hash_type}),
+        el('p','115 SHA-1'),el('code',data.sha1),
+        el('p','文件大小'),el('strong',bytes(data.size)),
+        el('p','MediaTidy FF 探测信息'),el('pre',JSON.stringify(data.probe,null,2))
+      )
+      return
+    }
     const roles={nfo:'NFO',mediainfo:'媒体信息',tvshow:'剧集 NFO',poster:'海报',fanart:'背景图',still:'剧照',logo:'标志图'}
-    host.append(el('p','SHA-1'),el('code',item.sha1),el('p','已缓存素材'),el('strong',Object.keys(data.assets).map(k=>roles[k]||k).join(' · ')||'暂无'),
+    host.append(el('p','SHA-1'),el('code',item.sha1))
+    if(data.aliases && data.aliases.length){
+      host.append(el('p','已关联跨云指纹别名'),el('pre',JSON.stringify(data.aliases,null,2)))
+    }
+    host.append(el('p','已缓存素材'),el('strong',Object.keys(data.assets||{}).map(k=>roles[k]||k).join(' · ')||'暂无'),
       el('p','媒体身份和归档资料'),el('pre',JSON.stringify({identity:data.identity,metadata:data.archive_metadata},null,2)))
   }catch(err){if(token)showError(err.message)}
 }
 function library(data){
-  const rows=data.entries.map(c=>[pair(c.name,c.kind==='movie'?'电影':'剧集'),String(c.tmdb_id),short(c.sha1),bytes(c.size),c.assets+' 项',button('查看资料',()=>detail(c))])
-  table('library',['名称','TMDB ID','SHA-1','文件大小','缓存素材','操作'],rows,'没有匹配的缓存条目')
+  const kindLabel=c=>c.source==='ff'?'FF 探测':c.kind==='movie'?'电影':'剧集'
+  const rows=data.entries.map(c=>[
+    pair(c.name,kindLabel(c)),
+    sourceTag(c),
+    c.tmdb_id?String(c.tmdb_id):'—',
+    short(c.sha1),
+    bytes(c.size),
+    c.source==='ff'?'FF 探测':c.assets+' 项',
+    button('查看资料',()=>detail(c))
+  ])
+  table('library',['名称','来源','TMDB ID','SHA-1','文件大小','缓存素材','操作'],rows,'没有匹配的缓存条目')
   const pages=Math.max(1,Math.ceil(data.total/data.page_size))
   val('pages','共 '+num(data.total)+' 条 · 第 '+page+' / '+pages+' 页')
   $('prev').disabled=page===1
   $('next').disabled=page>=pages
 }
-$('search').onsubmit=e=>{e.preventDefault();page=1;query=$('query').value.trim();refresh()}
-$('clear').onclick=()=>{$('query').value='';$('search').requestSubmit()}
+$('search').onsubmit=e=>{e.preventDefault();page=1;query=$('query').value.trim();cacheSource=$('cache-source').value;refresh()}
+$('cache-source').onchange=()=>{page=1;cacheSource=$('cache-source').value;refresh()}
+$('clear').onclick=()=>{$('query').value='';$('cache-source').value='all';cacheSource='all';$('search').requestSubmit()}
 $('prev').onclick=()=>{page--;refresh()}
 $('next').onclick=()=>{page++;refresh()}
 $('prefs').onsubmit=e=>{
@@ -296,7 +326,7 @@ async function refresh(auto=false){
       logTable()
     }
     if(view==='cache'){
-      const result=await api('admin/entries?'+new URLSearchParams({q:query,page}))
+      const result=await api('admin/entries?'+new URLSearchParams({q:query,page,source:cacheSource}))
       if(rev!==revision)return
       library(result)
     }
@@ -329,6 +359,7 @@ $('auth').onsubmit=async e=>{
   $('token').value=''
   try{
     await api('admin/status')
+    try{localStorage.setItem(STORAGE_KEY,token)}catch{}
     $('login').hidden=true
     $('shell').hidden=false
     navigate()
@@ -339,3 +370,15 @@ $('logout').onclick=()=>logout()
 $('refresh').onclick=()=>refresh()
 window.onhashchange=navigate
 setInterval(()=>{if(['overview','logs','users'].includes(view))refresh(true)},4000)
+;(async()=>{
+  let saved=''
+  try{saved=(localStorage.getItem(STORAGE_KEY)||'').trim()}catch{}
+  if(!saved)return
+  token=saved
+  try{
+    await api('admin/status')
+    $('login').hidden=true
+    $('shell').hidden=false
+    navigate()
+  }catch{if(token)logout('登录已失效，请重新输入管理令牌。')}
+})()

@@ -8,6 +8,30 @@ import { Switch } from "@/components/ui/switch"
 import { toast } from "@/components/ui/toaster"
 import { api, fmtTime } from "@/lib/api"
 
+export interface OmActivity {
+  sha1: string
+  hash_type: number
+  size: number
+  name: string
+  title: string
+  tmdb_id: number | null
+  hit: "local" | "remote" | "miss"
+  upload_status:
+    | "none"
+    | "awaiting_archive"
+    | "pending"
+    | "uploaded"
+    | "retrying"
+    | "conflict"
+    | "skipped"
+    | "failed"
+    | "readonly"
+    | "local_only"
+    | "unavailable"
+  detail: string
+  time: number
+}
+
 export interface OmStatus {
   available: boolean
   issue: string
@@ -23,6 +47,7 @@ export interface OmStatus {
     pending: number
     retrying: number
   }
+  recent?: OmActivity[]
 }
 
 type TestResult = { ms: number; writable: boolean; clients: boolean }

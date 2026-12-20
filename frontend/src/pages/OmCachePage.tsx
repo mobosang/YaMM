@@ -1,10 +1,11 @@
 import * as React from "react"
-import { Cloud, Database, HardDrive, KeyRound, RefreshCw, SearchX, Settings2 } from "lucide-react"
+import { ArrowUpRight, Cloud, Database, HardDrive, KeyRound, RefreshCw, SearchX, Settings2 } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { OmLibrary } from "@/components/OmLibrary"
-import { OmConnection, OmClients, type OmStatus } from "@/components/OmConnection"
+import { OmConnection, OmClients, type OmActivity, type OmStatus } from "@/components/OmConnection"
+import { fmtBytes, fmtTime } from "@/lib/api"
 import { useLiveStatus } from "@/lib/use-live-status"
 
 const number = (value: number) => value.toLocaleString("zh-CN")
@@ -89,6 +90,152 @@ function Sharing({ data }: { data: OmStatus }) {
   )
 }
 
+const hitMeta: Record<OmActivity["hit"], { label: string; cls: string }> = {
+  local: {
+    label: "本地命中",
+    cls: "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/30 dark:bg-emerald-400/10 dark:text-emerald-300",
+  },
+  remote: {
+    label: "远程命中",
+    cls: "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:border-sky-400/30 dark:bg-sky-400/10 dark:text-sky-300",
+  },
+  miss: {
+    label: "未命中",
+    cls: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:border-amber-400/30 dark:bg-amber-400/10 dark:text-amber-300",
+  },
+}
+
+const uploadMeta: Record<OmActivity["upload_status"], { label: string; cls: string }> = {
+  uploaded: {
+    label: "已回填远程",
+    cls: "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/30 dark:bg-emerald-400/10 dark:text-emerald-300",
+  },
+  pending: {
+    label: "待上传",
+    cls: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:border-amber-400/30 dark:bg-amber-400/10 dark:text-amber-300",
+  },
+  awaiting_archive: {
+    label: "待入库确认",
+    cls: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:border-amber-400/30 dark:bg-amber-400/10 dark:text-amber-300",
+  },
+  retrying: {
+    label: "重试中",
+    cls: "border-orange-500/30 bg-orange-500/10 text-orange-700 dark:border-orange-400/30 dark:bg-orange-400/10 dark:text-orange-300",
+  },
+  failed: {
+    label: "上传失败",
+    cls: "border-destructive/35 bg-destructive/10 text-destructive",
+  },
+  conflict: {
+    label: "冲突保留",
+    cls: "border-border bg-secondary/60 text-muted-foreground",
+  },
+  skipped: {
+    label: "无需重复上传",
+    cls: "border-border bg-secondary/60 text-muted-foreground",
+  },
+  readonly: {
+    label: "远程只读",
+    cls: "border-border bg-secondary/60 text-muted-foreground",
+  },
+  local_only: {
+    label: "仅本地",
+    cls: "border-border bg-secondary/60 text-muted-foreground",
+  },
+  unavailable: {
+    label: "未入队",
+    cls: "border-border bg-secondary/60 text-muted-foreground",
+  },
+  none: {
+    label: "无需上传",
+    cls: "border-border bg-secondary/40 text-muted-foreground",
+  },
+}
+
+function CloudBadge({ hashType }: { hashType: number }) {
+  if (hashType === 3) {
+    return (
+      <span className="inline-flex shrink-0 items-center rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:border-amber-400/30 dark:bg-amber-400/10 dark:text-amber-300">
+        光鸭
+      </span>
+    )
+  }
+  if (hashType === 2) {
+    return (
+      <span className="inline-flex shrink-0 items-center rounded-md border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[11px] font-medium text-sky-700 dark:border-sky-400/30 dark:bg-sky-400/10 dark:text-sky-300">
+        115
+      </span>
+    )
+  }
+  return (
+    <span className="inline-flex shrink-0 items-center rounded-md border border-border bg-secondary/60 px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+      SHA-1
+    </span>
+  )
+}
+
+function RecentActivity({ items }: { items: OmActivity[] }) {
+  return (
+    <Card className="min-w-0">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <ArrowUpRight className="size-4 text-emerald-600 dark:text-emerald-400" aria-hidden />
+          <h2 className="text-sm font-semibold">最近入库命中与回填动态</h2>
+        </div>
+        <span className="text-xs text-muted-foreground tabular-nums">
+          {items.length ? `最近 ${items.length} 条 · 自动刷新` : "实时记录本次启动后的入库命中与上传状态"}
+        </span>
+      </div>
+      {items.length ? (
+        <div className="max-h-72 overflow-y-auto rounded-lg border border-border divide-y divide-border/70">
+          {items.map(item => {
+            const hit = hitMeta[item.hit] ?? hitMeta.miss
+            const up = uploadMeta[item.upload_status] ?? uploadMeta.none
+            const displayTitle = item.title || item.name || item.sha1.slice(0, 12)
+            return (
+              <div key={item.sha1} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 px-3 py-2 text-xs hover:bg-accent/40">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <CloudBadge hashType={item.hash_type} />
+                    <span className="truncate font-medium text-foreground" title={displayTitle}>{displayTitle}</span>
+                    {item.tmdb_id && (
+                      <span className="font-mono text-[11px] text-amber-700 dark:text-amber-300/90">TMDB {item.tmdb_id}</span>
+                    )}
+                    {item.size > 0 && (
+                      <span className="font-mono text-[11px] text-muted-foreground">{fmtBytes(item.size)}</span>
+                    )}
+                  </div>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
+                    {item.name && item.name !== displayTitle && (
+                      <span className="max-w-xs truncate" title={item.name}>{item.name}</span>
+                    )}
+                    {item.detail && <span>{item.detail}</span>}
+                  </div>
+                </div>
+                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                  <span className={`inline-flex rounded-md border px-1.5 py-0.5 text-[11px] font-medium ${hit.cls}`}>
+                    {hit.label}
+                  </span>
+                  <span className={`inline-flex rounded-md border px-1.5 py-0.5 text-[11px] font-medium ${up.cls}`}>
+                    {up.label}
+                  </span>
+                  <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                    {fmtTime(item.time)}
+                  </span>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      ) : (
+        <p className="rounded-lg border border-dashed border-border/80 bg-muted/20 px-3 py-4 text-center text-xs text-muted-foreground">
+          本次启动后尚无新的入库指纹查询；新资源触发整理时，这里会实时展示网盘来源（光鸭 / 115）、命中状态及未命中后的远程回填进度。
+        </p>
+      )}
+    </Card>
+  )
+}
+
 export function OmCachePage() {
   const live = useLiveStatus<OmStatus>("/api/om-cache/status", 5000)
   const [settings, setSettings] = React.useState(false)
@@ -119,6 +266,7 @@ export function OmCachePage() {
       {data?.available && <>
         <Summary data={data} />
         <Sharing key={data.url} data={data} />
+        <RecentActivity items={data.recent ?? []} />
       </>}
       <OmLibrary refresh={refresh} />
       {data && settings && <OmConnection status={data} close={() => setSettings(false)}

@@ -3057,7 +3057,7 @@ class Organizer:
                 resource = miss = None
                 if not refresh_identity:
                     try:
-                        resource, miss = await self.om_cache.resolve_for_archive(*fingerprint, entry.size)
+                        resource, miss = await self.om_cache.resolve_for_archive(*fingerprint, entry.size, name=entry.name)
                     except (sqlite3.Error, ValueError, TypeError):
                         logger.warning('Unable to look up OM archive metadata', exc_info=True)
                 clues, media = await lookup.recognize(entry, cached_resource=resource, archive_cache=True)
@@ -3113,6 +3113,31 @@ class Organizer:
                 plan[key] = media[key]
         if config['wash']:
             plan['wash_basis'] = {'folder': folder_path, 'videos': archive_video_key(children)}
+        incoming_fp = _trusted_sha1(entry.optical_hash)
+        if incoming_fp and entry.size:
+            dup_resident = next(
+                (r for r in filter(video, children)
+                 if r.path != entry.path and r.size == entry.size and _trusted_sha1(r.optical_hash) == incoming_fp),
+                None,
+            )
+            if dup_resident is not None:
+                if config['wash']:
+                    destination = self.retirement_target(config, entry.path)
+                    move = {'source': entry.path, 'destination': destination}
+                    return {
+                        **plan,
+                        'destination': destination,
+                        'retired': [move],
+                        'steps': [{
+                            **move,
+                            'mode': 'recycle' if self.native_recycle(entry.path) else 'move',
+                            'entry': plan['incoming'],
+                            'retire': True,
+                        }],
+                        'wash_rejection': 'duplicate_sha1',
+                        'message': f'重复文件淘汰 · 目标目录已存在相同 SHA-1 文件：{dup_resident.name}',
+                    }
+                raise Review(f'目标目录已存在相同 SHA-1 的重复文件：{dup_resident.name}')
         if config['wash'] and old:
             facts = self.wash_facts(entry, facts)
             plan['quality'] = facts

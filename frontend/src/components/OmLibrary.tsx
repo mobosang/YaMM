@@ -362,7 +362,7 @@ export function OmLibrary({ refresh }: { refresh: number }) {
       }} />}
       <StartupBackfill key={backfillKey} refresh={() => setProgress(n => n + 1)} />
       <form onSubmit={search} onReset={() => load(1, new URLSearchParams())}
-        className="grid grid-cols-1 gap-2 sm:grid-cols-3 lg:grid-cols-[minmax(0,5fr)_minmax(0,3fr)_minmax(0,5fr)_auto] lg:items-end">
+        className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-[minmax(0,4fr)_minmax(0,2.5fr)_minmax(0,4fr)_minmax(0,2.5fr)_auto] lg:items-end">
         <label className="grid gap-1.5 text-xs font-medium">
           媒体资源名称
           <Input name="name" placeholder="例如 蜘蛛侠" maxLength={256} />
@@ -375,6 +375,18 @@ export function OmLibrary({ refresh }: { refresh: number }) {
           SHA-1
           <Input name="sha1" placeholder="40 位文件哈希" maxLength={40} pattern="[0-9A-Fa-f]{40}"
             spellCheck={false} autoComplete="off" />
+        </label>
+        <label className="grid gap-1.5 text-xs font-medium">
+          网盘来源
+          <select
+            name="hash_type"
+            defaultValue=""
+            className="h-9 rounded-md border border-input bg-background px-2.5 text-xs text-foreground shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <option value="">全部来源</option>
+            <option value="3">光鸭 (PikPak)</option>
+            <option value="2">115 (标准 SHA-1)</option>
+          </select>
         </label>
         <div className="flex items-center gap-2">
           <Button type="submit"><Search /> 查询</Button>
@@ -403,7 +415,7 @@ export function OmLibrary({ refresh }: { refresh: number }) {
               <tr className="whitespace-nowrap border-b border-border bg-secondary/60 text-xs text-muted-foreground">
                 <th scope="col" className="px-3 py-2.5 text-left font-medium">资源 / 版本</th>
                 <th scope="col" className="px-3 py-2.5 text-left font-medium">TMDB 号</th>
-                <th scope="col" className="px-3 py-2.5 text-left font-medium">光鸭文件哈希</th>
+                <th scope="col" className="px-3 py-2.5 text-left font-medium">来源 / 文件哈希</th>
                 <th scope="col" className="px-3 py-2.5 text-left font-medium">缓存内容</th>
                 <th scope="col" className="px-3 py-2.5 text-left font-medium">本机起播片段</th>
                 <th scope="col" className="px-3 py-2.5 text-right font-medium">STRM 命中</th>
@@ -427,9 +439,26 @@ export function OmLibrary({ refresh }: { refresh: number }) {
                     </div>
                   </td>
                   <td className="font-mono tabular-nums max-lg:text-xs lg:px-3 lg:py-2.5 text-amber-700 dark:text-amber-300/90"><span className="lg:hidden font-sans text-muted-foreground">TMDB 号 </span>{item.tmdb_id ?? "—"}</td>
-                  <td className="lg:w-52 lg:px-3 lg:py-2.5">
-                    <span className="select-all break-all font-mono text-xs">{item.sha1}</span>
-                    <div className="text-xs text-muted-foreground">{item.hash_type === 3 ? "PikPak SHA-1" : "SHA-1"}</div>
+                  <td className="lg:w-56 lg:px-3 lg:py-2.5">
+                    <div className="flex items-center gap-1.5">
+                      {item.hash_type === 3 ? (
+                        <span className="inline-flex shrink-0 items-center rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:border-amber-400/30 dark:bg-amber-400/10 dark:text-amber-300">
+                          光鸭
+                        </span>
+                      ) : item.hash_type === 2 ? (
+                        <span className="inline-flex shrink-0 items-center rounded-md border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[11px] font-medium text-sky-700 dark:border-sky-400/30 dark:bg-sky-400/10 dark:text-sky-300">
+                          115
+                        </span>
+                      ) : (
+                        <span className="inline-flex shrink-0 items-center rounded-md border border-border bg-secondary/60 px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                          SHA-1
+                        </span>
+                      )}
+                      <span className="text-xs text-muted-foreground">
+                        {item.hash_type === 3 ? "PikPak SHA-1" : item.hash_type === 2 ? "标准 SHA-1" : "SHA-1"}
+                      </span>
+                    </div>
+                    <span className="mt-1 block select-all break-all font-mono text-xs">{item.sha1}</span>
                   </td>
                   <td className="text-xs lg:px-3 lg:py-2.5">
                     <div className="flex flex-wrap gap-1">

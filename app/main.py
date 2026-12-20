@@ -25,6 +25,7 @@ from .extract import extract
 from .telegram import Telegram
 from .worker import Worker
 from .cleanup import history_preview, queue_history
+from .archive_dedup import scan_duplicates, delete_duplicates, clean_recommended_duplicates
 from .directory_clear import DirectoryClear
 from .cd2 import DriveError
 from .cd2_link_cache import CD2LinkCache
@@ -618,12 +619,13 @@ async def clear_startup(value: StartupClear):
 async def strm_om_cache(page: int = Query(1, ge=1, le=1_000_000),
                         tmdb_id: int | None = Query(None, ge=1, le=2_147_483_647),
                         sha1: str = Query('', max_length=80), name: str = Query('', max_length=256),
+                        hash_type: int | None = Query(None, ge=2, le=3),
                         startup_only: bool = False):
     cache = app.state.strm.om
     if cache is None:
         return {'total': 0, 'hits': 0, 'items': [], 'page': 1, 'pages': 1, 'available': False}
     ranges = app.state.strm.playback_ranges
-    filters = dict(tmdb_id=tmdb_id, sha1=sha1, name=name, startup_only=startup_only)
+    filters = dict(tmdb_id=tmdb_id, sha1=sha1, name=name, hash_type=hash_type, startup_only=startup_only)
     if ranges:
         try:
             return await asyncio.to_thread(ranges.page, cache, page, **filters)
@@ -1077,6 +1079,53 @@ async def cleanup_history_status(job_id: int):
 async def cleanup_history_target(job_id: int, value: HistoryTarget):
     await queue_history(app.state.store, app.state.cloud, job_id, value.file_id, value.name)
     return {'ok': True}
+
+
+class DuplicateDeleteItem(BaseModel):
+    plan_id: int = Field(ge=1)
+    source: str = Field(min_length=1, max_length=4096)
+
+
+class DuplicateDeleteRequest(BaseModel):
+    items: list[DuplicateDeleteItem] = Field(min_length=1, max_length=1000)
+
+
+class DuplicateCleanRecommendedRequest(BaseModel):
+    scope: Literal['all', 'same_dir', 'cross_dir'] = 'all'
+    q: str = Field('', max_length=256)
+    limit: int = Field(500, ge=1, le=1000)
+
+
+@app.get('/api/cleanup/duplicates')
+async def cleanup_duplicates(
+    page: int = Query(1, ge=1, le=100_000),
+    page_size: int = Query(20, ge=5, le=200),
+    q: str = Query('', max_length=256),
+    scope: Literal['all', 'same_dir', 'cross_dir'] = 'all',
+):
+    return scan_duplicates(app.state.store, page=page, page_size=page_size, q=q, scope=scope)
+
+
+@app.post('/api/cleanup/duplicates/delete')
+async def cleanup_duplicates_delete(value: DuplicateDeleteRequest):
+    return await delete_duplicates(
+        app.state.store,
+        app.state.cloud,
+        app.state.strm,
+        [item.model_dump() for item in value.items],
+    )
+
+
+@app.post('/api/cleanup/duplicates/clean-recommended')
+async def cleanup_duplicates_clean_recommended(value: DuplicateCleanRecommendedRequest):
+    return await clean_recommended_duplicates(
+        app.state.store,
+        app.state.cloud,
+        app.state.strm,
+        scope=value.scope,
+        q=value.q,
+        limit=value.limit,
+    )
 
 
 @app.post('/api/telegram/config')

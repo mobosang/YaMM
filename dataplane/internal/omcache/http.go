@@ -189,9 +189,12 @@ func (s *Store) Handler(apiKey, adminKey string) http.Handler {
 		})
 	}
 	register("GET /api/om-cache/lookup", lookupOp, s.lookup)
+	register("GET /api/om-cache/compat/ff", lookupOp, s.lookupFFCompat)
 	register("GET /api/om-cache/assets/{digest}", downloadOp, s.asset)
 	register("PUT /api/om-cache/assets/{digest}", uploadOp, s.asset)
 	register("PUT /api/om-cache/resources/{sha1}", publishOp, s.update)
+	register("POST /api/om-cache/fingerprints/link", publishOp, s.linkFingerprintHTTP)
+	register("POST /api/om-cache/compat/ff/match", publishOp, s.matchFFBatchHTTP)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")

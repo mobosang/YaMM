@@ -116,7 +116,8 @@ class OMCenter:
                     has_env=bool(environment()), cooling=bool(peer and time.monotonic() < peer.retry_at),
                     limits={scope: int(deadline - time.monotonic()) + 1 for scope, deadline in peer.limited_until.items()
                             if deadline > time.monotonic()} if peer else {},
-                    progress=peer.progress() if peer else None)
+                    progress=peer.progress() if peer else None,
+                    recent=cache.recent_activity() if cache else [])
 
     def _config(self, form):
         if not self.cache:

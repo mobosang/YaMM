@@ -458,15 +458,27 @@ class OMRemote:
             with db:
                 db.execute('UPDATE om_contributions SET attempts=attempts+1,due=?' + where,
                            (time.time() + delay, *guard))
+            self.cache.record_activity(
+                row['sha1'], hash_type=row['hash_type'], size=row['size'],
+                upload_status='retrying', detail=f'远程限流，约 {max(1, int(delay))} 秒后重试',
+            )
             return False
         except InvalidLocalAsset:
             log.warning('OM publication skipped, invalid or incomplete local entry %.10s', row['sha1'])
+            self.cache.record_activity(
+                row['sha1'], hash_type=row['hash_type'], size=row['size'],
+                upload_status='failed', detail='本地记录或素材不完整，已跳过上传',
+            )
         except REMOTE_ERRORS:
             delay = min(1800, 15 * 2 ** min(row['attempts'], 7))
             with db:
                 db.execute('UPDATE om_contributions SET attempts=attempts+1,due=?' + where,
                            (time.time() + delay, *guard))
             log.warning('OM publication deferred for %ds', delay)
+            self.cache.record_activity(
+                row['sha1'], hash_type=row['hash_type'], size=row['size'],
+                upload_status='retrying', detail=f'网络或服务异常，约 {delay} 秒后重试',
+            )
             return False
         with db:
             if row['version'] == 1 and outcome == 'sent':
@@ -474,6 +486,21 @@ class OMRemote:
                 db.execute('UPDATE om_contributions SET due=NULL,attempts=0' + where, guard)
             else:
                 db.execute('DELETE FROM om_contributions' + where, guard)
+        if outcome == 'sent':
+            self.cache.record_activity(
+                row['sha1'], hash_type=row['hash_type'], size=row['size'],
+                upload_status='uploaded', detail='已回填上传至远程共享库',
+            )
+        elif outcome == 'conflicts':
+            self.cache.record_activity(
+                row['sha1'], hash_type=row['hash_type'], size=row['size'],
+                upload_status='conflict', detail='远程已有不同识别记录，双方保留',
+            )
+        elif outcome == 'skipped':
+            self.cache.record_activity(
+                row['sha1'], hash_type=row['hash_type'], size=row['size'],
+                upload_status='skipped', detail='远程已存在记录，无需重复上传',
+            )
         return True
 
     async def run(self):
