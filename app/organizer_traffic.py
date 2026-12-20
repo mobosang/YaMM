@@ -499,7 +499,7 @@ class OrganizerTraffic:
             totals = self.store.rows('''SELECT SUM(bytes) AS bytes,SUM(probe_bytes) AS probe_bytes,
                 COALESCE(SUM(sampled_seconds),0) AS seconds FROM organizer_cd2_traffic
                 WHERE source=? AND minute>=? AND minute<?''', (source, start, end))[0]
-            directory = self.store.rows('''SELECT SUM(cd2_metadata_bytes) AS bytes FROM organizer_runs
+            directory = self.store.rows('''SELECT COALESCE(SUM(cd2_metadata_bytes), 0) AS bytes FROM organizer_runs
                 WHERE finished>=? AND finished<?''', (start, end))[0]['bytes']
             onemedia = self.onemedia_usage(address, root, start, end)
             periods[label] = {**totals, **onemedia, 'starts': start, 'resets': end, 'directory_bytes': directory}
