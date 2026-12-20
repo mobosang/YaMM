@@ -11,6 +11,7 @@ import { MediaPoster } from "@/components/MediaPoster"
 interface RecordsPage<T> {
   items: T[]
   page: number
+  page_size?: number
   total: number
   native_recycle?: boolean
   retired?: string
@@ -54,7 +55,7 @@ function useRecords<T>(endpoint: string) {
 }
 
 type RecordsControls = Pick<ReturnType<typeof useRecords>,
-  "query" | "setQuery" | "loading" | "error" | "load" | "page" | "total">
+  "query" | "setQuery" | "loading" | "error" | "load" | "page" | "page_size" | "total">
 
 function RecordsToolbar({ records, placeholder }: { records: RecordsControls; placeholder: string }) {
   return (
@@ -77,7 +78,7 @@ function RecordsToolbar({ records, placeholder }: { records: RecordsControls; pl
 }
 
 function RecordsPagination({ records }: { records: RecordsControls }) {
-  const pages = Math.ceil(records.total / 20) || 1
+  const pages = Math.ceil(records.total / (records.page_size || 20)) || 1
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
       <span>{records.loading ? "正在读取…" : `共 ${records.total} 条 · 第 ${records.page} / ${pages} 页`}</span>
@@ -317,7 +318,61 @@ export function OrganizerReviewRecords({ profileId, view }: { profileId: number;
   const records = useRecords<ReviewRecord>(`/api/organizer/review?profile_id=${profileId}&view=${view}`)
   const [pending, setPending] = React.useState<number | null>(null)
   const [batchRetrying, setBatchRetrying] = React.useState(false)
+  const [selectedIds, setSelectedIds] = React.useState<Set<number>>(() => new Set())
   const pendingRef = React.useRef(false)
+
+  React.useEffect(() => {
+    setSelectedIds(new Set())
+  }, [view, records.page, records.items])
+
+  const actionableIds = React.useMemo(
+    () => (view === "pending" && records.can_process ? records.items.filter(r => r.actionable).map(r => r.id) : []),
+    [view, records.can_process, records.items]
+  )
+  const allPageSelected = actionableIds.length > 0 && actionableIds.every(id => selectedIds.has(id))
+
+  const toggleOne = (id: number) => {
+    setSelectedIds(prev => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const toggleAllPage = () => {
+    if (allPageSelected) {
+      setSelectedIds(new Set())
+    } else {
+      setSelectedIds(new Set(actionableIds))
+    }
+  }
+
+  const runBatchSelected = async (action: "reprocess" | "remove") => {
+    const ids = Array.from(selectedIds)
+    if (!ids.length || pendingRef.current || batchRetrying) return
+    const desc = action === "remove"
+      ? `确认批量丢弃选中的 ${ids.length} 条任务吗？\n\n源文件存在的将移入${recycleTarget || "回收站"}，源文件已不存在的将直接丢弃任务。`
+      : `确认批量重新整理选中的 ${ids.length} 条任务吗？`
+    if (!window.confirm(desc)) return
+    pendingRef.current = true
+    setBatchRetrying(true)
+    try {
+      const res = await api<{ message: string }>(`/api/organizer/review/batch-action?profile_id=${profileId}`, {
+        method: "POST",
+        body: JSON.stringify({ action, job_ids: ids }),
+        timeoutMs: 90000,
+      })
+      toast.success(res.message)
+      setSelectedIds(new Set())
+    } catch (error) {
+      toast.error((error as Error).message)
+    } finally {
+      records.load()
+      pendingRef.current = false
+      setBatchRetrying(false)
+    }
+  }
   const recycleTarget = records.native_recycle ? "光鸭原生回收站" : records.retired
   const views = [
     ["pending", "待确认", records.pending_count],
@@ -393,23 +448,57 @@ export function OrganizerReviewRecords({ profileId, view }: { profileId: number;
         </nav>
         {view === "pending" && records.can_process !== undefined && (
           records.can_process ? (
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="break-all text-xs text-muted-foreground">
-                重新整理会重新识别源文件并核对归档目标。{recycleTarget ? `丢弃会将视频移入${recycleTarget}。` : "配置淘汰目录后可丢弃资源。"}
-              </p>
-              {(records.total ?? 0) > 0 && !records.error && (
-                <Button
-                  size="sm"
-                  disabled={pending !== null || batchRetrying || records.loading}
-                  onClick={() => void retryAll()}
-                >
-                  <RotateCcw className={batchRetrying ? "animate-spin" : ""} />
-                  {batchRetrying
-                    ? "正在加入队列…"
-                    : records.query?.trim()
-                      ? `一键重新整理（筛选 ${records.total} 条）`
-                      : `一键重新整理（全部 ${records.total} 条）`}
-                </Button>
+            <div className="flex flex-col gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="break-all text-xs text-muted-foreground">
+                  重新整理会重新识别源文件并核对归档目标。{recycleTarget ? `丢弃时源文件存在会移入${recycleTarget}，不存在则直接丢弃任务。` : "配置淘汰目录后可丢弃资源。"}
+                </p>
+                {(records.total ?? 0) > 0 && !records.error && (
+                  <Button
+                    size="sm"
+                    disabled={pending !== null || batchRetrying || records.loading}
+                    onClick={() => void retryAll()}
+                  >
+                    <RotateCcw className={batchRetrying ? "animate-spin" : ""} />
+                    {batchRetrying
+                      ? "正在处理…"
+                      : records.query?.trim()
+                        ? `一键重新整理（筛选 ${records.total} 条）`
+                        : `一键重新整理（全部 ${records.total} 条）`}
+                  </Button>
+                )}
+              </div>
+              {actionableIds.length > 0 && !records.error && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/80 bg-secondary/30 px-3 py-2 text-xs">
+                  <label className="inline-flex items-center gap-2 cursor-pointer font-medium">
+                    <input
+                      type="checkbox"
+                      className="accent-primary"
+                      checked={allPageSelected}
+                      disabled={pending !== null || batchRetrying || records.loading}
+                      onChange={toggleAllPage}
+                    />
+                    <span>本页全选（已选 {selectedIds.size} / {actionableIds.length}）</span>
+                  </label>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={selectedIds.size === 0 || pending !== null || batchRetrying || records.loading}
+                      onClick={() => void runBatchSelected("reprocess")}
+                    >
+                      <RotateCcw /> 批量重新整理（{selectedIds.size}）
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="destructive"
+                      disabled={selectedIds.size === 0 || !recycleTarget || pending !== null || batchRetrying || records.loading}
+                      onClick={() => void runBatchSelected("remove")}
+                    >
+                      <Trash2 /> 批量丢弃任务（{selectedIds.size}）
+                    </Button>
+                  </div>
+                </div>
               )}
             </div>
           ) : (
@@ -424,6 +513,16 @@ export function OrganizerReviewRecords({ profileId, view }: { profileId: number;
           {records.items.map(row => (
             <li key={row.id} className="flex flex-col gap-3 px-3 py-3 md:flex-row md:items-center md:justify-between">
               <div className="flex items-start gap-3 min-w-0">
+                {view === "pending" && row.actionable && records.can_process && (
+                  <input
+                    type="checkbox"
+                    aria-label={`选择 #${row.id}`}
+                    className="mt-1.5 shrink-0 accent-primary cursor-pointer"
+                    checked={selectedIds.has(row.id)}
+                    disabled={pending !== null || batchRetrying || records.loading}
+                    onChange={() => toggleOne(row.id)}
+                  />
+                )}
                 <MediaPoster text={row.destination || row.source} alt={row.source} />
                 <div className="flex min-w-0 flex-1 flex-col gap-1.5">
                   <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">

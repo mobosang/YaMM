@@ -968,9 +968,19 @@ class OrganizerReviewBatchRetry(BaseModel):
     q: str = Field(default='', max_length=200)
 
 
+class OrganizerReviewBatchAction(BaseModel):
+    action: Literal['reprocess', 'remove']
+    job_ids: list[int] = Field(min_length=1, max_length=200)
+
+
 @app.post('/api/organizer/review/retry-all')
 async def organizer_review_retry_all(value: OrganizerReviewBatchRetry, profile_id: int = Query(1, ge=1)):
     return app.state.organizer.retry_review_batch(profile_id, value.q)
+
+
+@app.post('/api/organizer/review/batch-action')
+async def organizer_review_batch_action(value: OrganizerReviewBatchAction, profile_id: int = Query(1, ge=1)):
+    return await app.state.organizer.batch_review_action(profile_id, value.action, value.job_ids)
 
 
 @app.post('/api/organizer/review/{job_id}')
