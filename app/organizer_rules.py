@@ -49,6 +49,32 @@ LEADING_DECOR = re.compile(r'^[\u2600-\u27bf\U0001f000-\U0001ffff\ufe0f\s]+')
 LEADING_INDEX_PREFIX = re.compile(r'^(?:\d{1,3}\.|[A-Z]\s+)(?=[\u4e00-\u9fff])')
 CJK_DOT_OBFUSCATION = re.compile(r'(?:[\u4e00-\u9fff][.·]){2,}[\u4e00-\u9fff]')
 TRAILING_GROUP = re.compile(r'-[A-Za-z0-9@._]{2,24}$')
+
+_RUNTIME_TUNING: dict[str, re.Pattern | None] = {
+    'noise_brackets': None,
+    'wrapper_dirs': None,
+    'edition_keywords': None,
+}
+
+
+def _compile_keyword_list(raw: str, *, fullmatch: bool = False, brackets: bool = False) -> re.Pattern | None:
+    parts = [p.strip() for p in re.split(r'[,，\n|]+', raw or '') if p.strip()]
+    if not parts:
+        return None
+    escaped = '|'.join(re.escape(p) for p in parts[:100])
+    if brackets:
+        return re.compile(rf'[\[【][^\]】]*(?:{escaped})[^\]】]*[\]】]', re.I)
+    if fullmatch:
+        return re.compile(rf'^(?:{escaped})$', re.I)
+    return re.compile(rf'(?:{escaped})', re.I)
+
+
+def set_runtime_tuning(config: dict | None):
+    """Hot-reload extra noise tags, wrapper dirs, and edition keywords from SQLite settings."""
+    cfg = config or {}
+    _RUNTIME_TUNING['noise_brackets'] = _compile_keyword_list(str(cfg.get('extra_noise_tags') or ''), brackets=True)
+    _RUNTIME_TUNING['wrapper_dirs'] = _compile_keyword_list(str(cfg.get('extra_wrapper_dirs') or ''), fullmatch=True)
+    _RUNTIME_TUNING['edition_keywords'] = _compile_keyword_list(str(cfg.get('extra_edition_keywords') or ''))
 RELEASE = re.compile(
     r'(?:^|[ ._\[(\-])(?:\d{3,4}[pi]|4K|UHD|WEB[ ._-]*DL|WEBRip|Blu[ ._-]*Ray|BDRip|Remux|HEVC|AV1|[Hx]\.26[456]|'
     r'HDR10\+?|\bHDR\b|DoVi|Dolby[ ._-]*Vision|Atmos|DDP\d?|DTS(?:[ ._-]*HD)?|TrueHD|AAC\d?|FLAC|10bit|8bit|'
@@ -108,12 +134,17 @@ def _season_from(text):
     return _parse_season_num(match[1] or match[2]) if match else None
 
 
+def _is_wrapper_dir(label: str) -> bool:
+    extra = _RUNTIME_TUNING.get('wrapper_dirs')
+    return bool(WRAPPER_DIR.fullmatch(label) or (extra and extra.fullmatch(label)))
+
+
 def series_directory(path, root=''):
     """Peel off structural wrappers such as 1-6季/S01 4K/合并电影版, never a named show."""
     folder = dirname(path)
     while folder and folder != root and folder != '/':
         label = SEASON_QUALITY.sub('', TMDB_TAG.sub('', basename(folder)).strip()).strip()
-        if not (SEASON.fullmatch(label) or SEASON_RANGE.fullmatch(label) or WRAPPER_DIR.fullmatch(label)):
+        if not (SEASON.fullmatch(label) or SEASON_RANGE.fullmatch(label) or _is_wrapper_dir(label)):
             break
         folder = dirname(folder)
     return folder
@@ -123,7 +154,8 @@ def needs_edition_review(stem):
     # Punctuation is frequently inserted into labels such as 直.播.回.放.
     label = re.sub(r'[\s._~·-]+', '', unicodedata.normalize('NFKC', stem))
     label = re.sub(r'[\[【](?:4K|8K|HEVC|HDR|\d{3,4}p).*$', '', label, flags=re.I)
-    return bool(EDITION.search(label))
+    extra = _RUNTIME_TUNING.get('edition_keywords')
+    return bool(EDITION.search(label) or (extra and extra.search(label)))
 
 
 def release_season(title):
@@ -157,6 +189,9 @@ def _deobfuscate_title(text):
     else:
         s = re.sub(r'^[\s\[【]+|[\]】]+', ' ', s).strip(' ._-')
     s = INLINE_TECH_BRACKETS.sub(' ', s)
+    extra_noise = _RUNTIME_TUNING.get('noise_brackets')
+    if extra_noise:
+        s = extra_noise.sub(' ', s)
     s = LEADING_DECOR.sub('', s)
     s = LEADING_INDEX_PREFIX.sub('', s)
     s = CJK_DOT_OBFUSCATION.sub(lambda m: m.group(0).replace('.', '').replace('·', ''), s)
@@ -265,7 +300,7 @@ def parse_name(stem, parent='', ancestor=''):
         if not folder:
             continue
         folder_clean = TMDB_TAG.sub('', folder).strip()
-        if SEASON.fullmatch(folder_clean) or WRAPPER_DIR.fullmatch(folder_clean):
+        if SEASON.fullmatch(folder_clean) or _is_wrapper_dir(folder_clean):
             continue
         f_title, f_en, f_year = _extract_title_year(folder)
         if not title or name_key(title).isdigit():

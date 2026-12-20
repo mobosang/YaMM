@@ -66,6 +66,16 @@ interface RecognitionReceipt {
   tmdb_credentials?: { id: string; name: string }[]
   ai_timeout: number
   ai_providers: { id: string; name: string; url: string; model: string; token_set: boolean }[]
+  extra_noise_tags?: string
+  extra_wrapper_dirs?: string
+  extra_edition_keywords?: string
+  extra_lang_tags?: string
+  long_anime_ep_threshold?: number
+  enable_en_fallback?: boolean
+  ai_restore_prompt?: string
+  ai_disambig_prompt?: string
+  default_ai_restore_prompt?: string
+  default_ai_disambig_prompt?: string
 }
 
 const cd2Lanes = [["directory", "列目录"], ["status", "查状态"], ["mutation", "移动与改名"], ["receipt", "核对回执"]] as const
@@ -160,10 +170,21 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
   const [tmdbCredentials, setTmdbCredentials] = React.useState<TMDBCredentialRow[]>([])
   const [aiProviders, setAiProviders] = React.useState<AIProviderRow[]>([])
   const [aiTimeout, setAiTimeout] = React.useState(30)
+  const [tuning, setTuning] = React.useState({
+    extra_noise_tags: "",
+    extra_wrapper_dirs: "",
+    extra_edition_keywords: "",
+    extra_lang_tags: "",
+    long_anime_ep_threshold: 30,
+    enable_en_fallback: true,
+    ai_restore_prompt: "",
+    ai_disambig_prompt: "",
+  })
+  const [defaultPrompts, setDefaultPrompts] = React.useState({ restore: "", disambig: "" })
   const recognitionVersionRef = React.useRef<number | null>(null)
-  const [savingRecognition, setSavingRecognition] = React.useState<"tmdb" | "ai" | null>(null)
+  const [savingRecognition, setSavingRecognition] = React.useState<"tmdb" | "ai" | "tuning" | null>(null)
 
-  const applyRecognition = React.useCallback((receipt: RecognitionReceipt, updateProviders: boolean, updateTmdb = !updateProviders) => {
+  const applyRecognition = React.useCallback((receipt: RecognitionReceipt, updateProviders: boolean, updateTmdb = !updateProviders, updateTuning = false) => {
     if (receipt.recognition_version < (recognitionVersionRef.current ?? 0)) return
     recognitionVersionRef.current = receipt.recognition_version
     if (updateTmdb) {
@@ -181,6 +202,24 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
         keepToken: p.token_set,
       })))
       setAiTimeout(receipt.ai_timeout)
+    }
+    if (updateTuning) {
+      setTuning({
+        extra_noise_tags: receipt.extra_noise_tags ?? "",
+        extra_wrapper_dirs: receipt.extra_wrapper_dirs ?? "",
+        extra_edition_keywords: receipt.extra_edition_keywords ?? "",
+        extra_lang_tags: receipt.extra_lang_tags ?? "",
+        long_anime_ep_threshold: receipt.long_anime_ep_threshold ?? 30,
+        enable_en_fallback: receipt.enable_en_fallback ?? true,
+        ai_restore_prompt: receipt.ai_restore_prompt ?? "",
+        ai_disambig_prompt: receipt.ai_disambig_prompt ?? "",
+      })
+      if (receipt.default_ai_restore_prompt || receipt.default_ai_disambig_prompt) {
+        setDefaultPrompts({
+          restore: receipt.default_ai_restore_prompt ?? "",
+          disambig: receipt.default_ai_disambig_prompt ?? "",
+        })
+      }
     }
   }, [])
 
@@ -245,7 +284,17 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
             tmdb_credentials: s.tmdb_credentials,
             ai_timeout: s.ai_timeout ?? 30,
             ai_providers: providers,
-          }, true, true)
+            extra_noise_tags: s.extra_noise_tags,
+            extra_wrapper_dirs: s.extra_wrapper_dirs,
+            extra_edition_keywords: s.extra_edition_keywords,
+            extra_lang_tags: s.extra_lang_tags,
+            long_anime_ep_threshold: s.long_anime_ep_threshold,
+            enable_en_fallback: s.enable_en_fallback,
+            ai_restore_prompt: s.ai_restore_prompt,
+            ai_disambig_prompt: s.ai_disambig_prompt,
+            default_ai_restore_prompt: s.default_ai_restore_prompt,
+            default_ai_disambig_prompt: s.default_ai_disambig_prompt,
+          }, true, true, true)
         }
       } catch (e: any) {
         if (loadSettings && seq === loadSeqRef.current) {
@@ -398,6 +447,36 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
       })
       applyRecognition(receipt, true)
       toast.success("AI 识别服务配置已保存")
+      if (loadSeq === loadSeqRef.current) void load(profileId, false)
+    } catch (e: any) {
+      toast.error(e.message)
+    } finally {
+      setSavingRecognition(null)
+    }
+  }
+
+  const saveTuningOnly = async () => {
+    const recognitionVersion = recognitionVersionRef.current
+    if (savingRecognition || recognitionVersion === null) return
+    const loadSeq = loadSeqRef.current
+    setSavingRecognition("tuning")
+    try {
+      const receipt = await api<RecognitionReceipt>("/api/organizer/recognition", {
+        method: "POST",
+        body: JSON.stringify({
+          extra_noise_tags: tuning.extra_noise_tags,
+          extra_wrapper_dirs: tuning.extra_wrapper_dirs,
+          extra_edition_keywords: tuning.extra_edition_keywords,
+          extra_lang_tags: tuning.extra_lang_tags,
+          long_anime_ep_threshold: Number(tuning.long_anime_ep_threshold) || 30,
+          enable_en_fallback: Boolean(tuning.enable_en_fallback),
+          ai_restore_prompt: tuning.ai_restore_prompt,
+          ai_disambig_prompt: tuning.ai_disambig_prompt,
+          expected_version: recognitionVersion,
+        }),
+      })
+      applyRecognition(receipt, false, false, true)
+      toast.success("识别规则与 AI 提示词已热更新生效")
       if (loadSeq === loadSeqRef.current) void load(profileId, false)
     } catch (e: any) {
       toast.error(e.message)
@@ -1224,6 +1303,151 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
               </div>
               <Button size="sm" onClick={saveAiProvidersOnly}>
                 <Save /> {savingRecognition === "ai" ? "保存中…" : "保存 AI 服务列表"}
+              </Button>
+            </div>
+          </div>
+
+          {/* Hot-Reload Recognition Rules & AI Prompts */}
+          <div className="rounded-lg border border-border p-3 flex flex-col gap-3">
+            <div>
+              <div className="text-xs font-semibold">识别规则与 AI 提示词（保存即热更新，无需重建容器）</div>
+              <p className="text-[11px] text-muted-foreground mt-0.5">
+                关键词支持英文逗号、中文逗号或换行分隔，均在内置规则基础上叠加生效；AI 提示词留空则使用系统内置默认。
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2.5">
+              <label className="flex flex-col gap-1 text-xs">
+                <span className="font-medium">额外噪声括号关键词（自动剥离）</span>
+                <Input
+                  value={tuning.extra_noise_tags}
+                  onChange={(e) => setTuning((t) => ({ ...t, extra_noise_tags: e.target.value }))}
+                  placeholder="例如：年糕封装, 精修字幕, 60帧, 高分推荐"
+                  className="h-8 text-xs"
+                />
+              </label>
+
+              <label className="flex flex-col gap-1 text-xs">
+                <span className="font-medium">额外跳过容器目录名（向上回溯剧名时跳过）</span>
+                <Input
+                  value={tuning.extra_wrapper_dirs}
+                  onChange={(e) => setTuning((t) => ({ ...t, extra_wrapper_dirs: e.target.value }))}
+                  placeholder="例如：蓝光原盘, 剧场版合集, 补档"
+                  className="h-8 text-xs"
+                />
+              </label>
+
+              <label className="flex flex-col gap-1 text-xs">
+                <span className="font-medium">额外非正片 / 花絮拦截词（转待确认，不走洗版）</span>
+                <Input
+                  value={tuning.extra_edition_keywords}
+                  onChange={(e) => setTuning((t) => ({ ...t, extra_edition_keywords: e.target.value }))}
+                  placeholder="例如：超前点映, 幕后花絮, 访谈"
+                  className="h-8 text-xs"
+                />
+              </label>
+
+              <label className="flex flex-col gap-1 text-xs">
+                <span className="font-medium">额外地区 / 语种消歧线索词（传给 AI 裁决同名候选）</span>
+                <Input
+                  value={tuning.extra_lang_tags}
+                  onChange={(e) => setTuning((t) => ({ ...t, extra_lang_tags: e.target.value }))}
+                  placeholder="例如：B站, 腾讯, 爱奇艺, 优酷, TVB"
+                  className="h-8 text-xs"
+                />
+              </label>
+
+              <div className="grid grid-cols-2 gap-2 items-end">
+                <label className="flex flex-col gap-1 text-xs">
+                  <span className="font-medium">年番集数阈值（≥该值放宽年份）</span>
+                  <Input
+                    type="number"
+                    min={10}
+                    max={500}
+                    value={tuning.long_anime_ep_threshold}
+                    onChange={(e) => setTuning((t) => ({ ...t, long_anime_ep_threshold: Number(e.target.value) }))}
+                    className="h-8 text-xs"
+                  />
+                </label>
+                <div className="flex items-center justify-between rounded-md border border-border px-2.5 h-8">
+                  <span className="text-xs">纯外文补查 en-US</span>
+                  <Switch
+                    checked={tuning.enable_en_fallback}
+                    onCheckedChange={(v) => setTuning((t) => ({ ...t, enable_en_fallback: v }))}
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-1 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium">AI 恢复原名 Prompt（留空用内置默认）</span>
+                  <div className="flex items-center gap-2">
+                    {defaultPrompts.restore && (
+                      <button
+                        type="button"
+                        onClick={() => setTuning((t) => ({ ...t, ai_restore_prompt: defaultPrompts.restore }))}
+                        className="text-[11px] text-primary hover:underline cursor-pointer"
+                      >
+                        填入内置默认
+                      </button>
+                    )}
+                    {tuning.ai_restore_prompt && (
+                      <button
+                        type="button"
+                        onClick={() => setTuning((t) => ({ ...t, ai_restore_prompt: "" }))}
+                        className="text-[11px] text-muted-foreground hover:text-foreground underline cursor-pointer"
+                      >
+                        恢复默认
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <textarea
+                  rows={5}
+                  value={tuning.ai_restore_prompt}
+                  onChange={(e) => setTuning((t) => ({ ...t, ai_restore_prompt: e.target.value }))}
+                  placeholder="留空则使用系统内置恢复原名提示词；可点击上方「填入内置默认」在此基础上微调。"
+                  className="w-full rounded-md border border-input bg-background px-2.5 py-2 text-xs leading-relaxed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                />
+              </div>
+
+              <div className="flex flex-col gap-1 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium">AI 多候选消歧 Prompt（留空用内置默认）</span>
+                  <div className="flex items-center gap-2">
+                    {defaultPrompts.disambig && (
+                      <button
+                        type="button"
+                        onClick={() => setTuning((t) => ({ ...t, ai_disambig_prompt: defaultPrompts.disambig }))}
+                        className="text-[11px] text-primary hover:underline cursor-pointer"
+                      >
+                        填入内置默认
+                      </button>
+                    )}
+                    {tuning.ai_disambig_prompt && (
+                      <button
+                        type="button"
+                        onClick={() => setTuning((t) => ({ ...t, ai_disambig_prompt: "" }))}
+                        className="text-[11px] text-muted-foreground hover:text-foreground underline cursor-pointer"
+                      >
+                        恢复默认
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <textarea
+                  rows={4}
+                  value={tuning.ai_disambig_prompt}
+                  onChange={(e) => setTuning((t) => ({ ...t, ai_disambig_prompt: e.target.value }))}
+                  placeholder="留空则使用系统内置多候选消歧提示词；可点击上方「填入内置默认」在此基础上微调。"
+                  className="w-full rounded-md border border-input bg-background px-2.5 py-2 text-xs leading-relaxed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end">
+              <Button size="sm" onClick={saveTuningOnly}>
+                <Save /> {savingRecognition === "tuning" ? "保存中…" : "保存识别规则与提示词"}
               </Button>
             </div>
           </div>

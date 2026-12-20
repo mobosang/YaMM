@@ -31,12 +31,12 @@ from .organizer_discovery import (
 )
 from .organizer_index import DirectoryIndex
 from .organizer_moves import ArchiveBatch, BatchChanged, batch_prefix, eligible_sibling, simple_move, reserve_members, record_receipts
-from .organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB, TMDBRequestPool, TMDBUnavailable
+from .organizer_lookup import AI_TIMEOUT_REVIEW, DEFAULT_AI_DISAMBIG_PROMPT, DEFAULT_AI_RESTORE_PROMPT, LookupError, TMDB, TMDBRequestPool, TMDBUnavailable
 from .organizer_retirement import next_retirement_cleanup, retirement_status
 from .organizer_triggers import OrganizerTriggers, TriggerSettings, TRIGGER_LABELS, automatic
 from . import strm_queue
 from .organizer_rules import (RULE_SIZE, RULE_URLS, SEASON, TMDB_TAG, Clues, Review, Rules, filename_quality,
-                              parse_name, release_season, series_directory)
+                              parse_name, release_season, series_directory, set_runtime_tuning)
 
 
 logger = logging.getLogger(__name__)
@@ -57,7 +57,11 @@ DISCOVERY_QUEUE_SIZE = 64
 MOVE_QUEUE_SIZE = 16
 EMPTY_FOLDER_BATCH_SIZE = 32
 SECRET_KEYS = ('cd2_token', 'tmdb_token', 'ai_token')
-RECOGNITION_KEYS = ('tmdb_token', 'tmdb_credentials', 'ai_url', 'ai_model', 'ai_token', 'ai_providers', 'ai_timeout')
+RECOGNITION_KEYS = (
+    'tmdb_token', 'tmdb_credentials', 'ai_url', 'ai_model', 'ai_token', 'ai_providers', 'ai_timeout',
+    'extra_noise_tags', 'extra_wrapper_dirs', 'extra_edition_keywords', 'extra_lang_tags',
+    'long_anime_ep_threshold', 'enable_en_fallback', 'ai_restore_prompt', 'ai_disambig_prompt',
+)
 PLAN_SETTINGS = ('cd2_url', 'source', 'archive', 'retired', 'wash', 'mode')
 WASH_EXCLUDED = '候选文件命中评分规则的排除条件'
 WASH_NO_SLOT = '候选文件未命中洗版版本槽位'
@@ -94,6 +98,14 @@ class OrganizerRecognition(BaseModel):
     ai_token: str | None = Field(default=None, max_length=8192)
     ai_providers: list[AIProvider] | None = Field(default=None, max_length=10)
     ai_timeout: int = Field(default=30, ge=5, le=300)
+    extra_noise_tags: str | None = Field(default=None, max_length=2000)
+    extra_wrapper_dirs: str | None = Field(default=None, max_length=2000)
+    extra_edition_keywords: str | None = Field(default=None, max_length=2000)
+    extra_lang_tags: str | None = Field(default=None, max_length=2000)
+    long_anime_ep_threshold: int | None = Field(default=None, ge=10, le=500)
+    enable_en_fallback: bool | None = Field(default=None)
+    ai_restore_prompt: str | None = Field(default=None, max_length=8000)
+    ai_disambig_prompt: str | None = Field(default=None, max_length=8000)
     expected_version: int | None = Field(default=None, ge=0)
 
 
@@ -922,6 +934,15 @@ class Organizer:
                 {**p, 'id': p.get('id') or f'legacy-{idx}'}
                 for idx, p in enumerate(config['ai_providers'])
             ]
+        config['extra_noise_tags'] = str(config.get('extra_noise_tags') or '')
+        config['extra_wrapper_dirs'] = str(config.get('extra_wrapper_dirs') or '')
+        config['extra_edition_keywords'] = str(config.get('extra_edition_keywords') or '')
+        config['extra_lang_tags'] = str(config.get('extra_lang_tags') or '')
+        config['long_anime_ep_threshold'] = int(config.get('long_anime_ep_threshold') or 30)
+        config['enable_en_fallback'] = True if config.get('enable_en_fallback') is None else bool(config.get('enable_en_fallback'))
+        config['ai_restore_prompt'] = str(config.get('ai_restore_prompt') or '')
+        config['ai_disambig_prompt'] = str(config.get('ai_disambig_prompt') or '')
+        set_runtime_tuning(config)
         return config
 
     def recognition_snapshot(self):
@@ -941,6 +962,16 @@ class Organizer:
                  'model': p.get('model', ''), 'token_set': bool(p.get('token'))}
                 for p in config['ai_providers']
             ],
+            'extra_noise_tags': config['extra_noise_tags'],
+            'extra_wrapper_dirs': config['extra_wrapper_dirs'],
+            'extra_edition_keywords': config['extra_edition_keywords'],
+            'extra_lang_tags': config['extra_lang_tags'],
+            'long_anime_ep_threshold': config['long_anime_ep_threshold'],
+            'enable_en_fallback': config['enable_en_fallback'],
+            'ai_restore_prompt': config['ai_restore_prompt'],
+            'ai_disambig_prompt': config['ai_disambig_prompt'],
+            'default_ai_restore_prompt': DEFAULT_AI_RESTORE_PROMPT,
+            'default_ai_disambig_prompt': DEFAULT_AI_DISAMBIG_PROMPT,
         }
 
     def config(self, profile_id=None):
@@ -1125,6 +1156,7 @@ class Organizer:
             ('organizer_recognition', json.dumps(config)),
             ('organizer_recognition_version', json.dumps(version)),
         ])
+        set_runtime_tuning(config)
 
     def save_recognition(self, values, *, require_version=False):
         with self.store.db:
