@@ -13,8 +13,9 @@ from weakref import WeakValueDictionary
 import httpx
 
 from .name_memory import memory_key, usable_alias
-from .organizer_rules import (Clues, Review, SEASON, TMDB_TAG, category_field, name_key, needs_edition_review,
-                              numbered_release_clues, parse_name, release_season, series_directory)
+from .organizer_rules import (BILIBILI_EPISODE, CN_SEASON_GLUED_EP, EPISODE, SEASON, SEASON_EPISODE, SEQUEL_DASH_EP,
+                              SPECIAL_EPISODE, TMDB_TAG, X_EPISODE, Clues, Review, category_field, name_key,
+                              needs_edition_review, numbered_release_clues, parse_name, release_season, series_directory)
 
 
 AI_TIMEOUT_REVIEW = 'AI 识别超时，待核对'
@@ -952,12 +953,21 @@ class TMDB:
                             raise Review('文件集号与 AI 识别结果不符，请核对')
                         if ai_cache_key is not None:
                             self.ai_folder_cache[ai_cache_key] = replace(suggested, season=None, episodes=())
-                    clues = replace(suggested, season=clues.season if clues.episodes else suggested.season,
-                                    episodes=clues.episodes or suggested.episodes)
-                    if edition:
-                        clues = replace(clues, kind='tv', episodes=())
-                    elif clues.episodes:
-                        clues = replace(clues, kind='tv')
+                    explicit_ep = bool(
+                        SEASON_EPISODE.search(stem) or X_EPISODE.search(stem) or EPISODE.search(stem)
+                        or BILIBILI_EPISODE.match(stem) or CN_SEASON_GLUED_EP.search(stem)
+                        or SEQUEL_DASH_EP.match(stem) or SPECIAL_EPISODE.search(stem)
+                    )
+                    if suggested.kind == 'movie' and not suggested.episodes and not explicit_ep and not edition:
+                        # Allow AI's explicit movie classification to override heuristic numeric-prefix episodes (e.g. "13 4K.mp4").
+                        clues = replace(suggested, kind='movie', season=None, episodes=())
+                    else:
+                        clues = replace(suggested, season=clues.season if clues.episodes else suggested.season,
+                                        episodes=clues.episodes or suggested.episodes)
+                        if edition:
+                            clues = replace(clues, kind='tv', episodes=())
+                        elif clues.episodes:
+                            clues = replace(clues, kind='tv')
                     if clues.kind == 'tv' and (clues.season or 0) > 1 and not year_hint:
                         clues = replace(clues, year=None)
                     kind, fid = await self.match(clues, file.name, source_path=source, detail_parts=detail_parts, context=context)
