@@ -287,5 +287,16 @@ func (s *Store) entry(w http.ResponseWriter, r *http.Request) {
 		"assets":           resource.Assets,
 		"aliases":          aliases,
 	}
+	if miDigest := resource.Assets["mediainfo"]; miDigest != "" {
+		if rawMI, rerr := s.readAsset(miDigest); rerr == nil && len(rawMI) > 0 {
+			var miParsed any
+			if json.Unmarshal(rawMI, &miParsed) == nil {
+				out["mediainfo"] = miParsed
+			}
+			if ff, ferr := MediaInfoToFF(rawMI); ferr == nil {
+				out["probe"] = ff
+			}
+		}
+	}
 	send(w, 200, out)
 }

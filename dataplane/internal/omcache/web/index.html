@@ -3,12 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>OM 缓存服务 · YaMM</title>
+  <title>YaMM OM · 远程缓存中心</title>
   <link rel="icon" href="./favicon.svg">
   <link rel="stylesheet" href="./admin.css">
   <script src="./admin.js" defer></script>
 </head>
 <body>
+<canvas id="cosmos" aria-hidden="true"></canvas>
 <svg width="0" height="0" aria-hidden="true" class="defs" xmlns="http://www.w3.org/2000/svg">
   <symbol id="icon-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14a8 3 0 0 0 16 0V5M4 12a8 3 0 0 0 16 0"/></symbol>
   <symbol id="icon-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
@@ -19,46 +20,79 @@
   <symbol id="icon-reload" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-1 7m1-13v6h-6"/></symbol>
   <symbol id="icon-activity" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></symbol>
   <symbol id="icon-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/></symbol>
+  <symbol id="icon-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4m11.4-11.4 1.4-1.4"/></symbol>
+  <symbol id="icon-moon" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></symbol>
+  <symbol id="icon-film" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M7 4v16M17 4v16M2 9h5M17 9h5M2 15h5M17 15h5"/></symbol>
 </svg>
+
 <section id="login">
-  <form id="auth" class="panel">
-    <div class="brand"><span><svg><use href="#icon-database"/></svg></span>YaMM OM</div>
+  <form id="auth" class="panel login-card">
+    <div class="brand">
+      <span class="orb"><svg><use href="#icon-database"/></svg></span>
+      <div>
+        <div class="brand-name">YaMM OM</div>
+        <div class="brand-sub">SACRED TIMELINE · 远程缓存中心</div>
+      </div>
+    </div>
     <h1>登录缓存管理台</h1>
-    <p>使用此服务的管理令牌登录。</p>
+    <p>使用服务端管理令牌进入神圣时间线缓存控制台。</p>
     <label>管理令牌<input type="password" id="token" placeholder="YAMM_OM_ADMIN_TOKEN" required autocomplete="off" maxlength="1024"></label>
     <div id="auth-error" role="alert"></div>
-    <button class="primary">登录</button>
+    <button class="primary">进入控制台</button>
     <small>登录状态保存在当前浏览器，刷新无需重新登录；点击「退出登录」可立即清除。</small>
   </form>
 </section>
+
 <div id="shell" hidden>
-  <aside>
-    <div class="brand"><span><svg><use href="#icon-database"/></svg></span>YaMM OM</div>
-    <div class="kicker">缓存服务</div>
-    <nav aria-label="主导航">
-      <a href="#overview"><svg><use href="#icon-grid"/></svg>运行概览</a>
-      <a href="#users"><svg><use href="#icon-people"/></svg>用户管理</a>
-      <a href="#cache"><svg><use href="#icon-database"/></svg>缓存库</a>
-      <a href="#logs"><svg><use href="#icon-list"/></svg>请求日志</a>
-      <a href="#settings"><svg><use href="#icon-sliders"/></svg>系统设置</a>
-    </nav>
-    <button id="logout" class="quiet"><svg><use href="#icon-logout"/></svg>退出登录</button>
-  </aside>
+  <div class="topbar-wrap">
+    <div class="topbar">
+      <div class="brand">
+        <span class="orb"><svg><use href="#icon-database"/></svg></span>
+        <div>
+          <div class="brand-name">YaMM OM</div>
+          <div class="brand-sub">远程共享缓存中心</div>
+        </div>
+      </div>
+      <nav aria-label="主导航">
+        <a href="#overview"><svg><use href="#icon-grid"/></svg>运行概览</a>
+        <a href="#cache"><svg><use href="#icon-database"/></svg>缓存库</a>
+        <a href="#users"><svg><use href="#icon-people"/></svg>用户管理</a>
+        <a href="#logs"><svg><use href="#icon-list"/></svg>请求日志</a>
+        <a href="#settings"><svg><use href="#icon-sliders"/></svg>系统设置</a>
+      </nav>
+      <div class="top-tools">
+        <span id="live" class="live-pill"></span>
+        <button id="theme-toggle" class="icon-btn" type="button" title="切换深浅主题" aria-label="切换深浅主题">
+          <svg id="theme-icon"><use href="#icon-moon"/></svg>
+        </button>
+        <button id="refresh" class="icon-btn" type="button" title="刷新数据" aria-label="刷新数据">
+          <svg><use href="#icon-reload"/></svg>
+        </button>
+        <button id="logout" class="icon-btn" type="button" title="退出登录" aria-label="退出登录">
+          <svg><use href="#icon-logout"/></svg>
+        </button>
+      </div>
+    </div>
+  </div>
+
   <main>
-    <header>
-      <div><h1 id="title"></h1><p id="intro"></p></div>
-      <div class="actions"><span id="live" class="muted"></span>
-        <button id="refresh"><svg><use href="#icon-reload"/></svg>刷新</button>
+    <header class="page-head">
+      <div>
+        <h1 id="title"></h1>
+        <p id="intro"></p>
+      </div>
+      <div class="actions">
         <button id="add" class="primary">＋ 新建用户</button>
       </div>
     </header>
     <div id="error" role="alert" hidden></div>
+
     <section id="overview">
       <div class="cards">
-        <article class="panel"><div>实时 QPS<svg><use href="#icon-activity"/></svg></div><strong id="qps">—</strong><small id="active"></small></article>
-        <article class="panel"><div>指纹命中率<svg><use href="#icon-target"/></svg></div><strong id="rate">—</strong><small id="hits"></small></article>
-        <article class="panel"><div>用户数<svg><use href="#icon-people"/></svg></div><strong id="count">—</strong><small id="today"></small></article>
-        <article class="panel"><div>缓存条目<svg><use href="#icon-database"/></svg></div><strong id="entries">—</strong><small id="volume"></small></article>
+        <article class="panel stat-card"><div>实时 QPS<svg><use href="#icon-activity"/></svg></div><strong id="qps">—</strong><small id="active"></small></article>
+        <article class="panel stat-card"><div>指纹命中率<svg><use href="#icon-target"/></svg></div><strong id="rate">—</strong><small id="hits"></small></article>
+        <article class="panel stat-card"><div>用户数<svg><use href="#icon-people"/></svg></div><strong id="count">—</strong><small id="today"></small></article>
+        <article class="panel stat-card"><div>缓存条目<svg><use href="#icon-database"/></svg></div><strong id="entries">—</strong><small id="volume"></small></article>
       </div>
       <div class="panel">
         <div class="row"><h2>请求动态</h2><a href="#logs">查看全部日志 →</a></div>
@@ -66,26 +100,32 @@
         <div id="latest"></div>
       </div>
     </section>
+
     <section id="users" class="panel" hidden>
       <div class="row"><h2>访问用户</h2><input type="search" id="user-query" aria-label="搜索用户" placeholder="搜索用户名或 ID"></div>
       <div id="accounts"></div>
       <p>每日额度按北京时间零点重置。素材上传和下载使用独立并发限制。</p>
     </section>
-    <section id="cache" class="panel" hidden>
-      <form id="search" class="actions">
-        <select id="cache-source" aria-label="缓存来源">
-          <option value="all">全部缓存</option>
-          <option value="om">OM 主库</option>
-          <option value="alias">115 跨云别名</option>
-          <option value="ff">115 FF 缓存</option>
-        </select>
-        <input id="query" type="search" placeholder="片名、TMDB ID 或光鸭 / 115 SHA-1" aria-label="查找缓存" maxlength="100">
-        <button class="primary">查询</button>
-        <button type="button" id="clear">清空</button>
-      </form>
-      <div id="library"></div>
-      <div class="row"><span id="pages"></span><div class="actions"><button id="prev">上一页</button><button id="next">下一页</button></div></div>
+
+    <section id="cache" hidden>
+      <div class="panel">
+        <form id="search" class="actions">
+          <select id="cache-source" aria-label="缓存来源">
+            <option value="all">全部缓存</option>
+            <option value="om">OM 主库</option>
+            <option value="alias">115 跨云别名</option>
+            <option value="ff">115 FF 缓存</option>
+          </select>
+          <input id="query" type="search" placeholder="输入片名、TMDB ID 或光鸭 / 115 完整 SHA-1" aria-label="查找缓存" maxlength="100">
+          <button class="primary">查询</button>
+          <button type="button" id="clear">清空</button>
+        </form>
+        <div id="library"></div>
+        <div class="row cache-pager"><span id="pages"></span><div class="actions"><button id="prev">上一页</button><button id="next">下一页</button></div></div>
+      </div>
+      <div id="inspector" class="panel inspector-panel" hidden></div>
     </section>
+
     <section id="logs" class="panel" hidden>
       <div class="row"><h2>最近请求</h2>
         <div class="actions"><input type="search" id="log-query" placeholder="用户名或资源指纹" aria-label="筛选日志">
@@ -94,21 +134,26 @@
       </div>
       <div id="events"></div>
     </section>
+
     <section id="settings" hidden>
-      <form class="panel" id="prefs">
-        <h2>全局限制</h2>
-        <label>总请求上限（QPS）<input name="global_qps" type="number" min="0" max="100000" required><small>0 表示不限。所有用户和服务端预设密钥的查询、回填、素材请求共用。</small></label>
-        <label>保留最近请求（条）<input name="log_capacity" type="number" min="0" max="2000" required><small>最多保留 2,000 条，服务重启后清空。设为 0 将立即清空并停止记录。</small></label>
-        <button class="primary">保存设置</button>
-      </form>
-      <article class="panel"><h2>接入方式</h2>
-        <p>在 YaMM 的「OM 缓存中心 → 远程设置」填入下方地址和分配给该用户的 API Key。</p>
-        <code id="origin"></code>
-        <p>管理令牌只用于管理台。服务端环境变量中的预设 API Key 仅供自用，不受用户配额限制。请为其他应用单独创建用户。</p>
-      </article>
+      <div class="settings-grid">
+        <form class="panel" id="prefs">
+          <h2>全局限制</h2>
+          <label>总请求上限（QPS）<input name="global_qps" type="number" min="0" max="100000" required><small>0 表示不限。所有用户和服务端预设密钥的查询、回填、素材请求共用。</small></label>
+          <label>保留最近请求（条）<input name="log_capacity" type="number" min="0" max="2000" required><small>最多保留 2,000 条，服务重启后清空。设为 0 将立即清空并停止记录。</small></label>
+          <button class="primary">保存设置</button>
+        </form>
+        <article class="panel">
+          <h2>接入方式</h2>
+          <p>在 YaMM 的「OM 缓存中心 → 远程设置」填入下方地址和分配给该用户的 API Key。</p>
+          <code id="origin"></code>
+          <p>管理令牌只用于管理台。服务端环境变量中的预设 API Key 仅供自用，不受用户配额限制。请为其他应用单独创建用户。</p>
+        </article>
+      </div>
     </section>
   </main>
 </div>
+
 <dialog id="modal" aria-labelledby="modal-title">
   <div class="row"><h2 id="modal-title"></h2><button class="quiet" aria-label="关闭" id="close">×</button></div>
   <form id="edit" hidden>
