@@ -7,7 +7,7 @@ import re
 import sqlite3
 import time
 import uuid
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import asdict, dataclass, field, replace
 from itertools import islice
@@ -1609,6 +1609,14 @@ class Organizer:
                                   (scope, entry.modified, state, plan, destination, message, action, now, job_id))
             self.store.db.execute('UPDATE organizer_trigger_state SET maintenance_at=0 WHERE profile_id=?', (profile_id,))
             scheduled = self.automatic_ready(profile_id, config)
+        if action == 'reprocess':
+            prio = getattr(self, '_priority_reprocess', None)
+            if prio is None:
+                prio = self._priority_reprocess = {}
+            q = prio.setdefault(profile_id, deque())
+            if all(existing.path != entry.path for existing in q):
+                q.appendleft(entry)
+            message = '已提为最高优先级，将作为下一个资源优先整理'
         self.wake.set()
         if not scheduled:
             message += '，继续整理后执行'
@@ -2467,6 +2475,17 @@ class Organizer:
                 while True:
                     state.check()
                     await window.reap()
+                    prio_map = getattr(self, '_priority_reprocess', None)
+                    prio_q = prio_map.get(profile_id) if prio_map else None
+                    if prio_q:
+                        prio_entry = prio_q.popleft()
+                        if prio_entry.path not in moving_paths:
+                            pending[prio_entry.path] = prio_entry
+                            state.stability_due.pop(prio_entry.path, None)
+                            if moves.full():
+                                await window.drain()
+                            await window.submit(CheckInput(prio_entry, True, False))
+                        continue
                     now = time.time()
                     ready_paths = list(islice((path for path, due in state.stability_due.items()
                                                if due <= now and path not in moving_paths), DISCOVERY_QUEUE_SIZE))
