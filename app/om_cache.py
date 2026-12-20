@@ -183,6 +183,8 @@ class OMCache:
                 fields = {r['name'] for r in self.db.execute('PRAGMA table_info(om_entries)')}
                 if 'mkv_layout' not in fields:
                     self.db.execute('ALTER TABLE om_entries ADD COLUMN mkv_layout TEXT')
+                if 'head_tail_hash' not in fields:
+                    self.db.execute('ALTER TABLE om_entries ADD COLUMN head_tail_hash TEXT')
                 if 'partial_mediainfo' not in fields:
                     # Bind incompleteness to this file's exact local sidecar. A
                     # different file can legitimately have identical empty chapters.
@@ -643,7 +645,18 @@ class OMCache:
             self._shared_files.popitem(last=False)
         return digest
 
-    def put(self, key, strm_name, assets, *, shared_paths=None, layout=None, incomplete=None):
+    def get_head_tail_hash(self, hash_type, sha1, size):
+        sha1 = fingerprint_sha1(hash_type, sha1, size)
+        if not sha1:
+            return None
+        row = self.db.execute(
+            'SELECT head_tail_hash FROM om_entries WHERE sha1=? AND hash_type=? AND size=?',
+            (sha1, hash_type, size),
+        ).fetchone()
+        val = (row['head_tail_hash'] or '').strip().lower() if row else ''
+        return val if SHA256.fullmatch(val) else None
+
+    def put(self, key, strm_name, assets, *, shared_paths=None, layout=None, incomplete=None, head_tail_hash=None):
         hash_type, sha1, size, identity = key
         sha1 = sha1.strip().lower()
         if not SHA1.fullmatch(sha1):
@@ -680,6 +693,9 @@ class OMCache:
             if changed and (verified := mkv_layout(layout, size)):
                 self.db.execute('UPDATE om_entries SET mkv_layout=? WHERE sha1=? AND hash_type=? AND size=?',
                                 (json.dumps(verified, separators=(',', ':')), sha1, hash_type, size))
+            if changed and isinstance(head_tail_hash, str) and SHA256.fullmatch(head_tail_hash.strip().lower()):
+                self.db.execute('UPDATE om_entries SET head_tail_hash=? WHERE sha1=? AND hash_type=? AND size=?',
+                                (head_tail_hash.strip().lower(), sha1, hash_type, size))
             wake = changed and not partial and self.remote and self.remote.complete_assets((hash_type, sha1, size, identity))
         if wake:
             self.remote.wake.set()

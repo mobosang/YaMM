@@ -415,6 +415,26 @@ class OMRemote:
             raise ValueError('OM publication not confirmed')
         return 'sent'
 
+    async def _link_head_tail(self, hash_type, sha1, size, head_tail_hash):
+        if not head_tail_hash or self.limited_for('publish'):
+            return
+        try:
+            async with asyncio.timeout(15):
+                response = await self._request(
+                    'POST', '/api/om-cache/fingerprints/link',
+                    json={
+                        'fingerprint': {'hash_type': hash_type, 'sha1': sha1, 'size': size},
+                        'canonical_sha1': sha1,
+                        'head_tail_hash': head_tail_hash,
+                        'verified_by': 'head_tail',
+                    },
+                    timeout=10,
+                )
+            if response.status_code not in (200, 404, 405, 409):
+                log.debug('OM head_tail_hash link returned HTTP %s for %.10s', response.status_code, sha1)
+        except Exception:
+            log.debug('OM head_tail_hash link skipped for %.10s', sha1)
+
     async def publish_next(self):
         if not self.writable or self.cache.remote is not self or self.limited_for('publish', 'upload'):
             return False
@@ -486,6 +506,10 @@ class OMRemote:
                 db.execute('UPDATE om_contributions SET due=NULL,attempts=0' + where, guard)
             else:
                 db.execute('DELETE FROM om_contributions' + where, guard)
+        if outcome in ('sent', 'skipped'):
+            head_tail = self.cache.get_head_tail_hash(*key)
+            if head_tail:
+                await self._link_head_tail(*key, head_tail)
         if outcome == 'sent':
             self.cache.record_activity(
                 row['sha1'], hash_type=row['hash_type'], size=row['size'],

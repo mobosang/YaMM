@@ -912,7 +912,7 @@ class Strm:
             log.warning('Unable to read OM shared artwork', exc_info=True)
             return {}
 
-    def cache_exports(self, key, pointer, exports, locations, owned, *, layout=None, incomplete=None):
+    def cache_exports(self, key, pointer, exports, locations, owned, *, layout=None, incomplete=None, head_tail_hash=None):
         assets = {}
         shared_paths = {}
         try:
@@ -932,7 +932,7 @@ class Strm:
                     continue
                 assets[role] = value
             return self.om.put(key, PurePosixPath(pointer).name, assets, shared_paths=shared_paths,
-                               layout=layout, incomplete=incomplete)
+                               layout=layout, incomplete=incomplete, head_tail_hash=head_tail_hash)
         except (OSError, Review, sqlite3.Error, ValueError):
             log.warning('Unable to save OM cache entry', exc_info=True)
             return False
@@ -1106,6 +1106,7 @@ class Strm:
         same = row['fingerprint'] == fingerprint and not hash_changed
         pointer_data = self.pointer_data(config, rel)
         startup_ranges = None
+        head_tail_hash = None
         analysis = None
         layout = None
         staging = None
@@ -1213,7 +1214,9 @@ class Strm:
                     self.update(plan_id, source, probe_key=probe_key, probe_status='reading', probe_bytes=None, probe_result='')
                     options = ReadOptions(run_id=run_id, limit=config['probe_mib'], counts=counts, media_kind=catalog.kind)
                     probe = await self.read_media(drive, entry, options)
-                    result, startup_ranges, analysis = probe.metadata, probe.spans, probe.analysis
+                    result, startup_ranges, analysis, head_tail_hash = (
+                        probe.metadata, probe.spans, probe.analysis, probe.head_tail_hash
+                    )
                     if self.transient_probe(result):
                         result = {**result, 'attempts': attempts + 1}
                         if attempts < len(PROBE_RETRY_DELAYS):
@@ -1285,8 +1288,10 @@ class Strm:
                     counts['om_hits'] += 1
                     om_status = 'hit' if cached_probe else 'partial'
                 if not cached or (data and not cached_probe):
+                    same_optical = check.optical_hash == entry.optical_hash
                     saved = self.cache_exports(key, pointer, exports, locations, owned, incomplete=incomplete,
-                                               layout=layout if check.optical_hash == entry.optical_hash else None)
+                                               layout=layout if same_optical else None,
+                                               head_tail_hash=head_tail_hash if same_optical else None)
                     if not cached:
                         om_status = 'stored' if saved else 'unavailable'
             nova = config.get('notify_target') == 'novaemby'

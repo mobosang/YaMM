@@ -79,6 +79,20 @@ ARCHIVE_DETAIL_FIELDS = (
 ARCHIVE_DETAIL_PARTS = ('keywords', 'credits')
 
 
+def _parse_ai_json(answer):
+    cleaned = re.sub(r'^\x60{3}(?:json)?\s*|\s*\x60{3}$', '', answer.strip())
+    try:
+        data = json.loads(cleaned)
+    except ValueError:
+        start = cleaned.find('{')
+        if start < 0:
+            raise
+        data, _ = json.JSONDecoder().raw_decode(cleaned, start)
+    if not isinstance(data, dict):
+        raise ValueError
+    return data
+
+
 def _truncate_detail(value, limit=MAX_CALL_DETAIL_CHARS):
     if value is None:
         return ''
@@ -940,7 +954,9 @@ class TMDB:
                         raise
                     # Captions may differ. Reuse only a TMDB-verified identity, never
                     # the first caption's unverified suggestion or its episode number.
-                    ai_cache_key = (series_folder, parent, ancestor) if folder_driven_file and numbered is None and not edition else None
+                    ai_cache_key = (series_folder, parent, ancestor) if (
+                        (folder_driven_file and numbered is None) or (can_cache_series and from_folder and alias == folder_key)
+                    ) and not edition else None
                     if ai_cache_key is not None and ai_cache_key in self.ai_folder_cache:
                         reused_folder = True
                         suggested = self.ai_folder_cache[ai_cache_key]
@@ -1097,7 +1113,7 @@ class TMDB:
                     result.response_detail = _truncate_detail(
                         {'content': answer, 'reasoning': reasoning} if reasoning else answer
                     )
-                    data = json.loads(re.sub(r'^\x60{3}(?:json)?\s*|\s*\x60{3}$', '', answer))
+                    data = _parse_ai_json(answer)
                     title, alternatives, uncertain = restored_titles(data)
                     kind = data['media_type']
                     en_title = (data.get('en_title') or '').strip() if isinstance(data.get('en_title'), str) else ''
@@ -1221,8 +1237,8 @@ class TMDB:
                     result.response_detail = _truncate_detail(
                         {'content': answer, 'reasoning': reasoning} if reasoning else answer
                     )
-                    data = json.loads(re.sub(r'^\x60{3}(?:json)?\s*|\s*\x60{3}$', '', answer))
-                    if not isinstance(data, dict) or 'media_type' not in data or 'id' not in data:
+                    data = _parse_ai_json(answer)
+                    if 'media_type' not in data or 'id' not in data:
                         raise ValueError
                 except httpx.TimeoutException:
                     result.state = 'timeout'
