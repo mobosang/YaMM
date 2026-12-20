@@ -60,6 +60,7 @@ ROLES = frozenset(('nfo', 'mediainfo', 'tvshow', 'poster', 'fanart', 'logo', 'st
 SHARED_ROLES = frozenset(('tvshow', 'poster', 'fanart', 'logo'))
 SHARED_FILE_LIMIT = 512
 SHA1 = re.compile(r'[0-9a-f]{40}')
+SHA256 = re.compile(r'[0-9a-f]{64}')
 ENTRY_SCHEMA = '''
 CREATE TABLE om_entries (
   sha1 TEXT PRIMARY KEY COLLATE NOCASE CHECK(length(sha1)=40 AND lower(sha1) NOT GLOB '*[^0-9a-f]*'),
