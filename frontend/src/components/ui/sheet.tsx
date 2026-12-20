@@ -1,4 +1,5 @@
 import * as React from "react"
+import { createPortal } from "react-dom"
 import { X } from "lucide-react"
 import { cn } from "@/lib/utils"
 
@@ -35,7 +36,7 @@ export function Sheet({ open, onOpenChange, title, description, children, footer
     return () => window.removeEventListener("keydown", onKey, true)
   }, [open, onOpenChange])
 
-  return (
+  const content = (
     <>
       <div
         onClick={() => onOpenChange(false)}
@@ -83,4 +84,6 @@ export function Sheet({ open, onOpenChange, title, description, children, footer
       </aside>
     </>
   )
+
+  return typeof document !== "undefined" ? createPortal(content, document.body) : content
 }
