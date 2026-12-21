@@ -17,6 +17,9 @@ export interface OrganizerLive {
     directory_rpc_seconds?: number
     history_seconds?: number
     history_skipped?: number
+    duplicate_skipped?: number
+    duplicate_retired?: number
+    replanned?: number
     backlog_queued?: number
     cd2_queue?: Record<"directory" | "status" | "mutation" | "receipt", { active: number; queued: number }> | null
     pipeline?: {

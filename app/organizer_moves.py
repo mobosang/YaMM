@@ -16,8 +16,8 @@ class ArchiveBatch:
     source_entries: tuple
 
 
-def eligible_sibling(first, move, ids):
-    return (move is not None and not move.record['cursor'] and not move.record['review_action']
+def eligible_sibling(first, move, ids, *, action=''):
+    return (move is not None and not move.record['cursor'] and move.record['review_action'] == action
             and move.record['source'] == move.entry.path and bool(move.entry.id) and move.entry.id not in ids
             and dirname(move.entry.path) == dirname(first.entry.path))
 

@@ -761,6 +761,11 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
                 <span>累计 CD2 目录响应 {liveRunning.directory_rpc_seconds ?? 0} 秒</span>
                 <span>累计历史归档核对 {liveRunning.history_seconds ?? 0} 秒</span>
                 <span>已略过历史记录 {liveRunning.history_skipped ?? 0} 条</span>
+                {liveRunning.duplicate_skipped !== undefined && <>
+                  <span title="文件指纹与归档副本一致，跳过片名识别。与重复淘汰可能重叠">重复跳过识别 {liveRunning.duplicate_skipped} 次</span>
+                  <span title="已确认淘汰的同指纹重复文件，包含在已淘汰总数中">重复淘汰 {liveRunning.duplicate_retired ?? 0} 个</span>
+                  <span title="因整理配置或洗版规则变化，原计划退回等待重新识别">退回重新识别 {liveRunning.replanned ?? 0} 次</span>
+                </>}
                 {liveRunning.backlog_queued !== undefined && <span>已补入登记候选 {liveRunning.backlog_queued} 条</span>}
                 <span>待稳定 {liveRunning.counts.unstable ?? 0} 个</span>
               </div>

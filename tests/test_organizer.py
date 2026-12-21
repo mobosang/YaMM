@@ -991,6 +991,95 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(resident, self.drive.entries)
         self.assertFalse(self.tmdb_calls)
 
+    async def test_manual_recovery_yields_to_new_moves(self):
+        cloud = self.native_cloud()
+        scope = organizer_scope(self.scan.config(), self.drive.entries[SOURCE], 1)
+        for n in range(4):
+            path = SOURCE + f'/manual{n}.mp4'
+            self.drive.add(path, f'm{n}')
+            row = self.scan.discover(scope, self.drive.entries[path])
+            self.scan.update(row['id'], state='review')
+            selected = self.scan.review_records(1, 1, '')['items'][0]
+            await self.scan.queue_review_action(row['id'], 1, 'remove', selected['updated'])
+        self.duplicate_pair()
+        self.scan.save({'stable_seconds': 0})
+        listing = cloud.pages.side_effect
+
+        async def delayed(*args):
+            for _ in range(100):
+                await asyncio.sleep(0)
+            return await listing(*args)
+
+        cloud.pages.side_effect = delayed
+        await asyncio.wait_for(self.scan.scan(), 5)
+        self.assertEqual([c.args[0] for c in cloud.delete_cleanup_targets.await_args_list],
+                         [['m0'], ['new'], ['m1'], ['m2'], ['m3']])
+
+    async def test_reprocessed_duplicates_share_receipt_and_recheck(self):
+        cloud = self.native_cloud()
+        self.scan.save({'stable_seconds': 0})
+        scope = organizer_scope(self.scan.config(), self.drive.entries[SOURCE], 1)
+        for n in range(3):
+            path = SOURCE + f'/哥斯拉vs碧奥兰蒂 (1989) 2160p.{n}.mkv'
+            entry = Entry(path, f'new{n}', size=9000, modified='stamp', optical_hash=(3, str(n + 1) * 40))
+            self.drive.entries[path] = entry
+            self.drive.entries[ARCHIVE + f'/old{n}.mkv'] = replace(entry, path=ARCHIVE + f'/old{n}.mkv', id=f'old{n}')
+            self.store.execute("""INSERT INTO strm_items(plan_id,source,fingerprint,state,updated,om_hash)
+                VALUES(1,?,?,'done',0,?)""", (ARCHIVE + f'/old{n}.mkv', json.dumps([f'old{n}', 9000, 'stamp']),
+                                             json.dumps(entry.optical_hash)))
+            job = self.scan.discover(scope, entry)
+            self.store.execute("UPDATE organizer_files SET review_action='reprocess' WHERE id=?", (job['id'],))
+        listing = cloud.pages.side_effect
+
+        async def delayed(*args):
+            for _ in range(200):
+                await asyncio.sleep(0)
+            return await listing(*args)
+
+        cloud.pages.side_effect = delayed
+        run = ScanRun(self.scan.start(1), 1)
+        await self.scan.scan(run=run)
+        cloud.delete_cleanup_targets.assert_awaited_once()
+        self.assertCountEqual(cloud.delete_cleanup_targets.await_args.args[0], ['new0', 'new1', 'new2'])
+        self.assertEqual(run.status({})['duplicate_retired'], 3)
+        self.assertEqual(run.status({})['replanned'], 0)
+        restored = ScanRun(run.id, 1)
+        restored.restore(run.checkpoint())
+        self.assertEqual(restored.status({})['duplicate_retired'], 3)
+
+    async def test_duplicate_stats_require_valid_hash_and_confirmed_receipt(self):
+        cloud = self.native_cloud()
+        self.scan.save({'stable_seconds': 0})
+        incoming, resident = self.duplicate_pair()
+        entry = self.drive.entries[incoming]
+        self.assertFalse(self.scan.duplicate_paths(self.scan.config(), replace(entry, optical_hash=(3, '0' * 40))))
+        cloud.task.return_value = False
+        run = ScanRun(self.scan.start(1), 1)
+        await self.scan.scan(run=run)
+        self.assertEqual((run.duplicate_skipped, run.duplicate_retired), (1, 0))
+        self.assertIn(resident, self.drive.entries)
+        cloud.task.return_value = True
+        self.store.execute('UPDATE organizer_files SET retry_at=0')
+        await self.scan.scan(run=run)
+        self.assertEqual((run.duplicate_skipped, run.duplicate_retired), (1, 1))
+        cloud.delete_cleanup_targets.assert_awaited_once()
+
+    async def test_duplicate_legacy_plan_replans_once_then_converges(self):
+        cloud = self.native_cloud()
+        self.scan.save({'stable_seconds': 0})
+        incoming, resident = self.duplicate_pair()
+        config = self.scan.config()
+        entry, copy = self.drive.entries[incoming], self.drive.entries[resident]
+        plan = self.scan.duplicate_plan(config, self.scan.rules(config), entry, copy, [copy])
+        del plan['duplicate_copy'], plan['wash_rule']
+        job = self.scan.discover(organizer_scope(config, self.drive.entries[SOURCE], 1), entry)
+        self.scan.update(job['id'], state='planned', plan=json.dumps(plan))
+        run = ScanRun(self.scan.start(1), 1)
+        await self.scan.scan(run=run)
+        self.assertEqual((run.replanned, run.duplicate_retired), (1, 1))
+        cloud.delete_cleanup_targets.assert_awaited_once_with(['new'], expected_owner='owner')
+        self.assertIn(resident, self.drive.entries)
+
     async def test_duplicate_before_recognition(self):
         cloud = self.native_cloud()
         incoming, resident = self.duplicate_pair()
