@@ -73,10 +73,13 @@ class Source:
         base = Path('/import/shenyi')
         return cls(base / 'strm', base / 'cd2/dir_cache.sqlite', base / 'tidy/mediatidy.db', backfill)
 
+    def tidy_available(self):
+        return self.tidy.is_file() and os.access(self.tidy, os.R_OK)
+
     def availability(self):
         return dict(strm=self.root.is_dir() and os.access(self.root, os.R_OK | os.X_OK),
                     cd2=self.cd2.is_file() and os.access(self.cd2, os.R_OK),
-                    tidy=self.tidy.is_file() and os.access(self.tidy, os.R_OK))
+                    tidy=self.tidy_available())
 
     def events(self, cursor):
         with readonly(self.tidy) as db:
@@ -127,17 +130,16 @@ class Source:
         if incomplete:
             raise OSError('incomplete export scan')
 
-    def fingerprint(self, pointer, size):
+    @staticmethod
+    def target(pointer):
         path = pointer.decode('utf-8-sig').strip().removeprefix(PREFIX)
         if not MOUNT.fullmatch(path) or any(c in path for c in '\r\n\0\\') or any(
                 p in ('', '.', '..') for p in path.split('/')[1:]):
             raise ValueError('not an exact 115 pointer')
-        target = PurePosixPath(path)
-        with readonly(self.cd2) as db:
-            rows = db.execute('''SELECT f.api_name,f.file_type,f.size,f.file_hash
-                FROM cached_item c CROSS JOIN files f ON f.parent_id=c.id
-                WHERE c.path=? COLLATE BINARY AND f.name=? COLLATE BINARY LIMIT 2''',
-                              (str(target.parent), target.name)).fetchall()
+        return PurePosixPath(path)
+
+    @staticmethod
+    def fingerprint(rows, size):
         if len(rows) != 1 or rows[0][:3] != ('115open', 4, size):
             raise Unmatched
         hashes = json.loads(rows[0][3] or '{}', object_pairs_hook=unique_object)
@@ -146,7 +148,47 @@ class Source:
             raise Unmatched
         return 2, digest, size
 
+    def candidates(self, jobs):
+        """One read-only snapshot, at most two rows per exact path to detect ambiguity."""
+        results = [None] * len(jobs)
+        ready, params = {}, []
+        for i, (rel, event_id) in enumerate(jobs):
+            try:
+                target, size, data, pointer_stamp, info = self._export(rel, event_id)
+                ready[i] = size, data, pointer_stamp, info
+                params.extend((i, str(target.parent), target.name))
+            except (ValueError, RecursionError, OverflowError, OSError, sqlite3.Error) as exc:
+                results[i] = exc.with_traceback(None)
+        if not ready:
+            return results
+        query = '''SELECT * FROM (SELECT ?,f.api_name,f.file_type,f.size,f.file_hash
+            FROM cached_item c CROSS JOIN files f ON f.parent_id=c.id
+            WHERE c.path=? COLLATE BINARY AND f.name=? COLLATE BINARY LIMIT 2)'''
+        matches = {i: [] for i in ready}
+        with readonly(self.cd2) as index:
+            for row in index.execute(' UNION ALL '.join([query] * len(ready)), params):
+                matches[row[0]].append(row[1:])
+        for i, (size, data, pointer_stamp, info) in ready.items():
+            try:
+                fp = self.fingerprint(matches[i], size)
+                self.check_export(jobs[i][0], pointer_stamp, stamp(info))
+                results[i] = fp, data, stamp(info), info.st_mtime_ns, pointer_stamp
+            except (ValueError, RecursionError, OverflowError, OSError) as exc:
+                results[i] = exc.with_traceback(None)
+        return results
+
     def candidate(self, rel, event_id=0):
+        result = self.candidates([(rel, event_id)])[0]
+        if isinstance(result, Exception):
+            raise result
+        return result[:4]
+
+    def check_export(self, rel, pointer_stamp, version):
+        sidecar = rel.removesuffix('.strm') + SUFFIX
+        if stamp((self.root / rel).lstat()) != pointer_stamp or stamp((self.root / sidecar).lstat()) != version:
+            raise Unmatched
+
+    def _export(self, rel, event_id):
         if not safe_relative(rel):
             raise ValueError('unsafe pointer')
         if event_id:
@@ -169,7 +211,4 @@ class Source:
             raise ValueError('not a MediaTidy remote export')
         size = src.get('Size')
         data = convert_shenyi(raw, size)
-        fp = self.fingerprint(pointer, size)
-        if stamp((self.root / rel).lstat()) != stamp(pinfo) or stamp((self.root / sidecar).lstat()) != stamp(info):
-            raise Unmatched
-        return fp, data, stamp(info), info.st_mtime_ns
+        return self.target(pointer), size, data, stamp(pinfo), info

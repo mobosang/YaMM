@@ -459,6 +459,9 @@ test('OM center keeps MediaTidy controls separate from the regular archive queue
   assert.match(panel, /useLiveStatus<Dashboard>/);
   assert.match(panel, /previousRefresh.current === refresh/);
   assert.match(panel, /posting \|\| live.refreshing/);
+  assert.match(panel, /同步速度上限/);
+  assert.match(panel, /\[1, 5, 8, 10, 15\]/);
+  assert.match(panel, /已发现队列预计还需/);
   assert.match(readSrc('lib/use-live-status.ts'), /refreshing: settled !== revision/);
   for (const field of ['revision', 'ticket', 'remote_hits', 'local_hits', 'history_pending', 'retry_all', 'queued']) {
     assert.ok(panel.includes(field));

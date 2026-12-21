@@ -13,7 +13,7 @@ import httpx
 from pydantic import BaseModel, Field, SecretStr
 
 from .om_remote import OMRemote, retry_seconds, validate_peer
-from .shenyi_sync import ShenyiSync
+from .shenyi_sync import DEFAULT_RATE, ShenyiSync
 from .shenyi_source import Source
 from .shenyi_admin import ShenyiAction, dashboard, retry
 
@@ -111,6 +111,7 @@ class OMCenter:
                 if config.get('scope') != scope:
                     return
                 sync.source = replace(sync.source, backfill=config['backfill'])
+                sync.set_rate(config.get('rate', DEFAULT_RATE))
             sync.attach(scope)
             self.shenyi = sync
             if config is None or config['enabled']:
@@ -143,6 +144,9 @@ class OMCenter:
             mounts = await asyncio.to_thread(source.availability)
             wait = max(peer.limited_for('lookup', 'upload'), peer.retry_at - time.monotonic()) if peer else 0
             return dict(revision=self.revision, enabled=self.listener is not None,
+                        rate=self.shenyi.rate if self.shenyi else DEFAULT_RATE,
+                        effective_rate=self.shenyi.effective_rate if self.shenyi else DEFAULT_RATE,
+                        throughput=self.shenyi.throughput() if self.listener else 0,
                         writable=bool(peer and peer.writable), mounts=mounts,
                         backfill=source.backfill, cooldown=max(0, int(wait + .999)),
                         queue=dashboard(self.shenyi, page) if self.shenyi else None)
@@ -155,6 +159,18 @@ class OMCenter:
             if not peer or not peer.writable:
                 raise ValueError('请先配置可写的远程 OM 连接')
             action = command.action
+            if (action == 'rate') != (command.rate is not None):
+                raise ValueError('请为调速操作指定每秒处理条数')
+            if action == 'rate':
+                sync = self.shenyi or ShenyiSync(self.cache, Source.mounted())
+                if not sync.scope:
+                    sync.attach(sync.account(peer))
+                self.store.set('shenyi_sync', dict(scope=sync.scope, enabled=self.listener is not None,
+                                                   backfill=sync.source.backfill, rate=command.rate))
+                sync.set_rate(command.rate)
+                self.shenyi = sync
+                self.revision = secrets.token_hex(16)
+                return dict(retried=0)
             if action != 'enable' and self.listener is None:
                 raise ValueError('请先开启监听')
             if action in ('retry', 'retry_all'):
@@ -170,7 +186,7 @@ class OMCenter:
                 sync.attach(sync.account(peer))
             enabled = action != 'disable'
             history = action == 'backfill'
-            self.store.set('shenyi_sync', dict(scope=sync.scope, enabled=enabled, backfill=history))
+            self.store.set('shenyi_sync', dict(scope=sync.scope, enabled=enabled, backfill=history, rate=sync.rate))
             await self._stop_listener()
             sync.source = replace(sync.source, backfill=history)
             sync.scan_at = sync.poll_at = 0

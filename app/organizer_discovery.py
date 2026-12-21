@@ -1,7 +1,7 @@
 """Source discovery only. The writer and receipt checks never reuse these listings."""
 import asyncio
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from posixpath import dirname, splitext
 
 from .cd2 import DriveError, Entry, cd2_read_lane
@@ -62,6 +62,7 @@ class DirectoryObservation:
     ambiguous: frozenset[str] = frozenset()
     skippable: frozenset = frozenset()
     fresh: bool = False
+    listing: list = field(default_factory=list, compare=False, repr=False)
 
     @staticmethod
     def conflicts(entries):
@@ -136,7 +137,7 @@ async def walk(drive, root, run=None, concurrency=1, *, before_listing=None, on_
     cursor = run.cursor if run and run.cursor else ScanCursor([root.path], {root.id})
     if index:
         cursor.ambiguous |= DirectoryObservation.conflicts(cursor.entries)
-        observation = DirectoryObservation(cursor.ambiguous)
+        observation = DirectoryObservation(cursor.ambiguous, listing=cursor.entries)
     if run:
         run.cursor = cursor
 
@@ -199,7 +200,7 @@ async def walk(drive, root, run=None, concurrency=1, *, before_listing=None, on_
                     continue
                 current_task = None
                 if index:
-                    observation = index.observe(directory, entries, previous, force_listing)
+                    observation = replace(index.observe(directory, entries, previous, force_listing), listing=entries)
                     cursor.ambiguous = observation.ambiguous
                 if not entries and on_empty is not None and directory != root.path:
                     on_empty(directory, cursor.pending_directory_ids.get(directory))
@@ -256,7 +257,7 @@ async def walk_targeted(drive, root, only_paths, run=None, failures=None, *, rep
             continue
         target_set = set(by_parent[directory])
         if observed:
-            observation = DirectoryObservation(DirectoryObservation.conflicts(entries), fresh=True)
+            observation = DirectoryObservation(DirectoryObservation.conflicts(entries), fresh=True, listing=entries)
         for entry in entries:
             if entry.path in target_set and video(entry):
                 yield (entry, observation) if observed else entry

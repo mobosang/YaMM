@@ -148,6 +148,7 @@ class IdentifiedCandidate:
     final_name: str
     category: str
     facts: dict
+    duplicate_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -2162,6 +2163,7 @@ class Organizer:
             lookup = None if mode == 'mp_wash' else TMDB(
                 self.http, config, rules, store=self.store, profile_id=profile_id,
                 run_id=run.id if run else None, preview=preview, pool=self.tmdb_pool,
+                cached_duration=self.cached_duration,
                 on_retry=(lambda message: self.note(run, message, 'warning')) if run else None)
             async with self.scan_drive(config, run, request_rate=self.request_rate(profile_id, config)) as read_drive:
                 # Keep archive snapshots on the writer side when directory reads overlap a move.
@@ -2374,6 +2376,14 @@ class Organizer:
                 self.log_result(run, row['id'])
             return True
 
+        last_listing = None
+
+        def observe_listing(observation):
+            nonlocal last_listing
+            if lookup and observation is not last_listing:
+                last_listing = observation
+                lookup.observe_listing(e for e in observation.listing if video(e) and not observation.conflicts_with(e))
+
         async def enqueue(entry, observation, *, backlog=False):
             state.check()
             if not backlog and not only_paths and not state.cursor.counted:
@@ -2382,8 +2392,7 @@ class Organizer:
             if conflicting(entry, observation):
                 return
             if entry.path not in pending:
-                if lookup:
-                    lookup.observe_filename(entry)
+                observe_listing(observation)
                 if ((entry.path, entry.fingerprint) in observation.skippable
                         and entry.path not in recovering and entry.path not in moving_paths):
                     state.history_skipped += 1
@@ -2638,6 +2647,7 @@ class Organizer:
                         if entry.path not in missing:
                             continue
                         missing.discard(entry.path)
+                        observe_listing(observation)
                         # Let the writer absorb one ready pair before adding more overlap.
                         if moves.qsize() >= window.limit:
                             await window.drain()
@@ -3318,6 +3328,14 @@ class Organizer:
         return seasons[0].path if seasons else candidates[0].path + '/' + basename(path)
 
     async def identify_candidate(self, lookup, rules, config, entry, *, refresh_identity=False):
+        if not refresh_identity and config.get('mode') != 'mp_wash':
+            hints = self.duplicate_paths(config, entry)
+            if hints:
+                # The writer will verify these under operation_lock before any decision.
+                return IdentifiedCandidate(Clues(), {}, '', '', '', {}, hints)
+        return await self._identify_media(lookup, rules, config, entry, refresh_identity=refresh_identity)
+
+    async def _identify_media(self, lookup, rules, config, entry, *, refresh_identity=False):
         facts = filename_quality(entry.name, rules)
         facts['file_size'] = entry.size
         if config.get('mode') == 'mp_wash':
@@ -3339,54 +3357,124 @@ class Organizer:
             relative, final_name, category = rules.destination(config['naming'], clues.kind, media, clues, entry.name, facts, config['rename'])
         return IdentifiedCandidate(clues, media, relative, final_name, category, facts)
 
-    async def _find_cross_dir_duplicate(self, drive, archive_root, folder_path, entry, incoming_fp):
-        """Check strm_items for an existing archived copy in another folder and verify it live on cloud."""
-        if not getattr(self, '_strm_om_hash_indexed', False):
+    def indexed_exports(self, entry):
+        """Local hints only. Match the partial index predicate even on a miss."""
+        fp = _trusted_sha1(entry.optical_hash)
+        if not fp or not fingerprint_sha1(*fp, entry.size):
+            return
+        keys = [json.dumps([fp[0], digest], separators=(sep, ':'))
+                for digest in (fp[1], fp[1].upper()) for sep in (', ', ',')]
+        rows = self.store.db.execute("""SELECT source,fingerprint,plan_id FROM strm_items
+            WHERE state='done' AND om_hash IS NOT NULL AND om_hash!=''
+              AND om_hash IN (?,?,?,?) LIMIT 32""", keys)
+        for path, raw, plan_id in rows:
             try:
-                self.store.db.execute(
-                    "CREATE INDEX IF NOT EXISTS strm_items_om_hash ON strm_items(om_hash) "
-                    "WHERE state='done' AND om_hash IS NOT NULL AND om_hash != ''"
-                )
-            except sqlite3.Error:
-                pass
-            self._strm_om_hash_indexed = True
-        prefix = archive_root.rstrip('/') + '/'
-        spaced = json.dumps([incoming_fp[0], incoming_fp[1]])
-        compact = json.dumps([incoming_fp[0], incoming_fp[1]], separators=(',', ':'))
-        try:
-            rows = self.store.db.execute(
-                "SELECT source, fingerprint FROM strm_items WHERE state='done' AND (om_hash=? OR om_hash=?) LIMIT 10",
-                (spaced, compact),
-            ).fetchall()
-        except sqlite3.Error:
+                revision = json.loads(raw)
+            except (TypeError, ValueError, RecursionError):
+                continue
+            if isinstance(revision, list) and len(revision) >= 2 and revision[1] == entry.size:
+                yield path, plan_id
+
+    def cached_duration(self, entry):
+        """Lazy AI context only. No remote calls, probe or playback reads."""
+        fp = _trusted_sha1(entry.optical_hash)
+        if not fp or not fingerprint_sha1(*fp, entry.size):
             return None
-        checked = 0
-        for row in rows:
-            candidate = row['source'] or ''
-            if not candidate or candidate == entry.path or not candidate.startswith(prefix):
+        try:
+            for path, plan_id in self.indexed_exports(entry):
+                row = self.store.db.execute("""SELECT probe_result FROM strm_items
+                    WHERE plan_id=? AND source=? AND probe_status='ready'""", (plan_id, path)).fetchone()
+                if row and row[0]:
+                    try:
+                        ticks = json.loads(row[0]).get('ticks')
+                    except (ValueError, TypeError, AttributeError, RecursionError):
+                        continue
+                    if type(ticks) is int and 0 < ticks < 2**63:
+                        return round(ticks / 10_000_000)
+            if self.om_cache:
+                raw = self.om_cache.lookup_mediainfo(*fp, entry.size)
+                if raw:
+                    source = json.loads(raw)[0]['MediaSourceInfo']
+                    ticks = source.get('RunTimeTicks')
+                    if source.get('Size') == entry.size and type(ticks) is int and 0 < ticks < 2**63:
+                        return round(ticks / 10_000_000)
+        except (sqlite3.Error, OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
+            return None
+
+    def duplicate_paths(self, config, entry):
+        if not entry.id:
+            return ()
+        prefix = config['archive'].rstrip('/') + '/'
+        paths = []
+        for path, _ in self.indexed_exports(entry):
+            if not path.startswith(prefix):
                 continue
-            if dirname(candidate) == folder_path:
+            if any(config.get(key) and overlaps(path, config[key]) for key in ('retired', 'processed_dir')):
                 continue
-            try:
-                fp = json.loads(row['fingerprint'] or '[]')
-            except (TypeError, ValueError):
+            if (path == entry.path or path in paths or '\\' in path
+                    or any(part in ('', '.', '..') for part in path[len(prefix):].split('/'))):
                 continue
-            if not (isinstance(fp, list) and len(fp) >= 2 and fp[1] == entry.size):
-                continue
-            checked += 1
-            if checked > 3:
+            paths.append(path)
+            if len(paths) == 3:
                 break
+        return tuple(paths)
+
+    @staticmethod
+    def duplicate_copy(entry, resident):
+        return (resident and video(resident) and entry.id and resident.id and resident.id != entry.id
+                and resident.path != entry.path and entry.size == resident.size
+                and same_trusted_sha1(resident, entry) is True)
+
+    def duplicate_plan(self, config, rules, entry, resident, children):
+        message = f'归档库已存在相同 SHA-1 文件：{resident.path}'
+        if not config['wash']:
+            raise Review(message)
+        destination = self.retirement_target(config, entry.path)
+        move = {'source': entry.path, 'destination': destination}
+        rule = config['quality']
+        return dict(title=entry.name, tmdb=None, incoming=asdict(entry), destination=destination,
+                    settings={k: config[k] for k in PLAN_SETTINGS}, retired=[move],
+                    steps=[dict(move, mode='recycle' if self.native_recycle(entry.path) else 'move',
+                                entry=asdict(entry), retire=True)],
+                    wash_rule=wash_rule_key(rule, rules.quality.get(rule)), wash_rejection='duplicate_sha1',
+                    duplicate_copy=asdict(resident),
+                    wash_basis={'folder': dirname(resident.path), 'videos': archive_video_key(children)},
+                    message='重复文件淘汰 · ' + message)
+
+    async def indexed_duplicate(self, drive, config, rules, entry, paths, fresh_dirs):
+        for path in paths:
             try:
-                live = await drive.stat(candidate)
-            except Exception:
-                continue
-            if live is not None and live.size == entry.size and _trusted_sha1(live.optical_hash) == incoming_fp:
-                return candidate[len(prefix):]
+                children = await self.fresh_children(drive, dirname(path), fresh_dirs)
+            except DriveError as exc:
+                if exc.operation == 'GetSubFiles' and exc.grpc_code == 'NOT_FOUND':
+                    continue
+                raise
+            resident = find_exact(children, basename(path))
+            if self.duplicate_copy(entry, resident) and resident.path == path:
+                return self.duplicate_plan(config, rules, entry, resident, children)
         return None
+
+    def verify_duplicate(self, plan, entries, current):
+        if plan.get('wash_rejection') != 'duplicate_sha1':
+            return
+        copy = plan.get('duplicate_copy')
+        if not copy or not current or same_trusted_sha1(current, plan['incoming']) is not True:
+            raise Review('重复文件指纹无法核实，保留源文件')
+        resident = find_exact(entries, basename(copy['path']))
+        if (not matches(resident, copy) or resident.path != copy['path']
+                or not self.duplicate_copy(current, resident) or self.active_deletion(resident.path)):
+            raise Review('归档副本已变化或正在清理，保留源文件')
 
     async def plan(self, drive, lookup, rules, config, entry, scope, *, identified=None, fresh_dirs=None):
         if identified is None:
             identified = await self.identify_candidate(lookup, rules, config, entry)
+        checked_hints = bool(identified.duplicate_paths)
+        if checked_hints:
+            duplicate = await self.indexed_duplicate(drive, config, rules, entry, identified.duplicate_paths,
+                                                     fresh_dirs if fresh_dirs is not None else {})
+            if duplicate:
+                return duplicate
+            identified = await self._identify_media(lookup, rules, config, entry)
         clues, media, facts = identified.clues, identified.media, identified.facts
         archive = config['archive']
         folder_path = await self.archive_path(drive, archive, identified.relative, clues)
@@ -3430,37 +3518,16 @@ class Organizer:
         if config['wash']:
             plan['wash_basis'] = {'folder': folder_path, 'videos': archive_video_key(children)}
         incoming_fp = _trusted_sha1(entry.optical_hash)
-        if incoming_fp and entry.size:
-            dup_label = None
-            dup_resident = next(
-                (r for r in filter(video, children)
-                 if r.path != entry.path and r.size == entry.size and _trusted_sha1(r.optical_hash) == incoming_fp),
-                None,
-            )
-            if dup_resident is not None:
-                dup_label = f'目标目录已存在相同 SHA-1 文件：{dup_resident.name}'
-            else:
-                cross_dup = await self._find_cross_dir_duplicate(drive, archive, folder_path, entry, incoming_fp)
-                if cross_dup is not None:
-                    dup_label = f'归档库其他目录已存在相同 SHA-1 文件：{cross_dup}'
-            if dup_label is not None:
-                if config['wash']:
-                    destination = self.retirement_target(config, entry.path)
-                    move = {'source': entry.path, 'destination': destination}
-                    return {
-                        **plan,
-                        'destination': destination,
-                        'retired': [move],
-                        'steps': [{
-                            **move,
-                            'mode': 'recycle' if self.native_recycle(entry.path) else 'move',
-                            'entry': plan['incoming'],
-                            'retire': True,
-                        }],
-                        'wash_rejection': 'duplicate_sha1',
-                        'message': f'重复文件淘汰 · {dup_label}',
-                    }
-                raise Review(dup_label)
+        if incoming_fp and fingerprint_sha1(*incoming_fp, entry.size):
+            for resident in children:
+                if self.duplicate_copy(entry, resident):
+                    return self.duplicate_plan(config, rules, entry, resident, children)
+            if not checked_hints:
+                paths = [p for p in self.duplicate_paths(config, entry) if dirname(p) != folder_path]
+                duplicate = await self.indexed_duplicate(drive, config, rules, entry, paths,
+                                                         fresh_dirs if fresh_dirs is not None else {})
+                if duplicate:
+                    return duplicate
         if config['wash'] and old:
             facts = self.wash_facts(entry, facts)
             plan['quality'] = facts
@@ -3613,6 +3680,8 @@ class Organizer:
         rule_id = config['quality']
         # Legacy accepted upgrades lack a rule hash. Replan untouched operations,
         # but never retire an old copy based on an unverifiable partial upgrade.
+        if plan.get('wash_rejection') == 'duplicate_sha1' and not plan.get('duplicate_copy'):
+            return False
         snapshot = plan.get('wash_rule') or plan.get('wash_rejection')
         return snapshot == wash_rule_key(rule_id, self.rules(config).quality.get(rule_id))
 
@@ -3762,6 +3831,8 @@ class Organizer:
                     or len(other['steps']) != 1 or other['steps'][0]['mode'] != 'recycle'
                     or other['steps'][0]['source'] != current.path):
                 break
+            if other.get('duplicate_copy') and same_trusted_sha1(current, move.entry) is not True:
+                break
             ids.add(current.id)
             batch.members.append((move, other))
 
@@ -3780,8 +3851,9 @@ class Organizer:
                 item = self.native_video(files, move.entry)
                 if folder != first_folder:
                     if folder not in verified:
-                        verified[folder] = archive_video_key(await ctx.write_drive.children(folder, refresh=True))
-                    if verified[folder] != basis['videos']:
+                        verified[folder] = await ctx.write_drive.children(folder, refresh=True)
+                    self.verify_duplicate(plan, verified[folder], move.entry)
+                    if archive_video_key(verified[folder]) != basis['videos']:
                         break
                 elif basis != batch.members[0][1]['wash_basis']:
                     break
@@ -3915,7 +3987,13 @@ class Organizer:
                 batch.context.state.check()
             if plan.get('wash_rejection'):
                 basis = plan['wash_basis']
-                if archive_video_key(await drive.children(basis['folder'], refresh=True)) != basis['videos']:
+                final = await drive.children(basis['folder'], refresh=True)
+                self.verify_duplicate(plan, final, current)
+                if batch:
+                    for move, other in batch.members[1:]:
+                        if other['wash_basis']['folder'] == basis['folder']:
+                            self.verify_duplicate(other, final, move.entry)
+                if archive_video_key(final) != basis['videos']:
                     raise Review('归档版本已变化，保留候选视频')
             if run:
                 run.check()
@@ -4254,6 +4332,9 @@ class Organizer:
                             raise Review('淘汰目录已存在同名文件')
                         if not matches(current, identity) or current.read_only or target is not None:
                             raise Review('源文件已经变化或目标名称被占用')
+                        if plan.get('wash_rejection') == 'duplicate_sha1':
+                            final = await drive.children(plan['wash_basis']['folder'], refresh=True)
+                            self.verify_duplicate(plan, final, current)
                         if plan.get('om_archive') and not step['retire'] and same_trusted_sha1(current, identity) is False:
                             raise Review('核对后源文件 SHA-1 已变化，文件可能已被替换')
                         if source == identity['path'] and current.modified != identity['modified']:
@@ -4374,7 +4455,7 @@ class Organizer:
                     strm_queue.handoff(db, profile_id, plan['destination'])
             if not incoming_retirement and lookup is not None and plan.get('tmdb'):
                 sfolder = series_directory(record['source'], config['source'])
-                lookup.record_confirmed_evidence(sfolder, jid, record['source'], plan.get('kind') or 'movie', plan['tmdb'])
+                lookup.record_confirmed_evidence(sfolder, jid, record['source'], plan.get('kind') or 'movie', plan['tmdb'], plan.get('destination', ''))
             if not incoming_retirement:
                 self.record_om_archive(plan, om_archive)
                 try:

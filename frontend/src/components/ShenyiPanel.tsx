@@ -24,6 +24,9 @@ interface Dashboard {
   enabled: boolean
   backfill: boolean
   cooldown: number
+  rate: number
+  effective_rate: number
+  throughput: number
   queue: null | {
     total: number
     counts: Record<string, number>
@@ -54,6 +57,7 @@ const reasons: Record<string, string> = {
   pending: "等待重试",
 }
 const actions = {
+  rate: "已调整同步速度",
   enable: "已开启监听", disable: "已关闭监听，队列已保留",
   backfill: "已启动历史补录", pause: "已暂停历史补录，新增监听继续",
   retry: "已重新排队", retry_all: "已重新排队",
@@ -74,12 +78,12 @@ export function ShenyiPanel({ refresh }: { refresh: number }) {
   const busy = posting || live.refreshing
   const data = live.data
 
-  async function act(action: keyof typeof actions, ticket?: string) {
+  async function act(action: keyof typeof actions, ticket?: string, rate?: number) {
     if (!data || busy || live.failed) return
     setPosting(true)
     try {
       const result = await api<{ retried: number }>(endpoint, {
-        method: "POST", body: JSON.stringify({ action, revision: data.revision, ticket }),
+        method: "POST", body: JSON.stringify({ action, revision: data.revision, ticket, rate }),
       })
       toast.success(actions[action] + (result.retried ? " · " + num(result.retried) + " 条" : ""))
       if (action === "retry_all") setPage(1)
@@ -104,6 +108,8 @@ export function ShenyiPanel({ refresh }: { refresh: number }) {
   const blocked = !data.mounts.strm || !data.mounts.cd2
   const disabled = busy || live.failed || !data.writable
   const canRetry = data.enabled && !disabled
+  const speed = data.throughput ?? 0
+  const minutes = speed > 0 ? Math.ceil(pending / (60 * speed)) : 0
   const state = !data.enabled ? "已关闭" : data.cooldown ? "等待限流恢复" : q?.issue ? "需检查" : "监听中"
   return <div className="flex min-w-0 flex-col gap-4 text-[13px]">
     {live.failed && <p role="alert" className="text-destructive">刷新失败，当前显示上次数据。</p>}
@@ -126,6 +132,23 @@ export function ShenyiPanel({ refresh }: { refresh: number }) {
       {!data.mounts.tidy && <p className="text-muted-foreground">未检测到 MediaTidy 任务库，挂载输出和 CD2 缓存后可用文件巡检。</p>}
       {q?.issue && <p role="alert" className="text-amber-700 dark:text-amber-300">{q.issue}</p>}
       {data.cooldown > 0 && <p role="status">远端冷却剩余约 {data.cooldown} 秒，重试仍遵守限流。</p>}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-3">
+        <div>
+          <label htmlFor="shenyi-rate" className="font-medium">同步速度上限</label>
+          <p className="mt-1 text-muted-foreground tabular-nums">
+            近 60 秒处理 {speed.toFixed(2)} 条/秒
+            {data.enabled && data.effective_rate < data.rate && ` · 限流降至 ${data.effective_rate} 条/秒`}
+            {data.backfill && pending > 0 && speed > 0 && !data.cooldown &&
+              ` · 已发现队列预计还需 ${num(minutes)} 分钟${q?.scanning ? "（仍在巡检）" : ""}`}
+          </p>
+        </div>
+        <select id="shenyi-rate" className="rounded-lg border bg-background px-3 py-2"
+          disabled={disabled} value={data.rate ?? 8}
+          onChange={event => act("rate", undefined, Number(event.target.value))}>
+          {[1, 5, 8, 10, 15].map(rate =>
+            <option key={rate} value={rate}>{rate} 条/秒{rate === 8 ? "（默认）" : ""}</option>)}
+        </select>
+      </div>
       <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-3">
         <div>
           <h3 className="flex items-center gap-2 font-medium"><History className="size-4" />历史补录

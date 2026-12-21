@@ -224,6 +224,8 @@ class Store(NameMemory):
             if name not in strm_columns:
                 default = "'{}'" if name == 'subtitle_state' else "''"
                 self.db.execute(f"ALTER TABLE strm_items ADD COLUMN {name} TEXT NOT NULL DEFAULT {default}")
+        self.db.execute("""CREATE INDEX IF NOT EXISTS strm_items_om_hash ON strm_items(om_hash)
+            WHERE state='done' AND om_hash IS NOT NULL AND om_hash!=''""")
         if 'media_kind' not in {row[1] for row in self.db.execute('PRAGMA table_info(strm_onemedia_reads)')}:
             self.db.execute("ALTER TABLE strm_onemedia_reads ADD COLUMN media_kind TEXT NOT NULL DEFAULT ''")
         if 'plan_id' not in {row[1] for row in self.db.execute('PRAGMA table_info(strm_onemedia_reads)')}:

@@ -626,6 +626,8 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(json.loads(messages[1]['content']), {
                     'filename': filename, 'directory': folder, 'parent': '待整理',
                     'relative_path': f'{folder}/{filename}',
+                    'normalized_path': ['Y ǒu 伱 白勺 Liàn 哥欠 第3季', 'S03E05 1080p'],
+                    'size_bytes': 9000,
                 })
                 for clue in ('白勺→的', '缺首字母', '🐷→猪→主', '完结季只表示进度'):
                     self.assertIn(clue, messages[0]['content'])
@@ -924,6 +926,104 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         cloud.delete_cleanup_targets = AsyncMock(side_effect=recycle)
         cloud.task = AsyncMock(return_value=True)
         return cloud
+
+    def test_fansub_underscore_episode(self):
+        for n in (79, 140, 143):
+            clues = parse_name(f'[HuangSubs]Perfect World_{n:03} [1080p AVC AAC]')
+            self.assertEqual((clues.title, clues.season, clues.episodes), ('Perfect World', 1, (n,)))
+        for stem in ('电影_2021', 'Film_1080', 'Movie_2', 'Video_265 [1080p]', '[Group]Movie_720 [1080p]'):
+            self.assertFalse(parse_name(stem).episodes, stem)
+
+    def duplicate_pair(self):
+        incoming = SOURCE + '/[HuangSubs]Perfect World_140 [1080p AVC AAC].mkv'
+        resident = ARCHIVE + '/完美世界 - S01E140.mkv'
+        digest = (3, 'a' * 40)
+        for path, fid in ((incoming, 'new'), (resident, 'old')):
+            self.drive.entries[path] = Entry(path, fid, size=9000, modified='stamp', optical_hash=digest)
+        self.store.execute("""INSERT INTO strm_items(plan_id,source,fingerprint,state,updated,om_hash)
+            VALUES(1,?,?,'done',0,?)""", (resident, json.dumps(['old', 9000, 'stamp']), json.dumps(digest)))
+        return incoming, resident
+
+    def test_duration_only_from_matching_cached_fingerprint(self):
+        incoming, resident = self.duplicate_pair()
+        self.store.execute("UPDATE strm_items SET probe_result=?,probe_status='ready' WHERE source=?",
+                           (json.dumps({'ticks': 12818150000}), resident))
+        entry = self.drive.entries[incoming]
+        self.assertEqual(self.scan.cached_duration(entry), 1282)
+        self.assertIsNone(self.scan.cached_duration(replace(entry, size=9001)))
+        self.assertIsNone(self.scan.cached_duration(replace(entry, optical_hash=(2, 'a'*40))))
+
+    def test_invalid_probe_falls_through_to_local_om(self):
+        incoming, _ = self.duplicate_pair()
+        self.store.execute("UPDATE strm_items SET probe_result='{',probe_status='ready'")
+        with patch.object(self.scan, 'om_cache') as cache:
+            cache.lookup_mediainfo.return_value = json.dumps([
+                {'MediaSourceInfo': {'Size': 9000, 'RunTimeTicks': 1200000000}}])
+            self.assertEqual(self.scan.cached_duration(self.drive.entries[incoming]), 120)
+
+    def test_invalid_probe_does_not_hide_next_matching_export(self):
+        incoming, resident = self.duplicate_pair()
+        self.store.execute("UPDATE strm_items SET probe_result='[]',probe_status='ready'")
+        self.store.execute("""INSERT INTO strm_items(plan_id,source,fingerprint,state,updated,om_hash,probe_status,probe_result)
+            SELECT plan_id,source||'.other',fingerprint,state,updated,om_hash,'ready',? FROM strm_items WHERE source=?""",
+                           (json.dumps({'ticks': 1200000000}), resident))
+        with patch.object(self.scan, 'indexed_exports', return_value=[(resident, 1), (resident+'.other', 1)]):
+            self.assertEqual(self.scan.cached_duration(self.drive.entries[incoming]), 120)
+
+    async def test_stale_hint_checked_once_per_plan(self):
+        incoming, resident = self.duplicate_pair()
+        movie = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        self.drive.entries[movie] = replace(self.drive.entries.pop(incoming), path=movie)
+        self.drive.entries.pop(resident)
+        with (patch.object(self.scan, 'indexed_duplicate', wraps=self.scan.indexed_duplicate) as check,
+              patch.object(self.scan, 'plan', wraps=self.scan.plan) as plan):
+            await self.stabilize()
+        self.assertEqual(self.scan.status()['items'][0]['state'], 'done')
+        self.assertGreater(plan.await_count, 0)
+        self.assertEqual(check.await_count, plan.await_count)
+
+    async def test_duplicate_wash_disabled_keeps_source(self):
+        incoming, resident = self.duplicate_pair()
+        self.scan.save({'wash': False})
+        await self.stabilize()
+        self.assertEqual(self.scan.status()['items'][0]['state'], 'review')
+        self.assertIn(incoming, self.drive.entries)
+        self.assertIn(resident, self.drive.entries)
+        self.assertFalse(self.tmdb_calls)
+
+    async def test_duplicate_before_recognition(self):
+        cloud = self.native_cloud()
+        incoming, resident = self.duplicate_pair()
+        with patch.object(TMDB, 'recognize', side_effect=Review('unexpected recognition')) as recognize:
+            await self.stabilize()
+        recognize.assert_not_awaited()
+        self.assertEqual(self.scan.status()['items'][0]['state'], 'retired')
+        cloud.delete_cleanup_targets.assert_awaited_once_with(['new'], expected_owner='owner')
+        self.assertIn(resident, self.drive.entries)
+        self.assertNotIn(incoming, self.drive.entries)
+
+    async def test_duplicate_rechecks_archive_hash_after_native_listing(self):
+        cloud = self.native_cloud()
+        incoming, resident = self.duplicate_pair()
+        listing = cloud.pages.side_effect
+        async def changed(*args):
+            self.drive.entries[resident] = replace(self.drive.entries[resident], optical_hash=(3, 'b'*40))
+            return await listing(*args)
+        cloud.pages.side_effect = changed
+        await self.stabilize()
+        cloud.pages.assert_awaited()
+        cloud.delete_cleanup_targets.assert_not_awaited()
+        self.assertIn(incoming, self.drive.entries)
+
+    async def test_stale_duplicate_hint_falls_back_to_recognition(self):
+        cloud = self.native_cloud()
+        incoming, resident = self.duplicate_pair()
+        self.drive.entries[resident] = replace(self.drive.entries[resident], optical_hash=(2, 'a'*40))
+        with patch.object(TMDB, 'recognize', side_effect=Review('normal recognition')) as recognize:
+            await self.stabilize()
+        recognize.assert_awaited_once()
+        cloud.delete_cleanup_targets.assert_not_awaited()
+        self.assertIn(incoming, self.drive.entries)
 
     async def test_native_upgrade_recycles_only_old_and_matched_subtitle(self):
         cloud = self.native_cloud()

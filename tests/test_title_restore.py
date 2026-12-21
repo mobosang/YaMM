@@ -62,6 +62,93 @@ class TitleRestoreTests(unittest.IsolatedAsyncioTestCase):
     async def identify(self, path):
         return await self.lookup.recognize(Entry(ROOT + '/' + path, path))
 
+    async def test_underscore_episodes_reuse_verified_title_and_select_nearby_names(self):
+        folder = '目录·一/国漫_全集/Perfect·World'
+        def name(n):
+            return f'[HuangSubs]Perfect World_{n:03} [1080p AVC AAC].mkv'
+        for n in range(1, 13):
+            self.lookup.observe_filename(Entry(f'{ROOT}/{folder}/{name(n)}', str(n)))
+        self.lookup.cached_duration = lambda file: 1282
+        for n in (8, 9):
+            clues, _ = await self.identify(folder + '/' + name(n))
+            self.assertEqual(clues.episodes, (n,))
+        self.assertEqual(len(self.ai), 1)
+        info = self.ai[0]
+        self.assertEqual(info['duration_seconds'], 1282)
+        self.assertEqual(info['normalized_path'][:3], ['目录 一', '国漫 全集', 'Perfect World'])
+        self.assertEqual(info['sibling_files'], [name(i) for i in (7, 9, 6, 10)])
+
+    def inventory(self, numbers, prefix='谜剧'):
+        entries = [Entry(f'{ROOT}/谜剧国语版/{prefix} {n:04}.mkv', str(n), size=1000*n) for n in numbers]
+        self.lookup.observe_listing(entries)
+        return entries
+
+    async def test_listing_statistics_lazy_bounded_and_independent_of_season(self):
+        files = self.inventory([1, 2, 4, 5, 6, 7, 8, 9, 10, 11])
+        calls = []
+        def duration(file):
+            calls.append(file.name)
+            return 1200 if file.size < 8000 else None
+        self.lookup.cached_duration = duration
+        self.first.update(season=1, episodes=[1])
+        await self.lookup.recognize(files[0])
+        payload = self.ai[0]
+        stats = payload['directory_stats']
+        self.assertEqual(payload['size_bytes'], 1000)
+        self.assertEqual(stats['video_count'], 10)
+        self.assertEqual(stats['size_bytes']['median'], 6500)
+        self.assertEqual(stats['duration_seconds']['median'], 1200)
+        self.assertEqual(stats['possible_episode_numbers'], dict(first=1, last=11, gaps=1, distinct=10))
+        self.assertTrue(stats['common_prefix'].startswith('谜剧'))
+        self.assertLessEqual(len(calls), 9)
+
+    async def test_bare_numbers_need_two_confirmations_and_each_episode_checked(self):
+        files = self.inventory(range(1, 14))
+        for n in (1, 2, 3):
+            self.first.update(season=1, episodes=[n])
+            clues, _ = await self.lookup.recognize(files[n-1])
+            self.assertEqual(clues.episodes, (n,))
+        self.assertEqual(len(self.ai), 2)
+        with self.assertRaisesRegex(Review, '季集在 TMDB'):
+            await self.lookup.recognize(files[-1])
+        self.assertEqual(len(self.ai), 2)
+
+    async def test_bare_numbers_history_reuse_and_mixed_folder_veto(self):
+        files = self.inventory([3, 4])
+        def archived(n, fid):
+            self.store.execute("""INSERT INTO organizer_files(scope,source,profile_id,file_id,size,modified,
+                state,destination,plan,cursor,message,created,updated)
+                VALUES ('s',?,1,?,100,'1','done',?,?,1,'ok',1,1)""",
+                (f'{ROOT}/谜剧国语版/谜剧 {n:04}.mkv', str(n), f'/archive/剧 - S01E{n:02}.mkv',
+                 json.dumps({'kind':'tv','tmdb':fid})))
+        archived(1, 87007)
+        archived(2, 87007)
+        clues, _ = await self.lookup.recognize(files[0])
+        self.assertEqual((clues.tmdb, clues.episodes), (87007, (3,)))
+        self.assertFalse(self.ai)
+        archived(9, 123)
+        self.first.update(season=1, episodes=[4])
+        await self.lookup.recognize(files[1])
+        self.assertEqual(len(self.ai), 1)
+
+    def test_same_anchor_in_history_and_scan_counts_once(self):
+        files = self.inventory([1, 2])
+        listing = self.lookup.listings[ROOT + '/谜剧国语版']
+        for history in (True, False):
+            listing.confirm(files[0].name, 87007, 1, (1,), history=history)
+        self.assertIsNone(listing.infer(files[1]))
+
+    async def test_bare_numbers_gap_and_multi_episode_do_not_propagate(self):
+        files = self.inventory([1, 2, 4, 5])
+        for file, episodes in zip(files, ([1], [2], [4, 5], [5])):
+            self.first.update(season=1, episodes=episodes)
+            await self.lookup.recognize(file)
+        self.assertEqual(len(self.ai), 4)
+        self.lookup.observe_listing(files[-1:])
+        self.first.update(season=1, episodes=[5])
+        await self.lookup.recognize(files[-1])
+        self.assertNotIn('directory_stats', self.ai[-1])
+
     async def test_nested_seasons_share_one_title_but_verify_each_episode(self):
         self.transfer()
         paths = [SHOW + '/1-6季/S01 4K/S01E12.4K.mp4', SHOW + '/1-6季/S06 4K/S06E02.4K.mp4',

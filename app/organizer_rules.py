@@ -232,6 +232,27 @@ def _extract_title_year(raw):
     return title, en_title, year
 
 
+def recognition_text(value):
+    """Keep the original available for structural tags, aliases and filesystem use."""
+    return re.sub(r'[\W_]+', ' ', unicodedata.normalize('NFKC', value)).strip()
+
+
+def fansub_number(stem):
+    # A bare trailing number may be part of a movie title. Require both a
+    # release group and a separate quality block before interpreting it.
+    group = LEADING_TAGS.match(stem)
+    if not group or not INLINE_TECH_BRACKETS.search(stem, group.end()):
+        return None
+    clean = _deobfuscate_title(stem)
+    match = re.fullmatch(r'(.+?)_([0-9]{2,3})(?:v\d)?', clean, re.I)
+    if not match or not recognition_text(match[1]) or EXTRA_TITLE.search(clean):
+        return None
+    number = int(match[2])
+    if number in (0, 264, 265, 480, 720):
+        return None
+    return match[1], number
+
+
 def parse_name(stem, parent='', ancestor=''):
     stem = unicodedata.normalize('NFKC', stem)
     parent = unicodedata.normalize('NFKC', parent)
@@ -290,7 +311,14 @@ def parse_name(stem, parent='', ancestor=''):
             season = _season_from(parent) or _season_from(ancestor) or 1
             episodes = (ep_num,)
 
-    title, en_title, year = _extract_title_year(stem)
+    title_stem = stem
+    if not episodes and not sp:
+        release = fansub_number(clean)
+        if release:
+            title_stem, number = release
+            season = _season_from(parent) or _season_from(ancestor) or 1
+            episodes = (number,)
+    title, en_title, year = _extract_title_year(title_stem)
     # Preserve glued-year full title (e.g. 请回答1994 / 神奇女侠1984) as a fallback alternative.
     if title and year and GLUED_CJK_YEAR.search(clean_no_prefix):
         glued_full = f'{title}{year}'

@@ -130,6 +130,7 @@ class OMRemote:
         # Keep service-wide and per-operation backoffs separate. A depleted
         # lookup quota must not stop imports or the background publisher.
         self.limited_until = {}
+        self.throttle_epoch = 0
         self.limit_key = hashlib.sha256((self.peer + ':' + token).encode()).hexdigest()
         cache.db.execute('''CREATE TABLE IF NOT EXISTS om_remote_limits (
             account TEXT NOT NULL, scope TEXT NOT NULL, due REAL NOT NULL,
@@ -171,6 +172,8 @@ class OMRemote:
         if deadline <= self.limited_until.get(scope, 0):
             return
         self.limited_until[scope] = deadline
+        if scope in ('global', 'lookup', 'upload'):
+            self.throttle_epoch += 1
         # Preserve longer waits (including the midnight reset) on restart.
         with self.cache.db as db:
             db.execute('''INSERT INTO om_remote_limits(account,scope,due) VALUES(?,?,?)
@@ -179,7 +182,7 @@ class OMRemote:
         log.info('OM %s limited, retry after %ds', scope, seconds)
 
     async def request(self, method, path, **kwargs):
-        if path.startswith('assets/') or path == 'media':
+        if path.startswith('assets/') or path in ('media', 'identity'):
             scope = 'download' if method == 'GET' else 'upload'
         else:
             scope = 'lookup' if method == 'GET' else 'publish'
@@ -205,7 +208,7 @@ class OMRemote:
                     raise
         raise RateLimited
 
-    async def _request(self, scope, method, path, *, limit=MAX_RECORD, **kwargs):
+    async def _request(self, scope, method, path, *, limit=MAX_RECORD, identity_hint=False, **kwargs):
         if self.client.is_closed:
             raise ValueError('OM connection changed')
         if method in ('PUT', 'POST') and not self.writable:
@@ -213,12 +216,16 @@ class OMRemote:
         headers = {'Authorization': 'Bearer ' + self.token}
         if path == 'lookup':
             headers['X-OM-Media'] = '1'
+            if identity_hint:
+                headers['X-OM-Identity'] = '1'
         async with self.client.stream(method, path, headers=headers, **kwargs) as response:
             if response.status_code == 429:
                 if response.headers.get('X-OM-Limit-Scope') == 'global':
                     scope = 'global'
                 self._throttle(scope, retry_seconds(response.headers.get('Retry-After')))
                 raise RateLimited
+            if method == 'PUT' and path == 'identity' and response.status_code == 400:
+                return 400, None
             if method == 'PUT' and response.status_code in (204, 409, 412):
                 return response.status_code, None
             if method == 'POST' and response.status_code in (400, 401, 403, 404, 405, 409, 413, 415, 422):
@@ -378,6 +385,37 @@ class OMRemote:
             if self.cache.primary_media(fp) or not om_media.insert(self.cache.db, fp, clean):
                 return 'protected'
             return 'uploaded'
+        except (RateLimited, *REMOTE_ERRORS):
+            return 'retry'
+
+    async def sync_identity(self, fp, data, hint, recheck):
+        """Separate, opt-in miss grant. Never publish an archive or upload an asset."""
+        if not self.writable or self.cache.remote is not self or fp[0] != 2 or not fingerprint_sha1(*fp):
+            return 'retry'
+        if set(hint) != {'title', 'identity'} or set(hint['identity']) != {'media_type', 'tmdb_id', 'season', 'episodes'}:
+            return 'conflict'
+        params = dict(hash_type=fp[0], sha1=fp[1], size=fp[2])
+        payload = dict(hint, media_digest=hashlib.sha256(data).hexdigest())
+        try:
+            _, raw = await self.request('GET', 'lookup', params=params, identity_hint=True)
+            reply = json.loads(raw, object_pairs_hook=om_media.unique_object)
+            if not isinstance(reply, dict) or 'resource' not in reply:
+                return 'retry'
+            if reply['resource'] is not None or self.cache.primary_media(fp):
+                return 'protected'
+            if reply.get('media_digest') != payload['media_digest']:
+                return 'conflict'
+            if 'identity_hint' not in reply:
+                return 'retry'
+            if reply['identity_hint'] is not None:
+                return 'existing' if reply['identity_hint'] == payload else 'conflict'
+            if set(reply) != {'resource', 'identity_hint', 'media_digest'}:
+                return 'retry'
+            await asyncio.to_thread(recheck)
+            if self.cache.remote is not self or self.cache.primary_media(fp):
+                return 'retry'
+            code, _ = await self.request('PUT', 'identity', params=params, json=payload)
+            return {204: 'uploaded', 400: 'conflict', 409: 'conflict'}.get(code, 'retry')
         except (RateLimited, *REMOTE_ERRORS):
             return 'retry'
 

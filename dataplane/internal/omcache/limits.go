@@ -234,7 +234,8 @@ func (w *observedResponse) Write(p []byte) (int, error) {
 
 func (s *Store) observe(w http.ResponseWriter, r *http.Request, c clientInfo, op string, serve http.HandlerFunc) {
 	var resource string
-	if op == lookupOp || r.URL.Path == "/api/om-cache/media" {
+	supplement := r.URL.Path == "/api/om-cache/media" || r.URL.Path == "/api/om-cache/identity"
+	if op == lookupOp || supplement {
 		parse := queryFingerprint
 		if r.URL.Path == "/api/om-cache/compat/ff" {
 			parse = ffFingerprint
@@ -263,7 +264,7 @@ func (s *Store) observe(w http.ResponseWriter, r *http.Request, c clientInfo, op
 	}
 	start := s.now()
 	admission := op
-	if op == uploadOp && r.URL.Path == "/api/om-cache/media" {
+	if op == uploadOp && supplement {
 		admission = mediaWriteOp
 	}
 	u, limit, err := s.admit(r.Context(), c, admission)

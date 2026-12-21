@@ -42,6 +42,25 @@ class ShenyiManagementTests(unittest.IsolatedAsyncioTestCase):
         return await self.center.shenyi_action(ShenyiAction(
             action=action, revision=self.center.revision, **kwargs))
 
+    async def test_change_rate_keeps_cursor_and_listener(self):
+        await self.action('enable')
+        await self.action('backfill')
+        state = await self.center.shenyi_dashboard()
+        self.assertEqual(state['rate'], 8)
+        listener = self.center.listener
+        await self.action('rate', rate=10)
+        self.assertIs(self.center.listener, listener)
+        with self.assertRaises(ValueError):
+            await self.center.shenyi_action(ShenyiAction(action='rate', rate=1, revision=state['revision']))
+        for invalid in (0, 4, 16, True, '5', None):
+            with self.assertRaises(ValueError):
+                await self.action('rate', rate=invalid)
+        await self.center.close()
+        self.center.start()
+        state = await self.center.shenyi_dashboard()
+        self.assertTrue(state['backfill'])
+        self.assertEqual(state['rate'], 10)
+
     async def test_enable_pause_restore_and_disable(self):
         self.assertFalse((await self.center.shenyi_dashboard())['enabled'])
         await self.action('enable')
@@ -91,10 +110,12 @@ class ShenyiManagementTests(unittest.IsolatedAsyncioTestCase):
             for i, (status, detail) in enumerate(rows):
                 ticket = f'{i:032x}' if i >= 7 else None
                 db.execute("""INSERT INTO shenyi_jobs
+                    (scope,path,stamp,live,event_id,status,attempts,due,detail,ticket)
                     VALUES(?,?,'',?,42,?,3,?,?,?)""",
                     ('account', f'secret/episode{i}.strm', int(i != 8), status,
                      time.time()+120 if i == 7 else 0, detail, ticket))
-            db.execute("""INSERT INTO shenyi_jobs VALUES('other','hidden.strm','',1,0,'invalid',3,0,'invalid','x')""")
+            db.execute("""INSERT INTO shenyi_jobs(scope,path,stamp,live,event_id,status,attempts,due,detail,ticket)
+                VALUES('other','hidden.strm','',1,0,'invalid',3,0,'invalid','x')""")
         stats = dashboard(sync, 1)
         self.assertEqual((stats['total'], stats['local_hits'], stats['remote_hits'], stats['protected']),
                          (18, 1, 2, 1))

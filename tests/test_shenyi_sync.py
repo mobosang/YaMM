@@ -132,6 +132,101 @@ class ShenyiTests(unittest.IsolatedAsyncioTestCase):
         await self.sync.step()
         self.assertEqual(self.job()[0], 'uploaded')
 
+    async def make_batch(self, duplicate=False):
+        self.sync.source = replace(self.source, backfill=True)
+        await self.sync.step()
+        jobs = []
+        for i in range(5):
+            name = f'{i}.mkv'
+            digest = 'a' * 40 if duplicate else str(i+1)*40
+            with self.cd2:
+                self.cd2.execute("INSERT INTO files VALUES(1,?,'115open',4,9000,?)",
+                                 (name, json.dumps({'Sha1': digest})))
+            (self.source.root / f'{i}.strm').write_text(PARENT+'/'+name, encoding='utf8')
+            (self.source.root / f'{i}-mediainfo.json').write_bytes(encoded(sample()))
+            jobs.append((f'{i}.strm', '', int(i == 4), 0))
+        with self.cache.db:
+            self.sync.enqueue(jobs)
+
+    async def test_identity_turn_at_low_rate_and_after_throttle(self):
+        await self.make_batch()
+        with self.cache.db:
+            self.cache.db.execute("UPDATE shenyi_jobs SET status='uploaded' WHERE live=1")
+        for rate in (1, 2, 3):
+            self.sync.effective_rate = rate
+            self.sync.media_batches = 3
+            self.sync.last_start = 0
+            with patch.object(self.sync, '_identity') as hint, patch.object(self.sync, '_process') as media:
+                await self.sync.step()
+                hint.assert_awaited_once()
+                media.assert_not_awaited()
+                self.assertEqual(self.sync.media_batches, 0)
+
+    async def test_missing_tidy_preserves_hint_until_remount(self):
+        await self.make_batch()
+        with self.cache.db:
+            self.cache.db.execute("UPDATE shenyi_jobs SET status='uploaded'")
+        mounted = self.sync.source
+        self.sync.source = replace(mounted, tidy=mounted.tidy.with_name('absent.db'))
+        with patch.object(Source, 'candidates', side_effect=AssertionError('unexpected read')):
+            await self.sync.step()
+        self.assertEqual(self.cache.db.execute("SELECT sum(hint_attempts) FROM shenyi_jobs").fetchone()[0], 0)
+        self.sync.source = mounted
+        with patch.object(self.sync, '_identity') as hint:
+            await self.sync.step()
+            self.assertGreater(hint.await_count, 0)
+
+    async def test_bounded_priority_and_pacing(self):
+        await self.make_batch()
+        starts = []
+        ready = asyncio.Event()
+        async def upload(fp, data):
+            starts.append((fp[1][0], time.monotonic()))
+            if len(starts) == 4:
+                ready.set()
+            await asyncio.wait_for(ready.wait(), 4)
+            return 'uploaded'
+        with patch.object(self.peer, 'sync_shenyi', upload):
+            await asyncio.gather(self.sync.step(), self.sync.step())
+        self.assertEqual([k for k, _ in starts], list('51234'))
+        self.assertGreaterEqual(starts[-1][1] - starts[0][1], .47)
+        self.assertGreater(self.sync.throughput(), 0)
+
+    async def test_batch_dedup_and_cancellation_resume(self):
+        await self.make_batch(duplicate=True)
+        entered = asyncio.Event()
+        async def blocked(*args):
+            entered.set()
+            await asyncio.sleep(60)
+        with patch.object(self.peer, 'sync_shenyi', blocked):
+            task = asyncio.create_task(self.sync.step())
+            await asyncio.wait_for(entered.wait(), 3)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.sync.refresh()
+        self.assertEqual(self.sync.counts, {'pending': 5})
+        restarted = ShenyiSync(self.cache, self.sync.source)
+        for _ in range(5):
+            await restarted.step()
+        restarted.refresh()
+        self.assertEqual(restarted.counts, {'uploaded': 1, 'duplicate': 4})
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_batch_retry_after_blocks_remaining_starts(self):
+        await self.make_batch()
+        async def throttle(*args):
+            self.peer._throttle('upload', 60)
+            return 'retry'
+        with patch.object(self.peer, 'sync_shenyi', throttle):
+            await self.sync.step()
+        self.assertEqual(self.cache.db.execute('SELECT sum(attempts) FROM shenyi_jobs').fetchone()[0], 1)
+        self.assertEqual(self.sync.effective_rate, 4)
+        self.peer.limited_until.clear()
+        self.sync.recover_at = time.monotonic() - 1
+        self.sync.adapt(self.peer)
+        self.assertEqual(self.sync.effective_rate, 5)
+
     async def test_live_done_and_restart(self):
         await self.sync.step()
         self.emit()

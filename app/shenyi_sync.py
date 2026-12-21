@@ -1,13 +1,18 @@
 """Low-priority MediaTidy export listener. Queue contains local paths, never media bytes."""
 import asyncio
+from collections import deque
 import hashlib
 import logging
 import sqlite3
 import time
+from functools import partial
 
+from . import shenyi_identity
 from .shenyi_source import Source, Unmatched
 
 log = logging.getLogger(__name__)
+DEFAULT_RATE = 8
+MAX_CONCURRENT = 4
 
 
 class ShenyiSync:
@@ -22,6 +27,33 @@ class ShenyiSync:
         self.seen = set()
         self.last_poll = self.last_scan = None
         self.scanned = 0
+        self.rate = self.effective_rate = DEFAULT_RATE
+        self.last_start = self.recover_at = 0
+        self.throttle_epoch = 0
+        self.completed = deque(maxlen=1024)
+        self.started = time.monotonic()
+        self.dispatch = asyncio.Lock()
+        self.media_batches = 0
+
+    def set_rate(self, rate):
+        self.rate = rate
+        self.effective_rate = min(rate, self.effective_rate) if self.recover_at else rate
+
+    def throughput(self):
+        now = time.monotonic()
+        while self.completed and self.completed[0] <= now - 60:
+            self.completed.popleft()
+        return round(len(self.completed) / min(60, max(1, now - self.started)), 2)
+
+    def adapt(self, peer):
+        now = time.monotonic()
+        if peer.throttle_epoch != self.throttle_epoch:
+            self.throttle_epoch = peer.throttle_epoch
+            self.effective_rate = max(1, self.effective_rate // 2)
+            self.recover_at = now + peer.limited_for('lookup', 'upload') + 30
+        elif self.recover_at and now >= self.recover_at:
+            self.effective_rate = min(self.rate, self.effective_rate + 1)
+            self.recover_at = now + 30 if self.effective_rate < self.rate else 0
 
     def account(self, peer):
         return hashlib.sha256((peer.limit_key + str(self.source.root)).encode()).hexdigest()
@@ -40,6 +72,13 @@ class ShenyiSync:
                 WHERE status='pending' ''')
             db.execute('CREATE INDEX IF NOT EXISTS shenyi_counts ON shenyi_jobs(scope,status)')
             columns = {r[1] for r in db.execute('PRAGMA table_info(shenyi_jobs)')}
+            for name, spec in [('hint_status', "TEXT NOT NULL DEFAULT 'pending'"),
+                               ('hint_due', 'REAL NOT NULL DEFAULT 0'),
+                               ('hint_attempts', 'INTEGER NOT NULL DEFAULT 0')]:
+                if name not in columns:
+                    db.execute(f'ALTER TABLE shenyi_jobs ADD COLUMN {name} {spec}')
+            db.execute("""CREATE INDEX IF NOT EXISTS shenyi_hint_due ON shenyi_jobs(scope,live DESC,hint_due,path)
+                WHERE hint_status='pending' AND status IN ('uploaded','existing','duplicate')""")
             if 'detail' not in columns:
                 db.execute("ALTER TABLE shenyi_jobs ADD COLUMN detail TEXT NOT NULL DEFAULT ''")
             if 'ticket' not in columns:
@@ -65,6 +104,7 @@ class ShenyiSync:
         self.cache.db.executemany("""INSERT INTO shenyi_jobs(scope,path,stamp,live,event_id,status,attempts,due)
             VALUES(?,?,?,?,?,'pending',0,0)
             ON CONFLICT(scope,path) DO UPDATE SET stamp=excluded.stamp,
+                hint_status='pending',hint_due=0,hint_attempts=0,
                 live=excluded.live,event_id=excluded.event_id,status='pending',attempts=0,due=0,detail='',ticket=NULL
             WHERE excluded.stamp='' OR shenyi_jobs.status='historical' OR
                 (excluded.stamp!=shenyi_jobs.stamp AND
@@ -115,6 +155,10 @@ class ShenyiSync:
                     self.enqueue((path, version, int(mtime >= self.since), 0) for path, version, mtime in page)
 
     async def step(self):
+        async with self.dispatch:
+            return await self._batch()
+
+    async def _batch(self):
         peer = self.cache.remote
         if not peer or not peer.writable:
             self.issue = '需要可写的远程 OM 连接'
@@ -124,20 +168,98 @@ class ShenyiSync:
             self.attach(scope)
         now = time.time()
         await self.discover(now)
+        self.adapt(peer)
         if (peer is not self.cache.remote or peer.retry_at > time.monotonic()
                 or peer.limited_for('lookup', 'upload')):
             return
         db = self.cache.db
-        row = db.execute("""SELECT path,stamp,attempts,event_id FROM shenyi_jobs
+        batch_size = min(MAX_CONCURRENT, self.effective_rate)
+        rows = db.execute("""SELECT path,stamp,attempts,event_id FROM shenyi_jobs
             WHERE scope=? AND status='pending' AND live>=? AND due<=?
-            ORDER BY live DESC,due,path LIMIT 1""",
-                         (scope, int(not self.source.backfill), now)).fetchone()
-        if not row:
+            ORDER BY live DESC,due,path LIMIT ?""",
+                          (scope, int(not self.source.backfill), now, batch_size)).fetchall()
+        # Share the same dispatch clock and account. Give older successful
+        # exports a separate checkpoint without replaying their media upload.
+        hints = False
+        hint_turn = not rows or (self.media_batches >= 3 and len(rows) == batch_size and not db.execute(
+                "SELECT 1 FROM shenyi_jobs WHERE scope=? AND live=1 AND status='pending' AND due<=? LIMIT 1",
+                (scope, now)).fetchone())
+        if hint_turn and self.source.tidy_available():
+            pending = db.execute("""SELECT path,stamp,hint_attempts,event_id FROM shenyi_jobs
+                WHERE scope=? AND hint_status='pending' AND status IN ('uploaded','existing','duplicate')
+                AND live>=? AND hint_due<=? ORDER BY live DESC,hint_due,path LIMIT ?""",
+                (scope, int(not self.source.backfill), now, batch_size)).fetchall()
+            if pending:
+                hints, rows = True, pending
+        if not rows:
             return
+        self.media_batches = 0 if hints else self.media_batches + 1
+        try:
+            candidates = await asyncio.to_thread(self.source.candidates, [(r[0], 0 if hints else r[3]) for r in rows])
+        except (OSError, sqlite3.Error) as exc:
+            candidates = [exc] * len(rows)
+        # Only this dispatcher selects work. No persistent running flag to strand
+        # jobs on cancellation. A failed leader leaves duplicates pending.
+        claimed = set()
+        async with asyncio.TaskGroup() as group:
+            for row, candidate in zip(rows, candidates):
+                if not isinstance(candidate, Exception):
+                    if candidate[0] in claimed:
+                        continue
+                    claimed.add(candidate[0])
+                while True:
+                    self.adapt(peer)
+                    if (peer is not self.cache.remote or peer.retry_at > time.monotonic()
+                            or peer.limited_for('lookup', 'upload')):
+                        return
+                    delay = self.last_start + 1 / self.effective_rate - time.monotonic()
+                    if delay <= 0:
+                        break
+                    await asyncio.sleep(delay)
+                self.last_start = time.monotonic()
+                worker = self._identity if hints else self._process
+                group.create_task(worker(peer, scope, row, candidate))
+        return True
+
+    async def _identity(self, peer, scope, row, candidate):
+        path, version, attempts, _ = row
+        try:
+            if isinstance(candidate, Exception):
+                raise candidate
+            fp, data, actual, _, pointer = candidate
+            if version != actual or self.cache.primary_media(fp):
+                status = 'protected'
+            else:
+                hint = await asyncio.to_thread(shenyi_identity.resolve, self.source, path, pointer)
+                check = partial(shenyi_identity.recheck, self.source, path, candidate, hint)
+                status = await peer.sync_identity(fp, data, hint, check) if hint else 'unmatched'
+        except (Unmatched, FileNotFoundError):
+            status = 'unmatched'
+        except (ValueError, OverflowError, RecursionError, TypeError):
+            status = 'conflict'
+        except (OSError, sqlite3.Error):
+            status = 'retry'
+        if peer is not self.cache.remote:
+            return
+        due = 0
+        if status == 'retry' or (status == 'unmatched' and attempts < 3):
+            status = 'pending'
+            due = time.time() + max(min(60 * 2 ** min(attempts, 6), 3600), peer.limited_for('lookup', 'upload'))
+        with self.cache.db as db:
+            db.execute("""UPDATE shenyi_jobs SET hint_status=?,hint_due=?,hint_attempts=hint_attempts+1
+                WHERE scope=? AND path=? AND stamp=? AND hint_attempts=? AND event_id=?
+                AND hint_status='pending' AND status IN ('uploaded','existing','duplicate')""",
+                (status, due, scope, *row))
+
+    async def _process(self, peer, scope, row, candidate):
+        db = self.cache.db
         path, version, attempts, event_id = row
         detail = ''
         try:
-            fp, data, version, mtime = await asyncio.to_thread(self.source.candidate, path, event_id)
+            if isinstance(candidate, Exception):
+                raise candidate
+            fp, data, version, mtime, pointer_stamp = candidate
+            await asyncio.to_thread(self.source.check_export, path, pointer_stamp, version)
             if mtime < self.since and not self.source.backfill:
                 status = 'historical'
             elif peer is not self.cache.remote:
@@ -171,21 +293,25 @@ class ShenyiSync:
             due = time.time() + max(min(30 * 2 ** min(attempts, 7), 3600), peer.limited_for('lookup', 'upload'))
             status = 'pending'
         with db:
-            db.execute("""UPDATE shenyi_jobs SET status=?,stamp=?,attempts=attempts+1,due=?,detail=?,
+            changed = db.execute("""UPDATE shenyi_jobs SET status=?,stamp=?,attempts=attempts+1,due=?,detail=?,
                           ticket=CASE WHEN ? IN ('pending','invalid','unmatched') THEN lower(hex(randomblob(16))) END
-                          WHERE scope=? AND path=?""", (status, version, due, detail, status, scope, path))
+                          WHERE scope=? AND path=? AND status='pending' AND stamp=? AND attempts=? AND event_id=?""",
+                                 (status, version, due, detail, status, scope, *row)).rowcount
+        if changed and status != 'pending':
+            self.completed.append(time.monotonic())
 
     async def run(self):
         while True:
             try:
-                await self.step()
+                if not await self.step():
+                    await asyncio.sleep(1)
             except Exception as error:
                 self.scan = None
                 self.issue = '监听暂停，稍后重试'
                 log.warning('MediaTidy listener deferred (%s)', type(error).__name__)
                 await asyncio.sleep(30)
-            await asyncio.sleep(1)
 
     def status(self):
         return dict(enabled=True, backfill=self.source.backfill, scanning=self.scan is not None,
+                    rate=self.rate, effective_rate=self.effective_rate, throughput=self.throughput(),
                     issue=self.warning, counts=self.counts)

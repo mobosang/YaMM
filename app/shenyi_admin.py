@@ -3,15 +3,23 @@ import math
 import time
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .shenyi_sync import ShenyiSync
 
 
 class ShenyiAction(BaseModel, extra='forbid'):
-    action: Literal['enable', 'disable', 'backfill', 'pause', 'retry', 'retry_all']
+    action: Literal['enable', 'disable', 'backfill', 'pause', 'retry', 'retry_all', 'rate']
+    rate: int | None = Field(None, strict=True, ge=1, le=15)
     revision: str = Field(pattern='^[a-f0-9]{32}$')
     ticket: str | None = Field(None, pattern='^[a-f0-9]{32}$')
+
+    @field_validator('rate')
+    @classmethod
+    def allowed_rate(cls, value):
+        if value not in (None, 1, 5, 8, 10, 15):
+            raise ValueError('unsupported sync rate')
+        return value
 
 
 def retry(sync: ShenyiSync, command: ShenyiAction):
@@ -68,7 +76,9 @@ def dashboard(sync: ShenyiSync, page: int):
                     SELECT ticket,path,status,detail,attempts,due,live FROM shenyi_jobs
                     WHERE scope=? AND ticket IS NOT NULL ORDER BY due,path LIMIT ? OFFSET ?""",
                     (sync.scope, size, size * (page - 1)))]
-    return dict(total=total, counts=counts, history=history, history_pending=waiting,
+    identities = dict(db.execute("""SELECT hint_status,count(*) FROM shenyi_jobs
+        WHERE scope=? AND status IN ('uploaded','existing','duplicate') GROUP BY hint_status""", (sync.scope,)))
+    return dict(total=total, counts=counts, identity_counts=identities, history=history, history_pending=waiting,
                 local_hits=local, remote_hits=remote, protected=protected, retryable=retryable,
                 failed=failed, failures=failures,
                 page=page, pages=pages, last_poll=sync.last_poll, last_scan=sync.last_scan,
