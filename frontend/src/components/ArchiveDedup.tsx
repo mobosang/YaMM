@@ -33,6 +33,7 @@ type DedupGroup = {
 
 type DedupResponse = {
   summary: {
+    indexed_files?: number
     total_groups: number
     total_extra_files: number
     reclaimable_bytes: number
@@ -88,11 +89,12 @@ export function ArchiveDedup() {
   const [deleting, setDeleting] = React.useState(false)
   const [data, setData] = React.useState<DedupResponse | null>(null)
   const [error, setError] = React.useState("")
+  const [checkedAt, setCheckedAt] = React.useState("")
   const [selected, setSelected] = React.useState<Record<string, DedupItem>>({})
   const seqRef = React.useRef(0)
 
   const load = React.useCallback(
-    async (targetPage = page, targetScope = scope, targetQuery = query, targetSize = pageSize) => {
+    async (targetPage = page, targetScope = scope, targetQuery = query, targetSize = pageSize, manual = false) => {
       const seq = ++seqRef.current
       setLoading(true)
       setError("")
@@ -103,10 +105,17 @@ export function ArchiveDedup() {
           scope: targetScope,
         })
         if (targetQuery.trim()) params.set("q", targetQuery.trim())
-        const res = await api<DedupResponse>(`/api/cleanup/duplicates?${params}`, { timeoutMs: 30000 })
+        const res = await api<DedupResponse>(`/api/cleanup/duplicates?${params}`, { timeoutMs: 30000, cache: "no-store" })
         if (seq !== seqRef.current) return
         setData(res)
         setPage(res.page)
+        setCheckedAt(new Date().toLocaleTimeString("zh-CN", { hour12: false }))
+        if (manual) {
+          setSelected({})
+          toast.success(res.summary.indexed_files === 0
+            ? "检测完成，暂无带指纹的已入库记录"
+            : `检测完成，发现 ${res.summary.total_groups} 组重复资源，当前筛选命中 ${res.filtered_groups} 组`)
+        }
       } catch (e: any) {
         if (seq !== seqRef.current) return
         setError(e?.message || "检测已入库重复资源失败")
@@ -241,6 +250,9 @@ export function ArchiveDedup() {
   }
 
   const summary = data?.summary
+  const indexLabel = summary?.indexed_files == null
+    ? "本地 STRM 索引"
+    : `本地 STRM 索引 · ${summary.indexed_files.toLocaleString("zh-CN")} 条带指纹记录`
 
   return (
     <div className="flex flex-col gap-4">
@@ -286,8 +298,11 @@ export function ArchiveDedup() {
           </div>
         </div>
         <div className="ml-auto flex flex-wrap items-center gap-2">
-          <Button variant="outline" size="sm" disabled={loading || deleting} onClick={() => void load(page, scope, query)}>
-            <RefreshCw className={loading ? "animate-spin" : ""} /> 重新检测
+          <span role="status" className="text-xs text-muted-foreground tabular-nums">
+            {loading ? "正在核对本地 STRM 指纹…" : error ? "检测失败" : checkedAt && `${checkedAt} 检测完成 · ${indexLabel}`}
+          </span>
+          <Button type="button" variant="outline" size="sm" disabled={loading || deleting} onClick={() => void load(page, scope, query, pageSize, true)}>
+            <RefreshCw className={loading ? "animate-spin" : ""} /> {loading ? "检测中…" : "重新检测"}
           </Button>
         </div>
       </section>
@@ -392,7 +407,7 @@ export function ArchiveDedup() {
               size="sm"
               variant="outline"
               className="border-destructive/40 text-destructive hover:bg-destructive/10"
-              disabled={loading || deleting || !data?.filtered_groups}
+              disabled={loading || deleting || !!error || !data?.filtered_groups}
               onClick={() => void executeBulkRecommended(500)}
             >
               <Trash2 /> 按推荐一键清理（最多 500 项）
@@ -401,7 +416,7 @@ export function ArchiveDedup() {
               type="button"
               size="sm"
               variant="destructive"
-              disabled={!selectedList.length || deleting}
+              disabled={!selectedList.length || deleting || loading || !!error}
               onClick={() => void executeDelete(selectedList)}
             >
               <Trash2 />
@@ -423,12 +438,12 @@ export function ArchiveDedup() {
         )}
 
         <div className="flex flex-col gap-3">
-          {loading && !data ? (
+          {error ? null : loading && !data ? (
             <div className="py-10 text-center text-xs text-muted-foreground">正在扫描已入库资源指纹…</div>
           ) : data && data.groups.length === 0 ? (
             <div className="rounded-lg border border-dashed border-border py-10 text-center text-xs text-muted-foreground">
               <ShieldCheck className="mx-auto mb-2 size-6 text-emerald-500" />
-              未检测到符合条件的重复入库资源
+              {summary?.indexed_files === 0 ? "暂无带指纹的已入库记录，请先同步 STRM" : "未检测到符合条件的重复入库资源"}
             </div>
           ) : (
             data?.groups.map((group) => {

@@ -1127,6 +1127,25 @@ class StrmTests(StrmTestCase):
         self.assertNotIn('analysis', row)
         self.assertNotIn(b'clusterOffset', self.strm.om.lookup_mediainfo(*hash_ref, row['size']))
 
+    async def test_shenyi_export_without_probe_or_promotion_to_primary(self):
+        from test_om_media import sample, encoded
+        source = SOURCE + '/' + FILE
+        entry = replace(self.drive.records[source], optical_hash=(2, 'e' * 40))
+        self.drive.records[source] = entry
+        raw = sample()
+        raw[0]['MediaSourceInfo']['Size'] = entry.size
+        fp = (*entry.optical_hash, entry.size)
+        om = self.strm.om
+        self.assertTrue(om.import_shenyi(*fp, encoded(raw)))
+        self.strm.probe = SimpleNamespace(available=lambda: True, read=AsyncMock())
+        self.strm.save(self.settings.model_copy(update={'probe': True}), self.plan)
+        result = await self.scan()
+        self.assertEqual((result['generated'], result['probe_bytes']), (1, 0))
+        self.strm.probe.read.assert_not_awaited()
+        video = self.out / FILE
+        self.assertEqual(video.with_name(video.stem + '-mediainfo.json').read_bytes(), om.lookup_mediainfo(*fp))
+        self.assertNotIn('mediainfo', om.lookup(om.stored_key(*fp)))
+
     async def test_reuses_cached_mediainfo_after_identity_change_without_probing_cloud(self):
         self.strm.probe = SimpleNamespace(available=lambda: True, read=AsyncMock(return_value=ProbeResult({
             'state': 'ok', 'bytes': 32768, 'container': {'Name': 'matroska'}, 'ticks': 100_000_000,

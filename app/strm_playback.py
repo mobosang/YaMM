@@ -24,8 +24,7 @@ class PlaybackTarget:
         """Skip an exact hit before opening the output directory or a drive."""
         target = cls(strm, source, entry, row)
         if (row['probe_status'] == 'ready' and not target.partial and not target.local_partial and target.cached
-                and target.manifest and target.manifest.get('mediainfo')
-                and target.manifest['mediainfo'] == target.owned.get(target.sidecar)):
+                and target.manifest and target.stored(target.owned.get(target.sidecar))):
             return None
         return target
 
@@ -99,6 +98,8 @@ class PlaybackTarget:
                 self.key, self.pointer, self.exports, self.locations, self.owned, incomplete=self.local_partial):
             return False
         self._reload()
+        if not self.data and not self.partial:
+            self.data = self.cached
         return self.manifest is not None
 
     @property
@@ -128,6 +129,10 @@ class PlaybackTarget:
         cache.store_probe(self.entry.optical_hash, self.entry.size, self.probe.analysis, self.probe.spans,
                           self.probe.metadata.get('mkvLayout'))
 
+    def stored(self, digest):
+        return bool(digest and (digest == self.manifest.get('mediainfo')
+                                or self.om.is_supplement(self.key, digest)))
+
     def commit(self) -> CommitOutcome:
         strm = self.strm
         result = self.probe.metadata
@@ -144,11 +149,11 @@ class PlaybackTarget:
         try:
             # A completed probe may produce the same bytes as a partial one.
             # Only a cache reuse can omit the OM completeness update.
-            stored = not result and self.data == self.cached and digest == self.manifest.get('mediainfo')
+            stored = not result and self.data == self.cached and self.stored(digest)
             if self.cached_only and not stored:
                 return 'stale'
             committed = strm.commit_playback_export(
-                self.item, self.key, self.manifest, new_media=None if stored else self.data,
+                self.item, self.key, self.manifest, new_media=None if stored else self.data, digest=digest,
                 entry=self.entry, result=result, artifacts={**self.owned, self.sidecar: digest},
                 output=(self.exports.root / self.sidecar).as_posix())
             if not committed:

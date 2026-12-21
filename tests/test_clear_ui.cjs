@@ -11,6 +11,15 @@ function readSrc(rel) {
   return fs.readFileSync(path.join(SRC_DIR, rel), 'utf8');
 }
 
+test('archive recheck fetches fresh results and reports completion even for zero matches', () => {
+  const src = readSrc('components/ArchiveDedup.tsx');
+  assert.match(src, /onClick=\{\(\) => void load\(page, scope, query, pageSize, true\)/);
+  assert.match(src, /cleanup\/duplicates\?[^\n]+cache: "no-store"/);
+  assert.match(src, /if \(manual\) \{\s*setSelected\(\{\}\)\s*toast\.success/);
+  assert.match(src, /role="status"[\s\S]*checkedAt[\s\S]*检测完成/);
+  assert.match(src, /indexed_files === 0/);
+});
+
 test('production build emits index.html and CSP-safe static assets', () => {
   const html = fs.readFileSync(path.join(STATIC_DIR, 'index.html'), 'utf8');
   const jsMatch = html.match(/src="(\/static\/assets\/[^"]+\.js)"/);
@@ -439,6 +448,26 @@ test('local startup storage has independent controls for retention, capacity and
   const media = readSrc('pages/MediaPage.tsx');
   assert.match(media, /清空直链缓存会保留起播片段和布局/);
   assert.doesNotMatch(media, /\/api\/om-cache\/startup\/clear/);
+});
+
+test('OM center keeps MediaTidy controls separate from the regular archive queue', () => {
+  const page = readSrc('pages/OmCachePage.tsx');
+  const panel = readSrc('components/ShenyiPanel.tsx');
+  assert.match(page, /神医缓存同步/);
+  assert.match(page, /<ShenyiPanel refresh=/);
+  assert.match(panel, /\/api\/om-cache\/shenyi/);
+  assert.match(panel, /useLiveStatus<Dashboard>/);
+  assert.match(panel, /previousRefresh.current === refresh/);
+  assert.match(panel, /posting \|\| live.refreshing/);
+  assert.match(readSrc('lib/use-live-status.ts'), /refreshing: settled !== revision/);
+  for (const field of ['revision', 'ticket', 'remote_hits', 'local_hits', 'history_pending', 'retry_all', 'queued']) {
+    assert.ok(panel.includes(field));
+  }
+  for (const label of ['新增监听', '开始补录', '继续补录', '暂停补录', '同步进度', '批量重试', '云端命中']) {
+    assert.ok(panel.includes(label));
+  }
+  assert.doesNotMatch(panel, /dangerouslySetInnerHTML|localStorage|sessionStorage|Authorization/);
+  assert.match(panel, /<progress aria-label=/);
 });
 
 test('OM center exposes only automatic contributions after archive success', () => {

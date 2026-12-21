@@ -35,10 +35,11 @@ func (w *window) full(now time.Time, n int) bool {
 }
 
 const (
-	lookupOp   = "lookup"
-	publishOp  = "publish"
-	downloadOp = "download"
-	uploadOp   = "upload"
+	lookupOp     = "lookup"
+	publishOp    = "publish"
+	downloadOp   = "download"
+	uploadOp     = "upload"
+	mediaWriteOp = "media_write"
 )
 
 type activity struct {
@@ -162,9 +163,16 @@ func (s *Store) admit(ctx context.Context, c clientInfo, op string) (*activity, 
 			return nil, rejection{op, "concurrency", 1}, nil
 		}
 		u.downloads++
-	case uploadOp:
+	case uploadOp, mediaWriteOp:
 		if u.uploads >= c.Uploads {
-			return nil, rejection{op, "concurrency", 1}, nil
+			return nil, rejection{uploadOp, "concurrency", 1}, nil
+		}
+		// Unlike an ordinary asset, a media PUT also publishes its index row.
+		if op == mediaWriteOp {
+			if u.writes.full(now, c.WriteQPS) {
+				return nil, rejection{uploadOp, "qps", 1}, nil
+			}
+			u.writes = append(u.writes, now)
 		}
 		u.uploads++
 	}
@@ -226,8 +234,12 @@ func (w *observedResponse) Write(p []byte) (int, error) {
 
 func (s *Store) observe(w http.ResponseWriter, r *http.Request, c clientInfo, op string, serve http.HandlerFunc) {
 	var resource string
-	if op == lookupOp {
-		fp, err := queryFingerprint(r)
+	if op == lookupOp || r.URL.Path == "/api/om-cache/media" {
+		parse := queryFingerprint
+		if r.URL.Path == "/api/om-cache/compat/ff" {
+			parse = ffFingerprint
+		}
+		fp, err := parse(r)
 		if err != nil {
 			failure(w, err)
 			return
@@ -250,7 +262,11 @@ func (s *Store) observe(w http.ResponseWriter, r *http.Request, c clientInfo, op
 		}
 	}
 	start := s.now()
-	u, limit, err := s.admit(r.Context(), c, op)
+	admission := op
+	if op == uploadOp && r.URL.Path == "/api/om-cache/media" {
+		admission = mediaWriteOp
+	}
+	u, limit, err := s.admit(r.Context(), c, admission)
 	if err != nil {
 		failure(w, err)
 		return

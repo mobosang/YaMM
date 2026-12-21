@@ -43,6 +43,7 @@ from .organizer_rules import RULE_SIZE
 from .name_memory import memory_key, usable_alias
 from .organizer_traffic import OrganizerTraffic, TrafficSettings
 from .om_center import OMCenter, Connection as OMConnection, ClientAction as OMClientAction
+from .shenyi_admin import ShenyiAction
 from .strm import Strm, StrmSettings
 from .version import display_version
 
@@ -526,6 +527,16 @@ async def strm_output_folders(path: str | None = Query(None, max_length=4096)):
 @app.get('/api/om-cache/status')
 async def om_center_status():
     return app.state.om_center.status()
+
+
+@app.get('/api/om-cache/shenyi')
+async def om_shenyi_status(page: int = 1):
+    return await app.state.om_center.shenyi_dashboard(max(1, page))
+
+
+@app.post('/api/om-cache/shenyi')
+async def om_shenyi_control(command: ShenyiAction):
+    return await app.state.om_center.shenyi_action(command)
 
 
 @app.post('/api/om-cache/settings')

@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from xml.etree import ElementTree
 
+from . import om_media
+
 
 @dataclass(frozen=True)
 class BlobRef:
@@ -176,6 +178,7 @@ class OMCache:
             self.db.execute('PRAGMA busy_timeout=5000')
             with self.db:
                 self.db.execute('BEGIN IMMEDIATE')
+                self.db.execute(om_media.SCHEMA)
                 columns = self.db.execute('PRAGMA table_info(om_entries)').fetchall()
                 if not columns:
                     self.db.execute(ENTRY_SCHEMA)
@@ -411,9 +414,35 @@ class OMCache:
         ).fetchone()
         return LocalManifest(json_object(row['assets']), row['partial_mediainfo']) if row else LocalManifest()
 
+    def primary_media(self, fp):
+        return self._content_manifest(*fp).complete_assets.get('mediainfo')
+
+    def import_shenyi(self, hash_type, sha1, size, raw):
+        digest = fingerprint_sha1(hash_type, sha1, size)
+        if not digest:
+            raise ValueError('Invalid media fingerprint')
+        fp = hash_type, digest, size
+        if self.primary_media(fp):
+            return False
+        return om_media.insert(self.db, fp, om_media.convert_shenyi(raw, size))
+
+    def is_supplement(self, key, digest):
+        return bool(digest and self.db.execute(
+            """SELECT 1 FROM om_media_cache WHERE hash_type=? AND sha1=? AND size=?
+               AND schema_version=1 AND media_digest=?""",
+            (key[0], key[1].lower(), key[2], digest)).fetchone())
+
+    def _preferred_media(self, content, hash_type, sha1, size):
+        data = self.read_blob(content.media, verify=True)
+        if content.incomplete or not data:
+            digest = fingerprint_sha1(hash_type, sha1, size)
+            fallback = digest and om_media.read(self.db, (hash_type, digest, size))
+            if fallback:
+                return fallback, False
+        return data, content.incomplete
+
     def media_with_state(self, hash_type, sha1, size):
-        content = self._content_manifest(hash_type, sha1, size)
-        return self.read_blob(content.media, verify=True), content.incomplete
+        return self._preferred_media(self._content_manifest(hash_type, sha1, size), hash_type, sha1, size)
 
     def lookup_mediainfo(self, hash_type, sha1, size):
         """Reuse file-level mediainfo by content hash even if TMDB identity changed."""
@@ -434,15 +463,18 @@ class OMCache:
         if current.assets is None:
             return None, None, False
         source = current if current.media else candidate
-        return current.assets, self.read_blob(source.media, verify=True), source.incomplete
+        return current.assets, *self._preferred_media(source, *key[:3])
 
-    def record_cached_export(self, key, manifest, record_export):
+    def record_cached_export(self, key, manifest, record_export, *, digest=None):
         """Pin the verified manifest while recording a sidecar in the attached STRM database."""
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
             current = self.manifest(key)
-            if current.incomplete or current.assets != manifest:
+            if current.assets is None or current.assets != manifest:
                 return False
+            if current.incomplete or (digest and digest != current.media):
+                if not self.is_supplement(key, digest) or current.complete_assets.get('mediainfo'):
+                    return False
             record_export()
         return True
 

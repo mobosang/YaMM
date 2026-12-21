@@ -157,6 +157,7 @@ type Store struct {
 	db         *sql.DB
 	lookupSQL  string
 	hasAliases bool
+	hasMedia   bool
 	blobs      string
 	writable   bool
 	meter      *trafficMeter
@@ -205,6 +206,10 @@ func Open(dir string, writable bool) (*Store, error) {
 	if err = db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='om_fingerprints'").Scan(&aliasTable); err == nil && aliasTable > 0 {
 		s.hasAliases = true
 	}
+	if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='om_media_cache')").Scan(&s.hasMedia); err != nil {
+		db.Close()
+		return nil, err
+	}
 	// Dedicated servers and older read-only indexes lack the local probe marker.
 	partial := "NULL"
 	if hasPartial {
@@ -227,6 +232,9 @@ func Open(dir string, writable bool) (*Store, error) {
 // Keep each existing read key, permissions and usage. The separate write
 // hashes are deliberately retired, including for users who had both keys.
 func initialize(db *sql.DB) error {
+	if _, err := db.Exec(mediaSchema); err != nil {
+		return err
+	}
 	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
 		return err
 	}

@@ -512,6 +512,24 @@ class PlaybackProbeTests(StrmTestCase):
         self.assertEqual(self.drive.stat.await_count, 2)
         self.strm.probe.read.assert_awaited_once()
 
+    async def test_partial_sidecar_uses_supplement_without_republishing(self):
+        from test_om_media import sample, encoded
+        q, entry, source, sig = await self.pending_media(partial_on_scan=True)
+        raw = sample()
+        raw[0]['MediaSourceInfo']['Size'] = entry.size
+        fp = (*entry.optical_hash, entry.size)
+        om = self.strm.om
+        before = om.manifest(om.stored_key(*fp))
+        self.assertTrue(before.incomplete)
+        self.assertTrue(om.import_shenyi(*fp, encoded(raw)))
+        q.offer('progress', source, (), sig)
+        await q.task
+        self.assertEqual(q.counts['completed'], 1)
+        self.strm.probe.read.assert_not_awaited()
+        self.assertEqual(om.manifest(om.stored_key(*fp)), before)
+        sidecar = (self.out / FILE).with_name('作品.1080p-mediainfo.json')
+        self.assertEqual(sidecar.read_bytes(), om.lookup_mediainfo(*fp))
+
     async def test_partial_detail_can_be_completed_by_real_progress(self):
         q, _, source, sig = await self.pending_media()
         self.start_with_partial_probe()

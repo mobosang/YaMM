@@ -72,6 +72,9 @@ def _keep_rank(item):
 def scan_duplicates(store, *, page: int = 1, page_size: int = 20, q: str = '', scope: str = 'all'):
     db = store.db
     plans = _load_plans(db)
+    indexed_files = db.execute(
+        "SELECT COUNT(*) FROM strm_items WHERE state='done' AND om_hash != ''"
+    ).fetchone()[0]
     rows = db.execute(
         """SELECT plan_id, source, fingerprint, artifacts, om_hash, updated
            FROM strm_items
@@ -172,6 +175,7 @@ def scan_duplicates(store, *, page: int = 1, page_size: int = 20, q: str = '', s
 
     return {
         'summary': {
+            'indexed_files': indexed_files,
             'total_groups': len(all_groups),
             'total_extra_files': total_extra_files,
             'reclaimable_bytes': reclaimable_bytes,

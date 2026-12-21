@@ -930,6 +930,9 @@ class Strm:
                     value = stream.read(MAX_ASSET_BYTES + 1)
                 if expected and hashlib.sha256(value).hexdigest() != expected:
                     continue
+                if role == 'mediainfo' and self.om.is_supplement(key, expected):
+                    # Do not advertise an imported sidecar as a OneMedia probe.
+                    continue
                 assets[role] = value
             return self.om.put(key, PurePosixPath(pointer).name, assets, shared_paths=shared_paths,
                                layout=layout, incomplete=incomplete, head_tail_hash=head_tail_hash)
@@ -978,7 +981,7 @@ class Strm:
                 and source.path.startswith(self.store.guangya_mount().rstrip('/') + '/')):
             return dict(row, settings=config)
 
-    def commit_playback_export(self, item, key, manifest, *, new_media, entry, result, artifacts, output):
+    def commit_playback_export(self, item, key, manifest, *, new_media, entry, result, artifacts, output, digest=None):
         """Apply the same conditional export to cached and newly probed media."""
         config = item['settings']
         fields = dict(probe_status='ready', probe_result=json.dumps(result) if result else '',
@@ -997,7 +1000,7 @@ class Strm:
             # OM holds the manifest stable until the STRM item and event commit.
             with self.store.attached_to(self.om.db) as records:
                 if new_media is None:
-                    return self.om.record_cached_export(key, manifest, record)
+                    return self.om.record_cached_export(key, manifest, record, digest=digest)
                 return self.om.complete_media(key, new_media, manifest.get('mediainfo'), result.get('mkvLayout'),
                                               record_export=record, incomplete=result.get('metadataIncomplete') is True)
         except _PlaybackItemChanged:
@@ -1162,7 +1165,7 @@ class Strm:
             use_go = strm_io.available(self.dataplane)
             images = {}
             assets, incomplete = self.om_assets(key, exports, locations, references=use_go)
-            if key and (assets is None or (config['probe'] and 'mediainfo' not in assets)):
+            if key and (assets is None or (config['probe'] and ('mediainfo' not in assets or incomplete))):
                 if await self.fill_om(key, rel.with_suffix('.strm').name, need_media=assets is not None):
                     assets, incomplete = self.om_assets(key, exports, locations, references=use_go)
             cached = assets is not None
@@ -1189,7 +1192,7 @@ class Strm:
                     if content:
                         assets[role] = content
             data = assets.get('mediainfo')
-            if not cached_probe:
+            if not cached_probe or incomplete:
                 reused_media, incomplete = self.om_mediainfo(entry)
                 if reused_media:
                     data = reused_media

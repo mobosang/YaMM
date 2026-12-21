@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from . import om_media
 from .om_cache import MAX_ASSET_BYTES, ROLES, fingerprint_sha1, identity_key, merge_metadata, resource_identity
 from .organizer_lookup import ARCHIVE_DETAIL_FIELDS, ARCHIVE_DETAIL_PARTS
 
@@ -178,7 +179,7 @@ class OMRemote:
         log.info('OM %s limited, retry after %ds', scope, seconds)
 
     async def request(self, method, path, **kwargs):
-        if path.startswith('assets/'):
+        if path.startswith('assets/') or path == 'media':
             scope = 'download' if method == 'GET' else 'upload'
         else:
             scope = 'lookup' if method == 'GET' else 'publish'
@@ -209,7 +210,10 @@ class OMRemote:
             raise ValueError('OM connection changed')
         if method in ('PUT', 'POST') and not self.writable:
             raise ValueError('read-only OM connection')
-        async with self.client.stream(method, path, headers={'Authorization': 'Bearer ' + self.token}, **kwargs) as response:
+        headers = {'Authorization': 'Bearer ' + self.token}
+        if path == 'lookup':
+            headers['X-OM-Media'] = '1'
+        async with self.client.stream(method, path, headers=headers, **kwargs) as response:
             if response.status_code == 429:
                 if response.headers.get('X-OM-Limit-Scope') == 'global':
                     scope = 'global'
@@ -238,34 +242,40 @@ class OMRemote:
         async with self.locks[int(sha[0], 16)]:
             saved = self.recent.get(key)
             if saved and saved[0] > time.monotonic():
-                return saved[1], saved[2]
+                return saved[1:]
             if time.monotonic() < self.retry_at:
-                return None, False
+                return None, False, ''
             fp = dict(hash_type=typ, sha1=sha, size=size)
             try:
                 _, data = await self.request('GET', 'lookup', params=fp)
                 response = json.loads(data)
+                if not isinstance(response, dict):
+                    raise ValueError('invalid OM response')
+                # Absent means unsupported/read-only. Only explicit null authorizes a PUT.
+                offer = response.pop('media_digest', '')
+                if offer is not None and (not isinstance(offer, str) or (offer and not DIGEST.fullmatch(offer))):
+                    raise ValueError('invalid media digest')
                 record = checked_record(response, fp)
                 missing = record is None and response == {'resource': None}
                 if record is None and not missing and not (
                         set(response) == {'resource', 'writable'} and response['writable'] is False):
                     raise ValueError('ambiguous OM miss')
             except RateLimited:
-                return None, False
+                return None, False, ''
             except REMOTE_ERRORS:
                 self.retry_at = time.monotonic() + 15
                 log.warning('OM peer lookup failed, using local recognition (15s cooldown)')
-                return None, False
+                return None, False, ''
             # Reuse discovery metadata for the STRM handoff, never image bytes.
             if len(data) <= 256 * 1024:
-                self.recent[key] = (time.monotonic() + (60 if record else 5), record, missing)
+                self.recent[key] = (time.monotonic() + (60 if record else 5), record, missing, offer)
                 self.recent.move_to_end(key)
                 if len(self.recent) > 64:
                     self.recent.popitem(last=False)
-            return record, missing
+            return record, missing, offer
 
     async def _lookup(self, typ, sha, size):
-        record, _ = await self._query(typ, sha, size)
+        record, _, _ = await self._query(typ, sha, size)
         return record
 
     async def resolve(self, typ, sha, size, local):
@@ -275,7 +285,7 @@ class OMRemote:
             return local, None
         if not local and self.cache.db.execute('SELECT 1 FROM om_entries WHERE sha1=?', (sha,)).fetchone():
             return None, None
-        record, missing = await self._query(typ, sha, size)
+        record, missing, _ = await self._query(typ, sha, size)
         # An overlapping local archive may have been confirmed during the HTTP call.
         local = self.cache.lookup_resource(typ, sha, size)
         if self.cache.remote is not self:
@@ -328,6 +338,59 @@ class OMRemote:
                 self.verified.popitem(last=False)
             return True
 
+    async def contribute_shenyi(self, typ, sha, size, raw):
+        """Single explicit contribution, independent of the MediaTidy listener."""
+        sha = fingerprint_sha1(typ, sha, size)
+        if not sha or not self.writable or self.cache.remote is not self:
+            return False
+        data = om_media.convert_shenyi(raw, size)
+        return await self.sync_shenyi((typ, sha, size), data) == 'uploaded'
+
+    async def sync_shenyi(self, fp, data):
+        """Only send a validated projection after an explicit, authorized media miss."""
+        typ, sha, size = fp
+        if not self.writable or self.cache.remote is not self or not fingerprint_sha1(*fp):
+            return 'retry'
+        try:
+            if self.cache.primary_media(fp):
+                return 'local_primary'
+            record, _, offer = await self._query(*fp)
+            if self.cache.remote is not self:
+                return 'retry'
+            if record and 'mediainfo' in record['assets']:
+                return 'remote_primary'
+            # Only an explicit null grants a PUT. Missing capability, cooldown
+            # and failed lookups must not claim an immutable local slot.
+            if offer == '':
+                return 'retry'
+            clean = om_media.convert_shenyi(data, size)
+            if offer and hashlib.sha256(clean).hexdigest() != offer:
+                # Don't install a competing secondary version on the sender.
+                return 'existing'
+            if self.cache.primary_media(fp) or om_media.read(self.cache.db, fp) not in (None, clean):
+                return 'protected'
+            if offer:
+                return 'existing' if om_media.insert(self.cache.db, fp, clean) else 'protected'
+            code, _ = await self.request('PUT', 'media', params=dict(hash_type=typ, sha1=sha, size=size), content=clean)
+            self.recent.pop(fp, None)
+            if code != 204 or self.cache.remote is not self:
+                return 'protected' if code == 409 else 'retry'
+            if self.cache.primary_media(fp) or not om_media.insert(self.cache.db, fp, clean):
+                return 'protected'
+            return 'uploaded'
+        except (RateLimited, *REMOTE_ERRORS):
+            return 'retry'
+
+    async def _download_media(self, typ, sha, size, digest):
+        local, partial = self.cache.media_with_state(typ, sha, size)
+        if local and not partial:
+            return True
+        _, data = await self.request('GET', 'media', params=dict(hash_type=typ, sha1=sha, size=size),
+                                     limit=MAX_ASSET_BYTES)
+        if hashlib.sha256(data).hexdigest() != digest or self.cache.remote is not self:
+            return False
+        return self.cache.import_shenyi(typ, sha, size, data)
+
     async def fill(self, key, strm_name, *, need_media=False):
         """Fetch only an exact catalog match, after STRM has resolved the archive path."""
         typ, sha, size, identity = key
@@ -344,14 +407,20 @@ class OMRemote:
                         if role in ROLES and await self._asset(digest, download=False)}
             if required <= verified.keys() and len(verified) == len(local):
                 return False
-            record = await self._lookup(typ, sha, size)
+            record, _, offer = await self._query(typ, sha, size)
+            received = False
+            if (offer and self.cache.remote is self and 'mediainfo' not in verified
+                    and not (record and 'mediainfo' in record['assets'])):
+                received = await self._download_media(typ, sha, size, offer)
+                if received:
+                    required.discard('mediainfo')
             if not record or self.cache.remote is not self or identity != _identity_key(record['identity']):
-                return False
+                return received
             # Keep locally generated translations and artwork, even if the server
             # stores different bytes. Only missing or damaged roles need a download.
             manifest = {**record['assets'], **verified}
             if not required <= manifest.keys() or manifest == verified:
-                return False
+                return received
             async with asyncio.timeout(20):
                 for digest in dict.fromkeys(v for k, v in manifest.items() if k not in verified):
                     await self._asset(digest)
@@ -464,7 +533,7 @@ class OMRemote:
                         # A server restart may have lost the preceding miss. Never
                         # replace an intervening contribution by another user.
                         self.recent.pop(key, None)
-                        existing, missing = await self._query(*key)
+                        existing, missing, _ = await self._query(*key)
                         if existing:
                             outcome = 'skipped'
                         elif missing:

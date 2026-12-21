@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -407,23 +408,38 @@ func (s *Store) LinkFingerprint(ctx context.Context, req LinkFingerprintRequest)
 	return canonical, true, nil
 }
 
-// lookupFFCompat handles GET /api/om-cache/compat/ff?sha1=&size=[&hash_type=]
-func (s *Store) lookupFFCompat(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
+// FF clients may supply extra parameters and omit the cloud type.
+func ffFingerprint(r *http.Request) (Fingerprint, error) {
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil || len(q["sha1"]) != 1 || len(q["size"]) != 1 || len(q["hash_type"]) > 1 {
+		return Fingerprint{}, errInvalid
+	}
 	sha1 := strings.ToLower(strings.TrimSpace(q.Get("sha1")))
 	size, err := strconv.ParseInt(strings.TrimSpace(q.Get("size")), 10, 64)
 	if err != nil || size <= 0 || !hashPattern.MatchString(sha1) || sha1 == strings.Repeat("0", 40) {
-		failure(w, errInvalid)
-		return
+		return Fingerprint{}, errInvalid
 	}
-	types := []int{2, 3}
+	fp := Fingerprint{SHA1: sha1, Size: size}
 	if rawType := strings.TrimSpace(q.Get("hash_type")); rawType != "" {
 		ht, terr := strconv.Atoi(rawType)
 		if terr != nil || (ht != 2 && ht != 3) {
-			failure(w, errInvalid)
-			return
+			return Fingerprint{}, errInvalid
 		}
-		types = []int{ht}
+		fp.HashType = ht
+	}
+	return fp, nil
+}
+
+func (s *Store) lookupFFCompat(w http.ResponseWriter, r *http.Request) {
+	fp, err := ffFingerprint(r)
+	if err != nil {
+		failure(w, err)
+		return
+	}
+	sha1, size := fp.SHA1, fp.Size
+	types := []int{2, 3}
+	if fp.HashType != 0 {
+		types = []int{fp.HashType}
 	}
 	var res *Resource
 	for _, ht := range types {
@@ -435,6 +451,19 @@ func (s *Store) lookupFFCompat(w http.ResponseWriter, r *http.Request) {
 		if found != nil {
 			res = found
 			break
+		}
+	}
+	// Never infer a cloud for file-only data. A full OneMedia record wins.
+	if s.hasMedia && len(types) == 1 && (res == nil || res.Assets["mediainfo"] == "") {
+		if data, err := s.readMedia(r, fp); err == nil {
+			if ff, err := MediaInfoToFF(data); err == nil {
+				reply := map[string]any{"found": true, "source": "shenyi", "sha1": sha1, "size": size, "probe": ff}
+				if res != nil {
+					reply["identity"] = res.Identity
+				}
+				send(w, http.StatusOK, reply)
+				return
+			}
 		}
 	}
 	if res == nil {

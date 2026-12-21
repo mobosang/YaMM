@@ -3,14 +3,19 @@ import asyncio
 import json
 import logging
 import os
+import secrets
 import sqlite3
 import time
+from dataclasses import replace
 from typing import Literal
 
 import httpx
 from pydantic import BaseModel, Field, SecretStr
 
 from .om_remote import OMRemote, retry_seconds, validate_peer
+from .shenyi_sync import ShenyiSync
+from .shenyi_source import Source
+from .shenyi_admin import ShenyiAction, dashboard, retry
 
 
 class Connection(BaseModel, extra='forbid'):
@@ -68,6 +73,8 @@ class OMCenter:
         self.store, self.cache = store, cache
         self.lock = asyncio.Lock()
         self.worker = None
+        self.shenyi = self.listener = None
+        self.revision = secrets.token_hex(16)
         self.issue = ''
 
     def start(self):
@@ -91,6 +98,23 @@ class OMCenter:
     def _activate(self, peer):
         self.cache.remote = peer
         self.worker = asyncio.create_task(peer.run()) if peer and peer.writable else None
+        self.revision = secrets.token_hex(16)
+        self.shenyi = None
+        if peer and peer.writable:
+            source = Source.environment()
+            sync = ShenyiSync(self.cache, source or Source.mounted())
+            scope = sync.account(peer)
+            config = self.store.get('shenyi_sync')
+            if config is None and not source:
+                return
+            if config is not None:
+                if config.get('scope') != scope:
+                    return
+                sync.source = replace(sync.source, backfill=config['backfill'])
+            sync.attach(scope)
+            self.shenyi = sync
+            if config is None or config['enabled']:
+                self.listener = asyncio.create_task(sync.run())
 
     @staticmethod
     async def _stop(peer, worker):
@@ -100,14 +124,69 @@ class OMCenter:
         if peer:
             await peer.close()
 
+    async def _stop_listener(self):
+        if self.listener:
+            self.listener.cancel()
+            await asyncio.gather(self.listener, return_exceptions=True)
+            self.listener = None
+            self.shenyi.scan = None
+
     async def close(self):
+        await self._stop_listener()
         if self.cache is not None:
             await self._stop(self.cache.remote, self.worker)
+
+    async def shenyi_dashboard(self, page=1):
+        async with self.lock:
+            peer = self.cache.remote if self.cache else None
+            source = self.shenyi.source if self.shenyi else Source.mounted()
+            mounts = await asyncio.to_thread(source.availability)
+            wait = max(peer.limited_for('lookup', 'upload'), peer.retry_at - time.monotonic()) if peer else 0
+            return dict(revision=self.revision, enabled=self.listener is not None,
+                        writable=bool(peer and peer.writable), mounts=mounts,
+                        backfill=source.backfill, cooldown=max(0, int(wait + .999)),
+                        queue=dashboard(self.shenyi, page) if self.shenyi else None)
+
+    async def shenyi_action(self, command: ShenyiAction):
+        async with self.lock:
+            if command.revision != self.revision:
+                raise ValueError('连接或监听设置已变化，请刷新后再操作')
+            peer = self.cache.remote if self.cache else None
+            if not peer or not peer.writable:
+                raise ValueError('请先配置可写的远程 OM 连接')
+            action = command.action
+            if action != 'enable' and self.listener is None:
+                raise ValueError('请先开启监听')
+            if action in ('retry', 'retry_all'):
+                return dict(retried=retry(self.shenyi, command))
+            sync = self.shenyi or ShenyiSync(self.cache, Source.mounted())
+            if action in ('enable', 'backfill'):
+                mounts = await asyncio.to_thread(sync.source.availability)
+                if not mounts['strm'] or not mounts['cd2']:
+                    raise ValueError('请先只读挂载 MediaTidy 输出目录和 CD2 缓存目录')
+            if action == 'enable' and self.listener is not None:
+                raise ValueError('监听已开启')
+            if not sync.scope:
+                sync.attach(sync.account(peer))
+            enabled = action != 'disable'
+            history = action == 'backfill'
+            self.store.set('shenyi_sync', dict(scope=sync.scope, enabled=enabled, backfill=history))
+            await self._stop_listener()
+            sync.source = replace(sync.source, backfill=history)
+            sync.scan_at = sync.poll_at = 0
+            sync.issue = ''
+            sync.scan_issue = ''
+            self.shenyi = sync
+            self.revision = secrets.token_hex(16)
+            if enabled:
+                self.listener = asyncio.create_task(sync.run())
+            return dict(retried=0)
 
     def status(self):
         cache = self.cache
         peer = cache.remote if cache else None
         return dict(available=cache is not None, issue=self.issue,
+                    shenyi=self.shenyi.status() if self.listener else dict(enabled=False),
                     total=cache.db.execute('SELECT COUNT(*) FROM om_entries').fetchone()[0] if cache else 0,
                     lookups=dict(cache.lookups) if cache else dict(local=0, remote=0, miss=0),
                     mode=('write' if peer.writable else 'read') if peer else 'local',
@@ -149,6 +228,7 @@ class OMCenter:
                     await peer.close()
                 raise
             old, worker = self.cache.remote, self.worker
+            await self._stop_listener()
             self._activate(peer)
             self.issue = ''
             await self._stop(old, worker)

@@ -4,6 +4,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { OmLibrary } from "@/components/OmLibrary"
+import { ShenyiPanel } from "@/components/ShenyiPanel"
 import { OmConnection, OmClients, type OmActivity, type OmStatus } from "@/components/OmConnection"
 import { fmtBytes, fmtTime } from "@/lib/api"
 import { useLiveStatus } from "@/lib/use-live-status"
@@ -239,6 +240,7 @@ function RecentActivity({ items }: { items: OmActivity[] }) {
 export function OmCachePage() {
   const live = useLiveStatus<OmStatus>("/api/om-cache/status", 5000)
   const [settings, setSettings] = React.useState(false)
+  const [sync, setSync] = React.useState(false)
   const [refresh, setRefresh] = React.useState(0)
   const data = live.data
 
@@ -248,7 +250,7 @@ export function OmCachePage() {
         <div>
           <h1 className="text-xl font-semibold tracking-tight">OM 缓存中心</h1>
           <p className="mt-0.5 text-[13px] text-muted-foreground">
-            按 SHA-1 查询文件身份，统计本次启动后的整理请求。
+            {sync ? "从 MediaTidy 的本地导出中匹配 115 文件，向远程 OM 补充媒体信息。" : "按 SHA-1 查询文件身份，统计本次启动后的整理请求。"}
           </p>
         </div>
         <div className="flex gap-2">
@@ -263,14 +265,24 @@ export function OmCachePage() {
           {live.failed ? "无法刷新缓存状态，请检查 YaMM 服务" : data?.issue || "本地 OM 缓存库暂不可用"}
         </p>
       )}
-      {data?.available && <>
-        <Summary data={data} />
-        <Sharing key={data.url} data={data} />
-        <RecentActivity items={data.recent ?? []} />
+      <nav aria-label="OM 缓存管理" className="flex w-fit gap-1 rounded-full border bg-card p-1">
+        <Button variant={sync ? "ghost" : "secondary"} className="rounded-full" aria-pressed={!sync} onClick={() => setSync(false)}>
+          <Database /> 缓存概览
+        </Button>
+        <Button variant={sync ? "secondary" : "ghost"} className="rounded-full" aria-pressed={sync} onClick={() => setSync(true)}>
+          <Cloud /> 神医缓存同步
+        </Button>
+      </nav>
+      {sync ? <ShenyiPanel refresh={refresh} /> : <>
+        {data?.available && <>
+          <Summary data={data} />
+          <Sharing key={data.url} data={data} />
+          <RecentActivity items={data.recent ?? []} />
+        </>}
+        <OmLibrary refresh={refresh} />
       </>}
-      <OmLibrary refresh={refresh} />
       {data && settings && <OmConnection status={data} close={() => setSettings(false)}
-        saved={next => { live.updateData(() => next); setSettings(false) }} />}
+        saved={next => { live.updateData(() => next); setRefresh(v => v + 1); setSettings(false) }} />}
     </div>
   )
 }

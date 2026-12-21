@@ -525,6 +525,25 @@ class OMRemoteTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(records[0]['outcome'], 'daily_quota')
             self.assertEqual((await api.get('clients')).json()['clients'][0]['used'], 2)
 
+    @unittest.skipUnless(BIN, 'build yamm-om and set YAMM_OM_BIN')
+    async def test_standalone_media_roundtrip_without_catalog(self):
+        from test_om_media import sample, encoded, FP, KEY as media_key
+        from app.om_media import convert_shenyi
+
+        url = await self.start_service(self.root / 'server', admin='x' * 32)
+        sender = self.connect(url=url, writer=True)
+        reader = OMCache(self.root / 'receiver')
+        self.addCleanup(reader.close)
+        receiver = self.connect(url=url, cache=reader)
+        raw = encoded(sample())
+        self.assertTrue(await sender.contribute_shenyi(*FP, raw))
+        self.assertFalse(await sender.contribute_shenyi(*FP, raw))
+        self.assertTrue(await receiver.fill(media_key, 'x.strm', need_media=True))
+        self.assertEqual(reader.lookup_mediainfo(*FP), convert_shenyi(raw, FP[2]))
+        self.assertIsNone(reader.lookup_resource(*FP))
+        self.assertIsNone(reader.lookup_mediainfo(*KEY[:3]))
+        self.assertFalse(await receiver.contribute_shenyi(*KEY[:3], raw))
+
     async def start_service(self, directory, *, writable=True, admin=''):
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))

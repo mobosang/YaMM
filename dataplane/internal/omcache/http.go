@@ -74,6 +74,10 @@ func (s *Store) lookup(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	reply := map[string]any{"resource": found}
+	if err := s.offerMedia(r, fp, found, reply); err != nil {
+		failure(w, err)
+		return
+	}
 	if found == nil && !client.Writable {
 		reply["writable"] = false
 	}
@@ -189,6 +193,8 @@ func (s *Store) Handler(apiKey, adminKey string) http.Handler {
 		})
 	}
 	register("GET /api/om-cache/lookup", lookupOp, s.lookup)
+	register("GET /api/om-cache/media", downloadOp, s.media)
+	register("PUT /api/om-cache/media", uploadOp, s.media)
 	register("GET /api/om-cache/compat/ff", lookupOp, s.lookupFFCompat)
 	register("GET /api/om-cache/assets/{digest}", downloadOp, s.asset)
 	register("PUT /api/om-cache/assets/{digest}", uploadOp, s.asset)

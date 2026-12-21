@@ -27,9 +27,8 @@ export function Switch({ checked, onCheckedChange, disabled, className, ...props
       {...props}
     >
       <span
-        style={{ transitionTimingFunction: "var(--ease-spring)" }}
         className={cn(
-          "pointer-events-none block size-3.5 rounded-full bg-background shadow-xs transition-transform duration-200",
+          "pointer-events-none block size-3.5 rounded-full bg-background shadow-xs transition-transform duration-200 ease-[var(--ease-spring)]",
           checked ? "translate-x-[17px]" : "translate-x-[2px]"
         )}
       />

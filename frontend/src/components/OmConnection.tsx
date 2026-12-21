@@ -122,7 +122,7 @@ export function OmConnection({ status, close, saved }: {
           </label>
           <p className="text-xs leading-relaxed text-muted-foreground">
             一把 API Key 用于查询和回填，更换服务地址需重新填写。
-            {mode === "write" ? "本地和远程都没有记录时，整理入库成功后自动上传该条记录和素材。不上传历史库。" : "只查询及下载远程素材，停止向远程库上传。"}
+            {mode === "write" ? "普通整理仅在两端未命中且入库成功后自动回填，不上传历史库。MediaTidy 的历史媒体信息需在神医缓存同步中单独开启补录。" : "只查询及下载远程素材，停止向远程库上传。"}
           </p>
         </>}
       </fieldset>
