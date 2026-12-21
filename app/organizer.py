@@ -149,6 +149,7 @@ class IdentifiedCandidate:
     category: str
     facts: dict
     duplicate_paths: tuple[str, ...] = ()
+    refresh_identity: bool = False
 
 
 @dataclass(frozen=True)
@@ -3370,11 +3371,12 @@ class Organizer:
         return seasons[0].path if seasons else candidates[0].path + '/' + basename(path)
 
     async def identify_candidate(self, lookup, rules, config, entry, *, refresh_identity=False):
-        if not refresh_identity and config.get('mode') != 'mp_wash':
+        # Manual retries bypass cached title identities, not content verification.
+        if config.get('mode') != 'mp_wash':
             hints = self.duplicate_paths(config, entry)
             if hints:
                 # The writer will verify these under operation_lock before any decision.
-                return IdentifiedCandidate(Clues(), {}, '', '', '', {}, hints)
+                return IdentifiedCandidate(Clues(), {}, '', '', '', {}, hints, refresh_identity=refresh_identity)
         return await self._identify_media(lookup, rules, config, entry, refresh_identity=refresh_identity)
 
     async def _identify_media(self, lookup, rules, config, entry, *, refresh_identity=False):
@@ -3507,7 +3509,7 @@ class Organizer:
                 or not self.duplicate_copy(current, resident) or self.active_deletion(resident.path)):
             raise Review('归档副本已变化或正在清理，保留源文件')
 
-    async def plan(self, drive, lookup, rules, config, entry, scope, *, identified=None, fresh_dirs=None):
+    async def plan(self, drive, lookup, rules, config, entry, scope, *, identified=None, fresh_dirs=None, lookahead=False):
         if identified is None:
             identified = await self.identify_candidate(lookup, rules, config, entry)
         checked_hints = bool(identified.duplicate_paths)
@@ -3517,7 +3519,11 @@ class Organizer:
             if duplicate:
                 duplicate['skipped_recognition'] = True
                 return duplicate
-            identified = await self._identify_media(lookup, rules, config, entry)
+            if lookahead:
+                # The queued item owns its fallback lookup. Never run it twice.
+                raise Review('指纹提示未通过复核，留在队列中单独识别')
+            identified = await self._identify_media(lookup, rules, config, entry,
+                                                    refresh_identity=identified.refresh_identity)
         clues, media, facts = identified.clues, identified.media, identified.facts
         archive = config['archive']
         folder_path = await self.archive_path(drive, archive, identified.relative, clues)
@@ -3855,7 +3861,8 @@ class Organizer:
             # New arrivals during the native listing can reuse the first archive
             # snapshot. Do not start a new directory walk after reading native IDs.
             if late and (move.identified.relative != batch.first.identified.relative
-                         or move.identified.clues.tmdb != batch.first.identified.clues.tmdb):
+                         or move.identified.clues.tmdb != batch.first.identified.clues.tmdb
+                         or any(dirname(path) not in fresh_dirs for path in move.identified.duplicate_paths)):
                 break
             ctx.state.check()
             try:
@@ -3865,7 +3872,7 @@ class Organizer:
                 if self.store.rows('SELECT 1 FROM directory_clear_claims WHERE file_id=?', (current.id,)):
                     break
                 other = await self.plan(ctx.write_drive, ctx.lookup, ctx.rules, ctx.config, move.entry,
-                                        ctx.scope, identified=move.identified, fresh_dirs=fresh_dirs)
+                                        ctx.scope, identified=move.identified, fresh_dirs=fresh_dirs, lookahead=True)
             except TMDBUnavailable:
                 raise
             except (Review, DriveError, LookupError, ValueError):
@@ -3994,7 +4001,8 @@ class Organizer:
             entries = await drive.children(parent_path, refresh=True)
             current = find_exact(entries, basename(path))
             identity = step['entry']
-            if not self.recyclable_video(current, identity):
+            if (not self.recyclable_video(current, identity)
+                    or (plan.get('duplicate_copy') and same_trusted_sha1(current, identity) is not True)):
                 raise Review('待回收视频身份已变化，保留原文件')
             targets = [current]
             if not incoming:

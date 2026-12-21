@@ -1038,7 +1038,9 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
 
         cloud.pages.side_effect = delayed
         run = ScanRun(self.scan.start(1), 1)
-        await self.scan.scan(run=run)
+        with patch.object(self.scan, '_identify_media', side_effect=AssertionError('unexpected recognition')):
+            await self.scan.scan(run=run)
+        self.assertEqual(run.duplicate_skipped, 3)
         cloud.delete_cleanup_targets.assert_awaited_once()
         self.assertCountEqual(cloud.delete_cleanup_targets.await_args.args[0], ['new0', 'new1', 'new2'])
         self.assertEqual(run.status({})['duplicate_retired'], 3)
@@ -1046,6 +1048,47 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         restored = ScanRun(run.id, 1)
         restored.restore(run.checkpoint())
         self.assertEqual(restored.status({})['duplicate_retired'], 3)
+
+    async def test_reprocess_stale_duplicate_hint_still_refreshes_identity(self):
+        cloud = self.native_cloud()
+        incoming, resident = self.duplicate_pair()
+        entry = self.drive.entries[incoming]
+        config = self.scan.config()
+        rules = self.scan.rules(config)
+        hints = await self.scan.identify_candidate(None, rules, config, entry, refresh_identity=True)
+        self.assertEqual(hints.duplicate_paths, (resident,))
+        self.drive.entries[resident] = replace(self.drive.entries[resident], optical_hash=(2, 'a' * 40))
+        with patch.object(self.scan, '_identify_media', side_effect=Review('refresh')) as identify:
+            with self.assertRaisesRegex(Review, '单独识别'):
+                await self.scan.plan(self.drive, None, rules, config, entry, 'scope', identified=hints, lookahead=True)
+            identify.assert_not_awaited()
+            with self.assertRaisesRegex(Review, 'refresh'):
+                await self.scan.plan(self.drive, None, rules, config, entry, 'scope', identified=hints)
+            identify.assert_awaited_once_with(None, rules, config, entry, refresh_identity=True)
+        cloud.delete_cleanup_targets.assert_not_awaited()
+
+    async def test_manual_duplicate_requires_fresh_source_hash(self):
+        cloud = self.native_cloud()
+        incoming, resident = self.duplicate_pair()
+        self.scan.save({'stable_seconds': 0})
+        scope = organizer_scope(self.scan.config(), self.drive.entries[SOURCE], 1)
+        row = self.scan.discover(scope, self.drive.entries[incoming])
+        self.scan.update(row['id'], state='review', message='季集在 TMDB 上未能核实')
+        await self.scan.batch_review_action(1, 'reprocess', [row['id']])
+        original = self.scan.indexed_duplicate
+
+        async def change_source(*args, **kwargs):
+            plan = await original(*args, **kwargs)
+            self.drive.entries[incoming] = replace(self.drive.entries[incoming], optical_hash=None)
+            return plan
+
+        with patch.object(self.scan, 'indexed_duplicate', side_effect=change_source) as check:
+            await self.scan.scan()
+        check.assert_awaited_once()
+        self.assertEqual(self.store.rows('SELECT state FROM organizer_files WHERE id=?', (row['id'],))[0]['state'], 'review')
+        cloud.delete_cleanup_targets.assert_not_awaited()
+        self.assertIn(incoming, self.drive.entries)
+        self.assertIn(resident, self.drive.entries)
 
     async def test_duplicate_stats_require_valid_hash_and_confirmed_receipt(self):
         cloud = self.native_cloud()

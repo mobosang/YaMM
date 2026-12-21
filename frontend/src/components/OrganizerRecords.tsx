@@ -295,6 +295,7 @@ export function OrganizerNameMemory() {
 }
 
 type ReviewAction = "reprocess" | "remove"
+const reprocessHint = "内置整理会先核对文件指纹。启用洗版时，确认重复的源文件会移入回收站或淘汰目录，保留归档副本。未命中时重新识别。"
 interface ReviewRecord {
   id: number
   source: string
@@ -353,7 +354,7 @@ export function OrganizerReviewRecords({ profileId, view }: { profileId: number;
     if (!ids.length || pendingRef.current || batchRetrying) return
     const desc = action === "remove"
       ? `确认批量丢弃选中的 ${ids.length} 条任务吗？\n\n源文件存在的将移入${recycleTarget || "回收站"}，源文件已不存在的将直接丢弃任务。`
-      : `确认批量重新整理选中的 ${ids.length} 条任务吗？`
+      : `确认批量重新整理选中的 ${ids.length} 条任务吗？\n\n${reprocessHint}`
     if (!window.confirm(desc)) return
     pendingRef.current = true
     setBatchRetrying(true)
@@ -407,7 +408,7 @@ export function OrganizerReviewRecords({ profileId, view }: { profileId: number;
     const targetCount = records.total ?? 0
     if (!targetCount) return
     const scopeText = activeQuery ? `当前筛选（关键词「${activeQuery}」）的 ${targetCount} 条` : `全部 ${targetCount} 条`
-    if (!window.confirm(`确认一键重新整理${scopeText}待确认资源吗？\n\n它们会重新进入整理队列并按最新识别规则和 AI 提示词重新识别。`)) {
+    if (!window.confirm(`确认一键重新整理${scopeText}待确认资源吗？\n\n${reprocessHint}`)) {
       return
     }
     pendingRef.current = true
@@ -451,7 +452,7 @@ export function OrganizerReviewRecords({ profileId, view }: { profileId: number;
             <div className="flex flex-col gap-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="break-all text-xs text-muted-foreground">
-                  重新整理会重新识别源文件并核对归档目标。{recycleTarget ? `丢弃时源文件存在会移入${recycleTarget}，不存在则直接丢弃任务。` : "配置淘汰目录后可丢弃资源。"}
+                  {reprocessHint}{recycleTarget ? `丢弃时源文件存在会移入${recycleTarget}，不存在则直接丢弃任务。` : "配置淘汰目录后可丢弃资源。"}
                 </p>
                 {(records.total ?? 0) > 0 && !records.error && (
                   <Button
