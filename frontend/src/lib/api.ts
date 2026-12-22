@@ -5,9 +5,10 @@ export async function api<T = any>(
   const { timeoutMs = 15000, signal: externalSignal, onHeaders, ...rest } = init || {};
   const controller = new AbortController();
   const timer = timeoutMs > 0 ? window.setTimeout(() => controller.abort(), timeoutMs) : undefined;
+  const abort = () => controller.abort();
   if (externalSignal) {
     if (externalSignal.aborted) controller.abort();
-    else externalSignal.addEventListener("abort", () => controller.abort(), { once: true });
+    else externalSignal.addEventListener("abort", abort, { once: true });
   }
   let text = "";
   try {
@@ -46,6 +47,7 @@ export async function api<T = any>(
     }
     throw err;
   } finally {
+    externalSignal?.removeEventListener("abort", abort);
     if (timer !== undefined) window.clearTimeout(timer);
   }
 }

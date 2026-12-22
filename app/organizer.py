@@ -1501,14 +1501,7 @@ class Organizer:
         if not config['enabled'] or config['mode'] == 'external':
             raise ValueError('请先启用本机整理方案')
         now = time.time()
-        q = (query or '').strip().lower()
-        where = (
-            f"WHERE profile_id=? AND {REVIEW_OPEN_SQL} AND {REVIEW_ACTIONABLE_SQL}"
-        )
-        select_params = [profile_id, RETIRE_CONFLICT_ERROR]
-        if q:
-            where += ' AND (instr(lower(source),?)>0 OR instr(lower(message),?)>0)'
-            select_params.extend((q, q))
+        where, select_params = self._review_filter(profile_id, query or '', 'pending')
         with self.store.db:
             self.store.db.execute('BEGIN IMMEDIATE')
             target_ids = [r[0] for r in self.store.db.execute(f'SELECT id FROM organizer_files {where}', select_params).fetchall()]
@@ -1538,9 +1531,8 @@ class Organizer:
         return row['state'] == 'review' and (not row['plan'] or (
             row['cursor'] == 0 and row['message'] == RETIRE_CONFLICT_ERROR))
 
-    def review_records(self, profile_id, page, query, view='all'):
-        profile = self.profile(profile_id)
-        config = self.profile_config(profile)
+    @staticmethod
+    def _review_filter(profile_id, query, view):
         where = 'WHERE profile_id=? AND '
         params = [profile_id]
         if view in ('pending', 'receipts'):
@@ -1553,6 +1545,27 @@ class Organizer:
         if query := query.strip().lower():
             where += ' AND (instr(lower(source),?)>0 OR instr(lower(message),?)>0)'
             params.extend((query, query))
+        return where, params
+
+    def _review_config(self, profile_id, action):
+        config = self.validate(self.config(profile_id))
+        if not config['enabled'] or config['mode'] == 'external':
+            raise ValueError('请先启用本机整理方案')
+        if action == 'remove' and not config['retired'] and not self.native_recycle(config['source']):
+            raise ValueError('请先设置方案的淘汰目录')
+        return config
+
+    def discard_preview(self, profile_id, query):
+        config = self._review_config(profile_id, 'remove')
+        where, params = self._review_filter(profile_id, query, 'pending')
+        rows = self.store.rows('SELECT id,updated FROM organizer_files ' + where + ' ORDER BY source,id', params)
+        return {'items': rows, 'source': config['source'], 'retired': config['retired'],
+                'native_recycle': self.native_recycle(config['source'])}
+
+    def review_records(self, profile_id, page, query, view='all'):
+        profile = self.profile(profile_id)
+        config = self.profile_config(profile)
+        where, params = self._review_filter(profile_id, query, view)
         total = self.store.rows('SELECT COUNT(*) AS n FROM organizer_files ' + where, params)[0]['n']
         page_size = 50
         page = min(page, max(1, (total + page_size - 1) // page_size))
@@ -1577,13 +1590,24 @@ class Organizer:
             raise ValueError('该记录已变化或有移动回执待核对，请刷新后查看')
         return rows[0]
 
+    def _reserve_review_identity(self, profile_id, job_id, scope, entry):
+        """Under BEGIN IMMEDIATE, check all siblings before moving a completed key aside."""
+        prior = self.store.rows("""SELECT id,state,scope,size,modified FROM organizer_files
+            WHERE profile_id=? AND source=? AND file_id=? AND id!=?""", (profile_id, entry.path, entry.id, job_id))
+        if any(r['state'] in ('moving', 'uncertain', 'planned') for r in prior):
+            return '这条源文件已有排队或待核对的移动记录'
+        for other in prior:
+            if (other['scope'], other['size'], other['modified']) != (scope, entry.size, entry.modified):
+                continue
+            if other['state'] not in ('done', 'retired', 'skipped'):
+                return '这条源文件已有更新的待处理记录'
+            self.store.db.execute('UPDATE organizer_files SET scope=? WHERE id=?',
+                                  (f'{scope}:completed:{other["id"]}', other['id']))
+        return None
+
     async def queue_review_action(self, job_id, profile_id, action, expected_updated):
         row = self.review_file(job_id, profile_id, expected_updated)
-        config = self.validate(self.config(profile_id))
-        if not config['enabled'] or config['mode'] == 'external':
-            raise ValueError('请先启用本机整理方案')
-        if action == 'remove' and not config['retired'] and not self.native_recycle(config['source']):
-            raise ValueError('请先设置方案的淘汰目录')
+        config = self._review_config(profile_id, action)
         path = row['source']
         if not path.startswith(config['source'] + '/'):
             if action == 'remove':
@@ -1652,16 +1676,8 @@ class Organizer:
             current = self.config(profile_id)
             if not current['enabled'] or checkpoint_settings(current) != checkpoint_settings(config):
                 raise ValueError('整理方案已变化，请刷新后重新选择')
-            prior = self.store.rows('''SELECT id,state,scope,size,modified FROM organizer_files
-                WHERE profile_id=? AND source=? AND file_id=? AND id!=?''', (profile_id, path, entry.id, job_id))
-            for other in prior:
-                if other['state'] in ('moving', 'uncertain', 'planned'):
-                    raise ValueError('这条源文件已有排队或待核对的移动记录')
-                if (other['scope'], other['size'], other['modified']) == (scope, entry.size, entry.modified):
-                    if other['state'] not in ('done', 'retired', 'skipped'):
-                        raise ValueError('这条源文件已有更新的待处理记录')
-                    self.store.db.execute('UPDATE organizer_files SET scope=? WHERE id=?',
-                                          (f'{scope}:completed:{other["id"]}', other['id']))
+            if conflict := self._reserve_review_identity(profile_id, job_id, scope, entry):
+                raise ValueError(conflict)
             self.store.db.execute('''UPDATE organizer_files SET scope=?,modified=?,state=?,plan=?,destination=?,
                 cursor=0,retry_count=0,retry_at=0,message=?,review_action=?,updated=? WHERE id=?''',
                                   (scope, entry.modified, state, plan, destination, message, action, now, job_id))
@@ -1681,7 +1697,7 @@ class Organizer:
             message += '，继续整理后执行'
         return {'id': job_id, 'state': state, 'message': message}
 
-    async def batch_review_action(self, profile_id, action, job_ids):
+    async def batch_review_action(self, profile_id, action, job_ids, *, snapshot=None):
         if action not in ('reprocess', 'remove'):
             raise ValueError('不支持的批量操作')
         unique_ids = list(dict.fromkeys(int(i) for i in job_ids if int(i) > 0))
@@ -1689,18 +1705,19 @@ class Organizer:
             raise ValueError('请先勾选需要处理的记录')
         if len(unique_ids) > 200:
             raise ValueError('单次最多批量处理 200 条记录')
-        config = self.validate(self.config(profile_id))
-        if not config['enabled'] or config['mode'] == 'external':
-            raise ValueError('请先启用本机整理方案')
-        if action == 'remove' and not config['retired'] and not self.native_recycle(config['source']):
-            raise ValueError('请先设置方案的淘汰目录')
+        config = self._review_config(profile_id, action)
 
+        native_recycle = self.native_recycle(config['source'])
+        if snapshot and (snapshot.source, snapshot.retired, snapshot.native_recycle) != (
+                config['source'], config['retired'], native_recycle):
+            raise ValueError('方案目录或回收方式已改变，请刷新后重新确认')
         placeholders = ','.join('?' for _ in unique_ids)
         rows = self.store.rows(
             f"SELECT * FROM organizer_files WHERE profile_id=? AND id IN ({placeholders})",
             (profile_id, *unique_ids),
         )
-        actionable_rows = [r for r in rows if self.can_review_action(r)]
+        actionable_rows = [r for r in rows if self.can_review_action(r)
+                           and (snapshot is None or snapshot.expected.get(r['id']) == r['updated'])]
         if not actionable_rows:
             return {'queued': 0, 'recycled': 0, 'discarded': 0, 'message': '勾选的记录已处理或状态已变化'}
 
@@ -1744,8 +1761,8 @@ class Organizer:
                     if parent_dir not in dir_cache:
                         try:
                             dir_cache[parent_dir] = await drive.children(parent_dir, refresh=True)
-                        except DriveError:
-                            dir_cache[parent_dir] = None
+                        except DriveError as error:
+                            dir_cache[parent_dir] = [] if error.grpc_code == 'NOT_FOUND' else None
 
         scope = organizer_scope(config, source_root, profile_id)
         recycled = 0
@@ -1753,19 +1770,32 @@ class Organizer:
         processed_ids = []
         with self.store.db:
             self.store.db.execute('BEGIN IMMEDIATE')
+            current = self._review_config(profile_id, action)
+            if (checkpoint_settings(current) != checkpoint_settings(config)
+                    or self.native_recycle(current['source']) != native_recycle):
+                raise ValueError('方案目录或回收方式已改变，请刷新后重新确认')
             for row in actionable_rows:
                 path = row['source']
-                entry = None
-                if path.startswith(config['source'] + '/'):
-                    entries = dir_cache.get(dirname(path))
-                    if entries:
-                        entry = find_exact(entries, basename(path))
+                entries = dir_cache.get(dirname(path))
+                if entries is None or not path.startswith(config['source'] + '/'):
+                    continue
+                try:
+                    entry = find_exact(entries, basename(path))
+                except Review:
+                    # A conflicting name must not cancel the rest of the page.
+                    continue
                 exists = bool(
                     entry and video(entry) and not entry.read_only
                     and entry.id == row['file_id'] and entry.size == row['size']
                     and (not row['modified'] or entry.modified == row['modified'])
                 )
                 if exists:
+                    try:
+                        self.review_file(row['id'], profile_id, row['updated'])
+                    except ValueError:
+                        continue
+                    if self._reserve_review_identity(profile_id, row['id'], scope, entry):
+                        continue
                     destination = self.retirement_target(config, path)
                     native = self.native_recycle(path)
                     move = {'source': path, 'destination': destination}
@@ -1776,22 +1806,26 @@ class Organizer:
                         'steps': [{**move, 'mode': 'recycle' if native else 'move', 'entry': asdict(entry), 'retire': True}],
                     }, ensure_ascii=False)
                     msg_item = '已加入光鸭原生回收队列' if native else '已加入移入淘汰目录队列'
-                    self.store.db.execute(
+                    changed = self.store.db.execute(
                         """UPDATE organizer_files SET scope=?,modified=?,state='planned',plan=?,destination=?,
                            cursor=0,retry_count=0,retry_at=0,message=?,review_action='remove',updated=?
-                           WHERE id=? AND profile_id=? AND """ + REVIEW_ACTIONABLE_SQL,
-                        (scope, entry.modified, plan, destination, msg_item, now, row['id'], profile_id, RETIRE_CONFLICT_ERROR),
-                    )
+                           WHERE id=? AND profile_id=? AND updated=? AND """ + REVIEW_ACTIONABLE_SQL,
+                        (scope, entry.modified, plan, destination, msg_item, now, row['id'], profile_id, row['updated'], RETIRE_CONFLICT_ERROR),
+                    ).rowcount
+                    if not changed:
+                        continue
                     recycled += 1
                     processed_ids.append(row['id'])
-                else:
-                    self.store.db.execute(
+                elif entry is None:
+                    changed = self.store.db.execute(
                         """UPDATE organizer_files SET state='skipped',plan='',destination='',cursor=0,
                            retry_count=0,retry_at=0,message='源文件已不存在或已移动，已直接丢弃任务',
                            review_action='remove',updated=?
-                           WHERE id=? AND profile_id=? AND """ + REVIEW_ACTIONABLE_SQL,
-                        (now, row['id'], profile_id, RETIRE_CONFLICT_ERROR),
-                    )
+                           WHERE id=? AND profile_id=? AND updated=? AND """ + REVIEW_ACTIONABLE_SQL,
+                        (now, row['id'], profile_id, row['updated'], RETIRE_CONFLICT_ERROR),
+                    ).rowcount
+                    if not changed:
+                        continue
                     discarded += 1
                     processed_ids.append(row['id'])
             if recycled:
@@ -2343,7 +2377,7 @@ class Organizer:
         manual_entries = set()
         for row in recovery:
             if (row['review_action'] == 'remove' and row['state'] == 'planned' and not row['cursor']
-                    and recovery_counts[row['source']] == 1 and json.loads(row['plan']).get('manual_remove')):
+                    and recovery_counts[row['source']] == 1 and json.loads(row['plan'] or '{}').get('manual_remove')):
                 removals.append(row)
                 manual_entries.add((row['source'], row['file_id'], row['size'], row['modified']))
             else:
@@ -4181,6 +4215,13 @@ class Organizer:
                     record = await prepare(fresh_dirs)
                     if record is None:
                         return ApplyResult()
+                if (not record['plan'] and record['state'] == 'planned' and not record['cursor']
+                        and record.get('review_action') == 'remove'):
+                    self.store.execute("""UPDATE organizer_files SET state='review',destination='',retry_at=0,
+                        retry_count=0,message='丢弃计划为空，请重新确认',updated=?
+                        WHERE id=? AND updated=? AND state='planned' AND cursor=0 AND plan='' AND review_action='remove'""",
+                        (time.time(), jid, record['updated']))
+                    return ApplyResult()
                 plan = json.loads(record['plan'])
                 if (prepare is None and any(s['mode'] == 'recycle' for s in plan['steps'])
                         and not self.store.rows("""SELECT 1 FROM organizer_files

@@ -51,7 +51,7 @@ function useRecords<T>(endpoint: string) {
     return () => controller.abort()
   }, [endpoint, request])
 
-  return { ...result, query, setQuery, loading, error, load }
+  return { ...result, appliedQuery: request.query, query, setQuery, loading, error, load }
 }
 
 type RecordsControls = Pick<ReturnType<typeof useRecords>,
@@ -318,6 +318,10 @@ export function OrganizerReviewRecords({ profileId, view }: { profileId: number;
   const href = `#organizer/${profileId}`
   const records = useRecords<ReviewRecord>(`/api/organizer/review?profile_id=${profileId}&view=${view}`)
   const [pending, setPending] = React.useState<number | null>(null)
+  const [discardProgress, setDiscardProgress] = React.useState("")
+  const discardController = React.useRef<AbortController | null>(null)
+  React.useLayoutEffect(() => () => discardController.current?.abort(), [])
+  const searchChanged = records.query.trim() !== records.appliedQuery
   const [batchRetrying, setBatchRetrying] = React.useState(false)
   const [selectedIds, setSelectedIds] = React.useState<Set<number>>(() => new Set())
   const pendingRef = React.useRef(false)
@@ -402,9 +406,71 @@ export function OrganizerReviewRecords({ profileId, view }: { profileId: number;
     }
   }
 
+  const discardAll = async () => {
+    if (pendingRef.current || !recycleTarget || searchChanged || records.loading || records.error) return
+    const controller = new AbortController()
+    discardController.current = controller
+    const { signal } = controller
+    let submitting = false
+    pendingRef.current = true
+    setBatchRetrying(true)
+    setDiscardProgress("正在核对数量…")
+    let recycled = 0
+    let discarded = 0
+    try {
+      const q = records.appliedQuery
+      const { items, ...target } = await api<{
+        items: Pick<ReviewRecord, "id" | "updated">[]
+        native_recycle: boolean
+        source: string
+        retired: string
+      }>(`/api/organizer/review/discard-preview?profile_id=${profileId}`, {
+        method: "POST", body: JSON.stringify({ q }), signal,
+      })
+      if (signal.aborted) return
+      if (!items.length) return toast.success("当前没有可丢弃的待确认任务")
+      const scope = q ? `筛选「${q}」命中的` : "全部"
+      const destination = target.native_recycle ? "光鸭原生回收站" : target.retired
+      if (!destination || destination !== recycleTarget) throw new Error("回收位置已变化，请重新确认")
+      if (!window.confirm(
+        `确认丢弃「${records.profile_name || profileId}」${scope} ${items.length} 条待确认任务吗？包含所有分页。\n\n` +
+        `源文件将移入${destination}。已缺失的只丢弃任务，无法核实的跳过。回执待核对和处理记录不受影响。\n\n离开页面会停止后续提交，已发出的批次仍可能生效。`
+      )) return
+      submitting = true
+      for (let i = 0; i < items.length; i += 50) {
+        if (signal.aborted) return
+        setDiscardProgress(`正在提交 ${i} / ${items.length}，请保持页面打开`)
+        const expected = Object.fromEntries(items.slice(i, i + 50).map(row => [row.id, row.updated]))
+        const result = await api<{ recycled: number; discarded: number }>(
+          `/api/organizer/review/discard-batch?profile_id=${profileId}`,
+          { method: "POST", body: JSON.stringify({ ...target, expected }), timeoutMs: 90000, signal }
+        )
+        if (signal.aborted) return
+        recycled += result.recycled
+        discarded += result.discarded
+      }
+      toast.success(`回收排队 ${recycled} 条，源文件缺失已丢弃 ${discarded} 条，跳过 ${items.length - recycled - discarded} 条`)
+    } catch (error) {
+      if (signal.aborted) return
+      if (!submitting) {
+        toast.error((error as Error).message)
+        return
+      }
+      toast.error(`提交中断，已确认回收排队 ${recycled} 条、直接丢弃 ${discarded} 条。请核对处理记录。${(error as Error).message}`)
+    } finally {
+      discardController.current = null
+      if (!signal.aborted) {
+        records.load()
+        pendingRef.current = false
+        setDiscardProgress("")
+        setBatchRetrying(false)
+      }
+    }
+  }
+
   const retryAll = async () => {
     if (pendingRef.current || batchRetrying) return
-    const activeQuery = (records.query || "").trim()
+    const activeQuery = records.appliedQuery
     const targetCount = records.total ?? 0
     if (!targetCount) return
     const scopeText = activeQuery ? `当前筛选（关键词「${activeQuery}」）的 ${targetCount} 条` : `全部 ${targetCount} 条`
@@ -455,18 +521,26 @@ export function OrganizerReviewRecords({ profileId, view }: { profileId: number;
                   {reprocessHint}{recycleTarget ? `丢弃时源文件存在会移入${recycleTarget}，不存在则直接丢弃任务。` : "配置淘汰目录后可丢弃资源。"}
                 </p>
                 {(records.total ?? 0) > 0 && !records.error && (
-                  <Button
-                    size="sm"
-                    disabled={pending !== null || batchRetrying || records.loading}
-                    onClick={() => void retryAll()}
-                  >
-                    <RotateCcw className={batchRetrying ? "animate-spin" : ""} />
-                    {batchRetrying
-                      ? "正在处理…"
-                      : records.query?.trim()
-                        ? `一键重新整理（筛选 ${records.total} 条）`
-                        : `一键重新整理（全部 ${records.total} 条）`}
-                  </Button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      size="sm"
+                      disabled={pending !== null || batchRetrying || records.loading || searchChanged}
+                      onClick={() => void retryAll()}
+                    >
+                      <RotateCcw className={batchRetrying && !discardProgress ? "animate-spin" : ""} />
+                      一键重新整理（{records.appliedQuery ? "筛选" : "全部"} {records.total} 条）
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="destructive"
+                      disabled={!recycleTarget || pending !== null || batchRetrying || records.loading || searchChanged}
+                      onClick={() => void discardAll()}
+                    >
+                      <Trash2 /> 一键丢弃任务（{records.appliedQuery ? "筛选" : "全部"} {records.total} 条）
+                    </Button>
+                    {discardProgress && <span role="status" className="text-xs">{discardProgress}</span>}
+                    {searchChanged && !discardProgress && <span className="text-xs">请先搜索以更新操作范围</span>}
+                  </div>
                 )}
               </div>
               {actionableIds.length > 0 && !records.error && (
@@ -508,7 +582,9 @@ export function OrganizerReviewRecords({ profileId, view }: { profileId: number;
         )}
         {view === "receipts" && <p className="text-xs text-muted-foreground">这些文件的移动或回收结果还未确认。为避免重复操作，暂时不能重新整理或丢弃。</p>}
         {view === "history" && <p className="text-xs text-muted-foreground">查看已提交的重新整理和丢弃请求，以及各文件的最新状态。</p>}
-        <RecordsToolbar records={records} placeholder="搜索源路径或待确认原因" />
+        <fieldset disabled={batchRetrying} className="min-w-0">
+          <RecordsToolbar records={records} placeholder="搜索源路径或待确认原因" />
+        </fieldset>
         {!records.loading && !records.error && !records.items.length && <p className="py-6 text-center text-sm text-muted-foreground">暂无匹配的记录</p>}
         <ul className="divide-y divide-border rounded-lg border border-border empty:hidden">
           {records.items.map(row => (
@@ -543,9 +619,9 @@ export function OrganizerReviewRecords({ profileId, view }: { profileId: number;
               {view === "pending" && row.actionable && records.can_process && !records.error && (
                 <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
                   {pending === row.id && <span className="text-xs text-muted-foreground">正在核对源文件…</span>}
-                  <Button variant="outline" size="sm" disabled={pending !== null || records.loading}
+                  <Button variant="outline" size="sm" disabled={pending !== null || batchRetrying || records.loading}
                     onClick={() => void queue(row, "reprocess")}><RotateCcw /> 重新整理</Button>
-                  <Button variant="destructive" size="sm" disabled={!recycleTarget || pending !== null || records.loading}
+                  <Button variant="destructive" size="sm" disabled={!recycleTarget || pending !== null || batchRetrying || records.loading}
                     title={recycleTarget ? "移入" + recycleTarget : "请先配置淘汰目录"} onClick={() => void queue(row, "remove")}>
                     <Trash2 /> 丢弃
                   </Button>
@@ -554,7 +630,9 @@ export function OrganizerReviewRecords({ profileId, view }: { profileId: number;
             </li>
           ))}
         </ul>
-        <RecordsPagination records={records} />
+        <fieldset disabled={batchRetrying} className="min-w-0">
+          <RecordsPagination records={records} />
+        </fieldset>
       </Card>
     </div>
   )

@@ -173,6 +173,29 @@ test('Review only offers actions to eligible files and confirms the recycle dest
   assert.match(src, /queue\(row, "remove"\)/);
 });
 
+test('Review discards only the confirmed snapshot using the applied search across pages', () => {
+  const src = readSrc('components/OrganizerRecords.tsx');
+  const action = src.slice(src.indexOf('const discardAll ='), src.indexOf('const retryAll ='));
+  assert.match(src, /onClick=\{\(\) => void discardAll\(\)\}/);
+  assert.match(action, /const q = records\.appliedQuery/);
+  assert.match(action, /discard-preview[\s\S]+window\.confirm[\s\S]+items\.slice\(i, i \+ 50\)[\s\S]+discard-batch/);
+  assert.match(action, /row\.id, row\.updated/);
+  assert.match(action, /destination !== recycleTarget/);
+  assert.match(action, /finally[\s\S]+pendingRef\.current = false/);
+});
+
+test('Review stops further discard batches on exit and isolates preview errors', () => {
+  const src = readSrc('components/OrganizerRecords.tsx');
+  const action = src.slice(src.indexOf('const discardAll ='), src.indexOf('const retryAll ='));
+  assert.match(src, /discardController\.current\?\.abort\(\)/);
+  assert.match(action, /discard-preview[\s\S]+signal[\s\S]+if \(signal\.aborted\) return[\s\S]+window\.confirm/);
+  assert.match(action, /for \(let i[\s\S]+if \(signal\.aborted\) return[\s\S]+discard-batch[\s\S]+signal/);
+  assert.match(action, /if \(!submitting\)/);
+  assert.match(action, /finally[\s\S]+if \(!signal\.aborted\)/);
+  assert.match(src, /<fieldset disabled=\{batchRetrying\}[\s\S]+<RecordsToolbar/);
+  assert.match(src, /<fieldset disabled=\{batchRetrying\}[^>]*>\s*<RecordsPagination/);
+});
+
 test('OrganizerPage saves the shared CD2 request rate and displays a non-blocking warning above five', () => {
   const src = readSrc('pages/OrganizerPage.tsx');
   const save = src.slice(src.indexOf('const saveSettings'), src.indexOf('const saveTmdbOnly'));

@@ -984,6 +984,23 @@ class OrganizerReviewBatchAction(BaseModel):
     job_ids: list[int] = Field(min_length=1, max_length=200)
 
 
+class OrganizerDiscardBatch(BaseModel):
+    expected: dict[int, float] = Field(min_length=1, max_length=50)
+    source: str = Field(max_length=4096)
+    retired: str = Field(max_length=4096)
+    native_recycle: bool
+
+
+@app.post('/api/organizer/review/discard-preview')
+async def organizer_discard_preview(value: OrganizerReviewBatchRetry, profile_id: int = Query(1, ge=1)):
+    return app.state.organizer.discard_preview(profile_id, value.q)
+
+
+@app.post('/api/organizer/review/discard-batch')
+async def organizer_discard_batch(value: OrganizerDiscardBatch, profile_id: int = Query(1, ge=1)):
+    return await app.state.organizer.batch_review_action(profile_id, 'remove', value.expected, snapshot=value)
+
+
 @app.post('/api/organizer/review/retry-all')
 async def organizer_review_retry_all(value: OrganizerReviewBatchRetry, profile_id: int = Query(1, ge=1)):
     return app.state.organizer.retry_review_batch(profile_id, value.q)

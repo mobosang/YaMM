@@ -1067,6 +1067,135 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
             identify.assert_awaited_once_with(None, rules, config, entry, refresh_identity=True)
         cloud.delete_cleanup_targets.assert_not_awaited()
 
+    def discard_candidate(self, name, scope='old'):
+        path = f'{SOURCE}/{name}.mp4'
+        self.drive.add(path, name)
+        entry = self.drive.entries[path]
+        row = self.scan.discover(scope, entry)
+        self.scan.update(row['id'], state='review')
+        return row['id'], entry
+
+    async def test_discard_skips_active_and_conflicting_siblings(self):
+        scope = organizer_scope(self.scan.config(), self.drive.entries[SOURCE], 1)
+        jobs = []
+        for state in ('planned', 'moving', 'uncertain', 'waiting'):
+            jid, entry = self.discard_candidate(state)
+            jobs.append(jid)
+            prior = self.scan.discover(scope if state == 'waiting' else 'other', entry)
+            self.scan.update(prior['id'], state=state)
+        valid, _ = self.discard_candidate('valid')
+        result = await self.scan.batch_review_action(1, 'remove', [*jobs, valid])
+        self.assertEqual(result['recycled'], 1)
+        self.assertEqual({r['id'] for r in self.scan.review_records(1, 1, '', 'pending')['items']}, set(jobs))
+
+    async def test_discard_preserves_completed_history_without_rolling_back_batch(self):
+        scope = organizer_scope(self.scan.config(), self.drive.entries[SOURCE], 1)
+        jobs = [self.discard_candidate('valid')[0]]
+        history = {}
+        for state in ('done', 'skipped', 'retired'):
+            jid, entry = self.discard_candidate(state)
+            jobs.append(jid)
+            prior = self.scan.discover(scope, entry)
+            self.scan.update(prior['id'], state=state)
+            history[prior['id']] = state
+        result = await self.scan.batch_review_action(1, 'remove', jobs)
+        self.assertEqual(result['recycled'], 4)
+        for jid, state in history.items():
+            self.assertEqual(self.store.rows('SELECT state,scope FROM organizer_files WHERE id=?', (jid,)),
+                             [{'state': state, 'scope': f'{scope}:completed:{jid}'}])
+
+    async def test_discard_rechecks_configuration_after_listing(self):
+        jid, _ = self.discard_candidate('changed')
+        children = self.drive.children
+
+        async def change_config(path, refresh=False):
+            if path == SOURCE:
+                self.scan.save({'enabled': False})
+            return await children(path, refresh)
+
+        with patch.object(self.drive, 'children', change_config):
+            with self.assertRaises(ValueError):
+                await self.scan.batch_review_action(1, 'remove', [jid])
+        self.assertEqual(self.scan.review_records(1, 1, '', 'pending')['total'], 1)
+
+    async def test_discard_empty_unsubmitted_plan_returns_to_review(self):
+        jid, _ = self.discard_candidate('empty')
+        self.scan.update(jid, state='planned', review_action='remove', plan='')
+        row = self.store.rows('SELECT * FROM organizer_files WHERE id=?', (jid,))[0]
+        await self.scan.apply(self.drive, row, self.scan.config())
+        self.assertEqual(self.scan.review_records(1, 1, '', 'pending')['total'], 1)
+        self.assertFalse(self.drive.writes)
+
+    async def test_discard_snapshot_rejects_recycle_change_during_listing(self):
+        self.native_cloud()
+        jid, _ = self.discard_candidate('changed')
+        preview = self.scan.discard_preview(1, '')
+        expected = {r['id']: r['updated'] for r in preview.pop('items')}
+        children = self.drive.children
+
+        async def change_mount(path, refresh=False):
+            if path == SOURCE:
+                self.store.set('guangya_mount', '/other')
+            return await children(path, refresh)
+
+        with patch.object(self.drive, 'children', change_mount):
+            with self.assertRaises(ValueError):
+                await self.scan.batch_review_action(1, 'remove', [jid],
+                    snapshot=SimpleNamespace(expected=expected, **preview))
+        self.assertEqual(self.scan.review_records(1, 1, '', 'pending')['total'], 1)
+
+    async def test_discard_preview_requires_enabled_target(self):
+        self.scan.save({'enabled': False})
+        with self.assertRaises(ValueError):
+            self.scan.discard_preview(1, '')
+        self.scan.save({'enabled': True, 'retired': '', 'wash': False})
+        with self.assertRaises(ValueError):
+            self.scan.discard_preview(1, '')
+
+    async def test_discard_preview_across_pages_freezes_pending_only(self):
+        cloud = self.native_cloud()
+        scope = organizer_scope(self.scan.config(), self.drive.entries[SOURCE], 1)
+
+        def add(n, state='review', message='匹配'):
+            path = f'{SOURCE}/{n}.mp4'
+            self.drive.add(path, str(n))
+            row = self.scan.discover(scope, self.drive.entries[path])
+            self.scan.update(row['id'], state=state, message=message)
+            return row['id']
+
+        ids = [add(i) for i in range(53)]
+        add(54, 'uncertain')
+        add(55, 'skipped')
+        add(56, message='其他')
+        preview = self.scan.discard_preview(1, '匹配')
+        rows = preview.pop('items')
+        self.assertEqual({r['id'] for r in rows}, set(ids))
+        add(57)
+        self.scan.update(ids[0], message='已修改', updated=1)
+        del self.drive.entries[SOURCE + '/1.mp4']
+        self.drive.add(SOURCE + '/2.mp4', 'replacement')
+        self.drive.add(SOURCE + '/3.MP4', 'ambiguous')
+        recycled = discarded = 0
+        for start in range(0, len(rows), 50):
+            expected = {r['id']: r['updated'] for r in rows[start:start + 50]}
+            result = await self.scan.batch_review_action(1, 'remove', expected,
+                snapshot=SimpleNamespace(expected=expected, **preview))
+            recycled += result['recycled']
+            discarded += result['discarded']
+        self.assertEqual((recycled, discarded), (49, 1))
+        self.assertEqual(self.scan.review_records(1, 1, '', 'pending')['total'], 5)
+        cloud.delete_cleanup_targets.assert_not_awaited()
+
+    async def test_discard_keeps_unverified_directory(self):
+        path = SOURCE + '/unknown/a.mp4'
+        self.drive.add(path, 'a')
+        scope = organizer_scope(self.scan.config(), self.drive.entries[SOURCE], 1)
+        row = self.scan.discover(scope, self.drive.entries[path])
+        self.scan.update(row['id'], state='review')
+        result = await self.scan.batch_review_action(1, 'remove', [row['id']])
+        self.assertEqual((result['recycled'], result['discarded']), (0, 0))
+        self.assertEqual(self.scan.review_records(1, 1, '', 'pending')['total'], 1)
+
     async def test_manual_duplicate_requires_fresh_source_hash(self):
         cloud = self.native_cloud()
         incoming, resident = self.duplicate_pair()
