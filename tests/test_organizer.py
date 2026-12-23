@@ -1507,6 +1507,70 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         rows = self.store.rows('SELECT state,retry_at FROM organizer_files')
         self.assertTrue(all(r['state'] == 'uncertain' and r['retry_at'] > time.time() for r in rows))
 
+    async def pending_native_batch(self):
+        cloud = self.rejected_siblings()
+        cloud.task.return_value = False
+        await self.stabilize()
+        self.store.execute("UPDATE directory_clear_parts SET next_at=0")
+        return cloud
+
+    async def test_receipt_worker_defers_and_settles_without_rediscovery(self):
+        cloud = await self.pending_native_batch()
+        for n, delay in enumerate((10, 30, 60, 120, 300, 300), 1):
+            now = time.time()
+            self.assertTrue(await self.scan.receipts.step())
+            self.assertFalse(await self.scan.receipts.step())
+            rows = self.store.rows("SELECT retry_count,retry_at FROM organizer_files")
+            self.assertTrue(all(r['retry_count'] == n and r['retry_at'] >= now+delay for r in rows))
+            self.store.execute("UPDATE directory_clear_parts SET next_at=0")
+        cloud.task.return_value = True
+        self.assertTrue(await self.scan.receipts.step())
+        self.assertFalse(await self.scan.receipts.step())
+        self.assertEqual(len(self.store.rows("SELECT id FROM organizer_files WHERE state='retired' AND retry_at=0")), 4)
+        cloud.delete_cleanup_targets.assert_awaited_once()
+        cloud.pages.assert_awaited_once()
+
+    async def test_receipt_worker_shared_poll_and_rejection(self):
+        from app.cloud import TaskFailed
+        cloud = await self.pending_native_batch()
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def failed(task):
+            started.set()
+            await finish.wait()
+            raise TaskFailed('terminal')
+
+        cloud.task.side_effect = failed
+        worker = asyncio.create_task(self.scan.receipts.step())
+        await asyncio.wait_for(started.wait(), 2)
+        token = self.store.rows('SELECT clear_id FROM directory_clear_parts')[0]['clear_id']
+        waiter = asyncio.create_task(self.scan.directory_clear.file_receipt(token, 'owner'))
+        await asyncio.sleep(0)
+        waiter.cancel()
+        finish.set()
+        await asyncio.gather(waiter, return_exceptions=True)
+        self.assertTrue(await worker)
+        self.assertEqual(cloud.task.await_count, 2)
+        self.assertEqual(len(self.store.rows("SELECT id FROM organizer_files WHERE state='review'")), 4)
+        cloud.delete_cleanup_targets.assert_awaited_once()
+
+    async def test_receipt_worker_checks_owner_claim_and_task(self):
+        cloud = await self.pending_native_batch()
+        def changed(task):
+            self.store.set('cloud_cache_owner', 'changed')
+            return True
+        cloud.task.side_effect = changed
+        self.assertFalse(await self.scan.receipts.step())
+        self.assertFalse(await self.scan.receipts.step())
+        self.store.set('cloud_cache_owner', 'owner')
+        self.store.execute("UPDATE directory_clear_parts SET task=''")
+        self.assertFalse(await self.scan.receipts.step())
+        self.store.execute("UPDATE directory_clear_parts SET task='receipt'")
+        self.store.execute('DELETE FROM directory_clear_claims')
+        self.assertFalse(await self.scan.receipts.step())
+        self.assertEqual(len(self.store.rows("SELECT id FROM organizer_files WHERE state='uncertain'")), 4)
+        self.assertEqual(cloud.task.await_count, 2)
+
     async def test_native_batch_partial_stage_rolls_back_claims(self):
         cloud = self.rejected_siblings()
         listing = cloud.pages.side_effect

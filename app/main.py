@@ -224,6 +224,7 @@ async def lifespan(app):
                 await app.state.nova_router.apply(rt_cfg, config_ver=rt_ver_now)
 
     tasks = [asyncio.create_task(cloud.monitor_auth(tg)), asyncio.create_task(tg.run()), asyncio.create_task(app.state.worker.run()),
+             asyncio.create_task(app.state.organizer.receipts.run()),
              asyncio.create_task(app.state.organizer.run()), asyncio.create_task(app.state.organizer_traffic.run()),
              asyncio.create_task(app.state.organizer_retirement.run()), asyncio.create_task(app.state.strm.run()),
              asyncio.create_task(app.state.dataplane.supervise(recover_dataplane, on_check=reconcile_dataplane))]
@@ -249,6 +250,7 @@ async def lifespan(app):
     for task in tasks:
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
+    await app.state.directory_clear.stop_polls()
     await tg.close()
     await app.state.organizer.close()
     await cloud.http.aclose()

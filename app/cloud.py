@@ -5,6 +5,7 @@ import logging
 import time
 from collections import deque
 import httpx
+from .organizer_metrics import sent
 from .cd2 import DriveError, wait_guangya_send
 from .proxy import validate_http_environment, ProxyConfigError
 
@@ -188,6 +189,7 @@ class Cloud:
             raise CloudError(self.proxy_error)
         headers = {'Authorization': f'Bearer {token}'} if token else {}
         self._native_starts.append(time.monotonic())
+        sent('native_pages' if url.endswith('/file/get_file_list') else 'native_other')
         response = await self.http.post(url, json=payload, headers=headers)
         if response.status_code == 401:
             raise CloudError('光鸭登录已过期，请重新扫码', login=True)

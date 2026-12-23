@@ -37,6 +37,15 @@ export interface OrganizerLive {
       awaiting_recycle?: number
       recycle_batches?: number
       recycle_files?: number
+      throughput?: {
+        requests: number
+        native_pages: number
+        per_hundred: number | null
+        move_batches: number
+        move_files: number
+        move_fill: number | null
+        recycle_fill: number | null
+      }
       receipt_seconds?: number
       recycle_submit_seconds?: number
       series_wait_seconds?: number

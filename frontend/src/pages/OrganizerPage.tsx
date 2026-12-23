@@ -775,7 +775,12 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
                 <span>本轮识别 {pipeline.identification_seconds} 秒</span>
                 <span>同剧等待 {pipeline.series_wait_seconds} 秒</span>
                 {pipeline.native_qps !== undefined && <>
-                  <span>洗版候选回收 {pipeline.recycle_files} 个文件 / {pipeline.recycle_batches} 批</span>
+                  {pipeline.throughput && <>
+                    <span>本轮扫描请求 {pipeline.throughput.requests} 次，含原生列目录 {pipeline.throughput.native_pages} 页</span>
+                    {pipeline.throughput.per_hundred != null && <span>每百个入库 {pipeline.throughput.per_hundred} 次请求（含淘汰）</span>}
+                    {pipeline.throughput.move_fill != null && <span>批移 {pipeline.throughput.move_files} 个 / {pipeline.throughput.move_batches} 批，填充率 {pipeline.throughput.move_fill}%</span>}
+                  </>}
+                  <span>原生回收 {pipeline.recycle_files} 个文件 / {pipeline.recycle_batches} 批{pipeline.throughput?.recycle_fill != null && `，填充率 ${pipeline.throughput.recycle_fill}%`}</span>
                   <span>核验与提交 {pipeline.recycle_submit_seconds} 秒</span>
                   <span>等待回执 {pipeline.receipt_seconds} 秒</span>
                 </>}

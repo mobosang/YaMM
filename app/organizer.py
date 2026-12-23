@@ -23,7 +23,7 @@ from .cd2 import (
     CD2, CD2RequestRate, DirectoryMetrics, DirectoryPhase, DriveError, Entry, GUANGYA_MAX_QPS, cd2_address, cd2_pipeline_pressure,
     cd2_read_lane, cd2_request_rate, drive_path, guangya_request_queue, update_cd2_request_qps, validate_cd2_request_qps,
 )
-from .cleanup import cleanup_file_paths, file_spec
+from .cleanup import cleanup_file_paths
 from .cloud import TaskFailed
 from .om_cache import fingerprint_sha1, identity_key
 from .organizer_schedule import DirectoryPrefix, MAX_INFLIGHT, WriteGate, conflicts, resource_keys
@@ -33,6 +33,8 @@ from .organizer_discovery import (
     DirectoryReads, ScanCursor, ScanStopped, VIDEO_EXTENSIONS, checkpoint_entry, video, walk, walk_targeted,
 )
 from .organizer_index import DirectoryIndex
+from .organizer_metrics import measuring
+from .organizer_receipts import ReceiptPoller
 from .organizer_moves import ArchiveBatch, BatchChanged, BatchSubtitles, batch_prefix, eligible_sibling, simple_move, reserve_members, record_receipts
 from .organizer_lookup import AI_TIMEOUT_REVIEW, DEFAULT_AI_DISAMBIG_PROMPT, DEFAULT_AI_RESTORE_PROMPT, LookupError, TMDB, TMDBRequestPool, TMDBUnavailable
 from .organizer_retirement import next_retirement_cleanup, retirement_status
@@ -261,6 +263,20 @@ class ScanProgress:
     recycle_submit_seconds: float = 0
     recycle_batches: int = 0
     recycle_files: int = 0
+    metrics: Counter = field(default_factory=Counter)
+
+    def throughput(self):
+        m = self.metrics
+        requests = m['cd2'] + m['native_other'] + m['native_pages']
+        return {
+            'requests': requests, 'native_pages': m['native_pages'],
+            'per_hundred': round(requests * 100 / m['archived'], 1) if m['archived'] else None,
+            'move_batches': m['move_batches'], 'move_files': m['move_files'],
+            'move_fill': round(100 * m['move_files'] / (m['move_batches'] * MOVE_BATCH_LIMIT), 1)
+                         if m['move_batches'] else None,
+            'recycle_fill': round(100 * self.recycle_files / (self.recycle_batches * RECYCLE_BATCH_LIMIT), 1)
+                            if self.recycle_batches else None,
+        }
 
     def queue_at_capacity(self, stage):
         if self.queues is None:
@@ -296,6 +312,7 @@ class ScanProgress:
                 'moving_file': self.moving_file or recycling_file,
                 'waiting_check': checks.qsize(), 'check_capacity': checks.maxsize,
                 'awaiting_recycle': self.awaiting_recycle,
+                'throughput': self.throughput(),
                 'recycle_batches': self.recycle_batches, 'recycle_files': self.recycle_files,
                 'receipt_seconds': round(self.receipt_seconds, 1),
                 'recycle_submit_seconds': round(self.recycle_submit_seconds, 1),
@@ -369,6 +386,8 @@ class ScanRun:
     def checkpoint(self):
         return json.dumps({
             'config': self.resume_config, 'identity': self.scan_identity,
+            'metrics': dict(self.progress.metrics), 'recycle_files': self.progress.recycle_files,
+            'recycle_batches': self.progress.recycle_batches,
             'walk': self.cursor.snapshot() if self.cursor else None,
             'missing_hints': sorted(self.missing_hints),
             'scanned': self.scanned, 'processed': self.processed, 'results': self.results,
@@ -388,6 +407,9 @@ class ScanRun:
 
     def restore(self, payload):
         data = json.loads(payload)
+        self.progress.metrics = Counter(data.get('metrics', {}))
+        self.progress.recycle_files = data.get('recycle_files', 0)
+        self.progress.recycle_batches = data.get('recycle_batches', 0)
         self.resume_config, self.scan_identity = data['config'], data['identity']
         self.cursor = ScanCursor.restore(data['walk']) if data['walk'] is not None else None
         self.missing_hints = set(data.get('missing_hints', []))
@@ -913,6 +935,7 @@ class Organizer:
         self.store, self.operation_lock = store, operation_lock
         self.drive = drive if drive is not None else self._connect_cd2
         self.directory_clear = directory_clear
+        self.receipts = ReceiptPoller(self)
         self.om_cache = om_cache
         self.http = http or httpx.AsyncClient(timeout=15, trust_env=False, follow_redirects=False)
         self.tmdb_pool = TMDBRequestPool()
@@ -1991,6 +2014,8 @@ class Organizer:
             return
         item = self.store.rows('SELECT source,destination,state,message,plan FROM organizer_files WHERE id=?', (job_id,))[0]
         state = item['state']
+        if state == 'done' and run.results.get(job_id) != state:
+            run.progress.metrics['archived'] += 1
         if state == 'retired' and run.results.get(job_id) != state:
             if json.loads(item['plan'] or '{}').get('wash_rejection') == 'duplicate_sha1':
                 run.duplicate_retired += 1
@@ -2039,6 +2064,12 @@ class Organizer:
                 run.restore(checkpoint[0]['payload'])
                 if run.resume_config != checkpoint_settings(config):
                     raise CheckpointChanged('整理目录或连接已变更，请使用全新整理')
+                pending_ids = [rid for rid, st in run.results.items() if st == 'uncertain']
+                if pending_ids:
+                    for row in self.store.rows('''SELECT id,state FROM organizer_files WHERE profile_id=?
+                            AND id IN (SELECT value FROM json_each(?)) AND state IN ('retired','review')''',
+                            (run.profile_id, json.dumps(pending_ids))):
+                        run.results[row['id']] = row['state']
                 # Reconcile restored review counters with live DB state (e.g. after batch retry-all).
                 restored_review = [rid for rid, st in run.results.items() if st == 'review']
                 if restored_review:
@@ -2057,8 +2088,9 @@ class Organizer:
             self.note(run, '从已保存的断点继续整理' if run.resumed else
                       (f'{label} · 定向核对 {len(run.batch)} 个路径' if run.batch else
                        '复核到期记录' if run.batch is not None else f'{label} · 开始扫描'))
-            await self.scan(profile_id=run.profile_id, run=run,
-                            finish_stability=record['trigger'] == 'manual' or guangya or run.batch is not None)
+            with measuring(run.progress.metrics):
+                await self.scan(profile_id=run.profile_id, run=run,
+                                finish_stability=record['trigger'] == 'manual' or guangya or run.batch is not None)
             run.check()
             counts = Counter(run.results.values())
             pending = sum(counts[k] for k in ('review', 'uncertain', 'planned', 'waiting')) + run.unstable
@@ -4015,6 +4047,8 @@ class Organizer:
             if ticket:
                 ticket.start_landing(sources[0], group[0][1]['destination'])
             sent = True
+            state.progress.metrics['move_batches'] += 1
+            state.progress.metrics['move_files'] += len(group)
             state.set_stage('applying', f'正在批量移动 {len(group)} 集到 {folder}')
 
         try:
@@ -4419,9 +4453,21 @@ class Organizer:
                 if not plan.get('manual_remove'):
                     await self.collect_wash_siblings(batch, entries, fresh_dirs)
                 batch.context.state.check()
+            wanted = set(ids)
+            if not incoming:
+                wanted.add(replacement.id)
+            if batch:
+                wanted.update(m.entry.id for m, _ in batch.members)
+                if plan.get('manual_remove'):
+                    if batch.manual_rows:
+                        wanted.update(m.entry.id for m, _ in batch.manual_rows)
+                    else:
+                        for m in batch.queue.upcoming(recycle=True):
+                            if m.identified is not None:
+                                break
+                            wanted.add(m.entry.id)
             try:
-                rows = await clear.cloud.pages('/file/get_file_list', {'parentId': parent.id})
-                files = [file_spec(row) for row in rows]
+                files = await clear.native_pages.lookup(clear.cloud, owner, parent.id, wanted)
             except Exception as error:
                 raise Review('光鸭目录读取失败，未提交回收') from error
             items = []
@@ -4609,6 +4655,12 @@ class Organizer:
                         WHERE id=? AND updated=? AND state='planned' AND cursor=0 AND plan='' AND review_action='remove'""",
                         (time.time(), jid, record['updated']))
                     return ApplyResult()
+                if prepare is None and record['state'] == 'uncertain':
+                    # The receipt worker can settle or defer a queued recovery while it waits for the lock.
+                    if not self.store.rows('''SELECT 1 FROM organizer_files WHERE id=? AND state='uncertain'
+                            AND cursor=? AND plan=? AND retry_count=?''',
+                            (jid, record['cursor'], record['plan'], record['retry_count'])):
+                        return ApplyResult()
                 plan = json.loads(record['plan'])
                 if (prepare is None and any(s['mode'] == 'recycle' for s in plan['steps'])
                         and not self.store.rows("""SELECT 1 FROM organizer_files

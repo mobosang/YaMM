@@ -8,6 +8,7 @@ from posixpath import basename, dirname
 from .cd2 import cd2_read_lane
 from .cloud import TaskFailed
 from .cleanup import file_spec
+from .organizer_native import NativePages
 
 
 _EMPTY_SCAN_CAN_SUBMIT = """r.state IN ('running','done') AND NOT EXISTS (
@@ -41,6 +42,8 @@ async def cloud_folder_at(cloud, path, cache):
 class DirectoryClear:
     def __init__(self, store, cloud):
         self.store, self.cloud = store, cloud
+        self.native_pages = NativePages()
+        self._polls = {}
         self.store.execute("""CREATE INDEX IF NOT EXISTS cleanup_by_parent ON jobs(target_id)
             WHERE status='success' AND cleanup_state IN ('pending','blocked') AND cleanup_task=''""")
         self.reconcile_completed()
@@ -162,14 +165,36 @@ class DirectoryClear:
             return False
         return not self.store.rows('SELECT 1 FROM directory_clear_claims WHERE clear_id=? LIMIT 1', (token,))
 
+    async def stop_polls(self):
+        polls = list(self._polls.values())
+        for poll in polls:
+            poll.cancel()
+        await asyncio.gather(*polls, return_exceptions=True)
+
     async def file_receipt(self, token, owner):
+        # Foreground recovery and the independent poller can see the same batch.
+        key = (token, owner)
+        if key not in self._polls:
+            def finished(task):
+                self._polls.pop(key, None)
+                if not task.cancelled():
+                    task.exception()  # Both waiters may have stopped.
+
+            poll = asyncio.create_task(self._file_receipt(token, owner))
+            self._polls[key] = poll
+            poll.add_done_callback(finished)
+        return await asyncio.shield(self._polls[key])
+
+    async def _file_receipt(self, token, owner):
         parts = self.store.rows('SELECT state,task FROM directory_clear_parts WHERE clear_id=?', (token,))
         if not parts or not owner or owner != self.store.get('cloud_cache_owner'):
             return False
         part = parts[0]
         if part['state'] == 'done':
             return True
-        if part['state'] != 'submitted':
+        if part['state'] == 'blocked':
+            raise TaskFailed('光鸭原生回收失败，不重发')
+        if part['state'] != 'submitted' or not part['task']:
             return False
         try:
             if not await self.cloud.task(part['task']):
@@ -178,18 +203,23 @@ class DirectoryClear:
             if owner != self.store.get('cloud_cache_owner'):
                 return False
             with self.store.db as db:
+                if not db.execute("UPDATE directory_clear_parts SET state='blocked' WHERE clear_id=? "
+                                  "AND state='submitted' AND task=?", (token, part['task'])).rowcount:
+                    return False
                 db.execute("UPDATE directory_clears SET state='blocked',error='光鸭原生回收失败，不重发' WHERE id=?", (token,))
-                db.execute("UPDATE directory_clear_parts SET state='blocked' WHERE clear_id=?", (token,))
             raise
         except Exception:
             return False
         if owner != self.store.get('cloud_cache_owner'):
             return False
         with self.store.db:
-            self.store.db.execute("UPDATE directory_clear_parts SET state='done' WHERE clear_id=?", (token,))
+            if not self.store.db.execute("UPDATE directory_clear_parts SET state='done' WHERE clear_id=? "
+                                         "AND state='submitted' AND task=?", (token, part['task'])).rowcount:
+                return False
             self.store.db.execute("UPDATE directory_clears SET state='done' WHERE id=?", (token,))
         receipt, = self.store.rows("""SELECT parent_id,ids FROM directory_clears c
             JOIN directory_clear_parts p ON p.clear_id=c.id WHERE c.id=?""", (token,))
+        self.native_pages.confirmed(owner, receipt['parent_id'], json.loads(receipt['ids']))
         self.reconcile_completed(receipt['parent_id'], json.loads(receipt['ids']))
         self.cloud.history_cache.clear()
         return True

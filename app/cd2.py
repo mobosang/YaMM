@@ -16,6 +16,7 @@ import grpc
 from google.protobuf.message import DecodeError
 from google.protobuf.empty_pb2 import Empty
 
+from .organizer_metrics import sent
 from . import cd2_pb2 as wire
 from .store import DEFAULT_GUANGYA_MOUNT
 
@@ -522,6 +523,7 @@ class CD2:
             lane = override or lane
         self._expire_sent_requests(now)
         self._sent_requests.append((now, _pipeline_stage(lane, borrow_idle)))
+        sent('cd2')
 
     def pipeline_qps(self):
         self._expire_sent_requests(monotonic_ns())

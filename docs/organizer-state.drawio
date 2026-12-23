@@ -1,6 +1,6 @@
 <mxfile host="app.diagrams.net">
   <diagram name="光鸭内置整理" id="organizer">
-    <mxGraphModel grid="0" pageWidth="1540" pageHeight="2780" background="#FFFFFF">
+    <mxGraphModel grid="0" pageWidth="1540" pageHeight="3070" background="#FFFFFF">
       <root>
         <mxCell id="0" />
         <mxCell id="1" parent="0" />
@@ -310,11 +310,44 @@
         <mxCell id="subwrite_subrefresh" edge="1" source="subwrite" target="subrefresh" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=1.7;labelBackgroundColor=#ffffff;fontSize=14;fontStyle=1;fontColor=#607995;strokeColor=#607995;exitX=1;exitY=.5;entryX=0;entryY=.5;" value="">
           <mxGeometry relative="1" as="geometry" />
         </mxCell>
-        <mxCell id="limit" value="共享请求预算    所有光鸭请求统一调度，CD2 与原生接口合计最多 5 次 / 秒。播放优先，回执保底，预取用空闲配额。" style="text;html=1;align=left;verticalAlign=middle;fontSize=17;fontColor=#34475E;fontStyle=0;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
-          <mxGeometry x="35" y="2570" width="1460" height="48" as="geometry" />
+        <mxCell id="native" value="07   原生回收    /    页码仅用于定位，回执仅查询已有任务" style="text;html=1;align=left;verticalAlign=middle;fontSize=22;fontColor=#116957;fontStyle=1;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
+          <mxGeometry x="35" y="2570" width="1480" height="48" as="geometry" />
         </mxCell>
-        <mxCell id="foot" value="实现定位    organizer.py   ·   organizer_checks.py   ·   organizer_schedule.py   ·   organizer_moves.py   ·   organizer_lookup.py" style="text;html=1;align=left;verticalAlign=middle;fontSize=16;fontColor=#627689;fontStyle=0;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
-          <mxGeometry x="35" y="2620" width="1470" height="42" as="geometry" />
+        <mxCell id="index" value="&lt;b style=&quot;font-size:19px&quot;&gt;按账号和父目录定位文件&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;首次全量分页，只记 ID 顺序，15 分钟过期&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#F3EFFF;strokeColor=#C8B9F4;strokeWidth=1.6;fontFamily=Microsoft YaHei;fontColor=#593CA0;spacing=5;align=center;" vertex="1" parent="1">
+          <mxGeometry x="35" y="2630" width="440" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="live" value="&lt;b style=&quot;font-size:19px&quot;&gt;重新读取目标页&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;总数、页长或位置变化，退回全量核对&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#EFF6FF;strokeColor=#AAC9EF;strokeWidth=1.6;fontFamily=Microsoft YaHei;fontColor=#184A87;spacing=5;align=center;" vertex="1" parent="1">
+          <mxGeometry x="550" y="2630" width="440" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="index_live" edge="1" source="index" target="live" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=1.7;labelBackgroundColor=#ffffff;fontSize=14;fontStyle=1;fontColor=#607995;strokeColor=#607995;exitX=1;exitY=.5;entryX=0;entryY=.5;" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="verified" value="&lt;b style=&quot;font-size:19px&quot;&gt;CD2 与原生身份复核通过后提交&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;洗版还需复核归档副本，冲突保留原文件&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#E8F8F1;strokeColor=#82CFB1;strokeWidth=1.6;fontFamily=Microsoft YaHei;fontColor=#09634C;spacing=5;align=center;" vertex="1" parent="1">
+          <mxGeometry x="1065" y="2630" width="440" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="live_verified" edge="1" source="live" target="verified" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=1.7;labelBackgroundColor=#ffffff;fontSize=14;fontStyle=1;fontColor=#607995;strokeColor=#607995;exitX=1;exitY=.5;entryX=0;entryY=.5;" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="unknown" value="&lt;b style=&quot;font-size:19px&quot;&gt;单步回收结果待核对&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;无任务号转人工，有任务号按批核对&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#F3EFFF;strokeColor=#C8B9F4;strokeWidth=1.6;fontFamily=Microsoft YaHei;fontColor=#593CA0;spacing=5;align=center;" vertex="1" parent="1">
+          <mxGeometry x="35" y="2730" width="440" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="poll" value="&lt;b style=&quot;font-size:19px&quot;&gt;独立查询，同任务并发共用结果&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;未完成按 10、30、60、120、300 秒退避&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#EFF6FF;strokeColor=#AAC9EF;strokeWidth=1.6;fontFamily=Microsoft YaHei;fontColor=#184A87;spacing=5;align=center;" vertex="1" parent="1">
+          <mxGeometry x="550" y="2730" width="440" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="unknown_poll" edge="1" source="unknown" target="poll" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=1.7;labelBackgroundColor=#ffffff;fontSize=14;fontStyle=1;fontColor=#607995;strokeColor=#607995;exitX=1;exitY=.5;entryX=0;entryY=.5;" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="settle" value="&lt;b style=&quot;font-size:19px&quot;&gt;重新核对账号、任务号和文件归属&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;成功整批确认并刷新父目录，失败转待确认&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#E8F8F1;strokeColor=#82CFB1;strokeWidth=1.6;fontFamily=Microsoft YaHei;fontColor=#09634C;spacing=5;align=center;" vertex="1" parent="1">
+          <mxGeometry x="1065" y="2730" width="440" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="poll_settle" edge="1" source="poll" target="settle" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=1.7;labelBackgroundColor=#ffffff;fontSize=14;fontStyle=1;fontColor=#607995;strokeColor=#607995;exitX=1;exitY=.5;entryX=0;entryY=.5;" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="limit" value="共享请求预算    所有光鸭请求统一调度，CD2 与原生接口合计最多 5 次 / 秒。播放优先，回执保底，预取用空闲配额。" style="text;html=1;align=left;verticalAlign=middle;fontSize=17;fontColor=#34475E;fontStyle=0;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
+          <mxGeometry x="35" y="2830" width="1460" height="48" as="geometry" />
+        </mxCell>
+        <mxCell id="foot" value="实现定位    organizer.py   ·   organizer_checks.py   ·   organizer_schedule.py   ·   organizer_moves.py   ·   organizer_lookup.py   ·   organizer_native.py   ·   organizer_receipts.py" style="text;html=1;align=left;verticalAlign=middle;fontSize=16;fontColor=#627689;fontStyle=0;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
+          <mxGeometry x="35" y="2880" width="1470" height="42" as="geometry" />
         </mxCell>
       </root>
     </mxGraphModel>
