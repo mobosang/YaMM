@@ -1,5 +1,6 @@
 import asyncio
 import unittest
+from unittest.mock import patch
 
 from app.cloud import OperationLock
 from app.organizer_schedule import WriteGate
@@ -17,7 +18,8 @@ class DirectorySchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['peak']['send'], 2)
 
     async def test_receipt_can_lag_more_than_one_other_directory(self):
-        result = await exercise('receipt', count=6, delay=.15)
+        # Make overlap depend on actual arrivals, not Windows timer granularity.
+        result = await exercise('receipt', count=6, receipt_overlap=3)
         self.assertIn(result['peak']['receipt'], (3, 4))
 
     async def test_shared_destination_is_serial_through_receipt(self):
@@ -102,6 +104,7 @@ class DirectorySchedulingTests(unittest.IsolatedAsyncioTestCase):
         evidence = {}
         peak = active = 0
         completed = []
+        cohort_ready = asyncio.Event()
         def key(series, entry):
             if series in evidence:
                 return 1, 1, (int(entry.id),)
@@ -112,7 +115,11 @@ class DirectorySchedulingTests(unittest.IsolatedAsyncioTestCase):
             peak = max(peak, active)
             if entry.id != '1':
                 self.assertIn(check.series, evidence)
-            await asyncio.sleep(.01 if int(entry.id) % 2 == 0 else .001)
+            if active == 4:
+                cohort_ready.set()
+            if entry.id != '1':
+                await asyncio.wait_for(cohort_ready.wait(), 3)
+            await asyncio.sleep(0)
             active -= 1
             evidence[check.series] = 1
             await check.wait_turn()
@@ -125,6 +132,65 @@ class DirectorySchedulingTests(unittest.IsolatedAsyncioTestCase):
         await window.drain()
         self.assertEqual(completed, [str(i) for i in range(1, 14)])
         self.assertEqual(peak, 4)
+
+    async def test_archive_before_recycle_preserves_conflicts_and_fifo_turn(self):
+        from types import SimpleNamespace as NS
+        from app.cd2 import Entry
+        from app.organizer import MoveQueue, ReadyMove
+
+        def move(folder, key, hints=None):
+            item = None if hints is None else NS(relative=folder, duplicate_paths=hints, clues=NS(tmdb=None))
+            return ReadyMove(Entry(f'/{folder}/{key}.mkv', key), {}, item, folder, asyncio.Event())
+
+        queue = MoveQueue(32)
+        clip, duplicate = move('clips', '1'), move('other', '2', ('/archive',))
+        archive = move('show', '3', ())
+        for job in (clip, duplicate, move('clips', '4', ()), move('different', '2', ()), archive):
+            queue.put_nowait(job)
+        self.assertIs(queue.available({}), archive)
+        self.assertIs(queue.available({}, prefer_archive=False), clip)
+        queue.take(archive)
+        self.assertIs(queue.available({}), clip)
+
+    async def test_priority_turns_cancel_and_bound_recycle_wait(self):
+        from app.organizer_schedule import MAX_BYPASSES
+        gate = WriteGate(OperationLock())
+        order = []
+
+        async def work(name, **kw):
+            async with gate.enter(**kw):
+                order.append(name)
+
+        async with gate.enter():
+            low = asyncio.create_task(work('recycle', recycle=True))
+            cancelled = asyncio.create_task(work('cancelled', finishing=True))
+            normal = asyncio.create_task(work('archive'))
+            high = [asyncio.create_task(work(i, finishing=True)) for i in range(MAX_BYPASSES + 2)]
+            await asyncio.sleep(0)
+            cancelled.cancel()
+            await asyncio.gather(cancelled, return_exceptions=True)
+        await asyncio.wait_for(asyncio.gather(low, normal, *high), 2)
+        self.assertEqual(order[:MAX_BYPASSES], list(range(MAX_BYPASSES)))
+        self.assertEqual(order[MAX_BYPASSES], 'recycle')
+        self.assertEqual(order[-1], 'archive')
+        self.assertFalse(gate.turn.waiting)
+        self.assertFalse(gate.external.locked())
+
+    async def test_finishing_slice_delays_recycle_but_allows_other_archive(self):
+        gate = WriteGate(OperationLock())
+        entered = asyncio.Event()
+
+        async def cleanup():
+            async with gate.enter(recycle=True):
+                entered.set()
+
+        async with gate.resume('/a/x', '/b/x'):
+            task = asyncio.create_task(cleanup())
+            await asyncio.sleep(0)
+            async with asyncio.timeout(1), gate.enter():
+                self.assertFalse(entered.is_set())
+        await asyncio.wait_for(task, 1)
+        self.assertTrue(entered.is_set())
 
     async def test_cross_season_prefix_keeps_batches_but_respects_hash_conflict(self):
         from types import SimpleNamespace as NS
@@ -172,6 +238,42 @@ class DirectorySchedulingTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(alias, 1)
         self.assertTrue(joined.is_set())
         self.assertFalse(lock.locked())
+
+    async def test_cancel_resume_waiting_on_alias_wakes_recycle_once(self):
+        gate = WriteGate(OperationLock())
+        recycled = asyncio.Event()
+
+        async def resume():
+            async with gate.resume('/b/y', '/DEST/y'):
+                self.fail('alias still occupied')
+
+        async def recycle():
+            async with gate.enter(recycle=True):
+                recycled.set()
+
+        async with gate.enter() as landing:
+            landing.start_landing('/a/x', '/dest/x')
+            waiter = asyncio.create_task(resume())
+            await asyncio.sleep(0)
+            self.assertEqual(gate.turn.finishing, 1)
+            pending = asyncio.create_task(recycle())
+            await asyncio.sleep(0)
+            self.assertFalse(recycled.is_set())
+            with patch.object(gate.turn, 'notify', wraps=gate.turn.notify) as notify:
+                waiter.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await waiter
+                await asyncio.wait_for(pending, 1)
+                self.assertEqual(notify.call_count, 2)  # One cancellation, one recycle exit.
+            self.assertTrue(recycled.is_set())
+            self.assertEqual(gate.turn.finishing, 0)
+            self.assertTrue(gate.external.locked())
+        self.assertFalse(gate.external.locked())
+        self.assertFalse(gate.turn.busy)
+        self.assertFalse(gate.active)
+
+    def test_idle_planner_has_no_selected_waiter(self):
+        self.assertIsNone(WriteGate(OperationLock()).turn.selected())
 
     async def test_intervening_cloud_writer_invalidates_batch_inventory(self):
         lock = OperationLock()

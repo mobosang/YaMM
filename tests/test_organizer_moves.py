@@ -8,6 +8,7 @@ from unittest.mock import patch
 from app.cd2 import DriveError, Entry
 from app.organizer import Organizer, ScanRun, ScanStopped
 from app.organizer_lookup import TMDBUnavailable
+from app.organizer_schedule import WriteGate
 from app.store import Store
 from tests.organizer_fixtures import EpisodeDrive, configure, SOURCE, TARGET
 
@@ -147,6 +148,42 @@ class EpisodeMoveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({e.id for e in self.drive.tree[TARGET] if e.name.endswith('.srt')},
                          {'sub1', 'sub3', 'sub4'})
 
+    async def test_nested_subtitle_inventory_shared_until_failure(self):
+        configure(self.org, self.drive, rename=True)
+        folder = SOURCE + '/Subs'
+        self.drive.tree[SOURCE].append(Entry(folder, 'subs', directory=True))
+        self.drive.tree[folder] = [Entry(f'{folder}/Show.S01E{n:02}.srt', f'sub{n}', size=12)
+                                   for n in range(1, 5)]
+        move = self.drive.move
+
+        async def fail_second(source, *args, **kwargs):
+            if source.endswith('E02.srt'):
+                raise DriveError('unavailable')
+            return await move(source, *args, **kwargs)
+
+        self.drive.move = fail_second
+        await self.org.scan()
+        self.assertEqual(self.states(), ['done'] * 4)
+        self.assertEqual([e.id for e in self.drive.tree[folder]], ['sub2'])
+        self.assertEqual({e.id for e in self.drive.tree[TARGET] if e.name.endswith('.srt')},
+                         {'sub1', 'sub3', 'sub4'})
+        self.assertEqual(self.drive.children_calls.count((folder, True)), 1)
+
+    async def test_changed_batch_plan_stops_before_renaming_another_member(self):
+        configure(self.org, self.drive, rename=True)
+        rename = self.drive.rename
+
+        async def change(*args, **kwargs):
+            accepted = await rename(*args, **kwargs)
+            self.store.execute("UPDATE organizer_files SET destination='/other' WHERE file_id='2'")
+            return accepted
+
+        self.drive.rename = change
+        with self.assertRaises(ScanStopped):
+            await self.org.scan(run=ScanRun(0, 1))
+        self.assertEqual(len(self.drive.rename_calls), 1)
+        self.assertNotIn('done', self.states())
+
     async def test_batch_move_then_individual_rename(self):
         configure(self.org, self.drive, rename=True)
         await self.org.scan()
@@ -160,6 +197,52 @@ class EpisodeMoveTests(unittest.IsolatedAsyncioTestCase):
         # Initial archive and landing, four rename preflights, one receipt.
         self.assertEqual(self.drive.children_calls.count((TARGET, True)), 7)
         self.assertEqual(self.states(), ['done'] * 4)
+
+    async def test_lost_rename_receipt_skips_all_finish_slices(self):
+        drive = EpisodeDrive(9)
+        configure(self.org, drive, rename=True)
+        listing = drive.children
+
+        async def lost_receipt(path, refresh=False):
+            if path == TARGET and len(drive.rename_calls) == 9:
+                raise DriveError('timeout')
+            return await listing(path, refresh=refresh)
+
+        drive.children = lost_receipt
+        with patch.object(WriteGate, 'resume', autospec=True, side_effect=WriteGate.resume) as resume:
+            await self.org.scan()
+        self.assertEqual(self.states(), ['uncertain'] * 9)
+        self.assertEqual(resume.call_count, 4)  # Three rename slices and one receipt.
+        drive.children = listing
+        await self.org.scan()
+        self.assertEqual(self.states(), ['done'] * 9)
+        self.assertEqual(len(drive.rename_calls), 9)
+
+    async def test_partial_rename_receipt_uses_first_confirmed_member_and_live_progress(self):
+        drive = EpisodeDrive(9)
+        configure(self.org, drive, rename=True)
+        run = ScanRun(0, 1)
+        rename = drive.rename
+        progress = []
+
+        async def replace_first_five(*args, **kwargs):
+            ok = await rename(*args, **kwargs)
+            if len(drive.rename_calls) == 9:
+                drive.tree[TARGET] = [replace(e, id='other-' + e.id) if int(e.id) <= 5 else e
+                                      for e in drive.tree[TARGET]]
+            return ok
+
+        async def observe(drive, source, *args, **kwargs):
+            progress.append((Path(source).name, run.progress.moving_file))
+
+        drive.rename = replace_first_five
+        with patch.object(WriteGate, 'resume', autospec=True, side_effect=WriteGate.resume) as resume, \
+                patch.object(self.org, 'archive_companion_subtitles', observe):
+            await self.org.scan(run=run)
+        self.assertEqual(self.states(), ['uncertain'] * 5 + ['done'] * 4)
+        self.assertEqual([Path(c.args[1]).name for c in resume.call_args_list[4:]],
+                         ['Show.S01E06.mkv', 'Show.S01E09.mkv'])
+        self.assertEqual(progress, [(name, name) for name in (f'Show.S01E{i:02}.mkv' for i in range(6, 10))])
 
     async def test_rename_batch_replaced_target_is_uncertain(self):
         configure(self.org, self.drive, rename=True)

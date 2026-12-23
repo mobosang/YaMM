@@ -11,7 +11,7 @@ from weakref import WeakValueDictionary
 from collections import Counter, defaultdict, deque
 from contextlib import aclosing, asynccontextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
-from itertools import islice
+from itertools import batched, islice
 from posixpath import basename, dirname, splitext
 from typing import Literal
 from urllib.parse import urlsplit
@@ -26,7 +26,7 @@ from .cd2 import (
 from .cleanup import cleanup_file_paths
 from .cloud import TaskFailed
 from .om_cache import fingerprint_sha1, identity_key
-from .organizer_schedule import DirectoryPrefix, MAX_INFLIGHT, WriteGate, conflicts, resource_keys
+from .organizer_schedule import DirectoryPrefix, MAX_INFLIGHT, WriteGate, conflicts, recycle_hint, resource_keys
 from .organizer_nonmedia import clip_kind
 from .organizer_checks import Check, CheckInput, OrderedChecks
 from .organizer_discovery import (
@@ -171,6 +171,7 @@ class StaleArchiveHint(Exception):
 
 
 MOVE_BATCH_LIMIT = 16
+ARCHIVE_SLICE = 4
 RECYCLE_BATCH_LIMIT = 32
 CHECK_STALL_SECONDS = 120
 
@@ -201,17 +202,22 @@ class MoveQueue(asyncio.Queue):
             self._queue.rotate(index)
         self.changed.set()
 
-    def available(self, active):
+    def available(self, active, *, prefer_archive=True):
         blocked = []
+        fallback = None
         for move in self._queue:
             if move is None:
                 break
             keys = resource_keys(move)
             if (not any(view.conflicts(move, keys) for view in active)
                     and not any(conflicts(self, season, owned, move, keys) for season, owned in blocked)):
-                return move
+                if not prefer_archive or not recycle_hint(move):
+                    return move
+                if fallback is None:
+                    fallback = move
             # A queued earlier season has the same conflict rules as an active owner.
             blocked.append((self.season_key(move) if self.season_key else None, keys))
+        return fallback
 
 
 @dataclass
@@ -3014,10 +3020,12 @@ class Organizer:
             recovery_receipts = {}
             try:
                 normal_turn = True
+                dispatches = 0
                 while True:
                     state.check()
                     moves.changed.clear()
-                    move = moves.available(active)
+                    # Give the oldest runnable directory every fourth dispatch.
+                    move = moves.available(active, prefer_archive=dispatches % MAX_INFLIGHT != MAX_INFLIGHT - 1)
                     if urgent or (removals and (not normal_turn or move is None)):
                         if active:
                             await state.wait_interruptible(moves.changed.wait())
@@ -3063,6 +3071,7 @@ class Organizer:
                         await state.wait_interruptible(moves.changed.wait())
                         continue
                     moves.take(move)
+                    dispatches += 1
                     view = DirectoryPrefix(moves, move, active, gate)
                     active[view] = move
                     job = asyncio.create_task(worker(move, view))
@@ -4086,7 +4095,9 @@ class Organizer:
             self.note_identification(context.run, move.entry, plan)
         return ArchiveBatch(tuple(move for move, _ in group), frozenset(recorded),
                             tuple(snapshots.get(dirname(sources[0]), ())), tuple(snapshots.get(folder, ())),
-                            ticket.gate.epoch if ticket else 0)
+                            ticket.gate.epoch if ticket else 0,
+                            {move.record['id']: (plan['destination'], payload)
+                             for (move, plan), payload in zip(group, payloads, strict=True)})
 
     async def finish_archive_batch(self, ctx, batch, finish_move, gate):
         """Only combine receipts. Each rename still obtains its own fresh preflight."""
@@ -4102,30 +4113,42 @@ class Organizer:
             self.log_result(ctx.run, member.record['id'])
             finish_move(member)
 
-        for member in batch.moves:
-            state.check()
-            jid = member.record['id']
-            if jid not in batch.confirmed:
-                finish(member)
-                continue
-            row = self.store.rows('SELECT * FROM organizer_files WHERE id=?', (jid,))[0]
-            if row['state'] != 'planned' or row['cursor'] != 1:
-                raise ScanStopped
-            state.progress.moving_file = member.entry.name
-            async with gate.resume(member.entry.path, row['destination']) as owner:
+        def confirmed_slices(members, confirmed):
+            for group in batched(members, ARCHIVE_SLICE):
                 state.check()
+                ready = []
+                for member in group:
+                    if member.record['id'] in confirmed:
+                        ready.append(member)
+                    else:
+                        finish(member)
+                if ready:
+                    yield ready
+
+        # Each slice shares a reservation, never a rename preflight. Re-check
+        # each member after admission so a stale plan cannot change the locked path.
+        for ready in confirmed_slices(batch.moves, batch.confirmed):
+            first = ready[0]
+            target, _ = batch.reservations[first.record['id']]
+            async with gate.resume(first.entry.path, target) as owner:
                 subtitles.check_epoch(gate.epoch)
-                with cd2_read_lane('status', borrow_idle=True):
-                    result = await self.apply(ctx.write_drive, row, ctx.config, ctx.run, lookup=ctx.lookup,
-                                              defer_rename=True, owner=owner, subtitles=subtitles)
-            if result.awaiting_rename:
-                deferred.append((member, row))
-            else:
-                finish(member, result)
+                for member in ready:
+                    state.check()
+                    row = batch.current(self.store, member, 1)
+                    if not row:
+                        raise ScanStopped
+                    state.progress.moving_file = member.entry.name
+                    with cd2_read_lane('status', borrow_idle=True):
+                        result = await self.apply(ctx.write_drive, row, ctx.config, ctx.run, lookup=ctx.lookup,
+                                                  defer_rename=True, owner=owner, subtitles=subtitles)
+                    if result.awaiting_rename:
+                        deferred.append((member, row))
+                    else:
+                        finish(member, result)
 
         if not deferred:
             return
-        # Yield between members. Reuse receipts only while no external writer intervened.
+        # Yield between slices. Reuse receipts only while no external writer intervened.
         first, row = deferred[0]
         async with gate.resume(first.entry.path, row['destination']):
             state.check()
@@ -4135,21 +4158,21 @@ class Organizer:
             if entries is not None and not subtitles.refresh:
                 subtitles.names = {e.name.casefold() for e in entries}
 
-        for member, row in deferred:
-            if row['id'] not in confirmed:
-                finish(member)
-                continue
-            async with gate.resume(member.entry.path, row['destination']) as owner:
-                state.check()
+        for ready in confirmed_slices((member for member, _ in deferred), confirmed):
+            first = ready[0]
+            target, _ = batch.reservations[first.record['id']]
+            async with gate.resume(first.entry.path, target) as owner:
                 subtitles.check_epoch(gate.epoch)
-                final = self.store.rows("SELECT * FROM organizer_files WHERE id=? AND state='planned' "
-                                        "AND cursor=2 AND plan=?", (row['id'], row['plan']))
-                if not final:
-                    raise ScanStopped
-                with cd2_read_lane('status', borrow_idle=True):
-                    outcome = await self.apply(ctx.write_drive, final[0], ctx.config, ctx.run, lookup=ctx.lookup,
-                                               owner=owner, subtitles=subtitles)
-            finish(member, outcome)
+                for member in ready:
+                    state.check()
+                    final = batch.current(self.store, member, 2)
+                    if not final:
+                        raise ScanStopped
+                    state.progress.moving_file = member.entry.name
+                    with cd2_read_lane('status', borrow_idle=True):
+                        outcome = await self.apply(ctx.write_drive, final, ctx.config, ctx.run, lookup=ctx.lookup,
+                                                   owner=owner, subtitles=subtitles)
+                    finish(member, outcome)
 
     async def confirm_renames(self, ctx, deferred):
         folder = dirname(deferred[0][1]['destination'])
@@ -4639,7 +4662,7 @@ class Organizer:
             gate = batch.queue.gate if batch and isinstance(batch.queue, DirectoryPrefix) else None
             if owner is not None and (owner not in owner.gate.active or owner.gate.external is not self.operation_lock):
                 raise RuntimeError('批量归档的目录写入权限已失效')
-            guard = gate.enter() if gate else self.operation_lock
+            guard = gate.enter(recycle=recycle_hint(batch.first)) if gate else self.operation_lock
             async with (nullcontext(owner) if owner else guard) as acquired:
                 ticket = acquired if gate else None
                 fresh_dirs = {}
@@ -5139,7 +5162,9 @@ class Organizer:
         for item in dir_entries:
             if item.directory and item.name.casefold() in SUBTITLE_DIR_NAMES:
                 try:
-                    sub_dir_entries.extend(await drive.children(item.path, refresh=bool(inventory and inventory.refresh)))
+                    children = (await inventory.children(drive, item.path) if inventory is not None
+                                else await drive.children(item.path, refresh=False))
+                    sub_dir_entries.extend(children)
                 except DriveError:
                     continue
         pairs = match_source_subtitles(basename(source_path), dir_entries, sub_dir_entries, plan, basename(final_dest_path))

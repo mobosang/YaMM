@@ -12,7 +12,7 @@ from app.store import Store
 from tests.organizer_fixtures import ARCHIVE, SOURCE, CountingFakeDrive, configure_pipeline
 
 
-async def exercise(mode, count=12, delay=.06):
+async def exercise(mode, count=12, delay=.06, *, receipt_overlap=0):
     with tempfile.TemporaryDirectory() as tmp:
         store = Store(Path(tmp))
         scan = Organizer(store, asyncio.Lock())
@@ -25,6 +25,7 @@ async def exercise(mode, count=12, delay=.06):
         identify, plan = scan.identify_candidate, scan.plan
         send, receipt = drive.move, scan.applying_entries_fresh
         active, peak = Counter(), Counter()
+        enough_receipts = asyncio.Event()
         order = []
         combined = 0
 
@@ -48,7 +49,11 @@ async def exercise(mode, count=12, delay=.06):
             combined = max(combined, sum(active.values()))
             peak[stage] = max(peak[stage], active[stage])
             try:
-                if stage == mode or mode == 'shared':
+                if stage == 'receipt' and receipt_overlap:
+                    if active[stage] >= receipt_overlap:
+                        enough_receipts.set()
+                    await asyncio.wait_for(enough_receipts.wait(), 3)
+                elif stage == mode or mode == 'shared':
                     await asyncio.sleep(delay)
                 return await fn(*args, **kwargs)
             finally:

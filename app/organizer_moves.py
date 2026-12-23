@@ -16,6 +16,18 @@ class ArchiveBatch:
     source_entries: tuple
     target_entries: tuple
     epoch: int
+    reservations: dict[int, tuple[str, str]]
+
+    def current(self, store, member, cursor):
+        """Bind both continuation stages to the exact plan reserved before the move."""
+        record, entry = member.record, member.entry
+        destination, payload = self.reservations[record['id']]
+        rows = store.rows("""SELECT * FROM organizer_files WHERE id=? AND state='planned'
+            AND cursor=? AND destination=? AND plan=? AND scope=? AND profile_id=?
+            AND source=? AND file_id=? AND size=? AND modified=?""",
+            (record['id'], cursor, destination, payload, record['scope'], record['profile_id'],
+             entry.path, *entry.fingerprint))
+        return rows[0] if rows else None
 
 
 class BatchSubtitles:
@@ -24,6 +36,7 @@ class BatchSubtitles:
     def __init__(self, batch):
         self.source = batch.source_entries
         self.names = {e.name.casefold() for e in batch.target_entries}
+        self.subfolders = {}
         self.epoch = batch.epoch
         self.refresh = False
 
@@ -34,9 +47,18 @@ class BatchSubtitles:
 
     def invalidate(self):
         self.source = self.names = None
+        self.subfolders.clear()
         self.refresh = True
 
+    async def children(self, drive, path):
+        if path not in self.subfolders:
+            self.subfolders[path] = tuple(await drive.children(path, refresh=self.refresh))
+        return self.subfolders[path]
+
     def consumed(self, path):
+        folder = dirname(path)
+        if folder in self.subfolders:
+            self.subfolders[folder] = tuple(e for e in self.subfolders[folder] if e.path != path)
         if self.source is not None:
             self.source = tuple(e for e in self.source if e.path != path)
 

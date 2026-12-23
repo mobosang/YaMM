@@ -1,10 +1,70 @@
 """Bound concurrent directory jobs without weakening exclusion against other cloud mutations."""
 import asyncio
 from contextlib import asynccontextmanager
+from enum import IntEnum
 from posixpath import dirname
 
 MAX_INFLIGHT = 4
 MAX_SENDS = 2
+MAX_BYPASSES = 8
+
+
+def recycle_hint(move):
+    """Only a scheduling hint. A duplicate still needs both identity checks."""
+    return move.identified is None or bool(getattr(move.identified, 'duplicate_paths', ()))
+
+
+class Lane(IntEnum):
+    FINISH = 0
+    ARCHIVE = 1
+    RECYCLE = 2
+
+
+class PlanningTurns:
+    """One planner. Allow overlapping verified resumes, with bounded overtaking."""
+
+    def __init__(self):
+        self.busy = False
+        self.waiting = {}
+        self.finishing = 0
+        self.bypasses = 0
+        self.changed = asyncio.Event()
+
+    def notify(self):
+        self.changed.set()
+        self.changed = asyncio.Event()
+
+    def selected(self):
+        if self.busy or not self.waiting:
+            return None
+        oldest = next(iter(self.waiting))
+        if self.bypasses >= MAX_BYPASSES:
+            return oldest
+        best = min(self.waiting, key=self.waiting.get)
+        # A recycle planner would take the turn, then wait on the finishing
+        # owner, blocking its next rename behind the entire directory scan.
+        if self.finishing and self.waiting[best] == Lane.RECYCLE:
+            return None
+        return best
+
+    async def acquire(self, lane):
+        key = object()
+        self.waiting[key] = lane
+        try:
+            while self.selected() is not key:
+                await self.changed.wait()
+            self.busy = True
+            self.bypasses = 0 if next(iter(self.waiting)) is key else self.bypasses + 1
+            if lane == Lane.FINISH:
+                self.finishing += 1
+        finally:
+            del self.waiting[key]
+            if not self.busy:
+                self.notify()
+
+    def release(self):
+        self.busy = False
+        self.notify()
 
 
 def resource_keys(move):
@@ -83,7 +143,7 @@ class WriteGate:
 
     def __init__(self, external):
         self.external = external
-        self.turn = asyncio.Lock()
+        self.turn = PlanningTurns()
         self.sending = asyncio.Semaphore(MAX_SENDS)
         self.active = {}
         self.admitted = 0
@@ -93,7 +153,7 @@ class WriteGate:
     @asynccontextmanager
     async def resume(self, source, target):
         """Rejoin an already reserved batch, checking resolved aliases as well."""
-        async with self.enter() as ticket:
+        async with self.enter(finishing=True) as ticket:
             paths = {dirname(source).casefold(), dirname(target).casefold()}
             for done, occupied in ticket.running():
                 if paths & occupied:
@@ -103,8 +163,8 @@ class WriteGate:
             yield ticket
 
     @asynccontextmanager
-    async def enter(self):
-        await self.turn.acquire()
+    async def enter(self, *, recycle=False, finishing=False):
+        await self.turn.acquire(Lane.FINISH if finishing else Lane.RECYCLE if recycle else Lane.ARCHIVE)
         ticket = WriteTicket(self)
         try:
             # Slide while uncontended. Plain third-party locks keep the bounded fallback.
@@ -127,8 +187,12 @@ class WriteGate:
                 del self.active[ticket]
                 if not self.active:
                     self.external.release()
+            if finishing:
+                self.turn.finishing -= 1
             if not ticket.released:
                 self.turn.release()
+            elif finishing:
+                self.turn.notify()
             ticket.done.set()
 
 
