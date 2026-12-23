@@ -4,8 +4,10 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from app.organizer import ScanRun, ScanStopped, organizer_scope
+from app.organizer_local.scheduler import proof
 from app.organizer_rules import Review
 from tests.local_pack import Pack, SHOW, DEST, RULES
 from tests.organizer_fixtures import SOURCE
@@ -97,6 +99,64 @@ class LocalPreplanTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('local_winner', json.loads(self.pack.rows()[b.id]['plan']))
         self.assertFalse(self.store.rows("SELECT 1 FROM organizer_files WHERE depends_on_id IS NOT NULL"))
         self.assertIn(c.id, {e.id for e in self.drive.tree[DEST]})
+
+    async def test_dispatch_holds_waiters_if_generation_changes_while_winner_is_moving(self):
+        a, b, c = self.versions()
+
+        async def in_flight(ctx, move, queue):
+            self.assertEqual(move.entry, c)
+            self.org.update(move.record['id'], state='moving', plan_generation=None)
+
+        self.org.move_candidate = in_flight
+        run = await self.pack.run()
+        rows = self.pack.rows()
+        self.assertEqual(run.index_counts['local_held'], 2)
+        self.assertEqual([rows[e.id]['depends_on_id'] for e in (a, b)], [rows[c.id]['id']] * 2)
+
+    async def test_broken_winner_cannot_authorize_wash_or_abort_scan(self):
+        a, b, c = self.versions()
+        original = self.org.move_candidate
+
+        async def corrupt(ctx, move, queue):
+            result = await original(ctx, move, queue)
+            if move.entry == c:
+                self.org.update(move.record['id'], plan='{')
+            return result
+
+        self.org.move_candidate = corrupt
+        await self.pack.run()
+        rows = self.pack.rows()
+        for raw in ('{', '{}', '{"incoming":null}', '{"incoming":{}}'):
+            self.assertIsNone(proof(dict(rows[c.id], plan=raw)))
+        self.assertFalse(self.pack.deleted)
+        self.assertEqual([rows[e.id]['state'] for e in (a, b)], ['review', 'review'])
+
+    async def test_legacy_dependency_never_bypasses_check_in_mp_wash(self):
+        self.org.save({'mode': 'mp_wash'})
+        scope = organizer_scope(self.org.config(), await self.drive.stat(SOURCE), 1)
+        movie = self.drive.add(1, 720)
+        row = self.org.discover(scope, movie)
+        self.org.update(row['id'], depends_on_id=99, plan_generation=7)
+        run = await self.pack.run()
+        self.assertEqual(run.index_counts['local_held'], 1)
+        self.assertEqual(self.pack.rows()[movie.id]['state'], 'waiting')
+        self.assertFalse(self.drive.move_calls)
+        self.assertFalse(self.pack.deleted)
+
+    async def test_ineligible_occupant_blocks_virtual_election_at_same_target(self):
+        a, b, c = self.versions()
+        identify = self.org.identify_candidate
+
+        async def colliding(*args, **kwargs):
+            candidate = await identify(*args, **kwargs)
+            if args[3].id == b.id:
+                candidate = replace(candidate, clues=replace(candidate.clues, episodes=(1, 2)))
+            return replace(candidate, final_name='Same.mkv')
+
+        self.org.identify_candidate = colliding
+        run = await self.pack.run()
+        self.assertEqual(run.index_counts['local_name_conflicts'], 1)
+        self.assertEqual(run.index_counts['local_deferred'], 0)
 
     async def test_dependency_guards_source_and_archive_after_native_lookup(self):
         a, b, c = self.versions()
@@ -192,6 +252,47 @@ class LocalPreplanTests(unittest.IsolatedAsyncioTestCase):
         await self.pack.run()
         self.assertFalse(self.pack.deleted)
         self.assertEqual({e.id for e in self.drive.tree[SHOW]}, {a.id, b.id})
+
+    async def test_same_folder_stale_sibling_leaves_verified_prefix_recyclable(self):
+        first = self.drive.add(1, 720)
+        self.drive.add(1, 2160)
+        second = self.drive.add(2, 720)
+        winner = self.drive.add(2, 2160)
+        verify = self.org.verify_wash_batch
+
+        async def invalidate_second(batch, *args):
+            await verify(batch, *args)
+            self.assertEqual([m.entry.id for m, _ in batch.members], [first.id, second.id])
+            self.store.execute('UPDATE organizer_files SET plan_generation=NULL WHERE file_id=?', (winner.id,))
+
+        self.org.verify_wash_batch = invalidate_second
+        await self.pack.run()
+        self.assertEqual(self.pack.deleted, [{first.id}])
+        self.assertEqual(self.pack.rows()[first.id]['state'], 'retired')
+        self.assertEqual(self.pack.rows()[second.id]['state'], 'review')
+        self.assertEqual(self.drive.tree[SHOW], [second])
+
+    async def test_non_native_rejection_rechecks_source_hash_on_resume(self):
+        mount = SOURCE.rsplit('/', 1)[0]
+        self.org.save({'retired': mount + '/retired'})
+        low, high = self.drive.add(1, 720), self.drive.add(1, 2160)
+        await self.pack.run()
+        row = self.pack.rows()[low.id]
+        plan = json.loads(row['plan'])
+        self.assertEqual(plan['local_winner']['file_id'], high.id)
+        self.drive.tree[SHOW] = [low]
+        self.drive.change_hash(SHOW, low.id)
+        self.drive.tree[mount] = []
+        await self.drive.mkdir(mount, 'retired')
+        step = plan['steps'][0]
+        plan['destination'] = mount + '/retired/' + low.name
+        step.update(mode='move', destination=plan['destination'])
+        self.org.update(row['id'], state='planned', plan=json.dumps(plan), cursor=0, destination=plan['destination'])
+        with patch.object(self.org, 'native_recycle', return_value=False):
+            await self.org.apply(self.drive, self.pack.rows()[low.id], self.org.config())
+        self.assertEqual(self.drive.move_calls, [(high.path, DEST)])
+        self.assertEqual(self.pack.rows()[low.id]['state'], 'review')
+        self.assertIn('预选', self.pack.rows()[low.id]['message'])
 
     async def _terminal_winner(self, terminal):
         a, b, c = self.versions()

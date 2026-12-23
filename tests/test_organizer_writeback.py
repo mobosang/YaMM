@@ -113,6 +113,38 @@ class LocalWritebackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({r['state'] for r in self.pack.rows().values()}, {'done'})
         self.assertEqual(run.progress.metrics['archived'], 6)
         self.assertEqual(run.index_counts['local_receipt_files'], 6)
+        self.assertEqual((run.scanned, run.processed), (0, 0))
+
+    async def test_missing_source_snapshot_refreshes_before_subtitle_handoff(self):
+        first, _ = self.populate(2)
+        subtitle = replace(first, id='sub', path=first.path[:-4] + '.srt')
+        self.drive.tree[SHOW].append(subtitle)
+        confirm = self.pack.org.confirm_archive_steps
+
+        async def missing(ctx, group, payloads, *, cursor, **kwargs):
+            recorded, snapshots = await confirm(ctx, group, payloads, cursor=cursor, **kwargs)
+            if not cursor:
+                snapshots.pop(SHOW)
+            return recorded, snapshots
+
+        self.pack.org.confirm_archive_steps = missing
+        await self.pack.run()
+        self.assertTrue(any(e.id == 'sub' and e.path.endswith('.srt') for e in self.drive.tree[DEST]))
+
+    async def test_new_listing_cannot_release_waiters_during_receipt_backoff(self):
+        waiters = [self.drive.add(ep, 720) for ep in range(1, 4)]
+        await self.lose_moves(3)
+        before = self.pack.rows()
+        self.pack.store.execute("UPDATE organizer_files SET retry_at=4102444800 WHERE state='uncertain'")
+        run = await self.pack.run()  # Moved winners are absent from the new source listing.
+        after = self.pack.rows()
+        self.assertEqual(run.index_counts['local_held'], 3)
+        for entry in waiters:
+            row = after[entry.id]
+            self.assertEqual((row['state'], row['depends_on_id']), ('waiting', before[entry.id]['depends_on_id']))
+            self.assertIsNotNone(row['depends_on_id'])
+        self.assertEqual(len(self.drive.move_calls), 3)
+        self.assertFalse(self.pack.deleted)
 
     async def test_recovery_stale_hash_defers_only_one_member(self):
         await self.lose_moves()

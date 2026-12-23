@@ -41,7 +41,7 @@ from .organizer_metrics import measuring
 from .organizer_receipts import ReceiptPoller
 from .organizer_moves import (
     INDEXED_MOVE_LIMIT, ArchiveBatch, BatchChanged, BatchSubtitles, batch_prefix, eligible_sibling,
-    simple_move, reserve_members, record_receipts, recovery_prefix,
+    simple_move, reserve_members, record_receipts, recovery_prefix, saved_object,
 )
 from .organizer_lookup import AI_TIMEOUT_REVIEW, DEFAULT_AI_DISAMBIG_PROMPT, DEFAULT_AI_RESTORE_PROMPT, LookupError, TMDB, TMDBRequestPool, TMDBUnavailable
 from .organizer_retirement import next_retirement_cleanup, retirement_status
@@ -84,14 +84,6 @@ REVIEW_OPEN_SQL = "state IN ('review','uncertain')"
 # Keep the list and card counters aligned with can_review_action, including the pre-move conflict.
 REVIEW_ACTIONABLE_SQL = "(state='review' AND (plan='' OR (cursor=0 AND message=?)))"
 WAITING_CLOUD = '同目录暂停提交新转存，等待在途转存或清理完成后优先整理'
-
-
-def saved_object(raw):
-    try:
-        plan = json.loads(raw) if raw else {}
-    except (TypeError, ValueError, RecursionError):
-        return {}
-    return plan if isinstance(plan, dict) else {}
 
 
 def local_recovery_plan(raw, cursor, state, review_action):
@@ -1487,7 +1479,8 @@ class Organizer:
                 self.check_recognition_version(values, version, require_version)
             current = {**self.profile_config(profile), **current_recognition}
             config = self.checked_config(current, values, profile_id)
-            if config['organizer_strategy'] != current['organizer_strategy']:
+            if (config['organizer_strategy'] != current['organizer_strategy']
+                    or (current['organizer_strategy'] == 'local_index' and config['mode'] != current['mode'])):
                 self.check_strategy_switch(profile_id)
                 self.store.db.execute("""UPDATE organizer_files SET depends_on_id=NULL,plan_generation=NULL
                     WHERE profile_id=? AND state='waiting' AND depends_on_id IS NOT NULL""", (profile_id,))
@@ -1599,6 +1592,7 @@ class Organizer:
         public.update(self.public_recognition(recognition, version))
         rules = self.rules(config)
         profile = next(item for item in profiles if item['id'] == profile_id)
+        profile['pending_count'], profile['receipt_count'] = self.review_counts(profile_id).get(profile_id, (0, 0))
         count = self.store.rows('SELECT COUNT(*) AS n FROM organizer_files WHERE profile_id=?', (profile_id,))[0]['n']
         items = self.recent_items(profile_id, page)
         return {'settings': public, 'profile': profile, 'profiles': profiles,
@@ -2906,8 +2900,9 @@ class Organizer:
                 pending[entry.path] = current
                 entry = current
                 guard = None
-                if scheduler and record.get('depends_on_id'):
-                    admitted, guard = await scheduler.recover(record, recovering)
+                if record.get('depends_on_id') is not None:
+                    # Legacy mode changes could leave a dependency without a local scheduler.
+                    admitted, guard = await scheduler.recover(record, recovering) if scheduler else (False, None)
                     if not admitted:
                         state.index_counts['local_held'] += 1
                         finished = True
@@ -4326,7 +4321,7 @@ class Organizer:
         for move, plan in group[1:]:
             self.note_identification(context.run, move.entry, plan)
         return ArchiveBatch(tuple(move for move, _ in group), frozenset(recorded),
-                            tuple(snapshots.get(dirname(sources[0]), ())), tuple(snapshots.get(folder, ())),
+                            ArchiveBatch.snapshot(snapshots, dirname(sources[0])), ArchiveBatch.snapshot(snapshots, folder),
                             ticket.gate.epoch if ticket else 0,
                             {move.record['id']: (plan['destination'], payload)
                              for (move, plan), payload in zip(group, payloads, strict=True)})
@@ -4371,7 +4366,7 @@ class Organizer:
                 with cd2_read_lane('receipt'), suppress(DriveError):
                     snapshots[source] = await ctx.write_drive.children(source, refresh=True)
             batch = ArchiveBatch(tuple(move for move, _ in group), frozenset(accepted),
-                                 snapshots.get(source), snapshots.get(folder), gate.epoch,
+                                 ArchiveBatch.snapshot(snapshots, source), ArchiveBatch.snapshot(snapshots, folder), gate.epoch,
                                  {row['id']: (row['destination'], row['plan']) for row, _, _ in prefix})
         await self.finish_archive_batch(ctx, batch, None, gate, cursor=cursor)
 
@@ -4387,9 +4382,9 @@ class Organizer:
         def finish(member, outcome=None):
             if outcome:
                 self.note_touched_folder(state, ctx.config, member.entry.path, empty and outcome.may_be_empty)
-            state.processed += 1
             self.log_result(ctx.run, member.record['id'])
-            if finish_move:
+            if finish_move is not None:
+                state.processed += 1
                 finish_move(member)
 
         def confirmed_slices(members, confirmed, *, single_first=False):
@@ -4781,9 +4776,15 @@ class Organizer:
                 final = await drive.children(basis['folder'], refresh=True)
                 self.verify_duplicate(plan, final, current)
                 if batch:
-                    for move, other in batch.members[1:]:
+                    for i, (move, other) in enumerate(batch.members[1:], 1):
                         if other['wash_basis']['folder'] == basis['folder']:
-                            self.verify_duplicate(other, final, find_exact(entries, move.entry.name))
+                            try:
+                                self.verify_duplicate(other, final, find_exact(entries, move.entry.name))
+                            except Review:
+                                # Only consume the proven prefix. Leave the rest in the original queue.
+                                del batch.members[i:]
+                                del items[i:]
+                                break
                 if archive_video_key(final) != basis['videos']:
                     raise Review('归档版本已变化，保留候选视频')
             if run:
@@ -5171,7 +5172,7 @@ class Organizer:
                             raise Review('淘汰目录已存在同名文件')
                         if not matches(current, identity) or current.read_only or target is not None:
                             raise Review('源文件已经变化或目标名称被占用')
-                        if plan.get('wash_rejection') == 'duplicate_sha1':
+                        if rejection == 'duplicate_sha1' or (step['retire'] and plan.get('local_winner')):
                             final = await drive.children(plan['wash_basis']['folder'], refresh=True)
                             self.verify_duplicate(plan, final, current)
                         if ((plan.get('om_archive') or plan.get('batch_move')) and not step['retire']
@@ -5213,6 +5214,8 @@ class Organizer:
                             if run:
                                 run.check()
                                 run.set_stage('applying', f'正在提交 CD2 {action}：{destination}', basename(source))
+                            if step['retire'] and plan.get('local_winner'):
+                                verify_generation(self.store.db, plan['local_winner'])
                             if step['retire'] and (self.memory_conflict(plan)
                                     or not self.current_wash_rule(self.config(profile_id), plan)):
                                 raise Review('片名记忆或洗版规则已变化，停止淘汰，请核对')

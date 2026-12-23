@@ -1064,7 +1064,7 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
             <Input maxLength={100} value={form.name ?? ""} onChange={e => setForm((f: any) => ({ ...f, name: e.target.value }))} />
           </label>
           {data.profile?.mode !== "external" && (
-            <OrganizerStrategyPicker value={form.organizer_strategy} locked={isRunning || !!checkpoint}
+            <OrganizerStrategyPicker value={form.organizer_strategy} locked={isRunning || !!checkpoint || (data.profile?.receipt_count ?? 0) > 0}
               onChange={organizer_strategy => setForm((f: any) => ({ ...f, organizer_strategy }))} />
           )}
           <div className="flex items-center justify-between py-1 text-xs">

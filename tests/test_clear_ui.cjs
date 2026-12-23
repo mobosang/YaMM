@@ -155,7 +155,7 @@ test('New and existing organizer profiles expose the same strategy and retain th
   assert.match(cards, /organizerStrategies\[profile\.organizer_strategy \?\? "pipeline"\]/);
   assert.match(page, /organizer_strategy: s\.organizer_strategy \?\? "pipeline"/);
   assert.match(page, /organizer_strategy: form\.organizer_strategy/);
-  assert.match(page, /locked=\{isRunning \|\| !!checkpoint\}/);
+  assert.match(page, /locked=\{isRunning \|\| !!checkpoint \|\| \(data\.profile\?\.receipt_count \?\? 0\) > 0\}/);
   for (const counter of ['local_series', 'local_deferred', 'local_replanned', 'local_held']) {
     assert.ok(page.includes('index.' + counter), counter);
   }
@@ -182,6 +182,68 @@ test('Local plan exposes scoped read-only groups, live stats, errors and exact r
   assert.doesNotMatch(plan, /method:|dangerouslySetInnerHTML|\/retry|\/discard/);
   for (const key of ['local_receipt_files', 'per_hundred', 'move_fill', 'retry_at', 'retry_count', 'depends_on_id',
                      'attempt', '仅看异常', '已隔离', '上次读取的结果']) assert.ok(plan.includes(key), key);
+});
+
+test('Plan polling recovers from transient failures and stops on completion, cleanup or permanent errors', async () => {
+  // Exercise the hook with a deterministic clock and no DOM, React or network dependencies.
+  const src = readSrc('components/OrganizerPlan.tsx');
+  const hook = src.slice(src.indexOf('function usePlan('), src.indexOf('function RunStats('));
+  const { stripTypeScriptTypes } = require('node:module');
+  let effect, timer, error = 'old filter error';
+  const replies = [];
+  const usePlan = require('node:vm').runInNewContext(stripTypeScriptTypes(hook) + '\nusePlan', {
+    URLSearchParams, AbortController,
+    React: {
+      useReducer: () => [0, () => {}],
+      useState: initial => [initial, value => { if (initial === '') error = value; }],
+      useEffect: fn => { effect = fn; },
+    },
+    document: { hidden: false, addEventListener() {}, removeEventListener() {} },
+    window: {
+      setTimeout: (fn, ms) => { assert.equal(timer, undefined); timer = { fn, ms }; return 1; },
+      clearTimeout: () => { timer = undefined; },
+    },
+    api: async () => {
+      const reply = replies.shift();
+      if (reply instanceof Error) throw reply;
+      return { run: { state: reply } };
+    },
+  });
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  async function advance(ms) {
+    assert.equal(timer?.ms, ms);
+    const { fn } = timer;
+    timer = undefined;
+    fn();
+    await tick();
+  }
+  usePlan(1, { page: 2 });
+  const unavailable = Object.assign(new Error('unavailable'), { status: 503 });
+  replies.push('running', unavailable, new TypeError('offline'), 'running', 'done');
+  const cleanup = effect();
+  assert.equal(error, '');
+  await tick();
+  await advance(8000);
+  assert.equal(error, 'unavailable');
+  await advance(8000);
+  await advance(16000);
+  assert.equal(error, '');
+  await advance(8000);
+  assert.equal(timer, undefined);
+  cleanup();
+  replies.push('queued', Object.assign(new Error('invalid'), { status: 422 }));
+  const stop = effect();
+  await tick();
+  await advance(8000);
+  assert.equal(timer, undefined);
+  stop();
+  replies.push('stopping', unavailable);
+  const cancel = effect();
+  await tick();
+  await advance(8000);
+  assert.equal(timer.ms, 8000);
+  cancel();
+  assert.equal(timer, undefined);
 });
 
 test('A review opened from a plan can never submit all matching records', () => {

@@ -5,7 +5,8 @@ import time
 from contextlib import closing
 from typing import Literal
 
-from ..organizer import RETIRE_CONFLICT_ERROR, REVIEW_ACTIONABLE_SQL, local_recovery_plan, saved_object
+from ..organizer import RETIRE_CONFLICT_ERROR, REVIEW_ACTIONABLE_SQL, local_recovery_plan
+from ..organizer_moves import saved_object
 
 
 PlanView = Literal['groups', 'files']
@@ -15,32 +16,38 @@ PlanAction = Literal['all', 'identify', 'elect', 'move', 'rename', 'recycle', 'f
                      'archive', 'retire', 'skip', 'check']
 PAGE_SIZE = 25
 
-# Query open work even when the scan that first discovered it has finished. Limit
-# completed rows to this run, so historical successes never inflate a new batch.
-_OPEN = """state IN ('waiting','planned','moving','review','uncertain','failed')"""
-_STATUS = f"""CASE
-    WHEN {REVIEW_ACTIONABLE_SQL} THEN 'review'
-    WHEN state IN ('moving','planned','uncertain') AND invalid_plan(plan,cursor,state,review_action) THEN 'invalid'
-    WHEN state IN ('review','uncertain') THEN 'receipts'
-    WHEN state='waiting' AND depends_on_id IS NOT NULL THEN 'dependent'
-    WHEN state='waiting' AND retry_at>? THEN 'deferred'
-    WHEN state='failed' THEN 'invalid'
-    ELSE state END"""
-_ACTION = """CASE
-    WHEN state='waiting' THEN CASE WHEN depends_on_id IS NULL THEN 'identify' ELSE 'elect' END
-    WHEN state IN ('planned','moving','uncertain') AND json_valid(plan) AND typeof(cursor)='integer' AND cursor>=0 THEN
-        CASE json_extract(plan,'$.steps['||cursor||'].mode')
-          WHEN 'move' THEN 'move' WHEN 'rename' THEN 'rename' WHEN 'recycle' THEN 'recycle'
-          ELSE CASE WHEN cursor=json_array_length(plan,'$.steps') AND state='planned'
-                    THEN 'finalize' ELSE 'check' END END
-    ELSE 'check' END"""
+
+def _operation(raw, cursor, state, review_action):
+    """One parse for both status and action. Valid JSON can still describe an unsafe step."""
+    plan = local_recovery_plan(raw, cursor, state, review_action)
+    if plan is None:
+        return 'invalid'
+    if not plan:
+        return 'check'
+    steps = plan['steps']
+    return 'finalize' if cursor == len(steps) else steps[cursor]['mode']
 
 
 def _selection(profile_id, scope, run, now):
     where = 'profile_id=? AND scope=?'
-    params = [RETIRE_CONFLICT_ERROR, now, profile_id, scope]
+    params = [profile_id, scope, now, profile_id, scope, RETIRE_CONFLICT_ERROR, profile_id, scope]
     cols = 'id,source,updated,retry_at'
-    sql = f'SELECT {cols},{_STATUS} AS status,{_ACTION} AS action FROM organizer_files WHERE {where} AND {_OPEN}'
+    # The common waiting branch is covered by organizer_waiting_scope. Only
+    # in-flight operations need structural checks, including those off page.
+    sql = f"""WITH operations AS MATERIALIZED (
+            SELECT {cols},state,CASE WHEN plan='' OR json_valid(plan)
+                THEN plan_action(plan,cursor,state,review_action) ELSE 'invalid' END AS op
+            FROM organizer_files WHERE {where} AND state IN ('planned','moving','uncertain'))
+        SELECT {cols},CASE WHEN depends_on_id IS NOT NULL THEN 'dependent'
+                           WHEN retry_at>? THEN 'deferred' ELSE 'waiting' END AS status,
+               CASE WHEN depends_on_id IS NULL THEN 'identify' ELSE 'elect' END AS action
+            FROM organizer_files WHERE {where} AND state='waiting'
+        UNION ALL SELECT {cols},CASE WHEN state='failed' THEN 'invalid'
+                  WHEN {REVIEW_ACTIONABLE_SQL} THEN 'review' ELSE 'receipts' END,'check'
+            FROM organizer_files WHERE {where} AND state IN ('review','failed')
+        UNION ALL SELECT {cols},CASE WHEN op='invalid' THEN 'invalid'
+                  WHEN state='uncertain' THEN 'receipts' ELSE state END,
+                  CASE WHEN op='invalid' THEN 'check' ELSE op END FROM operations"""
     if run and run['started'] is not None:
         # Separate range lets SQLite use the profile history index instead of
         # visiting every completed record to find this run's few new items.
@@ -56,7 +63,7 @@ def _details(db, items, profile_id, scope):
     # Only load messages and compute step metadata for the visible page.
     if not items:
         return
-    rows = db.execute("""SELECT id, destination, message, cursor, retry_count, depends_on_id,
+    rows = db.execute("""SELECT id, source, updated, retry_at, destination, message, cursor, retry_count, depends_on_id,
           CASE WHEN json_valid(plan) THEN json_array_length(plan,'$.steps') END AS steps,
           CASE WHEN json_valid(plan) THEN json_extract(plan,'$.receipt_hold') IS NOT NULL
              AND json_extract(plan,'$.receipt_hold')<>0 END AS held
@@ -69,14 +76,31 @@ def _details(db, items, profile_id, scope):
 
 def _listing(db, profile_id, scope, run, now, *, view, status, action, directory, q, page):
     source, params = _selection(profile_id, scope, run, now)
-    where = []
+    match = []
     if query := q.strip().lower():
-        where.append("""(instr(lower(source),?) OR EXISTS (SELECT 1 FROM organizer_files f
+        match.append("""(instr(lower(source),?) OR EXISTS (SELECT 1 FROM organizer_files f
             WHERE f.id=entries.id AND (instr(lower(f.destination),?) OR instr(lower(f.message),?))))""")
         params.extend([query] * 3)
     if directory:
-        where.append('folder(source)=?')
+        match.append('folder(source)=?')
         params.append(directory)
+
+    # Keep the global counters, even when a search hides most files. Only
+    # materialize compact group totals or file IDs, never the full queue twice.
+    groups = view == 'groups'
+    key = 'folder(source)' if groups else 'id'
+    if match:
+        key = f"CASE WHEN {' AND '.join(match)} THEN {key} END"
+    if groups:
+        result = f"""SELECT {key} AS directory,action,status,COUNT(*) AS count,
+            MAX(updated) AS updated,MIN(NULLIF(retry_at,0)) AS retry_at
+            FROM entries GROUP BY directory,action,status"""
+        order, total = 'directory,action,status', 'SUM(count)'
+        where = ['directory IS NOT NULL']
+    else:
+        result = f'SELECT {key} AS id,action,status FROM entries'
+        order, total = 'id DESC', 'COUNT(*)'
+        where = ['id IS NOT NULL']
     if status == 'attention':
         where.append("status IN ('review','receipts','deferred','invalid')")
     elif status != 'all':
@@ -85,23 +109,13 @@ def _listing(db, profile_id, scope, run, now, *, view, status, action, directory
     if action != 'all':
         where.append('action=?')
         params.append(action)
-    selected = 'SELECT * FROM entries' + (' WHERE ' + ' AND '.join(where) if where else '')
-    if view == 'groups':
-        result = """SELECT folder(source) AS directory,action,status,COUNT(*) AS count,
-            MAX(updated) AS updated,MIN(NULLIF(retry_at,0)) AS retry_at
-            FROM selected GROUP BY directory,action,status"""
-        order = 'directory,action,status'
-    else:
-        result = 'SELECT * FROM selected'
-        order = 'id DESC'
-    # Read the (often large) organizer_files rows once. The summary stays
-    # unfiltered. Paging is clamped in this snapshot, even after a queue drains.
-    sql = f"""WITH entries AS MATERIALIZED ({source}), selected AS ({selected}),
+    sql = f"""WITH entries AS NOT MATERIALIZED ({source}),
         results AS MATERIALIZED ({result}),
+        selected AS NOT MATERIALIZED (SELECT * FROM results WHERE {' AND '.join(where)}),
         summary AS (SELECT json_group_object(status,n) AS counts FROM
-                    (SELECT status,COUNT(*) AS n FROM entries GROUP BY status)),
-        paging AS (SELECT COUNT(*) AS total, min(?,max(1,(COUNT(*)+?-1)/?)) AS page FROM results),
-        slice AS (SELECT * FROM results ORDER BY {order} LIMIT ? OFFSET (SELECT (page-1)*? FROM paging))
+                    (SELECT status,{total} AS n FROM results GROUP BY status)),
+        paging AS (SELECT COUNT(*) AS total, min(?,max(1,(COUNT(*)+?-1)/?)) AS page FROM selected),
+        slice AS (SELECT * FROM selected ORDER BY {order} LIMIT ? OFFSET (SELECT (page-1)*? FROM paging))
         SELECT summary.*,paging.*,slice.* FROM summary CROSS JOIN paging LEFT JOIN slice ON 1 ORDER BY {order}"""
     rows = db.execute(sql, (*params, page, PAGE_SIZE, PAGE_SIZE, PAGE_SIZE, PAGE_SIZE)).fetchall()
     items = [{k: r[k] for k in r.keys() if k not in ('counts','page','total')} for r in rows if r['status'] is not None]
@@ -132,7 +146,7 @@ def plan_page(path, profile_id, live, **filters):
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=1)) as db:
         db.row_factory = sqlite3.Row
         db.create_function('folder', 1, lambda path: path.rpartition('/')[0] or '/', deterministic=True)
-        db.create_function('invalid_plan', 4, lambda *args: local_recovery_plan(*args) is None, deterministic=True)
+        db.create_function('plan_action', 4, _operation, deterministic=True)
         db.execute('PRAGMA query_only=ON')
         db.execute('BEGIN')
         profile = db.execute("""SELECT p.name, json_extract(p.settings,'$.organizer_strategy') AS strategy,

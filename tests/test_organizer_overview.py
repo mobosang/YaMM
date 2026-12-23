@@ -12,6 +12,7 @@ import httpx
 
 from app.main import app
 from app.organizer import RETIRE_CONFLICT_ERROR
+from app.organizer_local import overview
 from tests.local_pack import Pack, SHOW, DEST
 
 
@@ -93,6 +94,8 @@ class LocalPlanTests(unittest.IsolatedAsyncioTestCase):
         self.org.update(d['id'], state='uncertain', cursor=1)
         self.store.execute('UPDATE organizer_files SET retry_at=?,retry_count=3 WHERE id=?', (now+7200, d['id']))
         self.org.update(e['id'], state='waiting', plan='', depends_on_id=d['id'])
+        profile = self.org.status(profile_id=1)['profile']
+        self.assertEqual((profile['pending_count'], profile['receipt_count']), (2, 2))
         result = await self.view(view='files', status='attention')
         self.assertEqual(result['counts'], {'review': 2, 'receipts': 2, 'dependent': 1})
         items = {i['id']: i for i in result['items']}
@@ -108,6 +111,32 @@ class LocalPlanTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(listing.json()['total'], count)
         self.assertEqual((await self.view(view='files', status='receipts'))['total'], 2)
 
+    async def test_off_page_invalid_steps_count_once_without_parsing_waiters_or_history(self):
+        first = self.drive.add(1, 2160)
+        second = self.drive.add(2, 2160)
+        await self.run_scan()
+        row = self.pack.rows()[first.id]
+        plan = json.loads(row['plan'])
+        plan['steps'][-1]['retire'] = 'incorrect type'
+        self.org.update(row['id'], state='moving', cursor=0, plan=json.dumps(plan))
+        self.org.update(self.pack.rows()[second.id]['id'], state='uncertain', plan='{')
+        with self.store.db as db:
+            db.executemany("""INSERT INTO organizer_files
+                (scope,source,file_id,size,modified,state,created,updated)
+                VALUES (?,?,?,80,'','waiting',1,2)""",
+                ((row['scope'], f'{SHOW}/extra/{i}.mkv', str(i)) for i in range(40)))
+        with patch.object(overview, 'local_recovery_plan', wraps=overview.local_recovery_plan) as check:
+            files = await self.view(view='files', page=1)
+            self.assertEqual(check.call_count, 1)
+        self.assertEqual(files['counts'], {'waiting': 40, 'invalid': 2})
+        self.assertEqual(len(files['items']), 25)
+        self.assertEqual({item['status'] for item in files['items']}, {'waiting'})
+        groups = await self.view(directory=SHOW + '/extra', q='/13.mkv', status='waiting')
+        self.assertEqual(groups['counts'], files['counts'])
+        self.assertEqual(groups['items'][0]['count'], 1)
+        bad = await self.view(status='attention', action='check')
+        self.assertEqual(bad['items'][0]['count'], 2)
+
     async def test_no_validated_run_does_not_guess_previous_scope(self):
         self.assertEqual((await self.view())['total'], 0)
         self.drive.add(1, 2160)
@@ -119,6 +148,8 @@ class LocalPlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.get('/api/organizer/plan?profile_id=1')).status_code, 400)
 
     async def test_route_is_read_only_and_validated(self):
+        overflow = await self.client.get('/api/organizer/review', params={'profile_id': 2**63})
+        self.assertEqual(overflow.status_code, 422)
         for params in ({'page': 0}, {'q': 'X'*201}, {'action': 'drop'}, {'status': 'allx'}, {'view': 'edit'}):
             response = await self.client.get('/api/organizer/plan', params={'profile_id': 1, **params})
             self.assertEqual(response.status_code, 422)

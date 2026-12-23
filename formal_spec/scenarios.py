@@ -320,9 +320,11 @@ def define(Model):
     # Local-index P1 acceptance contract, not an alternative cloud executor.
     # A and B depend on C in one version slot. B is the strongest remaining
     # eligible version. Both must be released before the group is re-evaluated.
-    m = Model("LocalWinner", "winner=moving version=current deps=both archive=unchecked source=unchecked",
+    m = Model("LocalWinner", "winner=planned version=current deps=both archive=unchecked source=unchecked",
               "deps=recycled", "deps=hold",
               *("deps=promoted winner=" + s for s in ("done", "review", "skipped", "retired")))
+    m.step("Submit", "winner=planned", "winner=moving")
+    m.step("RejectBeforeSubmit", "winner=planned", "winner=review")
     m.step("LostReceipt", "winner=moving", "winner=uncertain")
     for state in ("moving", "uncertain"):
         m.step("Confirm" + state.title(), "winner=" + state, "winner=done")
@@ -332,19 +334,23 @@ def define(Model):
     for state in ("review", "skipped", "retired"):
         m.step("Release" + state.title(), "winner=" + state + " deps=both", "deps=replan")
         m.progress("PromoteAfter" + state.title(), "winner=" + state, "deps=promoted")
-    # A later scan may invalidate the dependency before the old write gets
-    # a receipt. Only the waiters are replanned. The original RPC still settles.
+    # Losing the source snapshot never resolves the winner's pending receipt.
     m.step("PlanChanged", "deps=both version=current", "version=stale")
-    m.step("ReleaseStale", "version=stale deps=both", "deps=replan")
+    m.step("ReleaseStale", "winner=done version=stale deps=both", "deps=replan")
     m.progress("PromoteAfterChange", "version=stale", "deps=promoted")
     m.step("ElectB", "deps=replan", "deps=promoted")
+    m.step("MissingProof", "winner=done version=current deps=both archive=unchecked", "archive=unproven deps=hold")
     m.step("ArchiveFound", "winner=done version=current deps=both archive=unchecked", "archive=verified")
     m.step("ArchiveLost", "winner=done version=current deps=both archive=unchecked", "archive=lost deps=hold")
     m.step("SourceChanged", "archive=verified version=current deps=both", "source=changed deps=hold")
     m.step("VerifySourceAndSubmit", "archive=verified version=current deps=both", "source=verified deps=recycled")
-    for state in ("moving", "uncertain", "skipped", "retired", "review"):
+    for state in ("planned", "moving", "uncertain"):
+        m.forbid("NoReleaseWhile" + state.title(), "winner=" + state + " deps=replan")
+        m.forbid("NoPromotionWhile" + state.title(), "winner=" + state + " deps=promoted")
+    for state in ("planned", "moving", "uncertain", "skipped", "retired", "review"):
         m.forbid("ProtectAgainst" + state.title(), "winner=" + state + " deps=recycled")
     m.forbid("NeverUseStalePlan", "version=stale deps=recycled")
+    m.forbid("NoMissingProof", "archive=unproven deps=recycled")
     m.forbid("NoMissingArchive", "archive=lost deps=recycled")
     m.forbid("NoChangedSource", "source=changed deps=recycled")
     m.forbid("ArchiveRequired", "archive=unchecked deps=recycled")

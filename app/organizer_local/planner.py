@@ -218,11 +218,13 @@ class VirtualArchive:
             identity = self._identity(move)
             if identity:
                 by_work[identity].append(move)
-                item = move.identified
+            # An ineligible release can still occupy the same destination.
+            item = move.identified
+            if item and getattr(item, 'relative', '') and getattr(item, 'final_name', ''):
                 key = (item.relative.casefold(), item.final_name.casefold())
                 owner = reserved.setdefault(key, identity)
                 if owner != identity:
-                    conflicts.update((owner, identity))
+                    conflicts.update(work for work in (owner, identity) if work is not None)
         self.counts['local_name_conflicts'] += len(conflicts)
 
         assigned = {}

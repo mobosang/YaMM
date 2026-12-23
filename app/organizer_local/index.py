@@ -83,11 +83,12 @@ class FileIndex:
             WHERE profile_id=? AND scope=? AND subtree=? AND status!='building'""", key).fetchone()
         if prior and prior['parent_id'] and not parent_id:
             # A hint cannot establish identity, but can disprove an old snapshot.
-            if prior['listing_digest'] != fingerprint or prior['config_digest'] != self.config_digest:
+            if (prior['root_id'] != self.root_id or prior['listing_digest'] != fingerprint
+                    or prior['config_digest'] != self.config_digest):
                 self._invalidate(key)
             self.counters['index_incomplete'] += 1
             return
-        if (prior and prior['status'] == status and prior['parent_id'] == parent_id
+        if (prior and prior['root_id'] == self.root_id and prior['status'] == status and prior['parent_id'] == parent_id
                 and prior['config_digest'] == self.config_digest and prior['listing_digest'] == fingerprint):
             self.counters['index_reused'] += 1
         else:

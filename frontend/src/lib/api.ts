@@ -37,7 +37,7 @@ export async function api<T = any>(
           : Array.isArray(data?.detail)
             ? data.detail.map((e: any) => e?.msg || JSON.stringify(e)).join("; ")
             : res.statusText || `HTTP ${res.status}`;
-      throw new Error(msg);
+      throw Object.assign(new Error(msg), { status: res.status });
     }
     onHeaders?.(res.headers);
     return data as T;

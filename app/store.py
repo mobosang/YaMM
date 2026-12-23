@@ -108,10 +108,10 @@ class Store(NameMemory):
           kind TEXT NOT NULL, size INTEGER NOT NULL, modified TEXT NOT NULL, read_only INTEGER NOT NULL,
           hash_type INTEGER, sha1 TEXT, ambiguous INTEGER NOT NULL,
           PRIMARY KEY(profile_id,scope,generation,file_id)) WITHOUT ROWID;
-        CREATE INDEX IF NOT EXISTS organizer_index_parent
-          ON organizer_index_entries(profile_id,scope,parent_id);
-        CREATE INDEX IF NOT EXISTS organizer_index_fingerprint
-          ON organizer_index_entries(profile_id,scope,hash_type,sha1,size);
+        -- Listings are published by generation and matched by file ID. Both
+        -- lookups and retirement use the primary key, including its prefix.
+        DROP INDEX IF EXISTS organizer_index_parent;
+        DROP INDEX IF EXISTS organizer_index_fingerprint;
         CREATE VIEW IF NOT EXISTS organizer_index_ready AS
           SELECT e.*,g.root_id,g.subtree,g.config_digest FROM organizer_index_entries e
           JOIN organizer_index_generations g USING(profile_id,scope,generation)
@@ -284,6 +284,8 @@ class Store(NameMemory):
         self.db.execute('CREATE INDEX IF NOT EXISTS organizer_profile_history ON organizer_files(profile_id,updated DESC,id DESC)')
         self.db.execute('CREATE INDEX IF NOT EXISTS organizer_profile_file ON organizer_files(profile_id,source,file_id)')
         self.db.execute('CREATE INDEX IF NOT EXISTS organizer_profile_state_source ON organizer_files(profile_id,state,source)')
+        self.db.execute("""CREATE INDEX IF NOT EXISTS organizer_waiting_scope
+            ON organizer_files(profile_id,scope,state,source,updated,retry_at,depends_on_id) WHERE state='waiting'""")
         self.db.execute("""CREATE INDEX IF NOT EXISTS organizer_open_receipts ON organizer_files(profile_id,id)
             WHERE state IN ('moving','uncertain')""")
         self.db.execute("""CREATE INDEX IF NOT EXISTS organizer_open_reviews ON organizer_files(profile_id,updated DESC,id DESC)

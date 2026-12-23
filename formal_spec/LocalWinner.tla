@@ -4,13 +4,23 @@ VARIABLES winner, version, deps, archive, source
 vars == <<winner, version, deps, archive, source>>
 
 TypeOK ==
-    /\ winner \in {"done", "moving", "retired", "review", "skipped", "uncertain"}
+    /\ winner \in {"done", "moving", "planned", "retired", "review", "skipped", "uncertain"}
     /\ version \in {"current", "stale"}
     /\ deps \in {"both", "hold", "promoted", "recycled", "replan"}
-    /\ archive \in {"lost", "unchecked", "verified"}
+    /\ archive \in {"lost", "unchecked", "unproven", "verified"}
     /\ source \in {"changed", "unchecked", "verified"}
 
-Init == winner = "moving" /\ version = "current" /\ deps = "both" /\ archive = "unchecked" /\ source = "unchecked"
+Init == winner = "planned" /\ version = "current" /\ deps = "both" /\ archive = "unchecked" /\ source = "unchecked"
+
+Submit ==
+    /\ winner = "planned"
+    /\ winner' = "moving"
+    /\ UNCHANGED <<version, deps, archive, source>>
+
+RejectBeforeSubmit ==
+    /\ winner = "planned"
+    /\ winner' = "review"
+    /\ UNCHANGED <<version, deps, archive, source>>
 
 LostReceipt ==
     /\ winner = "moving"
@@ -68,7 +78,7 @@ PlanChanged ==
     /\ UNCHANGED <<winner, deps, archive, source>>
 
 ReleaseStale ==
-    /\ version = "stale" /\ deps = "both"
+    /\ winner = "done" /\ version = "stale" /\ deps = "both"
     /\ deps' = "replan"
     /\ UNCHANGED <<winner, version, archive, source>>
 
@@ -76,6 +86,11 @@ ElectB ==
     /\ deps = "replan"
     /\ deps' = "promoted"
     /\ UNCHANGED <<winner, version, archive, source>>
+
+MissingProof ==
+    /\ winner = "done" /\ version = "current" /\ deps = "both" /\ archive = "unchecked"
+    /\ archive' = "unproven" /\ deps' = "hold"
+    /\ UNCHANGED <<winner, version, source>>
 
 ArchiveFound ==
     /\ winner = "done" /\ version = "current" /\ deps = "both" /\ archive = "unchecked"
@@ -122,6 +137,8 @@ Rest5 ==
     /\ UNCHANGED <<winner, version, deps, archive, source>>
 
 Next ==
+    \/ Submit
+    \/ RejectBeforeSubmit
     \/ LostReceipt
     \/ ConfirmMoving
     \/ ConflictMoving
@@ -135,6 +152,7 @@ Next ==
     \/ PlanChanged
     \/ ReleaseStale
     \/ ElectB
+    \/ MissingProof
     \/ ArchiveFound
     \/ ArchiveLost
     \/ SourceChanged
@@ -148,12 +166,20 @@ Next ==
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 
+NoReleaseWhilePlanned == ~(winner = "planned" /\ deps = "replan")
+NoPromotionWhilePlanned == ~(winner = "planned" /\ deps = "promoted")
+NoReleaseWhileMoving == ~(winner = "moving" /\ deps = "replan")
+NoPromotionWhileMoving == ~(winner = "moving" /\ deps = "promoted")
+NoReleaseWhileUncertain == ~(winner = "uncertain" /\ deps = "replan")
+NoPromotionWhileUncertain == ~(winner = "uncertain" /\ deps = "promoted")
+ProtectAgainstPlanned == ~(winner = "planned" /\ deps = "recycled")
 ProtectAgainstMoving == ~(winner = "moving" /\ deps = "recycled")
 ProtectAgainstUncertain == ~(winner = "uncertain" /\ deps = "recycled")
 ProtectAgainstSkipped == ~(winner = "skipped" /\ deps = "recycled")
 ProtectAgainstRetired == ~(winner = "retired" /\ deps = "recycled")
 ProtectAgainstReview == ~(winner = "review" /\ deps = "recycled")
 NeverUseStalePlan == ~(version = "stale" /\ deps = "recycled")
+NoMissingProof == ~(archive = "unproven" /\ deps = "recycled")
 NoMissingArchive == ~(archive = "lost" /\ deps = "recycled")
 NoChangedSource == ~(source = "changed" /\ deps = "recycled")
 ArchiveRequired == ~(archive = "unchecked" /\ deps = "recycled")

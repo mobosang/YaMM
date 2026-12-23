@@ -14,6 +14,14 @@ if TYPE_CHECKING:
 INDEXED_MOVE_LIMIT = 32
 
 
+def saved_object(raw):
+    try:
+        plan = json.loads(raw) if raw else {}
+    except (TypeError, ValueError, RecursionError):
+        return {}
+    return plan if isinstance(plan, dict) else {}
+
+
 @dataclass(frozen=True)
 class ArchiveBatch:
     moves: tuple['ReadyMove', ...]
@@ -22,6 +30,11 @@ class ArchiveBatch:
     target_entries: tuple | None
     epoch: int
     reservations: dict[int, tuple[str, str]]
+
+    @staticmethod
+    def snapshot(snapshots, folder):
+        entries = snapshots.get(folder)
+        return tuple(entries) if entries is not None else None
 
     def current(self, store, member, cursor):
         """Bind both continuation stages to the exact plan reserved before the move."""

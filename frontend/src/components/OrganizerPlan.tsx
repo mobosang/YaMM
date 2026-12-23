@@ -49,19 +49,31 @@ function usePlan(profileId: number, filters: Filters) {
   React.useEffect(() => {
     const controller = new AbortController()
     let timer: number | undefined
+    let retryMs = 8000
+    setError("")
+    function schedule(delay: number) {
+      timer = window.setTimeout(() => { if (!document.hidden) void load() }, delay)
+    }
     async function load() {
       setLoading(true)
       try {
         const plan = await api<Plan>(path, { signal: controller.signal })
         if (controller.signal.aborted) return
         setSnapshot({ path, plan })
+        retryMs = 8000
         setError("")
         const latest = plan.attempt ?? plan.run
         if (latest && ["queued", "running", "stopping"].includes(latest.state)) {
-          timer = window.setTimeout(() => { if (!document.hidden) void load() }, 8000)
+          schedule(8000)
         }
       } catch (e) {
-        if (!controller.signal.aborted) setError((e as Error).message)
+        if (controller.signal.aborted) return
+        const { message, status } = e as Error & { status?: number }
+        setError(message)
+        if (!status || status === 408 || status === 429 || status >= 500) {
+          schedule(retryMs)
+          retryMs = Math.min(60000, retryMs * 2)
+        }
       } finally {
         if (!controller.signal.aborted) setLoading(false)
       }

@@ -989,7 +989,7 @@ async def organizer_plan(profile_id: int = Query(..., ge=1, le=2**63-1),
 
 
 @app.get('/api/organizer/review')
-async def organizer_review(profile_id: int = Query(1, ge=1), page: int = Query(1, ge=1, le=1_000_000),
+async def organizer_review(profile_id: int = Query(1, ge=1, le=2**63-1), page: int = Query(1, ge=1, le=1_000_000),
                            q: str = Query('', max_length=200), view: Literal['all', 'pending', 'receipts', 'history'] = 'all',
                            job_id: int | None = Query(None, ge=1, le=2**63-1)):
     return app.state.organizer.review_records(profile_id, page, q, view, job_id)

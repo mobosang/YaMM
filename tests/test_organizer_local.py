@@ -193,6 +193,52 @@ class LocalOrganizerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.org.discover(scope, replace(self.movie, modified='new')), old)
         self.assertEqual(self.store.rows('SELECT * FROM organizer_files WHERE id=?', (row['id'],))[0], old)
 
+    async def test_identical_listing_under_replaced_root_requires_new_generation(self):
+        state = ScanRun(0, 1)
+        for root in ('old', 'new'):
+            index = FileIndex(self.store, 1, 'scope', root, 'config', state.index_counts, is_subtitle)
+            await index.capture(self.folder.path, 'show', [self.movie], state.check)
+            self.assertIsNotNone(index.generation(self.movie))
+        self.assertEqual(state.index_counts['index_reused'], 0)
+        self.assertEqual(self.store.rows('SELECT root_id FROM organizer_index_ready'), [{'root_id': 'new'}])
+        hint = FileIndex(self.store, 1, 'scope', 'third', 'config', state.index_counts, is_subtitle)
+        await hint.capture(self.folder.path, '', [self.movie], state.check)
+        self.assertFalse(self.store.rows('SELECT * FROM organizer_index_ready'))
+
+    async def test_index_upgrade_keeps_published_rows_and_primary_lookup(self):
+        state = ScanRun(0, 1)
+        index = FileIndex(self.store, 1, 'scope', 'root', 'config', state.index_counts, is_subtitle)
+        await index.capture(self.folder.path, 'show', [self.movie], state.check)
+        previous = index.generation(self.movie)
+        self.store.db.executescript("""
+            CREATE INDEX IF NOT EXISTS organizer_index_parent ON organizer_index_entries(profile_id,scope,parent_id);
+            CREATE INDEX IF NOT EXISTS organizer_index_fingerprint
+              ON organizer_index_entries(profile_id,scope,hash_type,sha1,size);
+        """)
+        upgraded = Store(self.store.path.parent)
+        self.addCleanup(upgraded.db.close)
+        names = {row['name'] for row in upgraded.rows('PRAGMA index_list(organizer_index_entries)')}
+        self.assertTrue(names.isdisjoint({'organizer_index_parent', 'organizer_index_fingerprint'}))
+        restored = FileIndex(upgraded, 1, 'scope', 'root', 'config', state.index_counts, is_subtitle)
+        self.assertIsNotNone(previous)
+        self.assertEqual(restored.generation(self.movie), previous)
+
+    async def test_switch_local_mode_preserves_pending_receipts_then_resets_dependencies(self):
+        self.local()
+        winner = self.org.discover('scope', self.movie)
+        other = self.org.discover('scope', replace(self.movie, path=self.folder.path + '/two.mkv', id='b'))
+        self.org.update(winner['id'], state='uncertain', plan_generation=10)
+        self.org.update(other['id'], depends_on_id=winner['id'], plan_generation=10)
+        with self.assertRaisesRegex(ValueError, '回执'):
+            self.org.save({'mode': 'mp_wash'})
+        self.assertEqual(self.org.config()['mode'], 'builtin')
+        self.assertEqual(self.store.rows("SELECT depends_on_id FROM organizer_files WHERE file_id='b'"),
+                         [{'depends_on_id': winner['id']}])
+        self.org.update(winner['id'], state='done')
+        self.org.save({'mode': 'mp_wash'})
+        self.assertEqual(self.org.config()['organizer_strategy'], 'local_index')
+        self.assertFalse(self.store.rows('SELECT 1 FROM organizer_files WHERE depends_on_id IS NOT NULL'))
+
     async def test_partial_generation_invisible_and_cancellation_preserves_previous(self):
         state = ScanRun(0, 1)
         index = FileIndex(self.store, 1, 'scope', 'root', 'config', state.index_counts, is_subtitle)
