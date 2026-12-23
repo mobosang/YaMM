@@ -7,7 +7,7 @@
         <mxCell id="title" value="YaMM   /   光鸭自动整理状态机" style="text;html=1;align=left;verticalAlign=middle;fontSize=34;fontColor=#132C46;fontStyle=1;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
           <mxGeometry x="35" y="15" width="1450" height="55" as="geometry" />
         </mxCell>
-        <mxCell id="sub" value="内置正式整理    ·    中间自上而下为主线，两侧为分支    ·    A / B / C 表示转入同名节点    ·    光鸭原生与 CD2 共享 5 QPS 上限" style="text;html=1;align=left;verticalAlign=middle;fontSize=18;fontColor=#35485E;fontStyle=0;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
+        <mxCell id="sub" value="内置正式整理    ·    大包模式见第 2 页，写入共用本页流程    ·    A / B / C 表示转入同名节点    ·    光鸭原生与 CD2 共享 5 QPS 上限" style="text;html=1;align=left;verticalAlign=middle;fontSize=18;fontColor=#35485E;fontStyle=0;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
           <mxGeometry x="35" y="70" width="1500" height="38" as="geometry" />
         </mxCell>
         <mxCell id="col0" value="01   入口与例外" style="text;html=1;align=left;verticalAlign=middle;fontSize=19;fontColor=#116957;fontStyle=1;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
@@ -235,7 +235,7 @@
         <mxCell id="guard" value="&lt;b style=&quot;font-size:19px&quot;&gt;④ 复核计划与当前目录&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;建目录和复杂洗版保守执行，外部清理互斥&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#FFF7E4;strokeColor=#EBC581;strokeWidth=1.6;fontFamily=Microsoft YaHei;fontColor=#8E5205;spacing=5;align=center;" vertex="1" parent="1">
           <mxGeometry x="1065" y="1978" width="440" height="76" as="geometry" />
         </mxCell>
-        <mxCell id="send" value="&lt;b style=&quot;font-size:19px&quot;&gt;⑤ 简单移动提交  ≤ 2 路&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;同剧同季批移 ≤ 16，同目录回收 ≤ 32&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#EFF6FF;strokeColor=#AAC9EF;strokeWidth=1.6;fontFamily=Microsoft YaHei;fontColor=#184A87;spacing=5;align=center;" vertex="1" parent="1">
+        <mxCell id="send" value="&lt;b style=&quot;font-size:19px&quot;&gt;⑤ 简单移动提交  ≤ 2 路&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;常规批移 ≤ 16，索引批移与回收 ≤ 32&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#EFF6FF;strokeColor=#AAC9EF;strokeWidth=1.6;fontFamily=Microsoft YaHei;fontColor=#184A87;spacing=5;align=center;" vertex="1" parent="1">
           <mxGeometry x="550" y="1978" width="440" height="76" as="geometry" />
         </mxCell>
         <mxCell id="async" value="&lt;b style=&quot;font-size:19px&quot;&gt;⑥ 登记成功后交出计划执行权&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;独立目录可继续，原目录保留到回执和收尾完成&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#E8F8F1;strokeColor=#82CFB1;strokeWidth=1.6;fontFamily=Microsoft YaHei;fontColor=#09634C;spacing=5;align=center;" vertex="1" parent="1">
@@ -366,6 +366,726 @@
         </mxCell>
         <mxCell id="foot" value="实现定位    organizer.py   ·   organizer_checks.py   ·   organizer_schedule.py   ·   organizer_moves.py   ·   organizer_lookup.py   ·   organizer_native.py   ·   organizer_receipts.py" style="text;html=1;align=left;verticalAlign=middle;fontSize=16;fontColor=#627689;fontStyle=0;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
           <mxGeometry x="35" y="3030" width="1470" height="42" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram name="大包本地索引 · P1" id="organizer-local">
+    <mxGraphModel grid="0" pageWidth="1480" pageHeight="1420" background="#FFFFFF" adaptiveColors="auto">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="h1" value="YaMM   /   大包本地索引与多版本预选" style="text;align=left;verticalAlign=middle;fontSize=32;fontColor=#132C46;fontStyle=1;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="24" width="1390" height="48" as="geometry" />
+        </mxCell>
+        <mxCell id="h2" value="07   渐进微批    ·    每批最多 128 条    /    光鸭原生与 CD2 共享 5 QPS，播放优先" style="text;align=left;verticalAlign=middle;fontSize=18;fontColor=#116957;fontStyle=1;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="78" width="1390" height="48" as="geometry" />
+        </mxCell>
+        <mxCell id="start" value="&lt;b style=&quot;font-size:19px&quot;&gt;开始或继续整理&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;沿用方案策略与原断点&lt;br&gt;流水线模式直接走第 1 页&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#F2F5F9;strokeColor=#B2C4D9;fontColor=#364E66;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="151" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="index" value="&lt;b style=&quot;font-size:19px&quot;&gt;逐目录发布完整索引&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;按文件 ID 区分同名文件&lt;br&gt;快照只提供规划证据&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="151" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="partial" value="&lt;b style=&quot;font-size:19px&quot;&gt;无法核实或命名冲突&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;部分索引停用预选&lt;br&gt;同名、大小写冲突转待确认&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFF5E2;strokeColor=#D39934;fontColor=#825314;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="151" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="recognize" value="&lt;b style=&quot;font-size:19px&quot;&gt;同剧聚合，逐集核实&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;先查指纹与 OM，优先核实明确剧名&lt;br&gt;逐集核对季号、集号与人工记忆&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="290" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="plain" value="&lt;b style=&quot;font-size:19px&quot;&gt;原有识别与写入流程&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;手工处理或证据不足&lt;br&gt;仍由实时归档目录裁决&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#F2F5F9;strokeColor=#B2C4D9;fontColor=#364E66;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="290" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="slot" value="&lt;b style=&quot;font-size:19px&quot;&gt;①  虚拟归档目录&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;同目标、作品、季集与版本槽位&lt;br&gt;按现有评分及最低分差竞选&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="429" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="multi" value="&lt;b style=&quot;font-size:19px&quot;&gt;独立版本各自入队&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;不同槽位不相互淘汰&lt;br&gt;真实目录复核占用与版本上限&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#F2F5F9;strokeColor=#B2C4D9;fontColor=#364E66;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="429" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="submit" value="&lt;b style=&quot;font-size:19px&quot;&gt;优胜版进入共享写入队列&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;WriteGate 互斥，刷新真实归档目录&lt;br&gt;批量回写与回执核对见第 3 页&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="568" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="dep" value="&lt;b style=&quot;font-size:19px&quot;&gt;其余版本保留在源端&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;waiting 绑定优胜者 ID 和索引代号&lt;br&gt;不占写锁，不提前生成删除指令&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFF5E2;strokeColor=#D39934;fontColor=#825314;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="568" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="late" value="&lt;b style=&quot;font-size:19px&quot;&gt;后到的高版本独立入队&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;不改写已提交的 moving 或 uncertain&lt;br&gt;与未决归档冲突时保留待核对&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#F2F5F9;strokeColor=#B2C4D9;fontColor=#364E66;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="568" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="result" value="&lt;b style=&quot;font-size:19px&quot;&gt;检查优胜版的最终状态&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;查询 organizer_files 持久化记录&lt;br&gt;回执和计划代号都要匹配&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="707" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="reelect" value="&lt;b style=&quot;font-size:19px&quot;&gt;解除依赖，返回 ① 重新竞选&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;review、skipped、retired 或代号失效&lt;br&gt;原在途操作仍独立核对&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFF5E2;strokeColor=#D39934;fontColor=#825314;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="707" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="unknown" value="&lt;b style=&quot;font-size:19px&quot;&gt;等待原回执&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;planned、moving、uncertain&lt;br&gt;保留源文件，恢复时重新核对&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFF5E2;strokeColor=#D39934;fontColor=#825314;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="707" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="live" value="&lt;b style=&quot;font-size:19px&quot;&gt;重新计算真实洗版结果&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;确认 done 且计划代号有效&lt;br&gt;复核归档目录、质量规则与版本槽位&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="846" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="dual" value="&lt;b style=&quot;font-size:19px&quot;&gt;双端身份复核&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;原生分页定位后重新核对源端和归档端&lt;br&gt;核实 ID、大小和带类型的指纹&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="985" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="abort" value="&lt;b style=&quot;font-size:19px&quot;&gt;停止本次回收&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;版本变化、身份漂移或冲突&lt;br&gt;保留文件，重新规划或转人工&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFEFED;strokeColor=#CD756F;fontColor=#833935;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="985" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="recycle" value="&lt;b style=&quot;font-size:19px&quot;&gt;提交原生回收并核对回执&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;提交前再核对配置与代号，每批最多 32 条&lt;br&gt;确认后标记 retired，未知不重发&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#E5F6F0;strokeColor=#299379;fontColor=#115E51;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="1124" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="done" value="&lt;b style=&quot;font-size:19px&quot;&gt;已确认归档&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;沿用 STRM 交接、字幕与通知流程&lt;br&gt;预选本身不会触发入库&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#E5F6F0;strokeColor=#299379;fontColor=#115E51;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="846" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-start-index" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="start" target="index">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-index-partial" value="资料异常" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#D39934;fontColor=#825314;" edge="1" parent="1" source="index" target="partial">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-index-recognize" value="完整快照" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="index" target="recognize">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-recognize-plain" value="常规处理" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="recognize" target="plain">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-recognize-slot" value="可比较" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="recognize" target="slot">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-slot-multi" value="不同槽位" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="slot" target="multi">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-slot-submit" value="同槽优胜" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="slot" target="submit">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-submit-dep" value="绑定依赖" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#D39934;fontColor=#825314;" edge="1" parent="1" source="submit" target="dep">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-late-submit" value="重新核对" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="late" target="submit">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-submit-result" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="submit" target="result">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-result-reelect" value="失效或失败" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#D39934;fontColor=#825314;" edge="1" parent="1" source="result" target="reelect">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-result-unknown" value="未决" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#D39934;fontColor=#825314;" edge="1" parent="1" source="result" target="unknown">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-result-live" value="已确认" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#299379;fontColor=#115E51;" edge="1" parent="1" source="result" target="live">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-live-done" value="优胜版" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#299379;fontColor=#115E51;" edge="1" parent="1" source="live" target="done">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-live-dual" value="其余候选" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="live" target="dual">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-dual-abort" value="不通过" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#CD756F;fontColor=#833935;" edge="1" parent="1" source="dual" target="abort">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-dual-recycle" value="均通过" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#299379;fontColor=#115E51;" edge="1" parent="1" source="dual" target="recycle">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="footer" value="08   安全边界    /    预选只决定先后顺序，回收始终以实时证据和原有执行器为准" style="text;align=left;verticalAlign=middle;fontSize=19;fontColor=#116957;fontStyle=1;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="1270" width="1400" height="48" as="geometry" />
+        </mxCell>
+        <mxCell id="note" value="关闭洗版时跳过预选，符合条件的剧集仍可分批移动。未确认的移动和改名只核对原回执，详见第 3 页。" style="text;align=left;fontSize=17;fontColor=#35485E;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="1320" width="1390" height="44" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram name="批量回写与回执 · P2" id="organizer-writeback">
+    <mxGraphModel grid="0" pageWidth="1480" pageHeight="1420" background="#FFFFFF" adaptiveColors="auto">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="h1" value="YaMM   /   大包本地索引    ·    批量回写与回执核对" style="text;align=left;verticalAlign=middle;fontSize=32;fontColor=#132C46;fontStyle=1;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="24" width="1390" height="48" as="geometry" />
+        </mxCell>
+        <mxCell id="h2" value="09   共用写入队列与 WriteGate    /    每个 CD2 与光鸭原生请求均经共享 5 QPS 调度，播放优先" style="text;align=left;verticalAlign=middle;fontSize=18;fontColor=#116957;fontStyle=1;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="78" width="1390" height="48" as="geometry" />
+        </mxCell>
+        <mxCell id="pack" value="&lt;b style=&quot;font-size:19px&quot;&gt;识别完毕，按源目录分组&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;只处理完整索引中的已核实单集&lt;br&gt;同季、同目标、同索引代号&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="151" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="fallback" value="&lt;b style=&quot;font-size:19px&quot;&gt;保留常规处理顺序&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;证据不足、同集或重名冲突会中断重排&lt;br&gt;沿用常规批移上限 16 集&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#F2F5F9;strokeColor=#B2C4D9;fontColor=#364E66;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="151" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="priority" value="&lt;b style=&quot;font-size:19px&quot;&gt;先核对上一次的未决操作&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;按原计划、游标、提交状态、目录分组&lt;br&gt;手工操作与原生删除走原独立分支&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#F2F5F9;strokeColor=#B2C4D9;fontColor=#364E66;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="151" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="admit" value="&lt;b style=&quot;font-size:19px&quot;&gt;写入前，重新读取源和目标&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;复核指纹、落地名、最终名与洗版规则&lt;br&gt;实时结果有冲突则缩小批次&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="290" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="resume" value="&lt;b style=&quot;font-size:19px&quot;&gt;断点续跑    ·    最多 32 条&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;只读已提交的操作，沿用原退避时间&lt;br&gt;已确认移动的直接进入改名前复核&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFF5E2;strokeColor=#D39934;fontColor=#825314;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="290" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="guard" value="&lt;b style=&quot;font-size:19px&quot;&gt;整批登记失败&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;回滚尚未提交的意图&lt;br&gt;不能覆盖人工变更或其他在途记录&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFEFED;strokeColor=#CD756F;fontColor=#833935;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="429" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="send" value="&lt;b style=&quot;font-size:19px&quot;&gt;事务登记移动意图&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;核对配置和索引代号，逐条登记 moving&lt;br&gt;成功后才提交 MoveFile，最多 32 集&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="429" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="move" value="&lt;b style=&quot;font-size:19px&quot;&gt;共享移动回执    ·    逐集判断&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;刷新源和目标目录各一次&lt;br&gt;原路径消失，目标 ID、大小与指纹一致&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="568" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="unresolved" value="&lt;b style=&quot;font-size:19px&quot;&gt;只暂缓未确认的成员&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;缺失、冲突、指纹不同或原操作未决&lt;br&gt;uncertain 等待复查，已发操作不重发&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFF5E2;strokeColor=#D39934;fontColor=#825314;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="568" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="skip" value="&lt;b style=&quot;font-size:19px&quot;&gt;无需改名&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;目标名称已符合规则&lt;br&gt;完成移动回执后直接进入归档收尾&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#E5F6F0;strokeColor=#299379;fontColor=#115E51;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="568" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="rename" value="&lt;b style=&quot;font-size:19px&quot;&gt;改名仍逐集核对&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;每集先刷新、检查占用、登记，再改名&lt;br&gt;每段最多 4 集，段间让出调度机会&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="707" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="renameerr" value="&lt;b style=&quot;font-size:19px&quot;&gt;明确拒绝或文件已变化&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;保留 166 英文名回退与人工核对&lt;br&gt;超时不能认定失败或直接重发&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFEFED;strokeColor=#CD756F;fontColor=#833935;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="707" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="reply" value="&lt;b style=&quot;font-size:19px&quot;&gt;共享改名回执    ·    逐集判断&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;大批首段可提前确认，混排首集见第 6 页&lt;br&gt;合并刷新，逐项核实新旧名和原步骤&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="846" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="later" value="&lt;b style=&quot;font-size:19px&quot;&gt;保留更新后的记录&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;计划、文件版本、重试时间或游标有变化&lt;br&gt;迟到的回执不能覆盖新记录&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFF5E2;strokeColor=#D39934;fontColor=#825314;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="846" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="finish" value="&lt;b style=&quot;font-size:19px&quot;&gt;确认完成，分别交接 STRM&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;同一执行器逐集收尾，复用字幕目录&lt;br&gt;外部写入后旧目录快照失效&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#E5F6F0;strokeColor=#299379;fontColor=#115E51;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="985" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="depend" value="&lt;b style=&quot;font-size:19px&quot;&gt;解锁等待优胜版的候选&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;重新核对真实归档与洗版规则&lt;br&gt;详见第 2 页的双端身份复核&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#E5F6F0;strokeColor=#299379;fontColor=#115E51;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="1124" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="safety" value="&lt;b style=&quot;font-size:19px&quot;&gt;任何一端不匹配都保留源文件&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;原生分页后核对源与归档的 ID、大小、指纹&lt;br&gt;再核实账号和优胜版代号，见第 5 页&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFEFED;strokeColor=#CD756F;fontColor=#833935;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="1124" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-pack-fallback" value="不适用" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#B2C4D9;fontColor=#364E66;" edge="1" parent="1" source="pack" target="fallback">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-pack-admit" value="可合批" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="pack" target="admit">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-priority-resume" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="priority" target="resume">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-admit-send" value="无冲突" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="admit" target="send">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-send-guard" value="失效" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#CD756F;fontColor=#833935;" edge="1" parent="1" source="send" target="guard">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-send-move" value="已提交" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="send" target="move">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-move-unresolved" value="未确认" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#D39934;fontColor=#825314;" edge="1" parent="1" source="move" target="unresolved">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-move-skip" value="无需改名" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#299379;fontColor=#115E51;" edge="1" parent="1" source="move" target="skip">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-move-rename" value="已确认" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="move" target="rename">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-rename-renameerr" value="有异常" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#CD756F;fontColor=#833935;" edge="1" parent="1" source="rename" target="renameerr">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-rename-reply" value="已提交" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="rename" target="reply">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-reply-later" value="记录改变" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#D39934;fontColor=#825314;" edge="1" parent="1" source="reply" target="later">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-reply-finish" value="核对通过" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#299379;fontColor=#115E51;" edge="1" parent="1" source="reply" target="finish">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-finish-depend" value="已入库" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#299379;fontColor=#115E51;" edge="1" parent="1" source="finish" target="depend">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-depend-safety" value="未通过" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#CD756F;fontColor=#833935;" edge="1" parent="1" source="depend" target="safety">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-skip-finish" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#B2C4D9;fontColor=#364E66;dashed=1;exitX=0;exitY=0.5;entryX=0;entryY=0.5;" edge="1" parent="1" source="skip" target="finish">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="16" y="614" />
+              <mxPoint x="16" y="1031" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e-resume-move" value="移动回执" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#B2C4D9;fontColor=#364E66;dashed=1;exitX=0;exitY=0.5;entryX=0.75;entryY=0;" edge="1" parent="1" source="resume" target="move">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="985" y="335" />
+              <mxPoint x="985" y="544" />
+              <mxPoint x="837" y="544" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e-resume-reply" value="改名回执" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#B2C4D9;fontColor=#364E66;dashed=1;exitX=1;exitY=0.5;entryX=0.75;entryY=0;" edge="1" parent="1" source="resume" target="reply">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1465" y="335" />
+              <mxPoint x="1465" y="805" />
+              <mxPoint x="837" y="805" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="defer2" value="&lt;b style=&quot;font-size:19px&quot;&gt;暂缓未确认的改名&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;只核对原步骤，新旧文件名有歧义时&lt;br&gt;保留待核对记录，不再次改名&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFF5E2;strokeColor=#D39934;fontColor=#825314;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="846" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-reply-defer2" value="未确认" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#D39934;fontColor=#825314;" edge="1" parent="1" source="reply" target="defer2">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="footer" value="10   恢复原则    /    同批文件可以共享一次目录读取，每个文件只能凭自己的回执推进" style="text;align=left;verticalAlign=middle;fontSize=19;fontColor=#116957;fontStyle=1;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="1270" width="1400" height="48" as="geometry" />
+        </mxCell>
+        <mxCell id="note" value="一次部分成功只确认实际落地的文件。进度、字幕、STRM 和回收资格均按成员更新。" style="text;align=left;fontSize=17;fontColor=#35485E;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="1320" width="1390" height="44" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram name="整理计划与异常处理 · P3" id="organizer-plan">
+    <mxGraphModel grid="0" pageWidth="1480" pageHeight="1420" background="#FFFFFF" adaptiveColors="auto">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="h1" value="YaMM   /   大包本地索引    ·    整理计划与异常处理" style="text;align=left;verticalAlign=middle;fontSize=32;fontColor=#132C46;fontStyle=1;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="24" width="1390" height="48" as="geometry" />
+        </mxCell>
+        <mxCell id="h2" value="11   只读计划    /    以原整理任务、目录索引和文件记录为准，查看计划不请求网盘" style="text;align=left;verticalAlign=middle;fontSize=18;fontColor=#116957;fontStyle=1;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="78" width="1390" height="48" as="geometry" />
+        </mxCell>
+        <mxCell id="scope" value="&lt;b style=&quot;font-size:19px&quot;&gt;正式整理核实目录&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;绑定方案、源目录身份与任务编号&lt;br&gt;预览不产生正式计划&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="151" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="failed" value="&lt;b style=&quot;font-size:19px&quot;&gt;目录尚未核实&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;单列最新任务状态和失败原因&lt;br&gt;上次有效统计保留原任务编号&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFEFED;strokeColor=#CD756F;fontColor=#833935;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="151" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="stats" value="&lt;b style=&quot;font-size:19px&quot;&gt;任务统计&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;运行中读取内存计数，暂停或结束时保存&lt;br&gt;续跑沿用断点与任务编号&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#E5F6F0;strokeColor=#299379;fontColor=#115E51;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="151" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="query" value="&lt;b style=&quot;font-size:19px&quot;&gt;查看计划&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;独立 SQLite 只读事务 · 按方案及来源隔离&lt;br&gt;统计与分页来自同一份文件记录快照&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="290" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="busy" value="&lt;b style=&quot;font-size:19px&quot;&gt;读取暂时失败&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;提示刷新，保留同一查询的上次结果&lt;br&gt;不改游标、依赖、退避时间&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFF5E2;strokeColor=#D39934;fontColor=#825314;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="290" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="stale" value="&lt;b style=&quot;font-size:19px&quot;&gt;统计摘要损坏&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;隐藏无效计数，保留可核实的任务明细&lt;br&gt;不从其他任务猜测进度&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFF5E2;strokeColor=#D39934;fontColor=#825314;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="290" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="queue" value="&lt;b style=&quot;font-size:19px&quot;&gt;当前范围&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;未完成记录跨轮保留&lt;br&gt;终态仅列本轮时间范围内更新的记录&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="429" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="index" value="&lt;b style=&quot;font-size:19px&quot;&gt;索引与回写&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;目录完整性、同剧聚合、批量填充率&lt;br&gt;合并回执、入库速度及每百个文件请求数&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#E5F6F0;strokeColor=#299379;fontColor=#115E51;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="429" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="group" value="&lt;b style=&quot;font-size:19px&quot;&gt;目录汇总&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;按源目录、动作和状态分组 · 每页 25 组&lt;br&gt;可搜索源路径、目标路径与处理原因&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="568" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="row" value="&lt;b style=&quot;font-size:19px&quot;&gt;文件明细&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;每页 25 条 · 展示步骤、依赖和重试时间&lt;br&gt;仅看异常可汇总以下四类情况&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="707" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="ready" value="&lt;b style=&quot;font-size:19px&quot;&gt;等待优胜版&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;保留源文件，依赖失效则重新竞选&lt;br&gt;已确认归档后才能继续核实淘汰条件&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#F2F5F9;strokeColor=#B2C4D9;fontColor=#364E66;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="707" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="finished" value="&lt;b style=&quot;font-size:19px&quot;&gt;已入库、已淘汰或已跳过&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;保留最终路径和处理说明&lt;br&gt;本轮结束后仍可查看&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#E5F6F0;strokeColor=#299379;fontColor=#115E51;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="707" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="review" value="&lt;b style=&quot;font-size:19px&quot;&gt;待确认&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;仅允许人工处理的任务可跳转&lt;br&gt;按方案及任务编号精确定位&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFF5E2;strokeColor=#D39934;fontColor=#825314;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="846" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="broken" value="&lt;b style=&quot;font-size:19px&quot;&gt;计划损坏&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;缺失步骤、游标越界或内容不可解析&lt;br&gt;隔离并保留原操作，其他成员继续&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFEFED;strokeColor=#CD756F;fontColor=#833935;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="846" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="receipt" value="&lt;b style=&quot;font-size:19px&quot;&gt;回执待核对&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;查看原回执和退避次数&lt;br&gt;暂停自动核对的记录不强制解锁&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFF5E2;strokeColor=#D39934;fontColor=#825314;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="846" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="deferred" value="&lt;b style=&quot;font-size:19px&quot;&gt;延后复查&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;展示最早复查时间&lt;br&gt;由原调度器在到期后处理&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFF5E2;strokeColor=#D39934;fontColor=#825314;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="985" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="decision" value="&lt;b style=&quot;font-size:19px&quot;&gt;沿用待确认页&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;读取最新状态后再允许重新整理或丢弃&lt;br&gt;保留原有确认和版本校验&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="985" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="verify" value="&lt;b style=&quot;font-size:19px&quot;&gt;原执行器核对&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;只核对已提交步骤，未知结果不重发&lt;br&gt;按成员确认、退避或保留原回执&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="985" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="engine" value="&lt;b style=&quot;font-size:19px&quot;&gt;原整理流程推进&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;沿用同一套文件状态和调度器&lt;br&gt;计划页刷新后显示最新结果&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#E5F6F0;strokeColor=#299379;fontColor=#115E51;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="1124" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-scope-failed" value="失败" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#CD756F;fontColor=#833935;" edge="1" parent="1" source="scope" target="failed">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-scope-query" value="已核实" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="scope" target="query">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-scope-stats" value="计数" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#299379;fontColor=#115E51;" edge="1" parent="1" source="scope" target="stats">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-query-busy" value="读失败" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#D39934;fontColor=#825314;" edge="1" parent="1" source="query" target="busy">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-query-stale" value="摘要异常" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#D39934;fontColor=#825314;" edge="1" parent="1" source="query" target="stale">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-query-queue" value="查询成功" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="query" target="queue">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-queue-index" value="展开统计" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#299379;fontColor=#115E51;" edge="1" parent="1" source="queue" target="index">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-queue-group" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="queue" target="group">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-group-row" value="展开或直接切换" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="group" target="row">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-row-ready" value="依赖" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#B2C4D9;fontColor=#364E66;" edge="1" parent="1" source="row" target="ready">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-row-finished" value="已结束" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#299379;fontColor=#115E51;" edge="1" parent="1" source="row" target="finished">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-row-review" value="人工" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#D39934;fontColor=#825314;" edge="1" parent="1" source="row" target="review">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-row-broken" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#CD756F;fontColor=#833935;exitX=0.1;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="1" source="row" target="broken">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="584" y="817" />
+              <mxPoint x="240" y="817" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e-row-deferred" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#D39934;fontColor=#825314;exitX=0.25;exitY=1;entryX=1;entryY=0.5;" edge="1" parent="1" source="row" target="deferred">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="643" y="830" />
+              <mxPoint x="490" y="830" />
+              <mxPoint x="490" y="1031" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e-row-receipt" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#D39934;fontColor=#825314;exitX=0.9;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="1" source="row" target="receipt">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="896" y="817" />
+              <mxPoint x="1240" y="817" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e-review-decision" value="去处理" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="review" target="decision">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-receipt-verify" value="自动核对" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="receipt" target="verify">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-decision-engine" value="通过校验" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#299379;fontColor=#115E51;" edge="1" parent="1" source="decision" target="engine">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-verify-engine" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#299379;fontColor=#115E51;exitX=0.5;exitY=1;entryX=1;entryY=0.5;" edge="1" parent="1" source="verify" target="engine">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1240" y="1169" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e-deferred-engine" value="到期" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#299379;fontColor=#115E51;exitX=0.5;exitY=1;entryX=0;entryY=0.5;" edge="1" parent="1" source="deferred" target="engine">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="240" y="1169" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="footer" value="12   执行约束    /    CD2 与光鸭原生请求共享 5 QPS 上限，播放优先" style="text;align=left;verticalAlign=middle;fontSize=19;fontColor=#116957;fontStyle=1;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="1270" width="1400" height="48" as="geometry" />
+        </mxCell>
+        <mxCell id="note" value="查看计划不能直接提交、删除或强制重试。淘汰前仍核对源文件与归档副本的身份，索引快照不授予删除权限。" style="text;align=left;fontSize=17;fontColor=#35485E;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="1320" width="1390" height="44" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram name="双模式对照与回收防护 · P4" id="organizer-comparison">
+    <mxGraphModel grid="0" pageWidth="1480" pageHeight="1420" background="#FFFFFF" adaptiveColors="auto">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="h1" value="YaMM   /   大包本地索引    ·    双模式对照与回收防护" style="text;align=left;verticalAlign=middle;fontSize=32;fontColor=#132C46;fontStyle=1;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="24" width="1390" height="48" as="geometry" />
+        </mxCell>
+        <mxCell id="h2" value="13   同一批输入    /    两种模式共用执行与回执，模拟网盘记录每次请求的发起时间" style="text;align=left;verticalAlign=middle;fontSize=18;fontColor=#116957;fontStyle=1;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="78" width="1390" height="48" as="geometry" />
+        </mxCell>
+        <mxCell id="start" value="&lt;b style=&quot;font-size:19px&quot;&gt;开始扫描，同一份目录快照&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;两次独立回放，清空本地状态&lt;br&gt;断点场景从相同的移动意图开始&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="151" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="plain" value="&lt;b style=&quot;font-size:19px&quot;&gt;流水线模式&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;边发现边识别，按队列前缀合批&lt;br&gt;遇到不同目标或动作时结束当前批次&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="151" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="index" value="&lt;b style=&quot;font-size:19px&quot;&gt;大包本地索引模式&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;按微批聚合同剧同季，预选同槽优胜版&lt;br&gt;索引不全时回到常规核对&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#E5F6F0;strokeColor=#299379;fontColor=#115E51;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="151" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-start-plain" value="流水线" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="start" target="plain">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-start-index" value="本地索引" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#299379;fontColor=#115E51;" edge="1" parent="1" source="start" target="index">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="small" value="&lt;b style=&quot;font-size:19px&quot;&gt;常规批量移动&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;同源、同目标，每批最多 16 集&lt;br&gt;不符合合批条件时逐条处理&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="290" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="large" value="&lt;b style=&quot;font-size:19px&quot;&gt;按季批量回写&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;完整索引和指纹通过核验后最多 32 集&lt;br&gt;缺少指纹时沿用常规上限&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#E5F6F0;strokeColor=#299379;fontColor=#115E51;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="290" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-plain-small" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="plain" target="small">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-index-large" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#299379;fontColor=#115E51;" edge="1" parent="1" source="index" target="large">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="gate" value="&lt;b style=&quot;font-size:19px&quot;&gt;共用写入调度与提交记录&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;写入前重新核实目录，持久化操作意图&lt;br&gt;CD2 与光鸭原生合计最多 5 QPS，播放优先&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="290" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-small-gate" value="提交" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="small" target="gate">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-large-gate" value="提交" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#299379;fontColor=#115E51;" edge="1" parent="1" source="large" target="gate">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="receipts" value="&lt;b style=&quot;font-size:19px&quot;&gt;核对移动、改名与归档副本&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;按已保存的步骤确认实际结果&lt;br&gt;仅确认成功的成员推进游标&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="429" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-gate-receipts" value="已发出" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="gate" target="receipts">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="waiting" value="&lt;b style=&quot;font-size:19px&quot;&gt;不重复提交&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;保留原操作和游标，按退避时间再核对&lt;br&gt;身份或路径冲突转待确认&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFF5E2;strokeColor=#D39934;fontColor=#825314;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="429" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-receipts-waiting" value="结果未知" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#D39934;fontColor=#825314;" edge="1" parent="1" source="receipts" target="waiting">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="done" value="&lt;b style=&quot;font-size:19px&quot;&gt;确认入库，记录首次完成时间&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;分别记录首次 done 和首个最终保留版本&lt;br&gt;已淘汰的临时版本不计入有效集数&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#E5F6F0;strokeColor=#299379;fontColor=#115E51;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="429" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-receipts-done" value="归档成功" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#299379;fontColor=#115E51;" edge="1" parent="1" source="receipts" target="done">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="candidate" value="&lt;b style=&quot;font-size:19px&quot;&gt;已具备回收候选&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;已有归档副本，或新优胜版已确认入库&lt;br&gt;待回收文件尚未提交&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFF5E2;strokeColor=#D39934;fontColor=#825314;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="568" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-receipts-candidate" value="需回收" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#D39934;fontColor=#825314;" edge="1" parent="1" source="receipts" target="candidate">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="blocked" value="&lt;b style=&quot;font-size:19px&quot;&gt;优胜版尚未确认&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;回执未知时继续等待&lt;br&gt;优胜版失败或计划失效时重新竞选&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFF5E2;strokeColor=#D39934;fontColor=#825314;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="568" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-waiting-blocked" value="优胜版" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#D39934;fontColor=#825314;" edge="1" parent="1" source="waiting" target="blocked">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-blocked-candidate" value="重新确认" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#D39934;fontColor=#825314;" edge="1" parent="1" source="blocked" target="candidate">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="stable" value="&lt;b style=&quot;font-size:19px&quot;&gt;没有待淘汰版本&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;保留已确认的归档结果&lt;br&gt;由原有流程处理 STRM 与媒体库通知&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#E5F6F0;strokeColor=#299379;fontColor=#115E51;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="568" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-done-stable" value="无需回收" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#299379;fontColor=#115E51;" edge="1" parent="1" source="done" target="stable">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="page" value="&lt;b style=&quot;font-size:19px&quot;&gt;定位原生目录和候选 ID&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;使用已知 ID 查找分页，核实原生条目&lt;br&gt;页码和旧快照不能单独授权回收&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="707" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-candidate-page" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="candidate" target="page">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="source" value="&lt;b style=&quot;font-size:19px&quot;&gt;分页结束后刷新 CD2 源目录&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;逐条核对当前源文件、原生条目与计划&lt;br&gt;重复件和预选淘汰件必须匹配指纹&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="846" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-page-source" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="page" target="source">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="target" value="&lt;b style=&quot;font-size:19px&quot;&gt;复核实际归档副本&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;各归档目录分别复核，校验保留版本&lt;br&gt;锁定同一账号、规则和有效的优胜版代号&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="985" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-source-target" value="源端一致" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="source" target="target">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="keep" value="&lt;b style=&quot;font-size:19px&quot;&gt;保留未通过核验的文件&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;首条变化则阻止提交，后续成员变化则截断&lt;br&gt;未核实成员保留在队列中另行处理&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFEFED;strokeColor=#CD756F;fontColor=#833935;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="846" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-source-keep" value="源端变化" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#CD756F;fontColor=#833935;" edge="1" parent="1" source="source" target="keep">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="protect" value="&lt;b style=&quot;font-size:19px&quot;&gt;停止回收或截断批次&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;归档对象变更或指纹不符时保留候选&lt;br&gt;禁止依据本地索引直接删除&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFEFED;strokeColor=#CD756F;fontColor=#833935;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="985" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-target-protect" value="归档变化" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#CD756F;fontColor=#833935;" edge="1" parent="1" source="target" target="protect">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="send" value="&lt;b style=&quot;font-size:19px&quot;&gt;登记意图，再提交原生回收&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;候选视频每批最多 32 条，逐条核对结果&lt;br&gt;未知时仅查询已有任务，禁止重发&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#E5F6F0;strokeColor=#299379;fontColor=#115E51;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="1124" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-target-send" value="校验通过" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#299379;fontColor=#115E51;" edge="1" parent="1" source="target" target="send">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="retired" value="&lt;b style=&quot;font-size:19px&quot;&gt;确认回收&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;只有收到成功回执才计入已淘汰&lt;br&gt;再按原有流程刷新受影响的父目录&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#E5F6F0;strokeColor=#299379;fontColor=#115E51;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="1124" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-send-retired" value="成功" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#299379;fontColor=#115E51;" edge="1" parent="1" source="send" target="retired">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="metrics" value="&lt;b style=&quot;font-size:19px&quot;&gt;如何读首片时间&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;从启动扫描计时，首片可能是临时版本&lt;br&gt;需要结合首个最终保留版本判断&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#F2F5F9;strokeColor=#B2C4D9;fontColor=#364E66;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="846" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="slots" value="&lt;b style=&quot;font-size:19px&quot;&gt;如何读填充率&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;成员数除以各批实际容量之和&lt;br&gt;单文件移动无批次时不显示百分比&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#F2F5F9;strokeColor=#B2C4D9;fontColor=#364E66;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="985" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="footer" value="14   对照口径    /    以最终保留的 100 集为分母，全程含回执处理与淘汰回收" style="text;align=left;verticalAlign=middle;fontSize=19;fontColor=#116957;fontStyle=1;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="1270" width="1400" height="48" as="geometry" />
+        </mxCell>
+        <mxCell id="note" value="网络由本地模拟。每百集请求统计 CD2 和原生操作，播放只计入总峰值。速度不含 STRM 生成、媒体库扫描或播放器出画。" style="text;align=left;fontSize=17;fontColor=#35485E;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="1320" width="1390" height="44" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram name="新片优先与重复件合批 · P5" id="organizer-mixed">
+    <mxGraphModel grid="0" pageWidth="1480" pageHeight="1420" background="#FFFFFF" adaptiveColors="auto">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="h1" value="YaMM   /   大包本地索引    ·    新片优先与重复件合批" style="text;align=left;verticalAlign=middle;fontSize=32;fontColor=#132C46;fontStyle=1;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="24" width="1390" height="48" as="geometry" />
+        </mxCell>
+        <mxCell id="h2" value="15   同一源目录    /    一个识别微批最多 128 条，先做同集版本预选，再决定写入顺序" style="text;align=left;verticalAlign=middle;fontSize=18;fontColor=#116957;fontStyle=1;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="78" width="1390" height="48" as="geometry" />
+        </mxCell>
+        <mxCell id="inbox" value="&lt;b style=&quot;font-size:19px&quot;&gt;本地索引的待写入文件&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;源文件已核实，所需识别已完成&lt;br&gt;优胜者依赖先按原计划绑定&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="151" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="ordinary" value="&lt;b style=&quot;font-size:19px&quot;&gt;沿用原顺序&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;流水线、人工操作、未核实来源、未决回执&lt;br&gt;留在原有流程，不进入本次重排&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#F2F5F9;strokeColor=#B2C4D9;fontColor=#364E66;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="151" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="source" value="&lt;b style=&quot;font-size:19px&quot;&gt;原始证据&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;已完成的目录索引、文件 ID、大小&lt;br&gt;带类型的 SHA-1 和归档记录&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#F2F5F9;strokeColor=#B2C4D9;fontColor=#364E66;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="151" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-source-inbox" value="本地读取" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="source" target="inbox">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-inbox-ordinary" value="不适用" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#B2C4D9;fontColor=#364E66;" edge="1" parent="1" source="inbox" target="ordinary">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="check" value="&lt;b style=&quot;font-size:19px&quot;&gt;可以跨过前面的候选吗？&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;检查索引代号、季集、指纹、源名和目标路径&lt;br&gt;重复提示的源和归档路径都要能核对季集&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="290" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-inbox-check" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="inbox" target="check">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="barrier" value="&lt;b style=&quot;font-size:19px&quot;&gt;停止当前分组&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;先交出此前分组，再按原顺序处理冲突项&lt;br&gt;不让后来的文件改变前面的版本选择&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFF5E2;strokeColor=#D39934;fontColor=#825314;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="290" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-check-barrier" value="冲突或不明" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#D39934;fontColor=#825314;" edge="1" parent="1" source="check" target="barrier">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="normal" value="&lt;b style=&quot;font-size:19px&quot;&gt;新剧集优先进入写入队列&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;按目标目录、TMDB ID 和季分组&lt;br&gt;索引条件满足时每批最多 32 集&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#E5F6F0;strokeColor=#299379;fontColor=#115E51;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="429" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="hint" value="&lt;b style=&quot;font-size:19px&quot;&gt;指纹命中仅作提示&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;保留进入队列的先后顺序&lt;br&gt;不提前生成删除步骤，不授予回收权限&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFF5E2;strokeColor=#D39934;fontColor=#825314;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="290" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-check-normal" value="独立新片" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#299379;fontColor=#115E51;" edge="1" parent="1" source="check" target="normal">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-check-hint" value="重复提示" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#D39934;fontColor=#825314;" edge="1" parent="1" source="check" target="hint">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="yield" value="&lt;b style=&quot;font-size:19px&quot;&gt;最多等下一批一次&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;只在有后续任务排队时暂存混排尾部的提示&lt;br&gt;仍保留在整理断点，等待期间不占写锁&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFF5E2;strokeColor=#D39934;fontColor=#825314;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="429" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-hint-yield" value="同批有新片" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#D39934;fontColor=#825314;" edge="1" parent="1" source="hint" target="yield">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-yield-normal" value="新片先行" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#299379;fontColor=#115E51;" edge="1" parent="1" source="yield" target="normal">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="write" value="&lt;b style=&quot;font-size:19px&quot;&gt;共用写入调度与回执&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;先持久化意图，再批量移动&lt;br&gt;逐集复核后改名，结果未知时不重发&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="568" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-normal-write" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="normal" target="write">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="lead" value="&lt;b style=&quot;font-size:19px&quot;&gt;提前确认首个保留版本&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;混排大批次超过 16 集且本轮尚未入库时&lt;br&gt;把已有的一次提前确认用于首集&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#E5F6F0;strokeColor=#299379;fontColor=#115E51;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="568" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-write-lead" value="首段" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#299379;fontColor=#115E51;" edge="1" parent="1" source="write" target="lead">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="receipt" value="&lt;b style=&quot;font-size:19px&quot;&gt;确认后单独交接 STRM&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;其余改名共享回执，逐个检查文件状态&lt;br&gt;核对失败的成员单独保留断点&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#E5F6F0;strokeColor=#299379;fontColor=#115E51;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="707" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-lead-receipt" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="lead" target="receipt">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="drain" value="&lt;b style=&quot;font-size:19px&quot;&gt;重复提示进入原队列&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;下一批再查冲突，同一提示只让路一次&lt;br&gt;遇到选举或结束时交回待处理提示&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="568" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-yield-drain" value="到期或收尾" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="yield" target="drain">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="verify" value="&lt;b style=&quot;font-size:19px&quot;&gt;在写锁内核实归档副本&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;按归档路径刷新，核对文件身份和指纹&lt;br&gt;不能用上轮结果直接回收&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="707" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-write-verify" value="轮到回收" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="write" target="verify">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-drain-write" value="到达队列" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="drain" target="write">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="stale" value="&lt;b style=&quot;font-size:19px&quot;&gt;提示过期，保留文件&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;退出写锁，重新识别并制定归档计划&lt;br&gt;无法识别时转待确认&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFF5E2;strokeColor=#D39934;fontColor=#825314;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="707" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-verify-stale" value="失效" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#D39934;fontColor=#825314;" edge="1" parent="1" source="verify" target="stale">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="paging" value="&lt;b style=&quot;font-size:19px&quot;&gt;合并同源回收候选&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;每次最多 32 条，先核实原生父目录&lt;br&gt;按 ID 查找目标所在的分页&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="846" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-verify-paging" value="副本匹配" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="verify" target="paging">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="dual" value="&lt;b style=&quot;font-size:19px&quot;&gt;分页结束后双端复核&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;刷新 CD2 源目录，再复核实际保留副本&lt;br&gt;核对源和归档的 ID、大小与带类型指纹&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="985" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-paging-dual" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="paging" target="dual">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="fail" value="&lt;b style=&quot;font-size:19px&quot;&gt;不提交未核实的成员&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;首条不符则保留，后续异常则截断批次&lt;br&gt;仅已核实的连续前缀可进入提交&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#FFEFED;strokeColor=#CD756F;fontColor=#833935;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="985" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-dual-fail" value="身份变化" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#CD756F;fontColor=#833935;" edge="1" parent="1" source="dual" target="fail">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="commit" value="&lt;b style=&quot;font-size:19px&quot;&gt;记录提交意图并回收&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;事务内再核对账号、计划和文件版本&lt;br&gt;按原生任务号核对结果，未知不重发&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#E5F6F0;strokeColor=#299379;fontColor=#115E51;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="545" y="1124" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-dual-commit" value="复核通过" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#299379;fontColor=#115E51;" edge="1" parent="1" source="dual" target="commit">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="done" value="&lt;b style=&quot;font-size:19px&quot;&gt;确认后标记淘汰&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;只处理成功成员，保留归档副本&lt;br&gt;原流程负责后续目录刷新&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#E5F6F0;strokeColor=#299379;fontColor=#115E51;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="1124" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="e-commit-done" value="成功" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#299379;fontColor=#115E51;" edge="1" parent="1" source="commit" target="done">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="sample" value="&lt;b style=&quot;font-size:19px&quot;&gt;离线验证样本&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;100 集新片与 100 份重复件逐条交错&lt;br&gt;首批回收时，100 集新片已全部入库&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#F2F5F9;strokeColor=#B2C4D9;fontColor=#364E66;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="846" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="budget" value="&lt;b style=&quot;font-size:19px&quot;&gt;请求总预算&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;CD2 与原生接口合计每秒最多 5 次&lt;br&gt;播放优先，正常入库先于独立的回收候选&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#F2F5F9;strokeColor=#B2C4D9;fontColor=#364E66;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="1045" y="985" width="390" height="91" as="geometry" />
+        </mxCell>
+        <mxCell id="footer" value="16   测量结果    /    每百集请求 1,707 → 266，批量移动 4 次，批量回收 4 次" style="text;align=left;verticalAlign=middle;fontSize=19;fontColor=#116957;fontStyle=1;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="1270" width="1400" height="48" as="geometry" />
+        </mxCell>
+        <mxCell id="note" value="等待有明确上限。持续有新文件到达时，早先的重复提示仍能得到处理。实际顺序取决于目录、索引完整性和文件间的依赖。" style="text;align=left;fontSize=17;fontColor=#35485E;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+          <mxGeometry x="45" y="1320" width="1390" height="44" as="geometry" />
         </mxCell>
       </root>
     </mxGraphModel>

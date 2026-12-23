@@ -316,3 +316,67 @@ def define(Model):
     m.step("CompareAndDefer", "phase=backoff cursor=first", "retry=later phase=finished")
     m.step("CompareAndSkip", "phase=backoff cursor=second", "phase=finished")
     m.forbid("NewStepNotDelayed", "cursor=second retry=later")
+
+    # Local-index P1 acceptance contract, not an alternative cloud executor.
+    # A and B depend on C in one version slot. B is the strongest remaining
+    # eligible version. Both must be released before the group is re-evaluated.
+    m = Model("LocalWinner", "winner=moving version=current deps=both archive=unchecked source=unchecked",
+              "deps=recycled", "deps=hold",
+              *("deps=promoted winner=" + s for s in ("done", "review", "skipped", "retired")))
+    m.step("LostReceipt", "winner=moving", "winner=uncertain")
+    for state in ("moving", "uncertain"):
+        m.step("Confirm" + state.title(), "winner=" + state, "winner=done")
+        m.step("Conflict" + state.title(), "winner=" + state, "winner=review")
+    m.step("Skip", "winner=moving", "winner=skipped")
+    m.step("Retire", "winner=moving", "winner=retired")
+    for state in ("review", "skipped", "retired"):
+        m.step("Release" + state.title(), "winner=" + state + " deps=both", "deps=replan")
+        m.progress("PromoteAfter" + state.title(), "winner=" + state, "deps=promoted")
+    # A later scan may invalidate the dependency before the old write gets
+    # a receipt. Only the waiters are replanned. The original RPC still settles.
+    m.step("PlanChanged", "deps=both version=current", "version=stale")
+    m.step("ReleaseStale", "version=stale deps=both", "deps=replan")
+    m.progress("PromoteAfterChange", "version=stale", "deps=promoted")
+    m.step("ElectB", "deps=replan", "deps=promoted")
+    m.step("ArchiveFound", "winner=done version=current deps=both archive=unchecked", "archive=verified")
+    m.step("ArchiveLost", "winner=done version=current deps=both archive=unchecked", "archive=lost deps=hold")
+    m.step("SourceChanged", "archive=verified version=current deps=both", "source=changed deps=hold")
+    m.step("VerifySourceAndSubmit", "archive=verified version=current deps=both", "source=verified deps=recycled")
+    for state in ("moving", "uncertain", "skipped", "retired", "review"):
+        m.forbid("ProtectAgainst" + state.title(), "winner=" + state + " deps=recycled")
+    m.forbid("NeverUseStalePlan", "version=stale deps=recycled")
+    m.forbid("NoMissingArchive", "archive=lost deps=recycled")
+    m.forbid("NoChangedSource", "source=changed deps=recycled")
+    m.forbid("ArchiveRequired", "archive=unchecked deps=recycled")
+    m.forbid("SourceRequired", "source=unchecked deps=recycled")
+
+    # Local writeback. The first file landed. The second is evaluated
+    # independently on the same listing. Stop at the next retry deadline.
+    m = Model("LocalBatchReceipt",
+              "phase=submitted listing=none revision=current second=moving rename=none first=moving",
+              "phase=end")
+    for result in ("both", "firstOnly", "changedHash"):
+        m.step("Read" + result.title(), "phase=submitted", "phase=read listing=" + result)
+    m.step("PlanChanged", "phase=read revision=current", "revision=new")
+    m.step("IgnoreLate", "phase=read revision=new", "first=confirmed second=held phase=end")
+    for result in ("firstOnly", "changedHash"):
+        m.step("Hold" + result.title(), "phase=read revision=current listing=" + result,
+               "first=confirmed second=uncertain phase=end")
+    m.step("AdvanceBoth", "phase=read revision=current listing=both",
+           "first=confirmed second=planned phase=preflight")
+    m.step("NameTaken", "phase=preflight", "second=review phase=end")
+    m.step("SubmitRename", "phase=preflight second=planned rename=none",
+           "second=renaming phase=verify rename=sent")
+    m.step("LoseReply", "phase=verify", "phase=restart second=uncertain")
+    for phase in ("verify", "restart"):
+        m.step("Confirm" + phase.title(), "phase=" + phase, "phase=end second=done rename=verified")
+        m.step("Defer" + phase.title(), "phase=" + phase, "phase=end second=uncertain")
+    for result in ("firstOnly", "changedHash"):
+        m.forbid("NoRename" + result.title(), "listing=" + result + " rename=sent")
+        m.forbid("NoHandoff" + result.title(), "listing=" + result + " second=done")
+    m.forbid("NoStaleRename", "revision=new rename=sent")
+    m.forbid("NoUnverifiedHandoff", "second=done rename=sent")
+    m.forbid("NoUnsentHandoff", "second=done rename=none")
+    m.forbid("DoNotReplay", "second=planned rename=sent")
+    m.progress("PartialDoesNotBlockFirst", "phase=read", "first=confirmed")
+    m.progress("RecheckOrBackOff", "phase=restart", "phase=end")

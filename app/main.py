@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 
 from .cloud import Cloud, CloudError
 from .store import BYTES_PER_GB, Store
+from .organizer_local.overview import PlanAction, PlanStatus, PlanView, plan_page
 from .extract import extract
 from .telegram import Telegram
 from .worker import Worker
@@ -971,10 +972,27 @@ async def organizer_traffic_resources(page: int = Query(1, ge=1), q: str = Query
     return app.state.organizer_traffic.resource_audit(app.state.link_cache, page=page, query=q)
 
 
+@app.get('/api/organizer/plan')
+async def organizer_plan(profile_id: int = Query(..., ge=1, le=2**63-1),
+                         view: PlanView = 'groups', status: PlanStatus = 'all', action: PlanAction = 'all',
+                         page: int = Query(1, ge=1, le=1_000_000), q: str = Query('', max_length=200),
+                         directory: str = Query('', max_length=4096)):
+    organizer = app.state.organizer
+    async with organizer.plan_reader:
+        run = organizer.active_run
+        live = run.local_progress() if run and run.profile_id == profile_id else None
+        try:
+            return await asyncio.to_thread(plan_page, organizer.store.path, profile_id, live,
+                                           view=view, status=status, action=action, page=page, q=q, directory=directory)
+        except sqlite3.Error:
+            raise HTTPException(503, '暂时无法读取本地计划，请稍后刷新') from None
+
+
 @app.get('/api/organizer/review')
 async def organizer_review(profile_id: int = Query(1, ge=1), page: int = Query(1, ge=1, le=1_000_000),
-                           q: str = Query('', max_length=200), view: Literal['all', 'pending', 'receipts', 'history'] = 'all'):
-    return app.state.organizer.review_records(profile_id, page, q, view)
+                           q: str = Query('', max_length=200), view: Literal['all', 'pending', 'receipts', 'history'] = 'all',
+                           job_id: int | None = Query(None, ge=1, le=2**63-1)):
+    return app.state.organizer.review_records(profile_id, page, q, view, job_id)
 
 
 class OrganizerReviewBatchRetry(BaseModel):

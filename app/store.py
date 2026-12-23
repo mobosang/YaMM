@@ -91,6 +91,36 @@ class Store(NameMemory):
           profile_id INTEGER NOT NULL, path TEXT NOT NULL, scope TEXT NOT NULL,
           directory_id TEXT NOT NULL, modified TEXT NOT NULL, videos TEXT NOT NULL,
           PRIMARY KEY(profile_id,path)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS organizer_index_generations (
+          generation INTEGER PRIMARY KEY AUTOINCREMENT,
+          profile_id INTEGER NOT NULL, scope TEXT NOT NULL, root_id TEXT NOT NULL,
+          subtree TEXT NOT NULL, parent_id TEXT NOT NULL, config_digest TEXT NOT NULL,
+          listing_digest TEXT NOT NULL, cursor INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL CHECK(status IN ('building','complete','partial')),
+          updated REAL NOT NULL);
+        CREATE UNIQUE INDEX IF NOT EXISTS organizer_published_folder
+          ON organizer_index_generations(profile_id,scope,subtree) WHERE status!='building';
+        CREATE INDEX IF NOT EXISTS organizer_index_folder
+          ON organizer_index_generations(profile_id,scope,subtree,parent_id);
+        CREATE TABLE IF NOT EXISTS organizer_index_entries (
+          profile_id INTEGER NOT NULL, scope TEXT NOT NULL, generation INTEGER NOT NULL,
+          file_id TEXT NOT NULL, parent_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL,
+          kind TEXT NOT NULL, size INTEGER NOT NULL, modified TEXT NOT NULL, read_only INTEGER NOT NULL,
+          hash_type INTEGER, sha1 TEXT, ambiguous INTEGER NOT NULL,
+          PRIMARY KEY(profile_id,scope,generation,file_id)) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS organizer_index_parent
+          ON organizer_index_entries(profile_id,scope,parent_id);
+        CREATE INDEX IF NOT EXISTS organizer_index_fingerprint
+          ON organizer_index_entries(profile_id,scope,hash_type,sha1,size);
+        CREATE VIEW IF NOT EXISTS organizer_index_ready AS
+          SELECT e.*,g.root_id,g.subtree,g.config_digest FROM organizer_index_entries e
+          JOIN organizer_index_generations g USING(profile_id,scope,generation)
+          WHERE g.status='complete';
+        CREATE TRIGGER IF NOT EXISTS organizer_drop_generation AFTER DELETE ON organizer_index_generations
+        BEGIN
+          DELETE FROM organizer_index_entries WHERE profile_id=OLD.profile_id
+            AND scope=OLD.scope AND generation=OLD.generation;
+        END;
         CREATE TABLE IF NOT EXISTS organizer_changes (
           profile_id INTEGER NOT NULL, path TEXT NOT NULL, reason TEXT NOT NULL, revision TEXT NOT NULL,
           first_at REAL, updated REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
@@ -204,12 +234,20 @@ class Store(NameMemory):
             self.db.execute('ALTER TABLE organizer_files ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0')
         if 'retry_at' not in file_columns:
             self.db.execute('ALTER TABLE organizer_files ADD COLUMN retry_at REAL NOT NULL DEFAULT 0')
+        if 'depends_on_id' not in file_columns:
+            self.db.execute('ALTER TABLE organizer_files ADD COLUMN depends_on_id INTEGER')
+        if 'plan_generation' not in file_columns:
+            self.db.execute('ALTER TABLE organizer_files ADD COLUMN plan_generation INTEGER')
+        self.db.execute("""CREATE INDEX IF NOT EXISTS organizer_dependencies
+            ON organizer_files(profile_id,scope,depends_on_id) WHERE depends_on_id IS NOT NULL""")
         memory_columns = {row[1] for row in self.db.execute('PRAGMA table_info(organizer_name_memory)')}
         for column, definition in {'original_title': "TEXT NOT NULL DEFAULT ''", 'confirmed_at': 'REAL',
                                    'version': "TEXT NOT NULL DEFAULT ''"}.items():
             if column not in memory_columns:
                 self.db.execute(f'ALTER TABLE organizer_name_memory ADD COLUMN {column} {definition}')
         self.init_name_memory()
+        if 'local_progress' not in {row[1] for row in self.db.execute('PRAGMA table_info(organizer_trigger_state)')}:
+            self.db.execute("ALTER TABLE organizer_trigger_state ADD COLUMN local_progress TEXT NOT NULL DEFAULT ''")
         if 'cd2_metadata_bytes' not in {row[1] for row in self.db.execute('PRAGMA table_info(organizer_runs)')}:
             self.db.execute('ALTER TABLE organizer_runs ADD COLUMN cd2_metadata_bytes INTEGER')
         strm_run_columns = {row[1] for row in self.db.execute('PRAGMA table_info(strm_runs)')}
@@ -480,9 +518,12 @@ class Store(NameMemory):
     def forget_organizer_directory(self, profile_id, scope, path, directory_id):
         # A delayed receipt must not erase a replacement folder at the same path.
         if directory_id:
-            self.execute("""DELETE FROM organizer_directory_index
-                WHERE profile_id=? AND scope=? AND path=? AND directory_id=?""",
-                (profile_id, scope, path, directory_id))
+            params = (profile_id, scope, path, directory_id)
+            with self.db:
+                self.db.execute("""DELETE FROM organizer_directory_index
+                    WHERE profile_id=? AND scope=? AND path=? AND directory_id=?""", params)
+                self.db.execute("""DELETE FROM organizer_index_generations
+                    WHERE profile_id=? AND scope=? AND subtree=? AND parent_id=?""", params)
 
     def organizer_history_candidates(self, scope, profile_id, candidates):
         """Match complete fingerprints without masking open work on the same file ID."""

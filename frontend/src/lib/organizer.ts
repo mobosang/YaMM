@@ -1,5 +1,11 @@
 import { fmtTime } from "./api"
 
+export const organizerStrategies = {
+  pipeline: "流水线模式",
+  local_index: "大包本地索引模式",
+} as const
+export type OrganizerStrategy = keyof typeof organizerStrategies
+
 export interface OrganizerLive {
   running: {
     profile_id: number
@@ -15,6 +21,19 @@ export interface OrganizerLive {
     directory_requests?: number
     directory_throttle_seconds?: number
     directory_rpc_seconds?: number
+    directory_index?: {
+      indexed_entries?: number
+      index_directories?: number
+      index_reused?: number
+      index_incomplete?: number
+      local_series?: number
+      local_deferred?: number
+      local_replanned?: number
+      local_held?: number
+      local_receipt_files?: number
+      local_receipt_batches?: number
+      local_first_receipt?: number
+    }
     history_seconds?: number
     history_skipped?: number
     duplicate_skipped?: number
@@ -64,6 +83,7 @@ export interface OrganizerProfile {
   archive: string
   enabled: boolean
   mode: string
+  organizer_strategy: OrganizerStrategy
   minutes: number
   full_scan: boolean
   change_count: number

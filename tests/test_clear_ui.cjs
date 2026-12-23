@@ -147,6 +147,51 @@ test('Organizer opens the profile grid first and keeps detail and review routes 
   assert.match(cards, /checkpoint \? "继续整理" : "立即整理"/);
 });
 
+test('New and existing organizer profiles expose the same strategy and retain the pipeline default', () => {
+  const cards = readSrc('components/OrganizerProfiles.tsx');
+  const page = readSrc('pages/OrganizerPage.tsx');
+  assert.match(cards, /type="radio" name=\{name\} value=\{strategy\}/);
+  assert.match(cards, /organizer_strategy: external \? "pipeline" : strategy/);
+  assert.match(cards, /organizerStrategies\[profile\.organizer_strategy \?\? "pipeline"\]/);
+  assert.match(page, /organizer_strategy: s\.organizer_strategy \?\? "pipeline"/);
+  assert.match(page, /organizer_strategy: form\.organizer_strategy/);
+  assert.match(page, /locked=\{isRunning \|\| !!checkpoint\}/);
+  for (const counter of ['local_series', 'local_deferred', 'local_replanned', 'local_held']) {
+    assert.ok(page.includes('index.' + counter), counter);
+  }
+  const html = fs.readFileSync(path.join(STATIC_DIR, 'index.html'), 'utf8');
+  const bundle = fs.readFileSync(path.join(STATIC_DIR, html.match(/src="\/static\/([^"]+\.js)"/)[1]), 'utf8');
+  for (const term of ['流水线模式', '大包本地索引模式', 'organizer_strategy', 'local_index']) {
+    assert.ok(bundle.includes(term), term);
+  }
+});
+
+test('Local plan exposes scoped read-only groups, live stats, errors and exact review links', () => {
+  const plan = readSrc('components/OrganizerPlan.tsx');
+  const page = readSrc('pages/OrganizerPage.tsx');
+  const cards = readSrc('components/OrganizerProfiles.tsx');
+  for (const src of [cards, page]) {
+    assert.match(src, /organizer_strategy === "local_index"[\s\S]*\/plan/);
+  }
+  assert.match(page, /<OrganizerPlan key=\{route\} profileId=\{profileId\}/);
+  assert.match(plan, /api\/organizer\/plan\?/);
+  assert.match(plan, /directory: item.directory, action: item.action, status: item.status/);
+  assert.match(plan, /controller\.abort\(\)/);
+  assert.match(plan, /controller\.signal\.aborted/);
+  assert.match(plan, /\/review\/\$\{tab\}\/\$\{row.id\}/);
+  assert.doesNotMatch(plan, /method:|dangerouslySetInnerHTML|\/retry|\/discard/);
+  for (const key of ['local_receipt_files', 'per_hundred', 'move_fill', 'retry_at', 'retry_count', 'depends_on_id',
+                     'attempt', '仅看异常', '已隔离', '上次读取的结果']) assert.ok(plan.includes(key), key);
+});
+
+test('A review opened from a plan can never submit all matching records', () => {
+  const src = readSrc('components/OrganizerRecords.tsx');
+  assert.ok(src.includes('&job_id=${jobId}'));
+  assert.match(src, /!jobId && view === "pending" && records.can_process !== undefined/);
+  assert.match(src, /!jobId && view === "pending" && row.actionable/);
+  assert.ok(src.includes('expected_updated: row.updated'));
+});
+
 test('Organizer card confirms profile deletion and drops the card only on success', () => {
   const cards = readSrc('components/OrganizerProfiles.tsx');
   assert.match(cards, /lastProfile=\{profiles\.length <= 1\}/);

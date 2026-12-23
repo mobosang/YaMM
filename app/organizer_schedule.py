@@ -4,6 +4,8 @@ from contextlib import asynccontextmanager
 from enum import IntEnum
 from posixpath import dirname
 
+from .organizer_moves import INDEXED_MOVE_LIMIT
+
 MAX_INFLIGHT = 4
 MAX_SENDS = 2
 MAX_BYPASSES = 8
@@ -11,7 +13,8 @@ MAX_BYPASSES = 8
 
 def recycle_hint(move):
     """Only a scheduling hint. A duplicate still needs both identity checks."""
-    return move.identified is None or bool(getattr(move.identified, 'duplicate_paths', ()))
+    return (move.identified is None or bool(getattr(move.identified, 'duplicate_paths', ()))
+            or bool(getattr(move.identified, 'local_winner', None)))
 
 
 class Lane(IntEnum):
@@ -99,6 +102,7 @@ class DirectoryPrefix:
         self.gate = gate
         self.queue = queue
         self.parent = dirname(move.entry.path)
+        self.batch_limit = INDEXED_MOVE_LIMIT if getattr(move, 'write_generation', None) else queue.batch_limit
         self.active = active
         self.keys = resource_keys(move)
         self.season = queue.season_key(move) if queue.season_key else None
@@ -107,7 +111,7 @@ class DirectoryPrefix:
         return conflicts(self.queue, self.season, self.keys, move, keys)
 
     def upcoming(self, *, recycle=False):
-        limit = self.queue.recycle_limit if recycle else self.queue.batch_limit
+        limit = self.queue.recycle_limit if recycle else self.batch_limit
         result = []
         for move in self.queue.pending():
             if move is None:

@@ -33,7 +33,8 @@ const stateLabels: Record<string, string> = {
 import { useLiveStatus } from "@/lib/use-live-status"
 import { OrganizerTrafficCard } from "@/components/OrganizerTrafficCard"
 import { OrganizerNameMemory, OrganizerReviewRecords } from "@/components/OrganizerRecords"
-import { OrganizerProfiles, OrganizerRunButtons } from "@/components/OrganizerProfiles"
+import { OrganizerPlan } from "@/components/OrganizerPlan"
+import { OrganizerProfiles, OrganizerRunButtons, OrganizerStrategyPicker } from "@/components/OrganizerProfiles"
 import { profileActivity, profileStatus, triggerStatus, type OrganizerLive } from "@/lib/organizer"
 import { OrganizerTriggerSettings, triggerDefaults, triggerError } from "@/components/OrganizerTriggerSettings"
 import { TmdbRequestLog } from "@/components/TmdbRequestLog"
@@ -109,12 +110,15 @@ function ResourceProgress({ steps }: { steps?: SyncStep[] }) {
 }
 
 export function OrganizerPage({ route }: { route: string }) {
-  const match = /^#organizer\/(\d+)(?:\/(settings|review)(?:\/(receipts|history))?)?$/.exec(route)
+  const match = /^#organizer\/(\d+)(?:\/(settings|plan|review)(?:\/(receipts|history|pending)(?:\/(\d+))?)?)?$/.exec(route)
   const profileId = Number(match?.[1])
   if (!match || !Number.isSafeInteger(profileId) || profileId < 1) return <OrganizerProfiles />
+  if (match[2] === "plan") return <OrganizerPlan key={route} profileId={profileId} />
   if (match[2] === "review") {
     const view = match[3] === "receipts" || match[3] === "history" ? match[3] : "pending"
-    return <OrganizerReviewRecords key={route} profileId={profileId} view={view} />
+    const jobId = match[4] === undefined ? undefined : Number(match[4])
+    if (jobId !== undefined && (!Number.isSafeInteger(jobId) || jobId < 1)) return <OrganizerProfiles />
+    return <OrganizerReviewRecords key={route} profileId={profileId} view={view} jobId={jobId} />
   }
   return <OrganizerDetail key={profileId} profileId={profileId} openSettings={match[2] === "settings"} />
 }
@@ -154,6 +158,7 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
 
   const [form, setForm] = React.useState<any>({
     enabled: false,
+    organizer_strategy: "pipeline",
     cd2_url: "",
     cd2_token: "",
     source: "",
@@ -248,6 +253,7 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
           setForm({
             name: org.profile.name,
             enabled: Boolean(s.enabled),
+            organizer_strategy: s.organizer_strategy ?? "pipeline",
             cd2_url: s.cd2_url || "",
             cd2_token: "",
             source: s.source || "",
@@ -347,6 +353,7 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
       const payload: any = {
         name: form.name.trim(),
         enabled: Boolean(form.enabled),
+        organizer_strategy: form.organizer_strategy,
         cd2_url: form.cd2_url,
         source: form.source,
         archive: form.archive,
@@ -488,6 +495,7 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
   const live: OrganizerLive = progress.data ?? data.live
   const activity = profileActivity(live, profileId)
   const { running: liveRunning, queuePosition, checkpoint } = activity
+  const index = data.profile?.organizer_strategy === "local_index" ? liveRunning?.directory_index : undefined
   const pipeline = liveRunning?.pipeline
   const totalQps = pipeline?.qps && !progress.failed
     ? pipeline.qps.discovery + pipeline.qps.checking + pipeline.qps.moving
@@ -571,6 +579,11 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
           <a href={`#organizer/${profileId}/review`} className={buttonVariants({ variant: "outline", size: "sm" })}>
             <ClipboardList /> 待确认资源
           </a>
+          {data.profile?.organizer_strategy === "local_index" && (
+            <a href={`#organizer/${profileId}/plan`} className={buttonVariants({ variant: "outline", size: "sm" })}>
+              <ScrollText /> 查看计划
+            </a>
+          )}
           <Button
             variant="outline"
             size="sm"
@@ -699,6 +712,20 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
                 </div>
               ))}
             </dl>
+            {index && (
+              <p className="text-xs tabular-nums text-muted-foreground">
+                本轮本地索引 · {index.index_directories ?? 0} 个目录 · {index.indexed_entries ?? 0} 个条目 · 复用 {index.index_reused ?? 0} 个目录
+                {!!index.index_incomplete && <span> · 身份待核实 {index.index_incomplete} 个目录</span>}
+                {!!index.local_receipt_files && <span className="mt-1 block">断点回执合并核对 {index.local_receipt_files} 个文件 · {index.local_receipt_batches} 批</span>}
+                {!!(index.local_series || index.local_deferred || index.local_held) && (
+                  <span className="mt-1 block">
+                    同剧聚合 {index.local_series ?? 0} 组 · 等待优胜版 {index.local_deferred ?? 0} 次
+                    {!!index.local_replanned && <span> · 重新竞选 {index.local_replanned} 次</span>}
+                    {!!index.local_held && <span> · 暂缓 {index.local_held} 次</span>}
+                  </span>
+                )}
+              </p>
+            )}
             <div className="flex flex-col gap-1 text-sm">
               <p>{liveRunning.state === "stopping"
                 ? (liveRunning.pausing ? "正在保存断点。已提交的移动会先核对回执。" : "正在停止，等待当前步骤结束")
@@ -1036,6 +1063,10 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
           <label className="flex flex-col gap-1 text-xs font-medium">方案名称
             <Input maxLength={100} value={form.name ?? ""} onChange={e => setForm((f: any) => ({ ...f, name: e.target.value }))} />
           </label>
+          {data.profile?.mode !== "external" && (
+            <OrganizerStrategyPicker value={form.organizer_strategy} locked={isRunning || !!checkpoint}
+              onChange={organizer_strategy => setForm((f: any) => ({ ...f, organizer_strategy }))} />
+          )}
           <div className="flex items-center justify-between py-1 text-xs">
             <span className="font-medium">启用自动整理</span>
             <Switch aria-label="启用自动整理" checked={form.enabled} onCheckedChange={(v) => setForm((f: any) => ({ ...f, enabled: v }))} />

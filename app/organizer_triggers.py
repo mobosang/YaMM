@@ -54,7 +54,7 @@ class OrganizerTriggers:
 
     def reset(self, profile_id):
         for table in ('organizer_changes', 'organizer_batches', 'organizer_trigger_state',
-                      'organizer_transfer_sources', 'organizer_directory_index'):
+                      'organizer_transfer_sources', 'organizer_directory_index', 'organizer_index_generations'):
             self.store.db.execute(f'DELETE FROM {table} WHERE profile_id=?', (profile_id,))
         self.health.pop(profile_id, None)
 

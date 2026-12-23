@@ -1,5 +1,5 @@
 import * as React from "react"
-import { CalendarClock, ChevronRight, ClipboardList, FolderInput, FolderOpen, Pause, Play, Plus, RefreshCw, RotateCcw, Settings2, Square, Trash2 } from "lucide-react"
+import { CalendarClock, ChevronRight, ClipboardList, Database, FolderInput, FolderOpen, Pause, Play, Plus, RefreshCw, RotateCcw, Settings2, Square, Trash2, Workflow } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button, buttonVariants } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
@@ -7,7 +7,7 @@ import { Input } from "@/components/ui/input"
 import { Sheet } from "@/components/ui/sheet"
 import { toast } from "@/components/ui/toaster"
 import { api, fmtTime } from "@/lib/api"
-import { nextScan, profileActivity, profileStatus, triggerStatus, type OrganizerLive, type OrganizerProfile, type ProfileActivity } from "@/lib/organizer"
+import { nextScan, organizerStrategies, profileActivity, profileStatus, triggerStatus, type OrganizerLive, type OrganizerProfile, type OrganizerStrategy, type ProfileActivity } from "@/lib/organizer"
 import { useLiveStatus } from "@/lib/use-live-status"
 
 interface ProfilesOverview {
@@ -131,6 +131,15 @@ function ProfileCard({ profile, activity, disabled, onChange, lastProfile, onDel
       </div>
 
       <div className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-2 text-[13px]">
+        {local && <>
+          <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><Workflow className="size-3.5" />整理策略</span>
+          <div className="flex flex-wrap items-center justify-between gap-1">
+            {organizerStrategies[profile.organizer_strategy ?? "pipeline"]}
+            {profile.organizer_strategy === "local_index" && (
+              <a className="relative font-medium text-xs text-primary hover:underline" href={`${href}/plan`}>查看计划 →</a>
+            )}
+          </div>
+        </>}
         <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><FolderOpen className="size-3.5" />源目录</span>
         <span className="truncate" title={profile.source}>{profile.source || "未配置"}</span>
         <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><FolderInput className="size-3.5" />归档至</span>
@@ -185,9 +194,43 @@ function ProfileCard({ profile, activity, disabled, onChange, lastProfile, onDel
   )
 }
 
+export function OrganizerStrategyPicker({ value, onChange, locked }: {
+  value: OrganizerStrategy
+  onChange: (strategy: OrganizerStrategy) => void
+  locked?: boolean
+}) {
+  const name = React.useId()
+  return (
+    <fieldset className="min-w-0" disabled={locked}>
+      <legend className="mb-2 text-xs font-medium">整理策略</legend>
+      <div className="grid gap-2 sm:grid-cols-2">
+        {(["pipeline", "local_index"] as const).map(strategy => {
+          const Icon = strategy === "pipeline" ? Workflow : Database
+          return (
+            <label key={strategy} className={`flex min-w-0 flex-col gap-1.5 rounded-lg border p-3 transition-colors focus-within:ring-2 focus-within:ring-ring ${locked ? "opacity-75" : "cursor-pointer hover:border-primary/60"} ${value === strategy ? "border-primary bg-primary/5" : "border-border"}`}>
+              <span className="flex items-center gap-1.5 text-sm font-medium">
+                <Icon className="size-4 shrink-0 text-primary" />
+                {organizerStrategies[strategy]}
+                <input className="ml-auto shrink-0 accent-primary" type="radio" name={name} value={strategy}
+                  checked={value === strategy} onChange={() => onChange(strategy)} />
+              </span>
+              <span className="text-xs leading-relaxed text-muted-foreground">
+                {strategy === "pipeline" ? "边扫描边整理，适合日常追剧和零散入库。" : "按目录建索引并聚合同剧。光鸭内置洗版会先选出同一版本槽位的优胜文件，归档后再核对其他版本。"}
+              </span>
+            </label>
+          )
+        })}
+      </div>
+      {locked && <p className="mt-1.5 text-xs text-muted-foreground">请先完成原任务并核对回执，再切换整理策略。</p>}
+    </fieldset>
+  )
+}
+
 function CreateProfile({ profiles, close }: { profiles: OrganizerProfile[]; close: () => void }) {
   const [name, setName] = React.useState("")
   const [source, setSource] = React.useState("")
+  const [strategy, setStrategy] = React.useState<OrganizerStrategy>("pipeline")
+  const external = profiles.find(p => p.id === Number(source))?.mode === "external"
   const [saving, setSaving] = React.useState(false)
 
   async function create(event: React.FormEvent) {
@@ -197,7 +240,8 @@ function CreateProfile({ profiles, close }: { profiles: OrganizerProfile[]; clos
     try {
       const result = await api<{ id: number }>("/api/organizer/profiles", {
         method: "POST",
-        body: JSON.stringify({ name: name.trim(), copy_from: source ? Number(source) : undefined }),
+        body: JSON.stringify({ name: name.trim(), copy_from: source ? Number(source) : undefined,
+          organizer_strategy: external ? "pipeline" : strategy }),
       })
       window.location.hash = `organizer/${result.id}/settings`
     } catch (error) {
@@ -214,11 +258,16 @@ function CreateProfile({ profiles, close }: { profiles: OrganizerProfile[]; clos
           <Input autoFocus required maxLength={100} value={name} onChange={event => setName(event.target.value)} />
         </label>
         <label className="flex flex-col gap-1.5">初始配置
-          <select className="h-9 rounded-md border border-border bg-background px-2" value={source} onChange={e => setSource(e.target.value)}>
+          <select className="h-9 rounded-md border border-border bg-background px-2" value={source} onChange={e => {
+            setSource(e.target.value)
+            setStrategy(profiles.find(p => p.id === Number(e.target.value))?.organizer_strategy ?? "pipeline")
+          }}>
             <option value="">空白方案</option>
             {profiles.map(p => <option key={p.id} value={p.id}>复制「{p.name}」的配置</option>)}
           </select>
         </label>
+        {external ? <p className="text-xs text-muted-foreground">外部整理方案由 MoviePilot 调度。</p>
+          : <OrganizerStrategyPicker value={strategy} onChange={setStrategy} />}
         <div className="flex justify-end gap-2">
           <Button type="button" variant="outline" disabled={saving} onClick={close}>取消</Button>
           <Button type="submit" disabled={saving || !name.trim()}>{saving ? "正在创建…" : "创建并配置"}</Button>

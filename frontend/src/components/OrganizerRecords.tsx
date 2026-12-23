@@ -314,9 +314,9 @@ const reviewState: Record<string, string> = {
 
 export type ReviewView = "pending" | "receipts" | "history"
 
-export function OrganizerReviewRecords({ profileId, view }: { profileId: number; view: ReviewView }) {
+export function OrganizerReviewRecords({ profileId, view, jobId }: { profileId: number; view: ReviewView; jobId?: number }) {
   const href = `#organizer/${profileId}`
-  const records = useRecords<ReviewRecord>(`/api/organizer/review?profile_id=${profileId}&view=${view}`)
+  const records = useRecords<ReviewRecord>(`/api/organizer/review?profile_id=${profileId}&view=${view}${jobId ? `&job_id=${jobId}` : ""}`)
   const [pending, setPending] = React.useState<number | null>(null)
   const [discardProgress, setDiscardProgress] = React.useState("")
   const discardController = React.useRef<AbortController | null>(null)
@@ -513,7 +513,15 @@ export function OrganizerReviewRecords({ profileId, view }: { profileId: number;
             </a>
           ))}
         </nav>
-        {view === "pending" && records.can_process !== undefined && (
+        {jobId && (
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+            <a className="text-primary hover:underline" href={`${href}/plan`}>← 返回整理计划</a>
+            仅查看任务 #{jobId}
+            <Button size="sm" variant="ghost" onClick={() => records.load()} disabled={records.loading || pending !== null}><RefreshCw /> 刷新</Button>
+            {records.error && <p role="alert" className="w-full text-destructive">{records.error}</p>}
+          </div>
+        )}
+        {!jobId && view === "pending" && records.can_process !== undefined && (
           records.can_process ? (
             <div className="flex flex-col gap-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -582,15 +590,15 @@ export function OrganizerReviewRecords({ profileId, view }: { profileId: number;
         )}
         {view === "receipts" && <p className="text-xs text-muted-foreground">这些文件的移动或回收结果还未确认。为避免重复操作，暂时不能重新整理或丢弃。</p>}
         {view === "history" && <p className="text-xs text-muted-foreground">查看已提交的重新整理和丢弃请求，以及各文件的最新状态。</p>}
-        <fieldset disabled={batchRetrying} className="min-w-0">
+        {!jobId && <fieldset disabled={batchRetrying} className="min-w-0">
           <RecordsToolbar records={records} placeholder="搜索源路径或待确认原因" />
-        </fieldset>
-        {!records.loading && !records.error && !records.items.length && <p className="py-6 text-center text-sm text-muted-foreground">暂无匹配的记录</p>}
+        </fieldset>}
+        {!records.loading && !records.error && !records.items.length && <p className="py-6 text-center text-sm text-muted-foreground">{jobId ? "该任务已处理或状态已变化，请返回计划查看。" : "暂无匹配的记录"}</p>}
         <ul className="divide-y divide-border rounded-lg border border-border empty:hidden">
           {records.items.map(row => (
             <li key={row.id} className="flex flex-col gap-3 px-3 py-3 md:flex-row md:items-center md:justify-between">
               <div className="flex items-start gap-3 min-w-0">
-                {view === "pending" && row.actionable && records.can_process && (
+                {!jobId && view === "pending" && row.actionable && records.can_process && (
                   <input
                     type="checkbox"
                     aria-label={`选择 #${row.id}`}
