@@ -1,4 +1,4 @@
-"""Single-writer batching of independent TV episodes. A CD2 result is not a receipt."""
+"""Directory-local batching of independent TV episodes. A CD2 result is not a receipt."""
 import json
 import time
 from dataclasses import dataclass
@@ -14,16 +14,41 @@ class ArchiveBatch:
     moves: tuple['ReadyMove', ...]
     confirmed: frozenset[int]
     source_entries: tuple
+    target_entries: tuple
+    epoch: int
+
+
+class BatchSubtitles:
+    """Short-lived inventory scoped to one confirmed directory pair."""
+
+    def __init__(self, batch):
+        self.source = batch.source_entries
+        self.names = {e.name.casefold() for e in batch.target_entries}
+        self.epoch = batch.epoch
+        self.refresh = False
+
+    def check_epoch(self, epoch):
+        if epoch != self.epoch:
+            self.invalidate()
+            self.epoch = epoch
+
+    def invalidate(self):
+        self.source = self.names = None
+        self.refresh = True
+
+    def consumed(self, path):
+        if self.source is not None:
+            self.source = tuple(e for e in self.source if e.path != path)
 
 
 def eligible_sibling(first, move, ids, *, action=''):
-    return (move is not None and not move.record['cursor'] and move.record['review_action'] == action
+    return (move is not None and getattr(move, 'identified', None) is not None and not move.record['cursor'] and move.record['review_action'] == action
             and move.record['source'] == move.entry.path and bool(move.entry.id) and move.entry.id not in ids
             and dirname(move.entry.path) == dirname(first.entry.path))
 
 
 def batch_prefix(batch):
-    """Do not reorder the FIFO or wait for more work to arrive."""
+    """Do not reorder the directory prefix or wait for more work to arrive."""
     first = batch.first
     show = first.identified.clues
     if show.kind != 'tv' or not show.tmdb or show.season is None:

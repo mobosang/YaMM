@@ -75,12 +75,125 @@ class EpisodeMoveTests(unittest.IsolatedAsyncioTestCase):
         await self.org.execute_run(self.org.ready_run())
         self.assertEqual(self.states(), ['done'] * 4)
 
+
+    async def test_batch_holds_turn_until_reservation_succeeds(self):
+        from app.organizer_schedule import WriteTicket
+        released = []
+        original = WriteTicket.start_landing
+
+        def observe(ticket, *args):
+            released.append(self.states())
+            return original(ticket, *args)
+
+        with patch.object(WriteTicket, 'start_landing', observe):
+            await self.org.scan()
+        self.assertEqual(released, [['moving'] * 4])
+
+    async def test_single_holds_turn_until_moving_is_durable(self):
+        from app.organizer_schedule import WriteTicket
+        drive = EpisodeDrive(1)
+        configure(self.org, drive)
+        released = []
+        original = WriteTicket.start_landing
+
+        def observe(ticket, *args):
+            released.append((self.states(), self.store.db.in_transaction))
+            return original(ticket, *args)
+
+        with patch.object(WriteTicket, 'start_landing', observe):
+            await self.org.scan()
+        self.assertEqual(released, [(['moving'], False)])
+
+    async def test_batch_subtitles_without_video_renames_share_target_receipt(self):
+        for n in range(1, 5):
+            self.drive.tree[SOURCE].append(Entry(f'{SOURCE}/Show.S01E{n:02}.srt', f'sub{n}', size=12))
+        await self.org.scan()
+        self.assertEqual(self.drive.children_calls.count((TARGET, True)), 2)
+        self.assertEqual(len(self.drive.tree[TARGET]), 8)
+        self.assertFalse(self.drive.tree[SOURCE])
+
+    async def test_batch_subtitle_receipt_skips_existing_name(self):
+        configure(self.org, self.drive, rename=True)
+        self.drive.tree[TARGET].append(Entry(TARGET + '/Final.Show.S01E02.srt', 'existing', size=2))
+        for n in range(1, 5):
+            self.drive.tree[SOURCE].append(Entry(f'{SOURCE}/Show.S01E{n:02}.srt', f'sub{n}', size=12))
+        await self.org.scan()
+        self.assertEqual(self.drive.children_calls.count((TARGET, True)), 7)
+        self.assertEqual([e.id for e in self.drive.tree[SOURCE]], ['sub2'])
+        self.assertEqual({e.id for e in self.drive.tree[TARGET] if e.name.endswith('.srt')},
+                         {'sub1', 'existing', 'sub3', 'sub4'})
+
+    async def test_batch_subtitles_reuse_receipts_and_refresh_on_failure(self):
+        configure(self.org, self.drive, rename=True)
+        for n in range(1, 5):
+            self.drive.tree[SOURCE].append(Entry(f'{SOURCE}/Show.S01E{n:02}.srt', f'sub{n}', size=12))
+        move = self.drive.move
+        calls = []
+
+        async def subtitle(path, dest, **kwargs):
+            if path.endswith('.srt'):
+                calls.append(len(self.drive.children_calls))
+                if path.endswith('E02.srt'):
+                    raise DriveError('timeout')
+            return await move(path, dest, **kwargs)
+
+        self.drive.move = subtitle
+        await self.org.scan()
+        self.assertEqual(self.states(), ['done'] * 4)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(calls[0], calls[1])
+        self.assertGreater(calls[2], calls[1])
+        self.assertEqual(calls[2], calls[3])
+        self.assertEqual({e.id for e in self.drive.tree[TARGET] if e.name.endswith('.srt')},
+                         {'sub1', 'sub3', 'sub4'})
+
     async def test_batch_move_then_individual_rename(self):
         configure(self.org, self.drive, rename=True)
         await self.org.scan()
         self.assertEqual([len(b) for b in self.drive.batches], [4])
         self.assertEqual(len(self.drive.rename_calls), 4)
         self.assertEqual(self.states(), ['done'] * 4)
+
+    async def test_rename_batch_keeps_individual_preflight_and_one_final_listing(self):
+        configure(self.org, self.drive, rename=True)
+        await self.org.scan()
+        # Initial archive and landing, four rename preflights, one receipt.
+        self.assertEqual(self.drive.children_calls.count((TARGET, True)), 7)
+        self.assertEqual(self.states(), ['done'] * 4)
+
+    async def test_rename_batch_replaced_target_is_uncertain(self):
+        configure(self.org, self.drive, rename=True)
+        rename = self.drive.rename
+        async def change(*args, **kwargs):
+            ok = await rename(*args, **kwargs)
+            if len(self.drive.rename_calls) == 4:
+                files = self.drive.tree[TARGET]
+                files[0] = replace(files[0], id='changed')
+            return ok
+        self.drive.rename = change
+        await self.org.scan()
+        self.assertEqual(self.states(), ['uncertain', 'done', 'done', 'done'])
+        await self.org.scan()
+        self.assertEqual(len(self.drive.rename_calls), 4)
+
+    async def test_pause_during_rename_batch_never_resends_accepted_rename(self):
+        configure(self.org, self.drive, rename=True)
+        run = ScanRun(0, 1)
+        rename = self.drive.rename
+        async def pause(*args, **kwargs):
+            ok = await rename(*args, **kwargs)
+            run.stop.set()
+            return ok
+        self.drive.rename = pause
+        with self.assertRaises(ScanStopped):
+            await self.org.scan(run=run)
+        self.assertEqual(self.states(), ['moving', 'planned', 'planned', 'planned'])
+        self.drive.rename = rename
+        resumed = ScanRun(0, 1)
+        resumed.restore(run.checkpoint())
+        await self.org.scan(run=resumed)
+        self.assertEqual(self.states(), ['done'] * 4)
+        self.assertEqual(len(self.drive.rename_calls), 4)
 
     async def test_second_member_subtitle_follows_final_name(self):
         configure(self.org, self.drive, rename=True)
@@ -169,11 +282,11 @@ class EpisodeMoveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.states(), ['done', 'uncertain', 'done', 'done'])
 
     async def test_bounded_fifo_prefix(self):
-        drive = EpisodeDrive(12)
+        drive = EpisodeDrive(20)
         configure(self.org, drive)
         await self.org.scan()
-        self.assertEqual([len(b) for b in drive.batches], [8, 4])
-        self.assertEqual(self.states(), ['done'] * 12)
+        self.assertEqual([len(b) for b in drive.batches], [16, 4])
+        self.assertEqual(self.states(), ['done'] * 20)
 
     async def test_pause_after_submission_resumes_only_renames(self):
         configure(self.org, self.drive, rename=True)

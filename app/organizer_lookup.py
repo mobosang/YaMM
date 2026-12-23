@@ -696,6 +696,17 @@ class TMDB:
                 max_id, count = sig
                 self.evidence_cache[series_folder] = ((max(max_id, record_id), count + 1), parsed)
 
+    def pipeline_key(self, folder, path, clues):
+        """Only overlap single regular episodes with established, unambiguous evidence."""
+        cached = self.series_cache.get(folder)
+        if (not cached or clues.kind not in ('', 'tv') or clues.uncertain
+                or not clues.season or len(clues.episodes) != 1 or clues.episodes[0] <= 0
+                or (clues.tmdb and clues.tmdb != cached['tmdb'])):
+            return None
+        previous = replace(clues, tmdb=cached['tmdb'], season=cached['season'])
+        if self.can_pipeline_episode(folder, path, clues, previous):
+            return cached['tmdb'], clues.season, clues.episodes
+
     def can_pipeline_episode(self, folder, path, clues, previous):
         # The verified series cache already survives a rejected move. Only skip
         # waiting for evidence when the preceding item could add no different ID.

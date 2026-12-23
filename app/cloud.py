@@ -15,6 +15,21 @@ DOWNLOAD_API = 'https://api.guangyapan.com/nd.bizuserres.s/v1/get_res_download_u
 CLIENT_ID = 'aMe-8VSlkrbQXpUR'
 
 
+class OperationLock(asyncio.Lock):
+    """Expose contention without inspecting asyncio's private waiter list."""
+    waiting = 0
+    acquisitions = 0
+
+    async def acquire(self):
+        self.waiting += 1
+        try:
+            acquired = await super().acquire()
+            self.acquisitions += 1
+            return acquired
+        finally:
+            self.waiting -= 1
+
+
 class CloudError(Exception):
     def __init__(self, message, retryable=False, login=False):
         super().__init__(message)
@@ -59,7 +74,7 @@ class Cloud:
         self._probe_turns = set()
         self._priority_streak = 0
         self._last_receipt = False
-        self.operation_lock = asyncio.Lock()
+        self.operation_lock = OperationLock()
         self.next_request_at = 0.0
         self.history_lock = asyncio.Lock()
         self.history_cache = {}

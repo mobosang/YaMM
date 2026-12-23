@@ -991,10 +991,145 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(resident, self.drive.entries)
         self.assertFalse(self.tmdb_calls)
 
+    async def queue_manual_group(self, count):
+        scope = organizer_scope(self.scan.config(), self.drive.entries[SOURCE], 1)
+        ids = [self.discard_candidate(f'manual{n}', scope)[0] for n in range(count)]
+        await self.scan.batch_review_action(1, 'remove', ids)
+        return ids
+
+    async def test_manual_group_rechecks_changed_identity_and_shares_pending_receipt(self):
+        cloud = self.native_cloud()
+        await self.queue_manual_group(3)
+        path = SOURCE + '/manual2.mp4'
+        self.drive.entries[path] = replace(self.drive.entries[path], size=10000)
+        cloud.task.return_value = False
+        await self.scan.scan()
+        self.assertEqual([c.args[0] for c in cloud.delete_cleanup_targets.await_args_list], [['manual0', 'manual1']])
+        self.assertIn(path, self.drive.entries)
+        cloud.task.reset_mock()
+        cloud.task.return_value = True
+        await self.scan.scan()
+        self.assertEqual(cloud.delete_cleanup_targets.await_count, 1)
+        self.assertEqual(cloud.task.await_count, 1)
+        self.assertEqual(len(self.store.rows("SELECT id FROM organizer_files WHERE state='retired'")), 2)
+
+    async def test_tmdb_failure_does_not_drain_manual_removals(self):
+        from app.organizer_lookup import TMDBUnavailable
+        cloud = self.native_cloud()
+        self.scan.save({'stable_seconds': 0})
+        await self.queue_manual_group(19)
+        self.drive.add(SOURCE + '/movie.mkv', 'other')
+        listing = cloud.pages.side_effect
+
+        failed = asyncio.Event()
+
+        async def slow(*args):
+            await failed.wait()
+            return await listing(*args)
+
+        async def unavailable(*args):
+            failed.set()
+            raise TMDBUnavailable('TMDB 超时')
+
+        cloud.pages.side_effect = slow
+        run_id = self.scan.start(1)
+        with patch.object(self.scan, 'identify_candidate', side_effect=unavailable):
+            await asyncio.wait_for(self.scan.execute_run(self.scan.ready_run()), 5)
+        self.assertTrue(self.store.rows("SELECT 1 FROM organizer_scan_checkpoints WHERE run_id=? AND paused=1", (run_id,)))
+        self.assertLessEqual(cloud.delete_cleanup_targets.await_count, 1)
+        self.assertGreaterEqual(len(self.store.rows("SELECT id FROM organizer_files WHERE state='planned'")), 11)
+
+    async def test_music_clip_native_only_and_guarded(self):
+        from app.organizer_nonmedia import clip_kind
+        cloud = self.native_cloud()
+        self.scan.save({'stable_seconds': 0})
+        folder = SOURCE + '/Kpop Music Videos Master Bugs! Melon 2160p 4K 1080p'
+        self.drive.add_folder(folder)
+        path = folder + '/KISS OF LIFE - Shhh (Bugs! 2160p).mp4'
+        self.drive.add(path, 'clip')
+        entry = self.drive.entries[path]
+        for name in ['Show - S02E03 (Bugs! 1080p)', 'Film - MV (2024)', 'Artist - Concert MV', 'Singer - MVP', 'Singer - 1x02 MV',
+                     'Artist - Live (tmdbid=44) MV', 'KISS OF LIFE - Shhh']:
+            self.assertIsNone(clip_kind(replace(entry, path=folder + '/' + name + '.mp4'), SOURCE, lambda e: None))
+        for name, expected in [('Trailer Park Boys', None), ('Film - Official Trailer', '花絮或预告片')]:
+            clip = replace(entry, path=SOURCE + '/Trailers/' + name + '.mp4')
+            self.assertEqual(clip_kind(clip, SOURCE, lambda e: None), expected)
+        master = replace(entry, path=folder + '/Artist - Title (Master 2160p).mp4', size=3 * 1024**3)
+        self.assertEqual(clip_kind(master, SOURCE, lambda e: None), '音乐 MV')
+        self.assertIsNone(clip_kind(replace(master, size=4 * 1024**3 + 1), SOURCE, lambda e: None))
+        self.assertIsNone(clip_kind(replace(master, path=SOURCE + '/Movie/' + master.name), SOURCE, lambda e: None))
+        self.assertIsNone(clip_kind(entry, SOURCE, lambda e: 1200))
+        self.assertIsNone(clip_kind(replace(entry, path=SOURCE + '/' + entry.name), SOURCE, lambda e: None))
+        with patch.object(self.scan, 'identify_candidate') as identify:
+            await self.scan.scan()
+            identify.assert_not_called()
+        self.assertEqual(cloud.delete_cleanup_targets.await_args.args[0], ['clip'])
+        self.assertEqual(self.store.rows("SELECT state FROM organizer_files")[0]['state'], 'retired')
+
+    async def test_independent_checks_overlap_and_stall_alert_once(self):
+        self.scan.save({'stable_seconds': 0})
+        for i in range(4):
+            folder = SOURCE + f'/Title-{i}'
+            self.drive.add_folder(folder)
+            self.drive.add(folder + '/movie.mp4', str(i))
+        active = set()
+        ready = asyncio.Event()
+        release = asyncio.Event()
+
+        async def blocked(lookup, rules, config, entry):
+            active.add(entry.id)
+            if len(active) == 4:
+                ready.set()
+            await release.wait()
+            raise Review('mock')
+
+        self.scan.start(1)
+        with patch.object(self.scan, 'identify_candidate', side_effect=blocked), patch('app.organizer.CHECK_STALL_SECONDS', .02):
+            task = asyncio.create_task(self.scan.execute_run(self.scan.ready_run()))
+            try:
+                await asyncio.wait_for(ready.wait(), 3)
+                await asyncio.sleep(.12)
+                self.assertEqual(len(self.store.rows("SELECT id FROM organizer_events WHERE message LIKE '%秒未推进%'")), 1)
+            finally:
+                release.set()
+                await asyncio.wait_for(task, 5)
+
+    async def test_clip_batch_does_not_recycle_replaced_sibling(self):
+        cloud = self.native_cloud()
+        self.scan.save({'stable_seconds': 0})
+        folder = SOURCE + '/Music Videos'
+        self.drive.add_folder(folder)
+        for i in range(4):
+            self.drive.add(folder + f'/Singer - Clip{i} (Bugs! 1080p).mp4', str(i))
+        original = cloud.pages.side_effect
+        path = folder + '/Singer - Clip2 (Bugs! 1080p).mp4'
+
+        async def replaced(*args):
+            await asyncio.sleep(.05)
+            self.drive.add(path, 'changed')
+            return await original(*args)
+
+        cloud.pages.side_effect = replaced
+        await self.scan.scan()
+        deleted = [fid for c in cloud.delete_cleanup_targets.await_args_list for fid in c.args[0]]
+        self.assertEqual(sorted(deleted), ['0', '1', '3'])
+        self.assertIn(path, self.drive.entries)
+
+    async def test_backlog_coalesces_missing_trees(self):
+        scope = organizer_scope(self.scan.config(), self.drive.entries[SOURCE], 1)
+        for i in range(20):
+            self.scan.discover(scope, Entry(f'{SOURCE}/gone/s{i}/video.mp4', str(i), size=9000))
+        original = self.drive.children
+        with patch.object(self.drive, 'children', wraps=original) as listing:
+            self.scan.start(1)
+            await self.scan.execute_run(self.scan.ready_run())
+        self.assertFalse([c for c in listing.await_args_list if '/gone' in c.args[0]])
+        self.assertEqual(len(self.store.rows("SELECT id FROM organizer_files WHERE state='waiting' AND retry_at>0")), 20)
+
     async def test_manual_recovery_yields_to_new_moves(self):
         cloud = self.native_cloud()
         scope = organizer_scope(self.scan.config(), self.drive.entries[SOURCE], 1)
-        for n in range(4):
+        for n in range(34):
             path = SOURCE + f'/manual{n}.mp4'
             self.drive.add(path, f'm{n}')
             row = self.scan.discover(scope, self.drive.entries[path])
@@ -1005,15 +1140,24 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         self.scan.save({'stable_seconds': 0})
         listing = cloud.pages.side_effect
 
+        from app.organizer import MoveQueue
+        available = asyncio.Event()
+        put = MoveQueue.put_nowait
+
+        def observe(queue, move):
+            put(queue, move)
+            if move and move.entry.id == 'new':
+                available.set()
+
         async def delayed(*args):
-            for _ in range(100):
-                await asyncio.sleep(0)
+            await asyncio.wait_for(available.wait(), 3)
             return await listing(*args)
 
         cloud.pages.side_effect = delayed
-        await asyncio.wait_for(self.scan.scan(), 5)
+        with patch.object(MoveQueue, 'put_nowait', observe):
+            await asyncio.wait_for(self.scan.scan(), 5)
         self.assertEqual([c.args[0] for c in cloud.delete_cleanup_targets.await_args_list],
-                         [['m0'], ['new'], ['m1'], ['m2'], ['m3']])
+                         [[f'm{n}' for n in range(32)], ['new'], ['m32', 'm33']])
 
     async def test_reprocessed_duplicates_share_receipt_and_recheck(self):
         cloud = self.native_cloud()
@@ -1280,7 +1424,11 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         cloud = self.native_cloud()
         incoming, resident = self.duplicate_pair()
         self.drive.entries[resident] = replace(self.drive.entries[resident], optical_hash=(2, 'a'*40))
-        with patch.object(TMDB, 'recognize', side_effect=Review('normal recognition')) as recognize:
+        async def fallback(*args, **kwargs):
+            self.assertFalse(self.scan.operation_lock.locked())
+            raise Review('normal recognition')
+
+        with patch.object(TMDB, 'recognize', side_effect=fallback) as recognize:
             await self.stabilize()
         recognize.assert_awaited_once()
         cloud.delete_cleanup_targets.assert_not_awaited()
@@ -1421,10 +1569,10 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
             return await children(path, refresh)
         with patch.object(self.scan, 'identify_candidate', different), patch.object(self.drive, 'children', listing):
             await self.stabilize()
-        self.assertEqual([len(c.args[0]) for c in cloud.delete_cleanup_targets.await_args_list], [8, 2])
-        self.assertEqual(cloud.task.await_count, 2)
-        self.assertEqual(refreshes.count(MOVIE), 4)
-        self.assertEqual(refreshes.count(second), 4)
+        self.assertEqual([len(c.args[0]) for c in cloud.delete_cleanup_targets.await_args_list], [10])
+        self.assertEqual(cloud.task.await_count, 1)
+        self.assertEqual(refreshes.count(MOVIE), 2)
+        self.assertEqual(refreshes.count(second), 2)
 
     async def test_native_batch_changed_archive_never_deletes_candidate(self):
         cloud = self.rejected_siblings()
@@ -1454,11 +1602,9 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
             return await submit(ids, **kwargs)
         async def receipt(task):
             if not overlap:
-                try:
-                    await asyncio.wait_for(other_started.wait(), 1)
-                    overlap.append(True)
-                except TimeoutError:
-                    overlap.append(False)
+                overlap.append(False)  # claim the first poll before another receipt can start
+                await asyncio.wait_for(other_started.wait(), 2)
+                overlap[0] = True
             return True
         cloud.delete_cleanup_targets.side_effect = observed
         cloud.task.side_effect = receipt
