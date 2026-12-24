@@ -147,6 +147,29 @@ func TestStageRejectsRedirectsOversizeAndInvalidImages(t *testing.T) {
 	}
 }
 
+func TestOptionalImageRejectsInvalidBytesWithoutLosingOtherFiles(t *testing.T) {
+	for _, status := range []int{200, 503} {
+		b := testBatch(t)
+		b.Files["poster"] = FileSource{Image: "/poster.jpg", Optional: true}
+		b.Files["pointer"] = FileSource{Data: []byte("/movie.mkv\n")}
+		dl := NewDownloader(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader("<html>"))}, nil
+		}))
+		result, err := dl.Files(context.Background(), b)
+		if status == 200 {
+			digest, included := result.Digests["poster"]
+			if err != nil || !included || digest != "" || result.Digests["pointer"] == "" {
+				t.Fatalf("bad optional image receipt: %v, %v", result, err)
+			}
+		} else if err == nil {
+			t.Fatal("transient image failure must retry")
+		}
+		if _, err := os.Stat(filepath.Join(b.Root, b.Stage, "poster")); !os.IsNotExist(err) {
+			t.Fatal("invalid image was staged")
+		}
+	}
+}
+
 func TestStageChecksCacheAndCannotOverwrite(t *testing.T) {
 	b := testBatch(t)
 	b.BlobRoot = t.TempDir()

@@ -478,7 +478,8 @@ class OMCache:
             record_export()
         return True
 
-    def complete_media(self, key, data, expected, layout=None, *, record_export=None, incomplete=False):
+    def complete_media(self, key, data, expected, layout=None, *, record_export=None, incomplete=False,
+                       head_tail_hash=None):
         """Roll back the manifest and contribution together if recording the export fails."""
         if not data or len(data) > MAX_ASSET_BYTES:
             return False
@@ -493,6 +494,9 @@ class OMCache:
                 WHERE hash_type=? AND sha1=? AND size=? AND identity=?''',
                 (json.dumps(assets, separators=(',', ':')), assets['mediainfo'] if incomplete else None,
                  json.dumps(verified) if verified else None, *key))
+            if head_tail_hash and SHA256.fullmatch(head_tail_hash):
+                self.db.execute('UPDATE om_entries SET head_tail_hash=? WHERE hash_type=? AND sha1=? AND size=?',
+                                (head_tail_hash, *key[:3]))
             wake = not incomplete and self.remote and self.remote.complete_assets(key)
             if record_export is not None:
                 record_export()

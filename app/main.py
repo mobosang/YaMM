@@ -95,6 +95,7 @@ async def lifespan(app):
     startup_connection = None
     playback = app.state.nova_cd2.playback
     if playback:
+        app.state.strm.playback = playback
         app.state.strm.probe.native_link = playback.probe_link
     # Layout observations belong to the local OM library even when the
     # playback worker is unavailable. Only a live signer can serve bytes.

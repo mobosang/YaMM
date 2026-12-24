@@ -45,6 +45,26 @@ CD2_MUTATIONS = frozenset(('CreateFolder', 'MoveFile', 'RenameFile'))
 @dataclass
 class _GuangyaSendClock:
     _not_before_ns: int = 0
+    _starts: deque = field(default_factory=deque)
+    _total: int = 0
+    _peak: int = 0
+
+    def _expire(self, now):
+        while self._starts and self._starts[0] <= now - SECOND_NS:
+            self._starts.popleft()
+
+    def admit(self, now):
+        # Count one shared slot, not the second clock adjustment after
+        # acknowledgement. All loops and lanes use the same lock.
+        self.record(now)
+        self._expire(now)
+        self._starts.append(now)
+        self._total += 1
+        self._peak = max(self._peak, len(self._starts))
+
+    def status(self, now):
+        self._expire(now)
+        return dict(requests=self._total, qps=len(self._starts), peak=self._peak, limit=GUANGYA_MAX_QPS)
 
     def available_at(self) -> int:
         return self._not_before_ns
@@ -57,6 +77,11 @@ class _GuangyaSendClock:
 
 
 _guangya_send_clock = _GuangyaSendClock()
+
+
+def guangya_status():
+    with _guangya_clock_lock:
+        return _guangya_send_clock.status(monotonic_ns())
 
 
 class DirectoryPhase(Enum):
@@ -333,7 +358,7 @@ class GuangyaRequestQueue:
                 with _guangya_clock_lock:
                     delay = max(due, _guangya_send_clock.available_at()) - now
                     if choice is not None and delay <= 0:
-                        _guangya_send_clock.record(now)
+                        _guangya_send_clock.admit(now)
                 if delay > 0:
                     await self.wait_for_turn(delay / SECOND_NS)
                     continue
@@ -493,6 +518,10 @@ class Entry:
     @property
     def fingerprint(self):
         return self.id, self.size, self.modified
+
+
+class DirectoryTooLarge(DriveError):
+    """A bounded listing was stopped before all members could be verified."""
 
 
 class CD2:
@@ -676,7 +705,7 @@ class CD2:
                     del packet
                     if limit is not None and processed + len(rows) > limit:
                         response_stream.cancel()
-                        raise DriveError('目录过大，跳过预取')
+                        raise DirectoryTooLarge('目录过大，跳过预取')
                     has_entries = has_entries or bool(rows)
                     if occupancy_only:
                         # Drain the forced refresh, including errors. Any raw row blocks cleanup.

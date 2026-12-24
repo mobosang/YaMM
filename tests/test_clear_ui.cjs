@@ -507,6 +507,10 @@ test('STRM cards link to one plan, offer automatic creation and protect running 
   assert.ok(card.includes('#strm/${plan.id}'));
   assert.ok(card.includes('plan.next_full'));
   assert.ok(card.includes('plan.pending_count'));
+  for (const label of ['归档待生成', '路径待核对', '待探测', '待通知', '待重试']) {
+    assert.ok(card.includes(label), label);
+  }
+  assert.ok(!card.includes('等待处理推送'));
   assert.match(src, /plans\.map\(renderPlan\)/);
   assert.match(src, /<RecentItems planId=\{selected\.id\}/);
   assert.match(src, /找不到这个 STRM 方案/);

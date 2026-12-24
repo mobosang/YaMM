@@ -320,8 +320,11 @@ class PlaybackLinks:
         return (not self.closed and config['enabled'] and (not require_prefetch or config.get('prefetch_next'))
                 and self.service.is_dataplane_ready())
 
+    def playback_busy(self, quiet):
+        return time.monotonic() < self.last_activity + quiet or self.resolving()
+
     def probe_busy(self, quiet):
-        return time.monotonic() < self.last_activity + quiet or self.resolving() or self.cloud.busy()
+        return self.playback_busy(quiet) or self.cloud.busy()
 
     def cancel_prefetch(self):
         for task in self.pending.values():

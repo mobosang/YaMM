@@ -53,7 +53,7 @@ class FakeDrive:
     async def stat(self, path):
         return self.records.get(path)
 
-    async def children(self, path, refresh=False):
+    async def children(self, path, refresh=False, *, limit=None):
         if self.fail_list:
             raise DriveError('listing failed')
         return [entry for entry in self.records.values() if dirname(entry.path) == path]
@@ -1438,6 +1438,7 @@ class StrmTests(StrmTestCase):
         self.assertEqual(self.strm.probe.read.await_count, 2)
 
     async def test_push_probe_transient_backoff_is_bounded(self):
+        from app.strm_enrichment import enrich_one
         self.strm.save(self.settings.model_copy(update={'probe': True, 'mode': 'push'}), self.plan)
         self.strm.probe = SimpleNamespace(available=lambda: True,
                                          read=AsyncMock(return_value=ProbeResult({'state': 'timeout', 'bytes': 100})))
@@ -1447,15 +1448,17 @@ class StrmTests(StrmTestCase):
             for count, delay in enumerate((60, 300, 1800, 3600, 7200), 1):
                 self.strm.start(self.plan, 'push', (source,))
                 await self.strm.running
+                self.assertEqual(self.strm.probe.read.await_count, min(count - 1, 4))
+                self.assertEqual(await enrich_one(self.strm), count <= 4)
                 self.assertEqual(self.strm.probe.read.await_count, min(count, 4))
-                if count < 4:
-                    self.assertEqual(self.strm.pending[self.plan][source], now + delay)
-                    self.strm.defer_path(self.plan, source, delay=0)
+                self.assertNotIn(self.plan, self.strm.pending)
+                self.strm.defer_path(self.plan, source, delay=0)
                 self.strm.start(self.plan, 'push', (source,))
                 await self.strm.running
+                self.assertFalse(await enrich_one(self.strm))
                 self.assertEqual(self.strm.probe.read.await_count, min(count, 4))
-                if count < 4:
-                    self.assertEqual(self.strm.pending[self.plan][source], now + delay)
+                due = self.store.rows('SELECT probe_due FROM strm_items')[0]['probe_due']
+                self.assertEqual(due, now + delay if count < 4 else None)
                 now += delay
 
     async def test_delete_plan_cancels_python_watcher(self):

@@ -716,7 +716,7 @@ class PlaybackProbeTests(StrmTestCase):
         schemas = [row[1] for row in self.strm.om.db.execute('PRAGMA database_list')]
         sidecar = (self.out / FILE).with_name('作品.1080p-mediainfo.json')
 
-        def record_too_early(*args, record_export, incomplete):
+        def record_too_early(*args, record_export, incomplete, head_tail_hash=None):
             record_export()
             return True
 

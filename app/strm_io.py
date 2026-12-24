@@ -66,7 +66,7 @@ async def verify_existing(client, store, plan_id, config, root, entries):
 
 async def prepare(client, directory, assets, images, blobs):
     """Write one resource into a private, disposable directory on the output mount."""
-    files = {role: {'image': path} for role, path in images.items()}
+    files = {role: {'image': path, 'optional': True} for role, path in images.items()}
     for role, data in assets.items():
         files[role] = ({'blob': data.digest} if isinstance(data, BlobRef)
                        else {'data': base64.b64encode(data).decode('ascii')})
@@ -77,7 +77,7 @@ async def prepare(client, directory, assets, images, blobs):
         raise LookupError('Go 临时文件回执不完整')
     prepared = {}
     for role, digest in digests.items():
-        if role in images and digest == '':  # Invalid TMDB path or HTTP 404.
+        if role in images and digest == '':  # Invalid TMDB path/signature or HTTP 404.
             continue
         if (not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest)
                 or digest != files[role].get('blob', digest)):

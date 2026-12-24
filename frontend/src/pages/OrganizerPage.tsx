@@ -90,6 +90,7 @@ const cacheLabels: Record<string, string> = {
   hit: "命中", partial: "部分命中", stored: "已回填", known: "已登记", unavailable: "未写入",
 }
 const probeLabels: Record<string, string> = {
+  queued: "待探测", retry: "等待重试", stale: "源文件已变化", unowned: "文件归属待核对", invalid: "核对未通过",
   ready: "就绪", reading: "读取中", interrupted: "中断", incomplete: "不完整",
   timeout: "超时", link_error: "链接异常", unavailable: "不可用", failed: "失败",
 }

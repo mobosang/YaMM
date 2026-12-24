@@ -32,9 +32,10 @@ type FileCheck struct {
 	Artifacts []string `json:"artifacts"`
 }
 type FileSource struct {
-	Data  []byte `json:"data"`
-	Blob  string `json:"blob"`
-	Image string `json:"image"`
+	Data     []byte `json:"data"`
+	Blob     string `json:"blob"`
+	Image    string `json:"image"`
+	Optional bool   `json:"optional,omitempty"`
 }
 type FileResult struct {
 	Valid   []bool            `json:"valid,omitempty"`
@@ -49,6 +50,7 @@ var (
 	imageWidths  = map[string]string{"poster": "w780", "fanart": "w1280", "logo": "w500", "still": "w780"}
 	invalidBatch = errors.New("STRM 文件路径或参数无效")
 	invalidBlob  = errors.New("OM 缓存文件缺失或校验失败")
+	invalidImage = errors.New("TMDB 返回的图片格式不符合预期")
 	stageError   = errors.New("STRM 临时文件写入失败")
 )
 
@@ -174,6 +176,11 @@ func (d *Downloader) Files(ctx context.Context, batch FileBatch) (FileResult, er
 		go func() {
 			defer wg.Done()
 			digest, err := d.stageFile(ctx, filepath.Join(dir, role), role, src, batch.BlobRoot)
+			// Invalid remote artwork is absent, just like a 404. Never
+			// suppress a write, cache, timeout, or receipt failure.
+			if src.Image != "" && src.Optional && errors.Is(err, invalidImage) {
+				err = nil
+			}
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil && failure == nil {
@@ -225,8 +232,10 @@ func (d *Downloader) stageFile(ctx context.Context, dest, role string, src FileS
 			sig = []byte("\x89PNG\r\n\x1a\n")
 		}
 		header := make([]byte, len(sig))
-		if _, err := io.ReadFull(body, header); err != nil || !bytes.Equal(header, sig) {
-			return "", errors.New("TMDB 返回的图片格式不符合预期")
+		if _, err := io.ReadFull(body, header); err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+			return "", errors.New("获取 TMDB 图片失败或超时")
+		} else if err != nil || !bytes.Equal(header, sig) {
+			return "", invalidImage
 		}
 		reader = io.MultiReader(bytes.NewReader(header), body)
 	} else if src.Blob != "" {

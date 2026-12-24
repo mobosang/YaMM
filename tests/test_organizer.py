@@ -4604,6 +4604,15 @@ class CD2TestClock:
 
 
 class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
+    def test_shared_qps_counts_each_admission_once_in_a_sliding_second(self):
+        clock = _GuangyaSendClock()
+        for i in range(6):
+            now = i * 200_000_000
+            clock.admit(now)
+            clock.record(now)  # The dispatch acknowledgement is not a second request.
+        self.assertEqual(clock.status(now), {'requests': 6, 'qps': 5, 'peak': 5, 'limit': 5})
+        self.assertEqual(clock.status(now+1_000_000_000), {'requests': 6, 'qps': 0, 'peak': 5, 'limit': 5})
+
     async def test_streamed_directory_counts_original_wire_bytes_and_keeps_fingerprints(self):
         page = wire.SubFilesReply()
         first = page.subFiles.add(id='1', name='片名.mkv', fileType=wire.CloudDriveFile.File,

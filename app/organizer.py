@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field
 
 from .cd2 import (
     CD2, CD2RequestRate, DirectoryMetrics, DirectoryPhase, DriveError, Entry, GUANGYA_MAX_QPS, cd2_address, cd2_pipeline_pressure,
-    cd2_read_lane, cd2_request_rate, drive_path, guangya_request_queue, update_cd2_request_qps, validate_cd2_request_qps,
+    cd2_read_lane, cd2_request_rate, drive_path, guangya_request_queue, guangya_status, update_cd2_request_qps, validate_cd2_request_qps,
 )
 from .cleanup import cleanup_file_paths
 from .cloud import TaskFailed
@@ -2097,7 +2097,7 @@ class Organizer:
         resumable = self.store.rows('''SELECT c.profile_id,c.run_id,c.scanned,c.processed,c.updated,
             r.message FROM organizer_scan_checkpoints c JOIN organizer_runs r ON r.id=c.run_id
             WHERE r.state IN ('paused','interrupted','failed','stopped') ORDER BY c.updated DESC''')
-        return {'running': running, 'queued': queued, 'resumable': resumable}
+        return {'running': running, 'queued': queued, 'resumable': resumable, 'guangya': guangya_status()}
 
     def note(self, run, message, level='info'):
         run.push_event(level, message)

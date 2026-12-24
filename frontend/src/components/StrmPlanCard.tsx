@@ -20,6 +20,12 @@ export type StrmPlan = {
   next_full: number | null
   next_push: number | null
   pending_count: number
+  handoff_count: number
+  probe_pending: number
+  probing: boolean
+  notice_pending: number
+  retry_count: number
+  generation_retries: number
   today: number
   month: number
   total: number
@@ -44,7 +50,7 @@ function scheduleText(plan: StrmPlan, running: boolean) {
   }
   const due = full ? plan.next_full : null
   if (push != null && (due == null || push < due)) {
-    return push * 1000 <= Date.now() ? "等待处理推送" : fmtTime(push)
+    return push * 1000 <= Date.now() ? (running ? "同步中" : "等待同步") : fmtTime(push)
   }
   if (!full) return "等待新推送"
   return due && due * 1000 > Date.now() ? fmtTime(due) : "等待调度"
@@ -141,11 +147,18 @@ export function StrmPlanCard({ plan, detail, profileName, running, stopping, pro
             <CalendarClock className="size-3.5 text-amber-600 dark:text-amber-300/80" />
             {scheduleText(plan, running)}
           </span>
-          {plan.pending_count > 0 && (
-            <Badge variant="warning">待处理 {plan.pending_count}</Badge>
-          )}
         </div>
       </div>
+
+      {(detail || plan.pending_count > 0 || plan.probe_pending > 0 || plan.notice_pending > 0 || plan.retry_count > 0) && (
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground tabular-nums" aria-label="STRM 队列">
+          <span title="由自动整理交接的目标路径，含正在生成的项目">归档待生成 <b>{plan.handoff_count}</b></span>
+          <span title="含目录、字幕、文件变更及延迟复查的路径数">路径待核对 <b>{Math.max(0, plan.pending_count - plan.handoff_count - (plan.generation_retries ?? 0))}</b></span>
+          <span title="已生成 STRM，等待 OneMedia 补齐媒体信息">待探测 <b>{plan.probe_pending}</b>{plan.probing && " · 探测中"}</span>
+          <span title="等待通知媒体库刷新">待通知 <b>{plan.notice_pending}</b></span>
+          <span className={plan.retry_count > 0 ? "text-amber-600 dark:text-amber-300" : ""} title="推送生成、媒体探测和通知失败后的定时重试">待重试 <b>{plan.retry_count}</b></span>
+        </div>
+      )}
 
       <div className="relative mt-auto flex flex-wrap items-center gap-x-1.5 gap-y-2 border-t border-border/70 pt-3">
         {children}

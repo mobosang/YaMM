@@ -695,5 +695,6 @@ class StrmMetadata:
             raise LookupError('获取 TMDB 图片失败或超时') from None
         signature = b'\xff\xd8\xff' if format_name == 'jpeg' else b'\x89PNG\r\n\x1a\n'
         if not content.startswith(signature):
-            raise LookupError('TMDB 返回的图片格式不符合预期')
+            # Reject the image without blocking the NFO and playback pointer.
+            return None
         return bytes(content)

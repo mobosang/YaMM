@@ -127,9 +127,13 @@ type RecentItem = {
 }
 
 const itemLabels: Record<string, string> = { done: "已生成", review: "待核对", removed: "已移除", waiting: "等待中" }
+const probeLabels: Record<string, string> = {
+  queued: "待探测", retry: "等待重试", stale: "源文件已变化", unowned: "文件归属待核对", invalid: "校验失败",
+  failed: "探测失败", unavailable: "暂不可用", timeout: "探测超时", link_error: "取链失败", incomplete: "媒体信息不完整",
+}
 const omLabels: Record<string, string> = { hit: "命中", partial: "部分命中", stored: "已缓存", known: "已有缓存", unavailable: "不可用" }
 
-function RecentItems({ planId, running, lastRunId }: { planId: number; running: boolean; lastRunId?: number }) {
+function RecentItems({ planId, running, lastRunId, queues }: { planId: number; running: boolean; lastRunId?: number; queues: string }) {
   const [page, setPage] = React.useState(1)
   const [revision, refresh] = React.useReducer(n => n + 1, 0)
   const [result, setResult] = React.useState<{ items: RecentItem[]; total: number } | null>(null)
@@ -148,7 +152,7 @@ function RecentItems({ planId, running, lastRunId }: { planId: number; running: 
       })
       .catch(e => { if (!controller.signal.aborted) setError(e.message) })
     return () => controller.abort()
-  }, [planId, page, revision, running, lastRunId])
+  }, [planId, page, revision, running, lastRunId, queues])
 
   return (
     <Card>
@@ -174,7 +178,9 @@ function RecentItems({ planId, running, lastRunId }: { planId: number; running: 
                     <Badge variant={it.state === "done" ? "success" : "outline"}>{itemLabels[it.state] ?? it.state}</Badge>
                     {it.message && <p>{it.message}</p>}
                   </td>
-                  <td className="py-2 px-3" title={it.probe_status}>{fmtBytes(it.probe_bytes)}</td>
+                  <td className="py-2 px-3" title={it.probe_status}>
+                    {probeLabels[it.probe_status] || fmtBytes(it.probe_bytes)}
+                  </td>
                   <td className="py-2 px-3">{omLabels[it.om_status] || it.om_status || "—"}</td>
                   <td className="py-2 px-3 max-w-xs break-all">{it.notice_status || "—"}</td>
                   <td className="py-2 px-3 whitespace-nowrap">{fmtTime(it.updated)}</td>
@@ -748,7 +754,8 @@ export function StrmPage({ route }: { route: string }) {
           ))}
         </div>
       )}
-      {selected && <RecentItems planId={selected.id} running={activeId === selected.id} lastRunId={selected.last_run?.id} />}
+      {selected && <RecentItems planId={selected.id} running={activeId === selected.id} lastRunId={selected.last_run?.id}
+        queues={[selected.probe_pending, selected.notice_pending, selected.retry_count].join("/")} />}
       {!detail && loaded && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
           {/* Left (7 cols): STRM Plans */}
@@ -1018,7 +1025,10 @@ export function StrmPage({ route }: { route: string }) {
             </div>
           )}
           <div className="flex items-center justify-between py-1 text-xs">
-            <span>启用 OneMedia 媒体探测</span>
+            <div className="pr-3">
+              <span>启用 OneMedia 媒体探测</span>
+              {planForm.probe && <p className="mt-1 text-muted-foreground">自动同步先生成 STRM，再在后台补齐媒体信息。手动扫描时立即探测。</p>}
+            </div>
             <Switch
               checked={planForm.probe}
               onCheckedChange={(v) => setPlanForm((f) => ({ ...f, probe: v }))}

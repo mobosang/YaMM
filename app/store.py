@@ -258,6 +258,21 @@ class Store(NameMemory):
         self.db.execute("""CREATE INDEX IF NOT EXISTS strm_link_repairs ON strm_items(updated)
             WHERE state='done' AND probe_status='link_error'""")
         strm_columns = {row[1] for row in self.db.execute('PRAGMA table_info(strm_items)')}
+        for name, definition in (('review_key', "TEXT NOT NULL DEFAULT ''"),
+                                 ('review_attempts', 'INTEGER NOT NULL DEFAULT 0'),
+                                 ('review_due', 'REAL')):
+            if name not in strm_columns:
+                self.db.execute(f'ALTER TABLE strm_items ADD COLUMN {name} {definition}')
+        if 'review_key' not in strm_columns:
+            # Revisit only old image failures in active push plans. Keep any
+            # existing handoff, earlier retry and its event revision intact.
+            self.db.execute("""INSERT OR IGNORE INTO strm_push_pending(plan_id,path,due,revision)
+                SELECT i.plan_id,i.source,?,random() FROM strm_items i JOIN strm_plans p ON p.id=i.plan_id
+                WHERE i.state='review' AND i.message IN ('TMDB 返回的图片格式不符合预期','获取 TMDB 图片失败或超时')
+                AND CASE WHEN json_valid(p.settings) THEN json_extract(p.settings,'$.mode')='push'
+                     AND instr(i.source,json_extract(p.settings,'$.source')||'/')=1 END""", (time.time(),))
+        self.db.execute("""CREATE INDEX IF NOT EXISTS strm_generation_retries ON strm_items(plan_id,source,review_due)
+                         WHERE state='review' AND review_due IS NOT NULL""")
         for name in ('om_hash', 'om_status', 'notice_path', 'subtitle_state'):
             if name not in strm_columns:
                 default = "'{}'" if name == 'subtitle_state' else "''"
@@ -295,11 +310,25 @@ class Store(NameMemory):
         self.db.execute("CREATE INDEX IF NOT EXISTS organizer_archive_lookup ON organizer_files(destination,profile_id,file_id,size,id DESC) WHERE state='done'")
         self.db.execute("""CREATE INDEX IF NOT EXISTS organizer_archive_id ON organizer_files(profile_id,file_id,size)
                          WHERE state='done'""")
+        self.db.execute("""CREATE INDEX IF NOT EXISTS organizer_active_rename ON organizer_files(profile_id,file_id,size)
+                         WHERE state IN ('moving','planned')""")
         self.db.execute("""CREATE INDEX IF NOT EXISTS strm_review_links ON strm_items(plan_id,source)
                          WHERE state='review' AND probe_status='link_error'""")
         self.db.execute("CREATE INDEX IF NOT EXISTS strm_done_counts ON strm_items(plan_id,updated) WHERE state='done'")
         self.db.execute("CREATE INDEX IF NOT EXISTS strm_audit_recent ON strm_items(updated DESC,source,plan_id) WHERE state!='removed'")
         self.db.execute("CREATE INDEX IF NOT EXISTS strm_read_source ON strm_onemedia_reads(source,run_id)")
+        if 'probe_due' not in {row[1] for row in self.db.execute('PRAGMA table_info(strm_items)')}:
+            self.db.execute('ALTER TABLE strm_items ADD COLUMN probe_due REAL')
+        self.db.execute("""CREATE INDEX IF NOT EXISTS strm_probe_queue ON strm_items(probe_due,plan_id)
+                         WHERE probe_due IS NOT NULL AND state='done'""")
+        self.db.execute("""CREATE TRIGGER IF NOT EXISTS strm_cancel_probes AFTER UPDATE OF settings ON strm_plans
+            WHEN json_extract(OLD.settings,'$.source','$.output','$.mode','$.profile_id','$.mount','$.probe')
+              IS NOT json_extract(NEW.settings,'$.source','$.output','$.mode','$.profile_id','$.mount','$.probe')
+            BEGIN
+                UPDATE strm_items SET probe_key='',probe_due=NULL,probe_status='',probe_result='',probe_bytes=NULL,
+                    notice_status=CASE WHEN notice_status='等待媒体信息' THEN '配置已变化，已取消' ELSE notice_status END
+                WHERE plan_id=OLD.id AND state='done' AND probe_due IS NOT NULL;
+            END""")
         if 'push_epoch' not in {r[1] for r in self.db.execute('PRAGMA table_info(strm_plans)')}:
             self.db.execute("ALTER TABLE strm_plans ADD COLUMN push_epoch TEXT NOT NULL DEFAULT ''")
         self.db.execute("UPDATE strm_plans SET push_epoch=hex(randomblob(16)) WHERE push_epoch=''")
