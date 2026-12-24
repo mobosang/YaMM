@@ -43,7 +43,8 @@ from .organizer_moves import (
     INDEXED_MOVE_LIMIT, ArchiveBatch, BatchChanged, BatchSubtitles, batch_prefix, eligible_sibling,
     simple_move, reserve_members, record_receipts, recovery_prefix, saved_object,
 )
-from .organizer_lookup import AI_TIMEOUT_REVIEW, DEFAULT_AI_DISAMBIG_PROMPT, DEFAULT_AI_RESTORE_PROMPT, LookupError, TMDB, TMDBRequestPool, TMDBUnavailable
+from .organizer_ai import AI_REASONS, AI_REVIEW_SQL, RETRY_SECONDS, AIUnavailable, queue_due_reviews
+from .organizer_lookup import DEFAULT_AI_DISAMBIG_PROMPT, DEFAULT_AI_RESTORE_PROMPT, LookupError, TMDB, TMDBRequestPool, TMDBUnavailable
 from .organizer_retirement import next_retirement_cleanup, retirement_status
 from .organizer_triggers import OrganizerTriggers, TriggerSettings, TRIGGER_LABELS, automatic
 from . import strm_queue
@@ -410,7 +411,7 @@ class ScanRun:
     backlog_after: str = ''
     backlog_queued: int = 0
     touched_folders: set = field(default_factory=set)
-    ai_timeouts: list = field(default_factory=list)
+    ai_timeouts: dict[int, Entry] = field(default_factory=dict)
     duplicate_skipped: int = 0
     duplicate_retired: int = 0
     replanned: int = 0
@@ -442,7 +443,7 @@ class ScanRun:
             'pending_empty_folders': self.pending_empty_folders,
             'backlog_after': self.backlog_after, 'backlog_queued': self.backlog_queued,
             'touched_folders': sorted(self.touched_folders),
-            'ai_timeouts': [(record_id, asdict(entry)) for record_id, entry in self.ai_timeouts],
+            'ai_timeouts': [(record_id, asdict(entry)) for record_id, entry in self.ai_timeouts.items()],
             'elapsed': max(0, time.time() - self.started), 'recent': self.recent,
             'history_skipped': self.history_skipped, 'history_seconds': self.history_seconds,
             'duplicate_skipped': self.duplicate_skipped, 'duplicate_retired': self.duplicate_retired,
@@ -470,7 +471,7 @@ class ScanRun:
         self.backlog_after = data.get('backlog_after', '')
         self.backlog_queued = data.get('backlog_queued', 0)
         self.touched_folders = set(data['touched_folders'])
-        self.ai_timeouts = [(record_id, checkpoint_entry(entry)) for record_id, entry in data['ai_timeouts']]
+        self.ai_timeouts = {record_id: checkpoint_entry(entry) for record_id, entry in data['ai_timeouts']}
         self.recent = data['recent']
         self.started = time.time() - data['elapsed']
         self.history_skipped, self.history_seconds = data['history_skipped'], data['history_seconds']
@@ -2430,6 +2431,8 @@ class Organizer:
                     read_drive=read_drive, write_drive=drive, source=source, lookup=lookup, rules=rules,
                     config=config, scope=scope, state=run if run is not None else ScanRun(0, profile_id),
                 )
+                if lookup and lookup.has_ai() and not only_paths and not (run and run.resumed):
+                    self.queue_ai_rechecks(context, initial=True)
                 await self.scan_pipeline(context, only_paths=only_paths, finish_stability=finish_stability)
                 return []
 
@@ -2965,9 +2968,7 @@ class Organizer:
                     if record['state'] != 'waiting':
                         finished = True
                         return
-                self.update(record['id'], state='review', message=str(error))
-                if str(error) == AI_TIMEOUT_REVIEW and lookup is not None:
-                    state.ai_timeouts.append((record['id'], entry))
+                self.record_identification_review(state, record, entry, error)
                 state.processed += 1
                 self.log_result(run, record['id'])
                 finished = True
@@ -3017,7 +3018,7 @@ class Organizer:
             elif local_writeback:
                 await scheduler.flush_duplicates(publish)
 
-        async def recheck_paths(paths):
+        async def recheck_paths(paths, *, ai_retry=False):
             checked_at = time.time()
             missing = set(paths)
             errors = []
@@ -3038,6 +3039,10 @@ class Organizer:
                         # Let the writer absorb one ready pair before adding more overlap.
                         if moves.qsize() >= window.limit:
                             await window.drain()
+                        # A concurrent listing or manual retry can claim the path
+                        # while the targeted listing is in flight.
+                        if ai_retry and (entry.path in pending or entry.path in moving_paths):
+                            continue
                         pending[entry.path] = entry
                         state.stability_due.pop(entry.path, None)
                         item = CheckInput(entry, True, False)
@@ -3060,6 +3065,9 @@ class Organizer:
 
         async def check_files():
             carry = []
+            # Never keep the run open just to wait for AI. Short runs hand the
+            # same persisted deadlines to maintenance after completion.
+            next_ai_check = 0 if state.resumed else time.time() + RETRY_SECONDS
             try:
                 while True:
                     state.check()
@@ -3076,6 +3084,14 @@ class Organizer:
                             await window.submit(CheckInput(prio_entry, True, False))
                         continue
                     now = time.time()
+                    if (run and state.ai_timeouts and not only_paths and now >= next_ai_check
+                            and lookup and lookup.has_ai()):
+                        paths = self.queue_ai_rechecks(context, legacy=state.resumed and not next_ai_check)
+                        next_ai_check = now + 30
+                        due = paths - pending.keys() - moving_paths
+                        if due:
+                            await window.drain()
+                            await recheck_paths(sorted(due), ai_retry=True)
                     ready_paths = list(islice((path for path, due in state.stability_due.items()
                                                if due <= now and path not in moving_paths), DISCOVERY_QUEUE_SIZE))
                     if ready_paths and not only_paths:
@@ -3339,7 +3355,7 @@ class Organizer:
             raise DriveError(f'定向复查部分目录刷新失败：{summary}')
         if state.ai_timeouts and lookup is not None:
             if run:
-                run.set_stage('backfill', f'正在对 {len(state.ai_timeouts)} 条 AI 超时记录同批补核')
+                run.set_stage('backfill', f'正在对 {len(state.ai_timeouts)} 条 AI 暂缓记录同批补核')
             with cd2_read_lane('status', borrow_idle=True):
                 await self.backfill_ai_timeouts(context)
             state.ai_timeouts.clear()
@@ -3507,7 +3523,7 @@ class Organizer:
                     return outcome.batch
             self.note_touched_folder(state, config, entry.path, outcome.may_be_empty)
         except (Review, ValueError) as error:
-            self.update(jid, state='review', message=str(error))
+            self.record_identification_review(state, record, entry, error)
         except (DriveError, LookupError) as error:
             self.update(jid, message=str(error))
             self.log_result(run, jid)
@@ -3517,16 +3533,48 @@ class Organizer:
         state.processed += 1
         self.log_result(run, jid)
 
+    def queue_ai_rechecks(self, context, *, initial=False, legacy=False):
+        state = context.state
+        rows = queue_due_reviews(self.store, state.profile_id, context.scope, time.time(),
+                                 limit=256 if initial else DISCOVERY_QUEUE_SIZE, legacy=legacy or initial)
+        if rows and context.run:
+            self.note(context.run, f'AI 自动补核：{len(rows)} 条到期记录重新核对源文件和归档身份')
+        for rid, _ in rows:
+            state.ai_timeouts.pop(rid, None)
+            if state.results.get(rid) == 'review':
+                state.results.pop(rid)
+                state.processed = max(0, state.processed - 1)
+        return {path for _, path in rows}
+
+    def record_identification_review(self, state, record, entry, error):
+        if isinstance(error, AIUnavailable):
+            now = time.time()
+            attempts = record['retry_count'] if record['message'] in AI_REASONS else 0
+            retry_at = error.until
+            if attempts or retry_at <= now:
+                retry_at = max(retry_at, now + min(1800, RETRY_SECONDS * 2 ** min(attempts, 5)))
+            changed = self.store.execute("""UPDATE organizer_files
+                SET state='review',message=?,retry_at=?,retry_count=?,updated=?
+                WHERE id=? AND scope=? AND source=? AND file_id=? AND size=? AND modified=?
+                  AND state='waiting' AND cursor=0 AND plan='' AND destination=''
+                  AND depends_on_id IS NULL AND review_action IN ('','reprocess')""",
+                (str(error), retry_at, attempts + 1, now, record['id'], record['scope'],
+                 entry.path, *entry.fingerprint)).rowcount
+            if changed:
+                state.ai_timeouts[record['id']] = entry
+            return
+        self.update(record['id'], state='review', message=str(error))
+
     async def backfill_ai_timeouts(self, context: ScanContext):
-        """Targeted one-shot recheck for AI-timeout items when later sibling episodes confirmed the show's TMDB ID."""
+        """Try confirmed sibling evidence now. Timed retries use the regular pipeline."""
         drive, lookup, rules = context.write_drive, context.lookup, context.rules
         config, scope, run = context.config, context.scope, context.run
-        for record_id, entry in context.state.ai_timeouts:
+        for record_id, entry in context.state.ai_timeouts.items():
             if run:
                 run.check()
             rows = self.store.rows(
-                "SELECT * FROM organizer_files WHERE id=? AND state='review' AND plan='' AND cursor=0 AND message=?",
-                (record_id, AI_TIMEOUT_REVIEW),
+                f"SELECT * FROM organizer_files WHERE id=? AND scope=? AND {AI_REVIEW_SQL}",
+                (record_id, scope, *AI_REASONS),
             )
             if not rows:
                 continue
@@ -3534,15 +3582,25 @@ class Organizer:
             if lookup.sibling_series_evidence(series_folder, entry.path) is None:
                 continue
             record = rows[0]
+            # Like the regular pipeline, reserve the unsubmitted revision before
+            # awaiting a planner. A manual review action can otherwise race us.
+            changed = self.store.execute(f"""UPDATE organizer_files SET state='waiting',updated=?
+                    WHERE id=? AND updated=? AND {AI_REVIEW_SQL}""",
+                    (time.time(), record_id, record['updated'], *AI_REASONS)).rowcount
+            if not changed:
+                continue
             try:
-                self.update(record_id, state='waiting', message='')
                 try:
                     plan = await context.state.wait_interruptible(
                         self.plan(drive, lookup, rules, config, entry, scope))
                 except (TMDBUnavailable, ScanStopped, asyncio.CancelledError):
-                    # A resumed backfill selects the original AI timeout marker.
-                    self.update(record_id, state='review', message=AI_TIMEOUT_REVIEW)
+                    self.store.execute("""UPDATE organizer_files SET state='review',updated=?
+                        WHERE id=? AND state='waiting' AND cursor=0 AND plan=''""", (time.time(), record_id))
                     raise
+                except AIUnavailable as error:
+                    self.record_identification_review(context.state, record, entry, error)
+                    self.log_result(run, record_id)
+                    continue
                 if run and plan.get('reused_evidence'):
                     ev = plan['reused_evidence']
                     refs = ', '.join(f'#{rid}' for rid in ev['records'][:6])

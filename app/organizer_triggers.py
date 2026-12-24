@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 from . import cd2_pb2 as wire
 from .cd2 import DriveError, cd2_read_lane, drive_path, path_segment
+from .organizer_ai import AI_REASONS, AI_REVIEW_SQL
 from .organizer_discovery import DirectoryObservation, ScanCursor, conflict_key
 
 
@@ -183,6 +184,11 @@ class OrganizerTriggers:
                      OR (state='uncertain' AND (retry_at>0 OR updated<=?)
                          AND json_valid(plan) AND NOT coalesce(json_extract(plan,'$.receipt_hold'),0)))
                 LIMIT 1""", (profile_id, now, scope, scope, now-60, now-900)).fetchone():
+            return 'maintenance', []
+        if (scope and config['mode'] == 'builtin' and self.store.db.execute(f"""SELECT 1 FROM organizer_files
+                WHERE profile_id=? AND scope=? AND retry_at>0 AND retry_at<=? AND {AI_REVIEW_SQL} LIMIT 1""",
+                (profile_id, scope, now, *AI_REASONS)).fetchone()
+                and self.owner.recognition_config()['ai_providers']):
             return 'maintenance', []
         return None
 

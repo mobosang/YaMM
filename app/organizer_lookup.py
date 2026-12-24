@@ -1,5 +1,5 @@
 import asyncio
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from copy import deepcopy
 from contextlib import contextmanager
 import json
@@ -13,6 +13,8 @@ from weakref import WeakValueDictionary
 
 import httpx
 
+from .organizer_ai import (AIBackoff, AIUnavailable, AI_LIMIT_REVIEW, AI_OFFLINE_REVIEW,
+                           AI_TIMEOUT_REVIEW, release_family, request_options, series_key)
 from .organizer_context import Listing, bare_number
 from .name_memory import memory_key, usable_alias
 from .organizer_rules import (BILIBILI_EPISODE, CN_SEASON_GLUED_EP, EPISODE, SEASON, SEASON_EPISODE, SEQUEL_DASH_EP,
@@ -21,7 +23,6 @@ from .organizer_rules import (BILIBILI_EPISODE, CN_SEASON_GLUED_EP, EPISODE, SEA
                               release_season, series_directory)
 
 
-AI_TIMEOUT_REVIEW = 'AI 识别超时，待核对'
 DEFAULT_AI_RESTORE_PROMPT = (
     '根据原始文件名、父目录和上层目录识别影视作品。先区分作品名、季集、年份、发布状态和技术标签。\n'
     '1. 跳过发布组、编码、画质、音轨等技术标签。断开的句点、等号、括号可能是片名拆分符。'
@@ -198,6 +199,7 @@ class LookupResult:
 
 class TMDBRequestPool:
     def __init__(self):
+        self.ai_backoff = AIBackoff()
         self.inflight = {}
         self.next_credential = 0
         self.limited_until = 0.0
@@ -241,9 +243,13 @@ class TMDB:
         self.pool = pool if pool is not None else TMDBRequestPool()
         self.cache = {}
         self.series_cache = {}
+        self.release_sources = {}
         self.mixed_series_folders = set()
         self.ai_folder_cache = {}
         self.ai_folder_misses = {}
+        self.ai_deferred = {}
+        self.ai_abstentions = set()
+        self.ai_backoff = self.pool.ai_backoff if not preview and strm_plan_id is None else AIBackoff()
         self.folder_locks = WeakValueDictionary()
         self.listings = OrderedDict()
         self.evidence_cache = {}
@@ -851,7 +857,7 @@ class TMDB:
         # verifies its own episode after the lock, even when the first was retired.
         if folder == root or folder.count('/') < 3:
             return await self._recognize(file, folder, cached_resource, archive_cache)
-        async with self.folder_locks.setdefault(folder, asyncio.Lock()):
+        async with self.folder_locks.setdefault(release_family(folder), asyncio.Lock()):
             return await self._recognize(file, folder, cached_resource, archive_cache)
 
     async def _recognize(self, file, series_folder, cached_resource, archive_cache):
@@ -953,6 +959,18 @@ class TMDB:
         cached_clues = self.cached_file_clues(cached_resource, clues, memory_hit)
         detail_parts = ARCHIVE_DETAIL_PARTS if archive_cache else None
         cached_series = self.series_cache.get(series_folder) if regular_episode and not clues.tmdb else None
+        # Numbered copies of an episode-range release can arrive concurrently.
+        # Share only a verified title, and never overwrite independent evidence.
+        release = None
+        if regular_episode and not from_folder and alias and year_hint and not edition:
+            release = (release_family(series_folder), alias, year_hint, clues.season, resource)
+            owner = self.release_sources.get(release)
+            if (owner and not cached_series and not clues.tmdb and owner != series_folder
+                    and owner not in self.mixed_series_folders):
+                candidate = self.series_cache.get(owner)
+                prior_copy, mixed = self._sibling_status(series_folder, source)
+                if candidate and not mixed and (not prior_copy or prior_copy['tmdb'] == candidate['tmdb']):
+                    cached_series = candidate
         if cached_series and folder_driven_file and numbered is None:
             prior, mixed = self._sibling_status(series_folder, source)
             if mixed or (prior and prior['tmdb'] != cached_series['tmdb']):
@@ -987,7 +1005,7 @@ class TMDB:
             try:
                 kind, fid = await self.match(clues, file.name, source_path=source, detail_parts=detail_parts,
                                              context=context, initial=True)
-            except UnconfirmedTitle:
+            except (UnconfirmedTitle, AIUnavailable):
                 raise
             except Review:
                 if clues.tmdb:
@@ -1163,6 +1181,10 @@ class TMDB:
             self.series_cache[series_folder] = {
                 'tmdb': fid, 'names': known_names, 'year': year, 'season': clues.season, 'years': years,
             }
+            if release:
+                owner = self.release_sources.setdefault(release, series_folder)
+                if owner and self.series_cache[owner]['tmdb'] != fid:
+                    self.release_sources[release] = None
         if edition:
             raise Review(f'已核实《{title}》(TMDB {fid})，花絮、回放或分段资源待确认，未参与洗版')
         if ai_cache_key is not None and used_ai and kind == 'tv':
@@ -1170,80 +1192,141 @@ class TMDB:
             self.ai_folder_cache[ai_cache_key] = replace(clues, kind=kind, tmdb=matched_fid, season=None, episodes=())
         return clues, media
 
+    async def _ask_ai(self, providers, operation, prompt, payload, parse, *, disambiguate=False):
+        filename = payload['filename']
+        group = series_key(filename, payload)
+        # Do not re-submit the same title question after an explicit abstention.
+        # Different candidate sets and episode-only questions remain independent.
+        question = None
+        if group and operation != '补全季集线索':
+            candidates = tuple((item['media_type'], item['id']) for item in payload.get('candidates', ()))
+            question = (group, operation, payload.get('resource_title'), candidates)
+            if question in self.ai_abstentions:
+                return None
+        hold = self.ai_deferred.get(group)
+        if hold and hold.until > time.time():
+            raise AIUnavailable(hold)
+        content = json.dumps(payload, ensure_ascii=False)
+        last_error = None
+        unavailable = []
+        attempts = deque(enumerate(providers, 1))
+        while attempts:
+            index, provider = attempts.popleft()
+            key = self.ai_backoff.key(provider)
+            if blocked := self.ai_backoff.cooling(key):
+                unavailable.append(blocked)
+                continue
+            op_label = operation if len(providers) == 1 else f'{operation}（第{index}级 {provider["name"]}）'
+            headers = {'Authorization': 'Bearer ' + provider['token']} if provider['token'] else {}
+            options = request_options(provider['model'], disambiguate=disambiguate,
+                                      simple=key in self.ai_backoff.simple)
+            with self.log_call('ai', op_label, filename) as result:
+                result.request_payload = _truncate_detail({
+                    'model': provider['model'], 'timeout_seconds': self.ai_timeout(),
+                    **options, 'input': payload,
+                })
+                try:
+                    async with asyncio.timeout(self.ai_timeout()):
+                        response = await self.http.post(provider['url'], headers=headers, timeout=self.ai_timeout(), json={
+                            'model': provider['model'], 'temperature': 0, **options,
+                            'messages': [{'role': 'system', 'content': prompt}, {'role': 'user', 'content': content}],
+                        })
+                except (httpx.TimeoutException, TimeoutError):
+                    result.state = 'timeout'
+                    result.response_detail = f'请求超时（超过 {self.ai_timeout()} 秒）'
+                    unavailable.append(self.ai_backoff.failed(key, AI_TIMEOUT_REVIEW))
+                    continue
+                except httpx.HTTPError:
+                    result.state = 'network_error'
+                    result.response_detail = '连接 AI 识别服务失败'
+                    unavailable.append(self.ai_backoff.failed(key, AI_OFFLINE_REVIEW))
+                    continue
+                status = result.http_status = response.status_code
+                if not response.is_success:
+                    result.state = 'http_error'
+                    if (status in (400, 422) and len(options) > 1
+                            and re.search(r'chat_template_kwargs|thinking', response.text, re.I)):
+                        # Some OpenAI-compatible gateways reject vendor options.
+                        # Keep the output limit and remember the capability.
+                        self.ai_backoff.simple.add(key)
+                        attempts.appendleft((index, provider))
+                        result.response_detail = '服务拒绝思考参数，保留输出上限重新请求'
+                        continue
+                    if status in (408, 429, 504) or status >= 500:
+                        reason = {408: AI_TIMEOUT_REVIEW, 429: AI_LIMIT_REVIEW, 504: AI_TIMEOUT_REVIEW}
+                        blocked = self.ai_backoff.failed(key, reason.get(status, AI_OFFLINE_REVIEW),
+                                                        response.headers.get('Retry-After'))
+                        unavailable.append(blocked)
+                        result.response_detail = f'HTTP {status}，冷却至 {time.strftime("%H:%M:%S", time.localtime(blocked.until))}'
+                    else:
+                        result.response_detail = _truncate_detail(response.text)
+                        last_error = LookupError(f'AI 文件名识别失败（HTTP {status}）')
+                    continue
+                self.ai_backoff.healthy(key)
+                try:
+                    choice = response.json()['choices'][0]
+                    if choice.get('finish_reason') == 'length':
+                        result.response_detail = 'AI 输出达到长度上限，未采用截断结果'
+                        raise ValueError
+                    msg = choice['message']
+                    answer = msg['content'].strip()
+                    reasoning = (msg.get('reasoning_content') or msg.get('reasoning') or '').strip()
+                    result.response_detail = _truncate_detail(
+                        {'content': answer, 'reasoning': reasoning} if reasoning else answer
+                    )
+                    parsed = parse(_parse_ai_json(answer))
+                except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+                    result.state = 'invalid_response'
+                    if not result.response_detail:
+                        result.response_detail = _truncate_detail(response.text)
+                    last_error = Review('AI 未提供可核实的文件名识别结果')
+                    continue
+                # A valid abstention is final, even if a preceding provider failed.
+                result.state = 'success' if parsed is not None else 'no_result'
+                if parsed is None and question:
+                    self.ai_abstentions.add(question)
+                return parsed
+        if unavailable:
+            # Persist the longest deadline so a restart cannot bypass Retry-After.
+            hold = max(unavailable, key=lambda item: (item.until, item.reason == AI_LIMIT_REVIEW))
+            if group:
+                self.ai_deferred[group] = hold
+            raise AIUnavailable(hold)
+        if disambiguate:
+            return None
+        raise last_error or Review('AI 未提供可核实的文件名识别结果')
+
+    @staticmethod
+    def _parse_restoration(data):
+        title, alternatives, uncertain = restored_titles(data)
+        kind = data['media_type']
+        en_title = (data.get('en_title') or '').strip() if isinstance(data.get('en_title'), str) else ''
+        year, season, episodes = data.get('year'), data.get('season'), data.get('episodes') or []
+        if not title and data.get('title') == '' and not alternatives:
+            return None
+        if (not title or len(title) > 255 or len(en_title) > 255 or kind not in ('movie', 'tv')
+                or not isinstance(episodes, list)
+                or (year is not None and (type(year) is not int or not 1888 <= year <= 2049))
+                or (season is not None and (type(season) is not int or not 0 <= season <= 999))
+                or any(type(ep) is not int or not 1 <= ep <= 9999 for ep in episodes)
+                or (episodes and episodes != list(range(episodes[0], episodes[-1]+1)))):
+            raise ValueError
+        if kind == 'tv' and episodes and season is None:
+            season = 1
+        return Clues(title, year, kind, None, season, tuple(episodes), en_title, alternatives, uncertain)
+
     async def ai(self, filename, parent, ancestor, operation='文件名辅助识别', *, context=None):
         providers = self.ai_providers()
         if not providers:
             raise Review('尚未配置可用的 AI 识别服务')
-        custom_prompt = str(self.config.get('ai_restore_prompt') or '').strip()
-        prompt = custom_prompt or DEFAULT_AI_RESTORE_PROMPT
-        input_payload = {'filename': filename, 'directory': parent, 'parent': ancestor}
+        prompt = str(self.config.get('ai_restore_prompt') or '').strip() or DEFAULT_AI_RESTORE_PROMPT
+        payload = {'filename': filename, 'directory': parent, 'parent': ancestor}
         if context:
-            input_payload.update(context)
-        content = json.dumps(input_payload, ensure_ascii=False)
-        last_error = None
-        for index, provider in enumerate(providers, 1):
-            op_label = operation if len(providers) == 1 else f'{operation}（第{index}级 {provider["name"]}）'
-            headers = {'Authorization': 'Bearer ' + provider['token']} if provider['token'] else {}
-            with self.log_call('ai', op_label, filename) as result:
-                result.request_payload = _truncate_detail({
-                    'model': provider['model'],
-                    'timeout_seconds': self.ai_timeout(),
-                    'input': input_payload,
-                })
-                try:
-                    response = await self.http.post(provider['url'], headers=headers, timeout=self.ai_timeout(), json={
-                        'model': provider['model'], 'temperature': 0,
-                        'messages': [{'role': 'system', 'content': prompt}, {'role': 'user', 'content': content}],
-                    })
-                    result.http_status = response.status_code
-                    if not response.is_success:
-                        result.state = 'http_error'
-                        result.response_detail = _truncate_detail(response.text)
-                        last_error = LookupError(f'AI 文件名识别失败（HTTP {response.status_code}）')
-                        continue
-                    body = response.json()
-                    msg = body['choices'][0]['message']
-                    answer = msg['content'].strip()
-                    reasoning = (msg.get('reasoning_content') or msg.get('reasoning') or '').strip() if isinstance(msg, dict) else ''
-                    result.response_detail = _truncate_detail(
-                        {'content': answer, 'reasoning': reasoning} if reasoning else answer
-                    )
-                    data = _parse_ai_json(answer)
-                    title, alternatives, uncertain = restored_titles(data)
-                    kind = data['media_type']
-                    en_title = (data.get('en_title') or '').strip() if isinstance(data.get('en_title'), str) else ''
-                    year, season, episodes = data.get('year'), data.get('season'), data.get('episodes') or []
-                    if not title and data.get('title') == '' and not alternatives:
-                        result.state = 'no_result'
-                        raise UnconfirmedTitle('AI 未提供可核实的片名，待确认')
-                    if (not title or len(title) > 255 or len(en_title) > 255 or kind not in ('movie', 'tv')
-                            or not isinstance(episodes, list)
-                            or (year is not None and (type(year) is not int or not 1888 <= year <= 2049))
-                            or (season is not None and (type(season) is not int or not 0 <= season <= 999))
-                            or any(type(ep) is not int or not 1 <= ep <= 9999 for ep in episodes)
-                            or (episodes and episodes != list(range(episodes[0], episodes[-1]+1)))):
-                        raise ValueError
-                    if kind == 'tv' and episodes and season is None:
-                        season = 1
-                except httpx.TimeoutException:
-                    result.state = 'timeout'
-                    result.response_detail = f'请求超时（超过 {self.ai_timeout()} 秒）'
-                    last_error = Review(AI_TIMEOUT_REVIEW)
-                    continue
-                except httpx.HTTPError as error:
-                    result.state = 'network_error'
-                    result.response_detail = str(error) or type(error).__name__
-                    last_error = LookupError('连接 AI 识别服务失败或超时')
-                    continue
-                except (AttributeError, IndexError, KeyError, TypeError, ValueError):
-                    result.state = 'invalid_response'
-                    if not result.response_detail:
-                        result.response_detail = _truncate_detail(response.text if 'response' in locals() else '返回格式异常')
-                    last_error = Review('AI 未提供可核实的文件名识别结果')
-                    continue
-                result.state = 'success'
-            return Clues(title, year, kind, None, season, tuple(episodes), en_title, alternatives, uncertain)
-        raise last_error or Review('AI 未提供可核实的文件名识别结果')
+            payload.update(context)
+        result = await self._ask_ai(providers, operation, prompt, payload, self._parse_restoration)
+        if result is None:
+            raise UnconfirmedTitle('AI 未提供可核实的片名，待确认')
+        return result
 
     async def ai_disambiguate(self, filename, clues, candidates, context=None, *, detail_parts=None):
         """Ask AI to verify/pick one TMDB candidate; only failover to next AI if previous service is unavailable."""
@@ -1305,54 +1388,11 @@ class TMDB:
             disambig_hints['sibling_sample_count'] = len(siblings)
         if disambig_hints:
             payload['disambiguation_hints'] = disambig_hints
-        user_content = json.dumps(payload, ensure_ascii=False)
-        for index, provider in enumerate(providers, 1):
-            op_label = 'TMDB 多候选消歧' if len(providers) == 1 else f'TMDB 多候选消歧（第{index}级 {provider["name"]}）'
-            headers = {'Authorization': 'Bearer ' + provider['token']} if provider['token'] else {}
-            with self.log_call('ai', op_label, filename) as result:
-                result.request_payload = _truncate_detail({
-                    'model': provider['model'],
-                    'timeout_seconds': self.ai_timeout(),
-                    'input': payload,
-                })
-                try:
-                    response = await self.http.post(provider['url'], headers=headers, timeout=self.ai_timeout(), json={
-                        'model': provider['model'], 'temperature': 0,
-                        'messages': [{'role': 'system', 'content': prompt}, {'role': 'user', 'content': user_content}],
-                    })
-                    result.http_status = response.status_code
-                    if not response.is_success:
-                        result.state = 'http_error'
-                        result.response_detail = _truncate_detail(response.text)
-                        continue
-                    body = response.json()
-                    msg = body['choices'][0]['message']
-                    answer = msg['content'].strip()
-                    reasoning = (msg.get('reasoning_content') or msg.get('reasoning') or '').strip() if isinstance(msg, dict) else ''
-                    result.response_detail = _truncate_detail(
-                        {'content': answer, 'reasoning': reasoning} if reasoning else answer
-                    )
-                    data = _parse_ai_json(answer)
-                    if 'media_type' not in data or 'id' not in data:
-                        raise ValueError
-                except httpx.TimeoutException:
-                    result.state = 'timeout'
-                    result.response_detail = f'请求超时（超过 {self.ai_timeout()} 秒）'
-                    continue
-                except httpx.HTTPError as error:
-                    result.state = 'network_error'
-                    result.response_detail = str(error) or type(error).__name__
-                    continue
-                except (AttributeError, IndexError, KeyError, TypeError, ValueError):
-                    result.state = 'invalid_response'
-                    if not result.response_detail:
-                        result.response_detail = _truncate_detail(response.text if 'response' in locals() else '返回格式异常')
-                    continue
-                picked = (data.get('media_type'), data.get('id'))
-                if type(picked[1]) is int and isinstance(picked[0], str) and picked in allowed:
-                    result.state = 'success'
-                    return picked
-                # Service is healthy and explicitly returned uncertain/unmatched: do NOT failover.
-                result.state = 'no_result'
-                return None
-        return None
+
+        def parse_choice(data):
+            picked = (data['media_type'], data['id'])
+            if type(picked[1]) is int and isinstance(picked[0], str) and picked in allowed:
+                return picked
+            return None
+
+        return await self._ask_ai(providers, 'TMDB 多候选消歧', prompt, payload, parse_choice, disambiguate=True)
