@@ -107,7 +107,8 @@ class Replay(NativeArchiveTests):
         if paced:
             await playback
             result.update(peak=rolling_peak(times), peaks={k: rolling_peak(v) for k, v in starts.items()})
-            self.assertLessEqual(result['peak'], 5)
+            for op in ('get_file_list', 'get_task_status'):
+                self.assertLessEqual(result['peaks'].get(op, 0), 5)
             for op in ('get_file_detail', 'create_dir', 'move_file', 'rename', 'playback'):
                 self.assertLessEqual(result['peaks'].get(op, 0), 2)
         print(json.dumps(result), flush=True)

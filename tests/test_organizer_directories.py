@@ -626,6 +626,23 @@ class DirectoryFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.store.set('cloud_cache_owner', 'other')
         self.assertFalse(turns.enabled())
 
+    async def test_only_missing_revision_loses_transfer_priority_after_deadline(self):
+        self.local_scan()
+        turns = TransferTurns(self.org, self.run, self.org.config())
+        now = turns.started
+        paths = [ROOT.path + '/' + s for s in ('missing', 'pending', 'changed')]
+        with self.store.db:
+            for path in paths:
+                self.org.triggers.enqueue(1, path, 'transfer', now)
+            self.run.batch = self.store.rows("SELECT path,revision FROM organizer_changes WHERE profile_id=1")
+            self.run.missing_hints.update((paths[0], paths[2]))
+            self.org.triggers.enqueue(1, paths[2], 'transfer', now+1)
+            turns.defer(self.run, now+2)
+        rows = {r['path']: r for r in self.store.rows("SELECT * FROM organizer_changes WHERE profile_id=1")}
+        self.assertEqual([rows[p]['attempts'] for p in paths], [1, 0, 0])
+        self.assertEqual(rows[paths[2]]['retry_at'], 0)
+        self.assertEqual({r['path'] for r in turns.batch(now + 600)}, set(paths[1:]))
+
     async def test_new_transfer_defers_hidden_work_without_acking_the_event(self):
         self.local_scan()
         with self.store.db:

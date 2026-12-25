@@ -170,6 +170,7 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
     enabled: false,
     organizer_strategy: "pipeline",
     guangya_native: false,
+    recycle_unidentified: false,
     cd2_url: "",
     cd2_token: "",
     source: "",
@@ -266,6 +267,7 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
             enabled: Boolean(s.enabled),
             organizer_strategy: s.organizer_strategy ?? "pipeline",
             guangya_native: !!s.guangya_native,
+            recycle_unidentified: !!s.recycle_unidentified,
             cd2_url: s.cd2_url || "",
             cd2_token: "",
             source: s.source || "",
@@ -367,6 +369,7 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
         enabled: Boolean(form.enabled),
         organizer_strategy: form.organizer_strategy,
         guangya_native: form.guangya_native,
+        recycle_unidentified: !!form.guangya_native && form.recycle_unidentified,
         cd2_url: form.cd2_url,
         source: form.source,
         archive: form.archive,
@@ -1135,6 +1138,16 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
                 扫描、归档、回执和回收直接使用光鸭。回收前用完整目录和文件详情核对原件，洗版时还要核对保留版本。核验失败时保留原件。
                 {form.guangya_native && "本方案停用 CD2 推送，可用转存触发、轮询或定时补扫。已绑定 CD2 的 STRM 方案首次切换仍需核实原目录。"}
               </p>
+              {form.guangya_native && <>
+                <div className="flex items-center justify-between gap-3 border-t pt-2">
+                  <span className="font-medium">最终识别失败时移入光鸭回收站</span>
+                  <Switch aria-label="最终识别失败时移入光鸭回收站" checked={form.recycle_unidentified}
+                    onCheckedChange={recycle_unidentified => setForm((f: any) => ({ ...f, recycle_unidentified }))} />
+                </div>
+                <p className="leading-relaxed text-muted-foreground">
+                  仅处理新扫描中片名识别已完成且没有候选的源视频。超时、限流、匹配歧义、洗版冲突和目录异常均保留原件。不会追溯清理已有待确认记录。
+                </p>
+              </>}
             </div>
           )}
           <div className="flex items-center justify-between py-1 text-xs">

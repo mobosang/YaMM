@@ -107,9 +107,12 @@ class TransferTurns:
         # resets retry_at and must not inherit an earlier slice's delay.
         due = now + SCAN_SLICE_SECONDS * 2
         db = self.org.store.db
-        db.executemany("""UPDATE organizer_changes SET retry_at=max(retry_at,?)
+        # A confirmed miss already used its first look. It belongs to the
+        # normal retry pass, even when another path exhausted this slice.
+        db.executemany("""UPDATE organizer_changes SET retry_at=max(retry_at,?),
+            attempts=CASE WHEN ? AND attempts=0 THEN 1 ELSE attempts END
             WHERE profile_id=? AND path=? AND revision=? AND reason='transfer'""",
-            ((due, child.profile_id, r['path'], r['revision']) for r in child.batch))
+            ((due, r['path'] in child.missing_hints, child.profile_id, r['path'], r['revision']) for r in child.batch))
         # The parent's waiting-file sweep would otherwise immediately re-enter
         # the same slow lookup. Do not change submitted work or manual retries.
         db.executemany("""UPDATE organizer_files SET retry_at=max(retry_at,?)

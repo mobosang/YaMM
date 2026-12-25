@@ -91,11 +91,13 @@ class Series(NativeArchiveTests):
         failures = self.store.rows("SELECT state,message FROM organizer_files WHERE state<>'done' LIMIT 3")
         self.assertFalse(failures, failures)
         self.assertEqual({fid: self.entries[fid].path for fid in expected}, expected)
-        self.assertEqual(len(self.moves), episodes)
+        self.assertCountEqual([fid for group in self.moves for fid in group], list(expected))
+        self.assertTrue(all(1 <= len(group) <= 4 for group in self.moves))
         self.assertEqual(len(self.renamed), episodes)
         self.org.drive.assert_not_called()
         requests = len(times) - len(starts[DOWNLOAD_API])
         result = dict(episodes=episodes, padding=padding, wash=self.options.wash,
+                      batches=len(self.moves), fill=round(100*episodes/(4*len(self.moves)), 1),
                       requests=requests, per100=round(requests*100/episodes, 1),
                       calls={url.rsplit('/', 1)[1]: len(seq) for url, seq in starts.items() if seq},
                       root_pages=listings[self.source.id], source_pages=listings[self.parent.id],

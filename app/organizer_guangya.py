@@ -5,6 +5,7 @@ import time
 from collections import Counter
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
+from itertools import islice
 from posixpath import basename, dirname
 
 import httpx
@@ -12,7 +13,8 @@ import httpx
 from .cd2 import Entry, IncompleteDirectory
 from .cloud import CloudError
 from .organizer_discovery import checkpoint_entry
-from .organizer_recovery import Attempt, RECOVERY_ERRORS, VerifiedView, named, require, validate_steps
+from .organizer_moves import batch_prefix, simple_move
+from .organizer_recovery import Attempt, MOVE_LIMIT, RECOVERY_ERRORS, VerifiedView, named, require, validate_steps
 from .organizer_rules import Review
 
 
@@ -58,6 +60,7 @@ class NativeDrive(VerifiedView):
         self.cache = {}
         self.branches = {}
         self.source_receipt = None
+        self.last_wash_folder = None
         self.root_hints = run.root_hints if run else None
         self.index_counts = run.index_counts if run else Counter()
         self.move_receipts = {}
@@ -227,8 +230,12 @@ class NativeDrive(VerifiedView):
 
     async def bind_plan(self, plan):
         if retirement(plan):
+            # Repeated replacement decisions do not use ordinary move batches.
+            # This hint may only suppress speculative reads, never prove identity.
+            self.last_wash_folder = plan.get('wash_basis', {}).get('folder')
             plan['native_retirement'] = self.policy['seal']
             return
+        self.last_wash_folder = None
         entry = checkpoint_entry(plan['incoming'])
         validate_steps(entry, plan, self.archive.path)
         require(entry.account == self.account and entry.modified and entry.size > 0
@@ -275,7 +282,7 @@ class NativeDrive(VerifiedView):
         # compare against the confirmed landing, even after a restart.
         plan['native_landing'] = dict(path=item.path, modified=item.modified)
 
-    async def verify_recycle(self, parent, targets, retained):
+    async def verify_recycle(self, parent, targets, retained, *, companions=None):
         """Verify both sides independently of the planner before claiming the exact IDs."""
         for entry in retained:
             if not entry or not entry.path.startswith(self.archive.path + '/'):
@@ -291,10 +298,12 @@ class NativeDrive(VerifiedView):
         # A detail call is not a second directory listing. Re-read the actual
         # parent, with a reliable total, after checking all companion files.
         final = await self.listing(parent)
+        if companions is not None and {e.id: e for e in companions} != {e.id: e for e in final}:
+            raise IncompleteDirectory('回收前目录或字幕归属变化，保留原件')
         for item in targets + retained:
             if dirname(item.path) == parent.path and named(final, item.name) != item:
                 raise IncompleteDirectory('回收前目录成员已变化，保留原件')
-        return [dict(name=e.name, id=e.id, kind=1, size=e.size) for e in targets + retained]
+        return [dict(name=e.name, id=e.id, kind=1, size=e.size) for e in targets + retained], len(final) == len(targets)
 
     async def prepare_replacement(self, step, reads, landing=None):
         """Verify a single move or rename. Never reuse these proofs for recycle."""
@@ -347,10 +356,45 @@ class NativeDrive(VerifiedView):
                     '光鸭移动回执未确认，等待复查')
 
 
+@dataclass(frozen=True)
+class NativeBatch:
+    moves: tuple
+
+
 class NativePlanReads(dict):
     """Only the current prepare/apply pair under WriteGate can share these listings."""
-    proof = None
-    target_checked_at = None
+    def __init__(self, batch=None, ticket=None):
+        super().__init__()
+        self.batch, self.ticket = batch, ticket
+        self.siblings = []
+        self.proof = self.target_checked_at = None
+
+    async def preflight(self, view, entry, parent, source):
+        batch = self.batch
+        self.siblings.clear()
+        if (not batch or not self.ticket or not batch.queue or batch.first.entry != entry
+                or not batch.first.identified or batch.first.identified.duplicate_paths
+                or batch.first.identified.local_winner):
+            return
+        seen = {entry.optical_hash}
+        for move in islice(batch_prefix(batch), 1, MOVE_LIMIT):
+            candidate = move.entry
+            if (move.record['state'] != 'waiting' or move.record['plan'] or move.record.get('depends_on_id')
+                    or move.identified.duplicate_paths or move.identified.local_winner
+                    or not candidate.optical_hash or candidate.optical_hash in seen
+                    or candidate.read_only or candidate.account != view.account):
+                break
+            try:
+                if named(source, candidate.name) != candidate:
+                    break
+                modified = await view.file_detail(candidate, parent, view.source)
+                if not modified or modified != candidate.modified:
+                    break
+            except IncompleteDirectory:
+                # The unverified suffix stays in the queue for its own checks.
+                break
+            self.siblings.append(move)
+            seen.add(candidate.optical_hash)
 
     def take(self, expected, origin, target):
         if self.proof:
@@ -366,11 +410,19 @@ class NativePlanReads(dict):
         # the last target page, so there is no second pagination before send.
         view = drive._inner
         parent = await view.source_folder(dirname(entry.path))
+        started = time.monotonic()
         source = await view.source_inventory(entry, parent)
+        if folder.path != view.last_wash_folder:
+            await self.preflight(view, entry, parent, source)
+        else:
+            self.siblings.clear()
         self.target_checked_at = time.monotonic()
         target = await drive.children(folder.path, refresh=True)
         self[folder.path] = target
-        self.proof = entry, parent.id, folder.id, source, target, time.monotonic()
+        if time.monotonic() - started < 10:
+            self.proof = entry, parent.id, folder.id, source, target, time.monotonic()
+        else:
+            self.proof = None
         return target
 
 
@@ -380,6 +432,18 @@ class NativeAttempt(Attempt):
     reads = None
     departure = None
     target_checked_at = None
+    peers = ()
+
+    async def submit(self, op, payload, *, batch=None, directory=None):
+        try:
+            await super().submit(op, payload, batch=batch, directory=directory)
+        finally:
+            # A failed CAS does not count as a send. A lost reply still does.
+            if op == 'move_file' and self.row['state'] == 'uncertain':
+                metrics = self.context.state.progress.metrics
+                metrics['move_batches'] += 1
+                metrics['move_slots'] += MOVE_LIMIT
+                metrics['move_files'] += len(payload['fileIds'])
 
     async def verify_landing(self, folder, path, *, before_rename=False):
         await self.verify_departure()
@@ -396,20 +460,69 @@ class NativeAttempt(Attempt):
         # Once the move is confirmed, an immediate rename in the destination
         # cannot mutate the inbox. A resumed attempt has no such evidence.
         if self.departure and self.departure.usable(self.parent):
+            require(not any(e.id == self.entry.id for e in self.departure.entries)
+                    and not named(self.departure.entries, self.entry.name), '源端回执未收敛')
             self.view.index_counts['source_reuse'] += 1
             return self.departure.entries
         source = await super().verify_departure()
         self.departure = SourceReceipt(self.parent, tuple(source), time.monotonic())
         return source
 
+    async def batch_members(self, folder, source, target, basis):
+        if not self.reads.siblings or not self.episode_slot():
+            return
+        ctx = self.reads.batch.context
+        reserved = self.names()
+        slots = {self.episode_slot()}
+        for move in self.reads.siblings:
+            try:
+                plan = await self.org.plan(ctx.write_drive, ctx.lookup, ctx.rules, ctx.config,
+                                           move.entry, ctx.scope, identified=move.identified,
+                                           fresh_dirs={folder.path: target}, lookahead=True)
+                if not simple_move(plan, move.entry, folder.path) or plan.get('local_winner'):
+                    break
+                await self.view.bind_plan(plan)
+                meta = plan['native_archive']
+                if meta['parent_id'] != self.parent.id:
+                    break
+                member = dict(jid=move.record['id'], entry=plan['incoming'], parent_id=self.parent.id, prior='waiting')
+                other = NativeAttempt(self.org, self.context, self.view, member, dict(move.record))
+                other.plan, other.meta = plan, meta
+                meta['dest_id'] = folder.id
+                await other.prepare({})
+                slot = other.episode_slot()
+                if (not slot or slot in slots or slot[0] != self.episode_slot()[0]
+                        or plan['tmdb'] != self.plan['tmdb'] or reserved & other.names()):
+                    break
+                other.check_move(source, target, basis)
+            except (IncompleteDirectory, Review, ValueError):
+                break
+            slots.add(slot)
+            reserved.update(other.names())
+            yield move, other
+
     async def move(self, folder, following, fresh_dirs):
         if self.reads is not None and (proof := self.reads.take(self.entry, self.parent.id, folder.id)):
             from .organizer import archive_video_key
             source, target = proof
-            self.check_move(source, target, archive_video_key(target))
+            basis = archive_video_key(target)
+            self.check_move(source, target, basis)
             self.target_checked_at = self.reads.target_checked_at
-            await self.submit('move_file', dict(fileIds=[self.entry.id], parentId=folder.id))
-            return
+            can_share = self.reads.ticket and simple_move(self.plan, self.entry, folder.path)
+            started = time.monotonic()
+            if can_share:
+                self.peers = [pair async for pair in self.batch_members(folder, source, target, basis)]
+            if time.monotonic() - started < 1:
+                group = [self, *(peer for _, peer in self.peers)]
+                ticket = self.reads.ticket
+                async with (ticket.gate.sending if ticket else nullcontext()):
+                    await self.submit('move_file', dict(fileIds=[a.entry.id for a in group], parentId=folder.id),
+                                      batch=group)
+                if can_share:
+                    ticket.start_landing(self.entry.path, self.plan['destination'])
+                return
+            self.peers = ()
+            self.target_checked_at = None
         # No sharing after a directory creation, slow planning, cancellation
         # or restart. These paths always reacquire both sides.
         await super().move(folder, following, fresh_dirs)
@@ -447,16 +560,17 @@ async def archive_handoff(drive, config, row, plan, profile, source, archive, ro
     return replace(verified, account=root.account)
 
 
-async def execute_archive(org, context, row, plan, reads):
+async def _execute_one(org, context, row, plan, reads, attempt=None):
     """Only this entry point may submit normal moves. Persist ambiguity across restarts."""
     view = context.read_drive
     receipt = None
     try:
-        meta = plan['native_archive']
-        member = dict(jid=row['id'], entry=plan['incoming'], parent_id=meta['parent_id'])
-        attempt = NativeAttempt(org, context, view, member, row)
-        if isinstance(reads, NativePlanReads):
-            attempt.reads = reads
+        if attempt is None:
+            meta = plan['native_archive']
+            member = dict(jid=row['id'], entry=plan['incoming'], parent_id=meta['parent_id'])
+            attempt = NativeAttempt(org, context, view, member, row)
+            if isinstance(reads, NativePlanReads):
+                attempt.reads = reads
         await attempt.execute()
         receipt = attempt.departure
     except (RECOVERY_ERRORS + (TypeError, KeyError)) as exc:
@@ -474,4 +588,25 @@ async def execute_archive(org, context, row, plan, reads):
                                         row['source'], plan['destination'])
         if receipt:
             view.source_receipt = receipt
-    return receipt
+    return attempt, receipt
+
+
+async def execute_archive(org, context, row, plan, reads):
+    """Only committed members leave the queue. Each must prove its own landing."""
+    first, receipt = await _execute_one(org, context, row, plan, reads)
+    results = [(row, plan)]
+    if not first:
+        return receipt, results, None
+    peers = [(move, peer) for move, peer in first.peers if peer.row['state'] == 'uncertain']
+    for move, peer in peers:
+        peer.departure = receipt
+        peer.target_checked_at = first.target_checked_at
+        if peer.meta['pending'].get('task'):
+            _, verified = await _execute_one(org, context, peer.row, peer.plan, None, peer)
+            receipt = verified or receipt
+        else:
+            # A lost response is reconciled on the normal receipt pass.
+            org.defer_recheck(peer.row, 'uncertain', time.time())
+        results.append((peer.row, peer.plan))
+    batch = NativeBatch((reads.batch.first, *(m for m, _ in peers))) if peers else None
+    return receipt, results, batch

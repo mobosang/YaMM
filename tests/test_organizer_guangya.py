@@ -13,6 +13,7 @@ from app.strm_metadata import ProbeLinkFailure
 from app.directory_clear import DirectoryClear
 from app.organizer import IdentifiedCandidate, ScanRun
 from app.organizer_guangya import NativeDrive, SourceReceipt
+from app.organizer_lookup import FinalTitleMiss, NoTitleMatch, UnconfirmedTitle
 from app.organizer_recovery import handoff_entry
 from app.organizer_rules import Clues, filename_quality
 from tests.test_organizer_recovery import NativeCloudFixture
@@ -124,6 +125,147 @@ class NativeArchiveTests(NativeCloudFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.cloud.delete_cleanup_targets.await_count, 2)
         self.assertEqual(self.entries['16'].path, self.dest)
         self.org.drive.assert_not_called()
+
+    async def test_stale_empty_queue_does_not_block_current_scan(self):
+        step = self.cleanup_worker()
+        await self.scan()
+        with self.store.db as db:
+            db.execute("INSERT INTO organizer_runs(id,profile_id,trigger,state,created) VALUES (0,1,'manual','done',0)")
+            for i in range(132):
+                fid = str(i + 2000)
+                token = f'legacy-{i}'
+                db.execute("""INSERT INTO directory_clears(id,parent_id,parent_name,items,state,created,organizer_run_id)
+                              VALUES (?,'11','inbox',?,'organizer_empty',0,0)""",
+                           (token, json.dumps([dict(id=fid, scope='old', owner='owner')])))
+                db.execute("""INSERT INTO directory_clear_parts(clear_id,part,ids,state,task)
+                              VALUES (?,0,?,'queued',?)""", (token, json.dumps([fid]), 'task' if i == 0 else ''))
+            db.execute("INSERT INTO directory_clear_claims VALUES ('2001','legacy-1')")
+        await step()
+        self.cloud.delete_cleanup_targets.assert_awaited_once()
+        self.assertNotIn('13', self.entries)
+        self.assertEqual(len(self.store.rows("SELECT id FROM directory_clears WHERE state='blocked'")), 128)
+        self.assertEqual(len(self.store.rows("""SELECT id FROM directory_clears
+            WHERE state='organizer_empty' AND id IN ('legacy-0','legacy-1')""")), 2)
+
+    def unidentified(self, error, *, enabled=True):
+        self.duplicate()
+        self.entries.pop('17')
+        self.org.save(dict(recycle_unidentified=enabled))
+        self.org.identify_candidate.side_effect = error
+
+    async def test_only_final_title_miss_recycles_verified_source(self):
+        self.unidentified(FinalTitleMiss('没有片名'))
+        row = await self.scan()
+        self.assertEqual(row['state'], 'retired', row['message'])
+        self.assertTrue(json.loads(row['plan'])['auto_unidentified'])
+        self.cloud.delete_cleanup_targets.assert_awaited_once_with(['16'], expected_owner='owner')
+        self.assertIn('16', [c.args[1]['fileId'] for c in self.cloud.raw.await_args_list
+                             if c.args[0].endswith('get_file_detail')])
+
+    async def test_unidentified_is_opt_in(self):
+        self.unidentified(FinalTitleMiss('没有片名'), enabled=False)
+        self.assertEqual((await self.scan())['state'], 'review')
+        self.cloud.delete_cleanup_targets.assert_not_called()
+
+    async def test_unidentified_authority_does_not_follow_copy_or_changed_source(self):
+        self.org.save(dict(recycle_unidentified=True))
+        copy = self.org.create('其他方案', {}, copy_from=1)
+        self.assertFalse(self.org.config(copy)['recycle_unidentified'])
+        self.org.save(dict(source=self.source.path + '2'))
+        self.assertFalse(self.org.config(1)['recycle_unidentified'])
+
+    async def test_unidentified_does_not_override_archive_or_receipt(self):
+        self.unidentified(FinalTitleMiss('没有片名'))
+        self.store.execute("""INSERT INTO organizer_files(profile_id,scope,file_id,source,size,modified,state,created,updated)
+                           VALUES(1,'older','16','/another',200,'older','uncertain',0,0)""")
+        self.org.start(1)
+        await self.org.execute_run(self.org.ready_run())
+        self.assertEqual([r['state'] for r in self.store.rows("SELECT state FROM organizer_files ORDER BY id")],
+                         ['uncertain', 'review'])
+        self.cloud.delete_cleanup_targets.assert_not_called()
+
+    async def test_ambiguous_match_cannot_authorize_recycle(self):
+        self.unidentified(UnconfirmedTitle('没有片名'))
+        self.assertEqual((await self.scan())['state'], 'review')
+        self.cloud.delete_cleanup_targets.assert_not_called()
+
+    async def test_initial_miss_cannot_authorize_recycle(self):
+        self.unidentified(NoTitleMatch('没有片名'))
+        self.assertEqual((await self.scan())['state'], 'review')
+        self.cloud.delete_cleanup_targets.assert_not_called()
+
+    async def test_no_title_detail_mismatch_preserves_source(self):
+        self.unidentified(FinalTitleMiss('没有片名'))
+        self.inject = 'detail'
+        self.assertNotEqual((await self.scan())['state'], 'retired')
+        self.cloud.delete_cleanup_targets.assert_not_called()
+
+    async def test_auto_recycle_rechecks_switch_before_submission(self):
+        self.unidentified(FinalTitleMiss('没有片名'))
+        async def disable(url, data, *args, **opts):
+            result = await self.response(url, data, *args, **opts)
+            if url.endswith('get_file_detail') and data.get('fileId') == '16':
+                self.store.execute("""UPDATE organizer_profiles SET settings=json_remove(settings,'$.recycle_unidentified')
+                                   WHERE id=1""")
+            return result
+        self.cloud.raw.side_effect = disable
+        self.assertEqual((await self.scan())['state'], 'review')
+        self.cloud.delete_cleanup_targets.assert_not_called()
+        self.assertIn('16', self.entries)
+
+    def same_season(self):
+        self.entries['15'] = self.season
+        for i in range(1, 6):
+            self.entries[str(i+15)] = replace(self.original, id=str(i+15), path=f'{self.parent.path}/{i:02}.mkv',
+                                               optical_hash=(3, f'{i:040x}'))
+        base = self.org.identify_candidate.return_value
+        async def identify(lookup, rules, config, entry, **kwargs):
+            number = int(entry.id) - 15
+            return replace(base, clues=replace(base.clues, episodes=(number,)),
+                           final_name=f'目标剧 - S01E{number:02}.mkv')
+        self.org.identify_candidate.side_effect = identify
+
+    async def test_native_season_batches_only_fresh_members_and_polls_once(self):
+        self.same_season()
+        await self.scan()
+        self.assertEqual(self.moves, [['16', '17', '18', '19'], ['20']])
+        self.assertEqual(self.polls, ['1', '2'])
+        self.assertEqual(len(self.store.rows("SELECT id FROM organizer_files WHERE state='done'")), 5)
+
+    async def test_native_partial_batch_does_not_rename_missing_member(self):
+        self.same_season()
+        self.inject = 'partial'
+        await self.scan()
+        self.assertEqual(self.moves, [['16', '17', '18', '19'], ['20']])
+        self.assertNotIn('17', self.renamed)
+        self.assertEqual(self.entries['17'].path, self.parent.path+'/02.mkv')
+        self.assertEqual(self.store.rows("SELECT file_id FROM organizer_files WHERE state='uncertain'"),
+                         [{'file_id': '17'}])
+        self.assertEqual(len(self.store.rows("SELECT id FROM organizer_files WHERE state='done'")), 4)
+
+    async def test_lost_native_batch_response_retains_all_intents_without_resending(self):
+        self.same_season()
+        self.inject = 'move_file'
+        await self.scan()
+        self.assertFalse(self.renamed)
+        self.assertEqual(len(self.store.rows("SELECT id FROM organizer_files WHERE state='uncertain'")), 5)
+        self.inject = None
+        self.store.execute('UPDATE organizer_files SET retry_at=0')
+        await self.scan()
+        self.assertEqual(self.moves, [['16', '17', '18', '19'], ['20']])
+        self.assertEqual(len(self.store.rows("SELECT id FROM organizer_files WHERE state='done'")), 5)
+
+    async def test_changed_sibling_revision_rolls_back_native_batch_before_send(self):
+        self.same_season()
+        async def change(url, data, *args, **opts):
+            if url.endswith('move_file') and '19' in data['fileIds']:
+                self.store.execute("UPDATE organizer_files SET updated=updated+1 WHERE file_id='19'")
+            return await self.response(url, data, *args, **opts)
+        self.cloud.raw.side_effect = change
+        await self.scan()
+        self.assertFalse(any('16' in ids or '19' in ids for ids in self.moves))
+        self.assertNotIn('16', self.renamed)
+        self.assertNotIn('19', self.renamed)
 
     async def test_late_subtitle_or_changed_parent_blocks_empty_cleanup(self):
         step = self.cleanup_worker()

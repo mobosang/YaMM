@@ -12,8 +12,8 @@ from app.organizer import Organizer, ScanRun, checkpoint_settings, organizer_sco
 from app.organizer_ai import (AI_LIMIT_REVIEW, AI_TIMEOUT_REVIEW, AIUnavailable, queue_due_reviews,
                               retry_delay, series_key)
 from app.organizer_context import Listing
-from app.organizer_lookup import TMDB, UnconfirmedTitle
-from app.organizer_rules import Rules, parse_name
+from app.organizer_lookup import FinalTitleMiss, TMDB, UnconfirmedTitle
+from app.organizer_rules import Review, Rules, parse_name
 from scripts.benchmark_organizer_ai import PROVIDERS, add_release
 from tests import test_organizer as fixtures
 from tests.test_organizer import RULES, SOURCE
@@ -63,6 +63,52 @@ class OrganizerAIReplay(unittest.IsolatedAsyncioTestCase):
 
     def rows(self):
         return self.store.rows("SELECT * FROM organizer_files WHERE source LIKE '%/WMSC.%' ORDER BY source")
+
+    async def test_only_explicit_terminal_title_miss_can_authorize_recycling(self):
+        sample = fixtures.Entry(SOURCE + '/AnUnknownMovie.2024.1080p.mkv', '42', size=3000000)
+        config = self.scan.config()
+        for search, ai, final in (
+            ({'results': []}, {'title': '', 'media_type': 'movie'}, True),
+            ({'results': []}, {'title': '另一部未知电影', 'media_type': 'movie'}, True),
+            ({'results': []}, {'title': '', 'media_type': 'invalid'}, False),
+            ({'results': []}, {'title': '', 'media_type': 'tv', 'episodes': 'bad'}, False),
+            ({'results': []}, {'title': '', 'media_type': 'movie', 'year': 'unknown'}, False),
+            ({'results': []}, {'title': '', 'media_type': 'movie', 'error': 'rate limited'}, False),
+            ({'results': [], 'total_results': 1}, {'title': '', 'media_type': 'movie'}, False),
+            ({'results': [SHOW]}, {'title': '', 'media_type': 'movie'}, False),
+            ({'results': []}, None, False),
+        ):
+            def respond(request):
+                if request.method == 'POST':
+                    return reply(ai) if ai else httpx.Response(429)
+                return httpx.Response(200, json=search)
+            with self.subTest(search=search, ai=ai):
+                async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+                    lookup = TMDB(client, config, self.scan.rules(config))
+                    with self.assertRaises(Review) as caught:
+                        await lookup.recognize(sample)
+                    self.assertEqual(isinstance(caught.exception, FinalTitleMiss), final, str(caught.exception))
+
+    async def test_fallback_title_miss_after_rate_limit_does_not_authorize_recycling(self):
+        sample = fixtures.Entry(SOURCE + '/AnUnknownMovie.2024.1080p.mkv', '42', size=3000000)
+        for title in ('', '另一部未知电影'):
+            hosts = []
+            def respond(request):
+                if request.method != 'POST':
+                    return httpx.Response(200, json={'results': []})
+                hosts.append(request.url.host)
+                if request.url.host == 'primary.invalid':
+                    return httpx.Response(429)
+                return reply({'title': title, 'media_type': 'movie'})
+
+            with self.subTest(title=title):
+                async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+                    config = self.scan.config()
+                    lookup = TMDB(client, config, self.scan.rules(config))
+                    with self.assertRaises(Review) as caught:
+                        await lookup.recognize(sample)
+                    self.assertNotIsInstance(caught.exception, FinalTitleMiss)
+                    self.assertEqual(hosts, ['primary.invalid', 'backup.invalid'])
 
     async def execute(self, *, automatic=False):
         if automatic:

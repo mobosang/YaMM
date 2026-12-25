@@ -3,6 +3,7 @@ import asyncio
 import json
 import time
 import uuid
+from collections import Counter
 from posixpath import basename, dirname
 
 from .cd2 import Entry, cd2_read_lane
@@ -11,6 +12,7 @@ from .cleanup import file_spec
 from .organizer_native import NativePages
 
 
+_EMPTY_STALE_BATCH = 128
 _EMPTY_SCAN_CAN_SUBMIT = """r.state IN ('running','done') AND NOT EXISTS (
     SELECT 1 FROM organizer_runs held WHERE held.profile_id=r.profile_id AND (
         held.state='stopping' OR (held.state='paused' AND EXISTS (
@@ -237,8 +239,12 @@ class DirectoryClear:
                 SELECT 1 FROM directory_clears c JOIN directory_clear_parts p ON p.clear_id=c.id
                 JOIN organizer_runs r ON r.id=c.organizer_run_id
                 WHERE c.state='organizer_empty' AND p.ids=?
-                  AND (c.organizer_run_id=? OR r.state IN ('running','done') OR p.state!='queued') LIMIT 1''',
-                               (folder_id, json.dumps(ids), run_id)):
+                  AND (p.state!='queued' OR p.task!='' OR
+                       ((c.organizer_run_id=? OR r.state IN ('running','done'))
+                        AND (json_type(c.items,'$[0].native_account') IS NOT NULL)=?
+                        AND json_extract(c.items,'$[0].scope')=?
+                        AND json_extract(c.items,'$[0].owner')=?)) LIMIT 1''',
+                               (folder_id, json.dumps(ids), run_id, native, scope, owner)):
                 return True
             token = uuid.uuid4().hex
             item = {'id': folder_id, 'path': path, 'source': source.path, 'source_id': source.id,
@@ -286,13 +292,38 @@ class DirectoryClear:
             self.store.execute('INSERT INTO organizer_events(run_id,created,level,message) VALUES (?,?,?,?)',
                                (run_id, time.time(), level, message))
 
+    def _isolate_old_empty(self, now):
+        """Retain the journal. Never translate a CD2 deletion into native authority or vice versa."""
+        reason = '整理模式已切换，隔离旧空目录候选，保留原目录'
+        with self.store.db as db:
+            stale = db.execute(f"""
+                UPDATE directory_clears SET state='blocked',error=? WHERE id IN (
+                    SELECT c.id FROM directory_clears c
+                    JOIN organizer_runs r ON r.id=c.organizer_run_id
+                    JOIN organizer_profiles cfg ON cfg.id=r.profile_id
+                    JOIN directory_clear_parts p ON p.clear_id=c.id AND p.part=0
+                    WHERE c.state='organizer_empty' AND r.state='done' AND {_EMPTY_SCAN_CAN_SUBMIT}
+                      AND p.state='queued' AND p.task='' AND p.next_at<=?
+                      AND (json_type(c.items,'$[0].native_account') IS NOT NULL)
+                           != COALESCE(json_extract(cfg.settings,'$.guangya_native'),0)
+                      AND NOT EXISTS (SELECT 1 FROM directory_clear_claims
+                                      WHERE file_id=json_extract(c.items,'$[0].id'))
+                    LIMIT ?
+                ) RETURNING organizer_run_id""", (reason, now, _EMPTY_STALE_BATCH))
+            counts = Counter(row[0] for row in stale)
+            db.executemany("INSERT INTO organizer_events(run_id,created,level,message) VALUES (?,?,'warning',?)",
+                           [(run_id, now, f'{reason} · {count} 个') for run_id, count in counts.items()])
+
     async def step_organizer_empty(self, organizer):
+        now = time.time()
+        self._isolate_old_empty(now)
+        # Receipts always win, then the running scan, then completed scans.
         rows = self.store.rows(f'''SELECT c.*,p.part,p.state AS part_state,p.task,r.profile_id
             FROM directory_clears c JOIN directory_clear_parts p ON p.clear_id=c.id
             JOIN organizer_runs r ON r.id=c.organizer_run_id
             WHERE c.state='organizer_empty' AND p.next_at<=?
-              AND (p.state IN ('submitted','done') OR (p.state='queued' AND {_EMPTY_SCAN_CAN_SUBMIT}))
-            ORDER BY p.state='queued',c.created LIMIT 1''', (time.time(),))
+              AND (p.state IN ('submitted','done') OR (p.state='queued' AND p.task='' AND {_EMPTY_SCAN_CAN_SUBMIT}))
+            ORDER BY p.state='queued',r.state!='running',r.id DESC,c.created LIMIT 1''', (now,))
         if not rows:
             return
         job = rows[0]
@@ -421,6 +452,11 @@ class DirectoryClear:
             if not await self.submit_part(job, job['part'], [folder.id], organizer_owner=item['owner'],
                                           before_send=verify):
                 self.finish_organizer_empty(organizer, job, item, 'uncertain', '回收未确认，不重复提交')
+
+    @staticmethod
+    async def native_empty_page(view, folder):
+        await view.attest(folder, view.source)
+        return await DirectoryClear._native_empty_page(view, folder)
 
     @staticmethod
     async def _native_empty_page(view, folder):

@@ -28,7 +28,7 @@ from .cleanup import cleanup_file_paths
 from .cloud import TaskFailed
 from .guangya_directory import DirectoryGuard, HOLD_SECONDS
 from .organizer_directories import OrganizerDirectories, RootHints, archive_planning
-from .organizer_guangya import NativeDrive, NativePlanReads, account_key, execute_archive, retirement
+from .organizer_guangya import NativeBatch, NativeDrive, NativePlanReads, account_key, execute_archive, retirement
 from .organizer_recovery import recover_granted
 from .om_cache import fingerprint_sha1, identity_key
 from .organizer_schedule import DirectoryPrefix, EmptyFolderMove, MAX_INFLIGHT, WriteGate, conflicts, recycle_hint, resource_keys
@@ -51,7 +51,8 @@ from .organizer_moves import (
     simple_move, reserve_members, record_receipts, recovery_prefix, saved_object,
 )
 from .organizer_ai import AI_REASONS, AI_REVIEW_SQL, RETRY_SECONDS, AIUnavailable, queue_due_reviews
-from .organizer_lookup import DEFAULT_AI_DISAMBIG_PROMPT, DEFAULT_AI_RESTORE_PROMPT, LookupError, TMDB, TMDBRequestPool, TMDBUnavailable
+from .organizer_lookup import (DEFAULT_AI_DISAMBIG_PROMPT, DEFAULT_AI_RESTORE_PROMPT, FinalTitleMiss,
+                               LookupError, TMDB, TMDBRequestPool, TMDBUnavailable)
 from .organizer_retirement import next_retirement_cleanup, retirement_status
 from .organizer_triggers import OrganizerTriggers, TriggerSettings, TRIGGER_LABELS, automatic
 from . import strm_queue
@@ -160,6 +161,7 @@ class OrganizerSettings(OrganizerRecognition, TriggerSettings):
     mode: Literal['builtin', 'mp_wash', 'external'] = Field(default='builtin')
     organizer_strategy: Literal['pipeline', 'local_index'] = 'pipeline'
     guangya_native: bool = Field(default=False, strict=True)
+    recycle_unidentified: bool = Field(default=False, strict=True)
     cd2_url: str = Field(default='', max_length=2048)
     cd2_token: str | None = Field(default=None, max_length=8192)
     source: str = Field(default='', max_length=4096)
@@ -217,6 +219,7 @@ class ReadyMove:
     completed: asyncio.Event
     write_generation: int | None = None
     mixed_pack: bool = False
+    title_miss: str = ''
 
 
 class StaleArchiveHint(Exception):
@@ -289,7 +292,7 @@ class MoveBatchContext:
 @dataclass(frozen=True)
 class ApplyResult:
     may_be_empty: bool = False
-    batch: MoveBatchContext | ArchiveBatch | None = None
+    batch: MoveBatchContext | ArchiveBatch | NativeBatch | None = None
     awaiting_rename: bool = False
 
 
@@ -1451,11 +1454,15 @@ class Organizer:
             config['native_account'] = binding or account_key(self.store.get('cloud_cache_owner', ''))
         else:
             config.pop('native_account', None)
+            config['recycle_unidentified'] = False
         config.update(self.recognition_update(current, values))
         address = cd2_address(config['cd2_url']) if config['cd2_url'].strip() else ''
         if address != current['cd2_url'] and not values.get('cd2_token'):
             config['cd2_token'] = ''
         config = self.validate(config)
+        if current.get('recycle_unidentified') and any(
+                config[k] != current[k] for k in ('source', 'archive', 'mode')):
+            config['recycle_unidentified'] = False
         if config['enabled'] and config['source']:
             for profile in self.store.rows('SELECT * FROM organizer_profiles WHERE id!=?', (profile_id or 0,)):
                 other = self.profile_config(profile)
@@ -1474,7 +1481,8 @@ class Organizer:
 
     def create(self, name, values, copy_from=None):
         base = self.config(copy_from) if copy_from is not None else {**OrganizerSettings().model_dump(), **self.recognition_config()}
-        config = self.checked_config(base, {**values, **self.recognition_config(), 'enabled': False, 'retired_cleanup': False})
+        config = self.checked_config(base, {**values, **self.recognition_config(), 'enabled': False,
+                                            'retired_cleanup': False, 'recycle_unidentified': False})
         # Older databases use INTEGER PRIMARY KEY without AUTOINCREMENT. A stale
         # card must never address a new profile that reused the deleted row ID.
         return self.store.execute('''INSERT INTO organizer_profiles(id,name,settings)
@@ -3049,7 +3057,7 @@ class Organizer:
                                   lambda entry, facts: wash_scoring_facts(self.wash_facts(entry, facts)))
                    if local and lookup else None)
         scheduler = LocalScheduler(context, planner) if planner else None
-        local_writeback = bool(scheduler and native_empty_folders
+        local_writeback = bool(scheduler and (native_empty_folders or native_scan)
                                and self.native_recycle(config['archive']) and not only_paths)
         staged = None
 
@@ -3086,7 +3094,8 @@ class Organizer:
                     else:
                         index.seed(state.cursor.entries)
                     if state.missing_hints:
-                        self.note(state, f'CD2 暂未列出 {len(state.missing_hints)} 个路径，稍后定向复查', 'warning')
+                        provider = '光鸭原生' if native_scan else 'CD2'
+                        self.note(state, f'{provider} 暂未列出 {len(state.missing_hints)} 个路径，稍后定向复查', 'warning')
                 walker = (self.walk_targeted(source_reads, source, only_paths, state, failures=directory_failures, observed=True)
                           if only_paths else self.walk(source_reads, source, state, concurrency=config['scan_concurrency'],
                                                        before_listing=wait_for_discovery_capacity, index=index,
@@ -3252,16 +3261,19 @@ class Organizer:
                         and clip_kind(entry, config['source'], self.cached_duration))
                 if clip:
                     await check.wait_turn()
-                    state.check()
-                    state.index_counts['ready'] += 1
-                    moving_paths.add(entry.path)
-                    video_moves_idle.clear()
-                    await state.wait_interruptible(moves.put(ReadyMove(entry, record, None, series, asyncio.Event())))
+                    await publish(ReadyMove(entry, record, None, series, asyncio.Event()))
                     return
                 started = time.monotonic()
                 try:
                     identified = await state.wait_interruptible(
                         identify_or_pause(entry, record.get('review_action') == 'reprocess'))
+                except FinalTitleMiss as error:
+                    if (not run or not lookup or guard or record.get('review_action') or check.parallel
+                            or not self.can_recycle_unidentified(config, entry, record)):
+                        raise
+                    await check.wait_turn()
+                    await publish(ReadyMove(entry, record, None, series, asyncio.Event(), title_miss=str(error)))
+                    return
                 finally:
                     progress.identification_seconds += time.monotonic() - started
                 await check.wait_turn()
@@ -3532,7 +3544,14 @@ class Organizer:
                     batch = await self.move_candidate(context, move, view)
                 finally:
                     progress.moving_file = ''
-                if isinstance(batch, ArchiveBatch):
+                if isinstance(batch, NativeBatch):
+                    for member in batch.moves[1:]:
+                        view.take(member)
+                    for member in batch.moves:
+                        state.processed += 1
+                        self.log_result(run, member.record['id'])
+                        finish_move(member)
+                elif isinstance(batch, ArchiveBatch):
                     for member in batch.moves[1:]:
                         view.take(member)
                     await self.finish_archive_batch(context, batch, finish_move, gate)
@@ -3858,16 +3877,44 @@ class Organizer:
             mode_text = '模糊召回' if mh.get('mode') == 'fuzzy' else '精确命中'
             self.note(run, f'命中识别记忆库（{mode_text}）：「{mh["raw_alias"]}」→《{mh["title"]}》(TMDB {mh["tmdb"]}) · {entry.path}')
 
+    def can_recycle_unidentified(self, config, entry, record):
+        if record['state'] == 'waiting' and record.get('message') and record['message'] not in AI_REASONS:
+            # A previous wash conflict, receipt issue or directory hold is
+            # never converted into deletion authority by another recognition.
+            return False
+        return (config.get('recycle_unidentified') is True and config.get('guangya_native') is True
+                and config['mode'] == 'builtin' and self.directory_clear and video(entry)
+                and not self.store.rows("SELECT 1 FROM cleanup_claims WHERE file_id=?", (entry.id,))
+                and entry.path.startswith(config['source'] + '/') and not entry.read_only
+                and entry.account == config['native_account'] and entry.modified and entry.size > 0
+                and entry.optical_hash and entry.optical_hash[0] == 3
+                and fingerprint_sha1(*entry.optical_hash, entry.size)
+                and not record.get('depends_on_id') and not record.get('review_action')
+                and not self.store.rows("""SELECT 1 FROM organizer_files WHERE profile_id=:profile AND id<>:id
+                    AND file_id=:fid AND state='done'
+                    UNION ALL SELECT 1 FROM organizer_files WHERE profile_id=:profile AND id<>:id
+                    AND file_id=:fid AND state IN ('moving','planned')
+                    UNION ALL SELECT 1 FROM organizer_files WHERE profile_id=:profile AND id<>:id
+                    AND file_id=:fid AND state='uncertain' LIMIT 1""",
+                                        dict(profile=record['profile_id'], id=record['id'], fid=entry.id)))
+
     def clip_plan(self, entry, config):
         kind = clip_kind(entry, config['source'], self.cached_duration)
         owner = self.store.get('cloud_cache_owner')
         if not kind or not self.native_recycle(config['source']) or not owner:
             raise Review('非影视片段回收条件变化，请复核')
+        return self.source_recycle_plan(entry, config, f'非影视片段自动回收 · {kind}', auto_clip=kind, clip_owner=owner)
+
+    @staticmethod
+    def source_recycle_plan(entry, config, message, **reason):
         move_step = {'source': entry.path, 'destination': NATIVE_RECYCLE}
-        return {'destination': NATIVE_RECYCLE, 'manual_remove': True, 'auto_clip': kind,
-                'clip_owner': owner, 'message': f'非影视片段自动回收 · {kind}',
+        return {'destination': NATIVE_RECYCLE, 'manual_remove': True, **reason, 'message': message,
                 'settings': {k: config[k] for k in PLAN_SETTINGS}, 'retired': [move_step],
                 'steps': [{**move_step, 'mode': 'recycle', 'entry': asdict(entry), 'retire': True}]}
+
+    def unidentified_plan(self, entry, config, reason):
+        message = '最终识别失败，转入光鸭原生回收站 · ' + str(reason).removesuffix('，待确认')
+        return self.source_recycle_plan(entry, config, message, auto_unidentified=True)
 
     def defer_directory(self, record, directory, error, *, isolated=False):
         now = time.time()
@@ -3904,7 +3951,11 @@ class Organizer:
                     drive, lookup, rules, config, entry, scope, identified=identified, fresh_dirs=fresh_dirs, **options,
                 ))
 
-            if identified is None:
+            if move.title_miss:
+                if not self.can_recycle_unidentified(config, entry, record):
+                    raise Review('识别失败自动回收条件变化，保留原件')
+                plan = self.unidentified_plan(entry, config, move.title_miss)
+            elif identified is None:
                 plan = self.clip_plan(entry, config)
             else:
                 plan = await read_plan()
@@ -4056,6 +4107,10 @@ class Organizer:
                     self.record_identification_review(context.state, record, entry, error)
                     self.log_result(run, record_id)
                     continue
+                except FinalTitleMiss as error:
+                    if not run or not self.can_recycle_unidentified(config, entry, record):
+                        raise
+                    plan = self.unidentified_plan(entry, config, error)
                 if run and plan.get('reused_evidence'):
                     ev = plan['reused_evidence']
                     refs = ', '.join(f'#{rid}' for rid in ev['records'][:6])
@@ -5263,6 +5318,8 @@ class Organizer:
         owner = self.store.get('cloud_cache_owner')
         incoming = plan.get('manual_remove') or plan.get('wash_rejection')
         root = config['source' if incoming else 'archive']
+        native = drive._inner if config.get('guangya_native') else None
+        last_members = None
         if (not clear or not owner or not self.native_recycle(root) or not path.startswith(root + '/')
                 or (incoming and path != record['source'])):
             self.update(jid, message='光鸭未登录或回收路径无法核实，保留文件')
@@ -5271,7 +5328,6 @@ class Organizer:
             run.set_stage('checking_receipt' if unknown else 'applying',
                           f'正在核对光鸭原生回收{"回执" if unknown else "目标"}：{path}', basename(path))
         if not unknown:
-            native = drive._inner if config.get('guangya_native') else None
             if native:
                 # The parent can be the inbox itself, whose parent is outside
                 # the authorized tree. children() attests it before listing.
@@ -5282,8 +5338,19 @@ class Organizer:
             if not parent or not parent.directory or not parent.id or parent.read_only:
                 raise Review('无法核实光鸭父目录')
             identity = step['entry']
-            if native:
-                entries = await drive.children(parent_path, refresh=True)
+            if native and incoming:
+                # Select the single source by the persisted revision. The
+                # independent detail and *complete* final listing below must
+                # both prove that exact identity before we can claim it.
+                candidate = checkpoint_entry(identity)
+                if candidate.path != path or candidate.fingerprint != (record['file_id'], record['size'], record['modified']):
+                    raise Review('回收源件与原任务不一致，保留原件')
+                entries = [candidate]
+            elif native:
+                # Selection only. The landing list can never authorize a deletion.
+                entries = (fresh_dirs or {}).get(parent_path)
+                if entries is None:
+                    entries = await drive.children(parent_path, refresh=True)
             else:
                 wanted = await self.recycle_page_hints(batch, plan, identity, parent_path, fresh_dirs)
                 try:
@@ -5338,7 +5405,9 @@ class Organizer:
             if native:
                 if plan.get('wash_rejection'):
                     folder = plan['wash_basis']['folder']
-                    residents = await drive.children(folder, refresh=True)
+                    residents = (fresh_dirs or {}).get(folder)
+                    if residents is None:
+                        residents = await drive.children(folder, refresh=True)
                     self.verify_duplicate(plan, residents, current)
                     keep = [plan['duplicate_copy']] if plan.get('duplicate_copy') else plan.get('native_residents')
                     if not keep:
@@ -5350,7 +5419,8 @@ class Organizer:
                                 or same_trusted_sha1(resident, expected) is not True):
                             raise Review('归档保留版本已变化，保留原件')
                         retained.append(resident)
-                files = await native.verify_recycle(parent, targets, retained)
+                files, last_members = await native.verify_recycle(
+                    parent, targets, retained, companions=entries if not incoming and len(targets) > 1 else None)
             items = []
             for entry in targets + ([] if incoming else [replacement]):
                 item = self.native_video(files, entry)
@@ -5392,6 +5462,10 @@ class Organizer:
             step.update(clear_id=uuid.uuid4().hex, owner=owner)
 
             def stage_recycle():
+                if plan.get('auto_unidentified') and (
+                        not native or not incoming or len(items) != 1
+                        or not self.can_recycle_unidentified(self.config(record['profile_id']), current, record)):
+                    raise Review('识别失败自动回收授权或源件状态已变化，保留原件')
                 if native:
                     native.check(path)
                     if (not latest.get('guangya_native') or latest.get('native_account') != native.account
@@ -5498,12 +5572,23 @@ class Organizer:
             self.note(run, f'已移入光鸭原生回收站：{path}')
         if reused:
             return True
+        if native:
+            # Invalidate both views. A subsequent rename rechecks its target
+            # itself. Only an inbox suspected to be empty needs a cleanup job.
+            native.invalidate(parent_path, path)
+            drive._invalidate(parent_path, path)
+            if incoming and last_members is not False and parent_path != native.source.path:
+                try:
+                    folder = await native.source_folder(parent_path)
+                    if last_members or await clear.native_empty_page(native, folder):
+                        self.queue_native_empty(run, record['scope'], native, folder)
+                except DriveError:
+                    if run:
+                        self.note(run, f'光鸭已回收，父目录刷新失败：{parent_path}', 'warning')
+            return True
         with cd2_read_lane('receipt'):
             try:
-                remaining = await drive.children(parent_path, refresh=True)
-                if incoming and config.get('guangya_native') and not remaining:
-                    view = drive._inner
-                    self.queue_native_empty(run, record['scope'], view, view.branches.get(dirname(parent_path), {}).get(parent_path))
+                await drive.children(parent_path, refresh=True)
             except DriveError:
                 if run:
                     self.note(run, f'光鸭已回收，父目录刷新失败：{parent_path}', 'warning')
@@ -5544,7 +5629,7 @@ class Organizer:
             guard = gate.enter(recycle=recycle_hint(batch.first)) if gate else self.operation_lock
             async with (nullcontext(owner) if owner else guard) as acquired:
                 ticket = acquired if gate else None
-                fresh_dirs = NativePlanReads() if prepare and config.get('guangya_native') else {}
+                fresh_dirs = NativePlanReads(batch, ticket) if prepare and config.get('guangya_native') else {}
                 # Read the archive for a new decision and its first write under the same lock.
                 if prepare is not None:
                     holds = run.archive_holds if run and config['organizer_strategy'] == 'local_index' else None
@@ -5585,15 +5670,18 @@ class Organizer:
                         context = ScanContext(native, drive, native.source, lookup, None, config,
                                               record['scope'], run or ScanRun(0, profile_id))
                         result = dict(record)
-                        departure = await execute_archive(self, context, result, plan, fresh_dirs)
-                        if result['state'] == 'done':
-                            if departure and not departure.entries:
-                                self.queue_native_empty(run, record['scope'], native, departure.parent)
-                            self.remember_archive(plan, config)
-                            if lookup and plan.get('tmdb'):
-                                lookup.record_confirmed_evidence(series_directory(record['source'], config['source']),
-                                    jid, record['source'], plan.get('kind') or 'movie', plan['tmdb'], plan['destination'])
-                        return ApplyResult()
+                        departure, results, completed = await execute_archive(self, context, result, plan, fresh_dirs)
+                        if departure and not departure.entries and all(r['state'] == 'done' for r, _ in results):
+                            self.queue_native_empty(run, record['scope'], native, departure.parent)
+                        for member, decision in results:
+                            if member['state'] != 'done':
+                                continue
+                            self.remember_archive(decision, config)
+                            if lookup and decision.get('tmdb'):
+                                lookup.record_confirmed_evidence(series_directory(member['source'], config['source']),
+                                    member['id'], member['source'], decision.get('kind') or 'movie',
+                                    decision['tmdb'], decision['destination'])
+                        return ApplyResult(batch=completed)
                     if (plan.get('native_archive') or plan.get('native_recovery')
                             or plan.get('native_retirement') != native.policy['seal']):
                         raise IncompleteDirectory('原生淘汰计划与当前账号或目录不符，保留原件')
@@ -5611,7 +5699,8 @@ class Organizer:
                 incoming_retirement = rejection or manual_remove
                 cursor = record['cursor']
                 unsubmitted = record['state'] == 'planned' and not cursor
-                if (any(plan['settings'][k] != config[k] for k in PLAN_SETTINGS)
+                if ((unsubmitted and plan.get('auto_unidentified') and not config.get('recycle_unidentified'))
+                        or any(plan['settings'][k] != config[k] for k in PLAN_SETTINGS)
                         or (unsubmitted and not self.current_wash_rule(config, plan))):
                     if unsubmitted:
                         if run and not manual_remove:
@@ -6025,7 +6114,7 @@ class Organizer:
             return ApplyResult(may_be_empty=latest_src_entries is None or
                                all(is_subtitle(item) for item in latest_src_entries))
         except Review as error:
-            if record.get('review_action') == 'remove' and self.store.rows(
+            if (record.get('review_action') == 'remove' or saved_object(record.get('plan')).get('auto_unidentified')) and self.store.rows(
                 "SELECT 1 FROM organizer_files WHERE id=? AND state='planned' AND cursor=0", (jid,)
             ):
                 self.update(jid, state='review', plan='', destination='', message=str(error))

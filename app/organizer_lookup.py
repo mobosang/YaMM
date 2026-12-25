@@ -141,6 +141,14 @@ class NoTitleMatch(Review):
     """TMDB returned no matching title after a completed search."""
 
 
+class EmptyTitleSearch(NoTitleMatch):
+    """Every title query completed and returned an explicit empty results list."""
+
+
+class MissingTitle(Review):
+    """The source and directory names contain no title."""
+
+
 class TMDBUnavailable(LookupError):
     """A TMDB connection failed or timed out."""
 
@@ -151,6 +159,16 @@ class TMDBHTTPTimeout(TMDBUnavailable):
 
 class UnconfirmedTitle(Review):
     """The model already abstained. Never start another round for this file."""
+
+
+@dataclass
+class TitleSearchEvidence:
+    """Only a clean reply to this file can support a final miss, never a cached or degraded reply."""
+    complete: bool = False
+
+
+class FinalTitleMiss(UnconfirmedTitle):
+    """The final title lookup completed without a candidate."""
 
 
 def restored_titles(data):
@@ -549,13 +567,15 @@ class TMDB:
             raise Review('标注的 TMDB 编号无法唯一核实媒体类型')
 
         if not query_keys:
-            raise Review('文件名和目录未提供明确的作品名')
+            raise MissingTitle('文件名和目录未提供明确的作品名')
 
         scored = {}
         candidate_items = {}
         fuzzy_items = {}
+        empty_results = None
 
         async def search_and_score(use_year):
+            nonlocal empty_results
             for kind in kinds:
                 year_field = 'year' if kind == 'movie' else 'first_air_date_year'
                 args = {year_field: clues.year} if (use_year and clues.year is not None) else {}
@@ -566,6 +586,9 @@ class TMDB:
                     langs = ('zh-CN', 'en-US') if (is_latin_only and enable_en_fallback) else ('zh-CN',)
                     for lang in langs:
                         data = await self.request('/search/' + kind, filename, language=lang, query=query, **args)
+                        empty_results = (empty_results is not False and isinstance(data, dict)
+                                         and data.get('results') == [] and data.get('total_results', 0) == 0
+                                         and data.get('success') is not False and 'status_code' not in data)
                         if not data:
                             continue
                         before_hits = len(scored)
@@ -616,7 +639,8 @@ class TMDB:
                 picked = await self.ai_disambiguate(filename, clues, top, context)
                 if picked is not None:
                     return picked
-            raise NoTitleMatch('TMDB 暂无唯一的同名同年匹配' if clues.year else 'TMDB 暂无唯一的同名匹配')
+            miss = EmptyTitleSearch if empty_results else NoTitleMatch
+            raise miss('TMDB 暂无唯一的同名同年匹配' if clues.year else 'TMDB 暂无唯一的同名匹配')
         ranked = sorted(scored.items(), key=lambda pair: pair[1], reverse=True)
         if len(ranked) == 1 or ranked[0][1] - ranked[1][1] >= 30:
             return ranked[0][0]
@@ -1035,7 +1059,7 @@ class TMDB:
                                              context=context, initial=True)
             except (UnconfirmedTitle, AIUnavailable):
                 raise
-            except Review:
+            except Review as initial_miss:
                 if clues.tmdb:
                     raise
                 # 1. Before calling AI, try reusing unanimous confirmed sibling TV TMDB ID in the same show folder.
@@ -1084,6 +1108,8 @@ class TMDB:
                             memory_hit = recalled
                 # 3. Same-scan folder-level AI decode cache (prevents 01..05.mkv in same folder from repeating AI).
                 if reused_evidence is None and memory_hit is None:
+                    no_candidate = not edition and isinstance(initial_miss, (EmptyTitleSearch, MissingTitle))
+                    title_evidence = TitleSearchEvidence()
                     if not self.has_ai():
                         raise
                     # Captions may differ. Reuse only a TMDB-verified identity, never
@@ -1101,7 +1127,13 @@ class TMDB:
                         reused_folder = True
                         suggested = self.ai_folder_cache[ai_cache_key]
                     else:
-                        suggested = await self.ai(file.name, parent, ancestor, '补全片名线索', context=context())
+                        try:
+                            suggested = await self.ai(file.name, parent, ancestor, '补全片名线索',
+                                                      context=context(), evidence=title_evidence)
+                        except UnconfirmedTitle as error:
+                            if no_candidate and title_evidence.complete:
+                                raise FinalTitleMiss(str(error)) from error
+                            raise
                         used_ai = True
                         if (numbered is not None or pack) and (suggested.kind != 'tv'
                                 or (suggested.episodes and suggested.episodes != clues.episodes)
@@ -1129,6 +1161,8 @@ class TMDB:
                     except NoTitleMatch as error:
                         if ai_cache_key is not None and stem.isdigit() and used_ai:
                             self.ai_folder_misses[ai_cache_key] = str(error)
+                        if title_evidence.complete and no_candidate and isinstance(error, EmptyTitleSearch):
+                            raise FinalTitleMiss(str(error)) from error
                         raise
 
         matched_fid = fid
@@ -1232,7 +1266,7 @@ class TMDB:
             self.ai_folder_cache[ai_cache_key] = replace(clues, kind=kind, tmdb=matched_fid, season=None, episodes=())
         return clues, media
 
-    async def _ask_ai(self, providers, operation, prompt, payload, parse, *, disambiguate=False):
+    async def _ask_ai(self, providers, operation, prompt, payload, parse, *, disambiguate=False, evidence=None):
         filename = payload['filename']
         group = series_key(filename, payload)
         # Do not re-submit the same title question after an explicit abstention.
@@ -1314,7 +1348,8 @@ class TMDB:
                     result.response_detail = _truncate_detail(
                         {'content': answer, 'reasoning': reasoning} if reasoning else answer
                     )
-                    parsed = parse(_parse_ai_json(answer))
+                    document = _parse_ai_json(answer)
+                    parsed = parse(document)
                 except (AttributeError, IndexError, KeyError, TypeError, ValueError):
                     result.state = 'invalid_response'
                     if not result.response_detail:
@@ -1325,6 +1360,16 @@ class TMDB:
                 result.state = 'success' if parsed is not None else 'no_result'
                 if parsed is None and question:
                     self.ai_abstentions.add(question)
+                if evidence is not None:
+                    # A fallback may identify a movie, but a miss after a provider
+                    # failure, refusal or incomplete reply cannot authorize removal.
+                    evidence.complete = (not unavailable and not last_error
+                                         and choice.get('finish_reason') in (None, 'stop')
+                                         and not msg.get('refusal') and 'error' not in document
+                                         and document.get('candidates') in (None, [])
+                                         and isinstance(document.get('title'), str)
+                                         and isinstance(document.get('en_title', ''), str)
+                                         and (parsed is not None or not document.get('en_title')))
                 return parsed
         if unavailable:
             # Persist the longest deadline so a restart cannot bypass Retry-After.
@@ -1341,21 +1386,25 @@ class TMDB:
         title, alternatives, uncertain = restored_titles(data)
         kind = data['media_type']
         en_title = (data.get('en_title') or '').strip() if isinstance(data.get('en_title'), str) else ''
-        year, season, episodes = data.get('year'), data.get('season'), data.get('episodes') or []
-        if not title and data.get('title') == '' and not alternatives:
-            return None
-        if (not title or len(title) > 255 or len(en_title) > 255 or kind not in ('movie', 'tv')
+        year, season, episodes = data.get('year'), data.get('season'), data.get('episodes')
+        if episodes is None:
+            episodes = []
+        if (len(title) > 255 or len(en_title) > 255 or kind not in ('movie', 'tv')
                 or not isinstance(episodes, list)
                 or (year is not None and (type(year) is not int or not 1888 <= year <= 2049))
                 or (season is not None and (type(season) is not int or not 0 <= season <= 999))
                 or any(type(ep) is not int or not 1 <= ep <= 9999 for ep in episodes)
                 or (episodes and episodes != list(range(episodes[0], episodes[-1]+1)))):
             raise ValueError
+        if not title:
+            if data.get('title') == '' and not alternatives:
+                return None
+            raise ValueError
         if kind == 'tv' and episodes and season is None:
             season = 1
         return Clues(title, year, kind, None, season, tuple(episodes), en_title, alternatives, uncertain)
 
-    async def ai(self, filename, parent, ancestor, operation='文件名辅助识别', *, context=None):
+    async def ai(self, filename, parent, ancestor, operation='文件名辅助识别', *, context=None, evidence=None):
         providers = self.ai_providers()
         if not providers:
             raise Review('尚未配置可用的 AI 识别服务')
@@ -1363,7 +1412,7 @@ class TMDB:
         payload = {'filename': filename, 'directory': parent, 'parent': ancestor}
         if context:
             payload.update(context)
-        result = await self._ask_ai(providers, operation, prompt, payload, self._parse_restoration)
+        result = await self._ask_ai(providers, operation, prompt, payload, self._parse_restoration, evidence=evidence)
         if result is None:
             raise UnconfirmedTitle('AI 未提供可核实的片名，待确认')
         return result

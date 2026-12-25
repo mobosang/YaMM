@@ -315,6 +315,9 @@ class Store(NameMemory):
         self.db.execute('''CREATE INDEX IF NOT EXISTS organizer_call_strm_plan
             ON organizer_lookup_calls(strm_plan_id,id DESC) WHERE strm_plan_id IS NOT NULL''')
         self.db.execute('CREATE INDEX IF NOT EXISTS directory_clears_retirement ON directory_clears(retirement_run_id)')
+        self.db.execute("""CREATE INDEX IF NOT EXISTS directory_empty_pending
+            ON directory_clears(organizer_run_id,created) WHERE state='organizer_empty'""")
+        self.db.execute('CREATE INDEX IF NOT EXISTS directory_part_ids ON directory_clear_parts(ids)')
         self.db.execute('CREATE INDEX IF NOT EXISTS organizer_profile_history ON organizer_files(profile_id,updated DESC,id DESC)')
         self.db.execute('CREATE INDEX IF NOT EXISTS organizer_profile_file ON organizer_files(profile_id,source,file_id)')
         self.db.execute('CREATE INDEX IF NOT EXISTS organizer_profile_state_source ON organizer_files(profile_id,state,source)')
