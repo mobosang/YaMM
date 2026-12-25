@@ -166,6 +166,19 @@ test('Native Guangya is opt-in and exposes archive handoff and safe recycle sema
   assert.match(strm, /监听整理入库/);
 });
 
+test('Organizer shows independent native rates, peaks and wait time', () => {
+  const src = readSrc('pages/OrganizerPage.tsx');
+  assert.doesNotMatch(src, /光鸭共享 5 QPS|与 CD2 共享总额度/);
+  assert.match(src, /!progress\.failed && pipeline\?\.native_rates/);
+  for (const metric of ['qps', 'limit', 'target', 'peak', 'calls', 'endpoint_ms', 'retry_in']) {
+    assert.ok(src.includes('rate.' + metric));
+  }
+  for (const [api, label] of Object.entries({
+    get_file_list: '列目录', get_task_status: '查任务状态', get_file_detail: '查详情',
+    create_dir: '建目录', move_file: '移动', rename: '改名', get_res_download_url: '取链',
+  })) assert.ok(src.includes(`["${api}", "${label}"]`));
+});
+
 test('Organizer exposes independent event, entry polling and full-scan controls and shows their status', () => {
   const src = readSrc('pages/OrganizerPage.tsx');
   const form = readSrc('components/OrganizerTriggerSettings.tsx');
@@ -377,7 +390,7 @@ test('OrganizerPage saves the shared CD2 request rate and displays a non-blockin
   const src = readSrc('pages/OrganizerPage.tsx');
   const save = src.slice(src.indexOf('const saveSettings'), src.indexOf('const saveTmdbOnly'));
   assert.match(src, /CD2 请求并发数/);
-  assert.match(src, /CD2 和原生 API 发往光鸭的请求合计每秒最多 5 次/);
+  assert.match(src, /光鸭原生 API 单独限速/);
   assert.match(src, /保存时将按 5 QPS 生效/);
   assert.match(src, /cd2_request_qps:\s*s\.cd2_request_qps\s*\?\?\s*2/);
   assert.match(src, /requestQps\s*=\s*Number\(form\.cd2_request_qps\)/);

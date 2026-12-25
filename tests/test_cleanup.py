@@ -355,11 +355,11 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(CloudError):
             await self.cloud.delete_cleanup_folder('owned')
 
-    async def test_native_delete_checks_owner_after_waiting_for_the_shared_clock(self):
+    async def test_native_delete_checks_owner_on_admission(self):
         self.store.set('cloud_cache_owner', 'old')
         self.cloud.token = AsyncMock(return_value='token')
         self.cloud._raw = AsyncMock()
-        with patch('app.cloud.wait_guangya_send', side_effect=lambda _: self.store.set('cloud_cache_owner', 'new')):
+        with patch('app.cloud._yield_to_playback', side_effect=lambda: self.store.set('cloud_cache_owner', 'new')):
             with self.assertRaisesRegex(CloudError, '账号已切换'):
                 await self.cloud.delete_cleanup_targets(['16'], expected_owner='old')
         self.cloud._raw.assert_not_awaited()
@@ -379,7 +379,7 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         limits = {API+'/file/get_file_list': 5, API+'/get_task_status': 5, DOWNLOAD_API: 2,
                   **{API+'/file/'+op: 2 for op in ('get_file_detail', 'create_dir', 'move_file', 'rename')}}
         with patch('app.cloud.time', SimpleNamespace(monotonic=lambda: clock)), \
-                patch('app.cloud.asyncio.sleep', advance), patch('app.cloud.wait_guangya_send') as gate:
+                patch('app.cloud.asyncio.sleep', advance):
             for url, limit in limits.items():
                 with self.subTest(url=url):
                     sent.clear()
@@ -387,14 +387,44 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
                     for i in range(limit+1):
                         await self.cloud.raw(url, {}, probe=i == 1)
                         clock += .0625
-                    self.assertEqual(sent, [start+.0625*i for i in range(limit)] + [start+1])
+                    self.assertEqual(len(sent), limit+1)
+                    for i, stamp in enumerate(sent):
+                        self.assertAlmostEqual(stamp, start+i/(.9*limit))
+                    rate = self.cloud.native_rates()[url.rsplit('/', 1)[1]]
+                    self.assertEqual(rate['peak'], limit)
+                    self.assertEqual(rate['target'], .9*limit)
+                    self.assertEqual(rate['endpoint_ms'], round((1/.9 - limit*.0625)*1000))
             start = clock
             for _ in range(5):
                 await self.cloud.raw(API+'/restore_share', {})
             self.assertEqual(clock, start)
-            self.assertEqual(gate.await_count, sum(limits.values()) + len(limits) + 5)
+            self.assertIsNone(self.cloud.native_rates()['restore_share']['limit'])
+            self.assertEqual(self.cloud.native_rates()['restore_share']['calls'], 5)
 
-    async def test_concurrent_native_starts_share_real_clock_with_cd2(self):
+    async def test_native_rate_display_uses_independent_rolling_limits_without_sending(self):
+        from app.cloud import NATIVE_QPS
+        self.cloud._raw = AsyncMock(return_value={})
+        clock = 20.
+        with patch('app.cloud.time', SimpleNamespace(monotonic=lambda: clock)):
+            for url in NATIVE_QPS:
+                await self.cloud.raw(url, {})
+            rates = self.cloud.native_rates()
+            self.assertEqual({k: v['limit'] for k, v in rates.items()}, dict(
+                get_file_list=5, get_task_status=5, get_file_detail=2, create_dir=2,
+                move_file=2, rename=2, get_res_download_url=2))
+            self.assertTrue(all(v['qps'] == 1 for v in rates.values()))
+            clock += .6
+            await self.cloud.raw(DOWNLOAD_API, {})
+            self.assertEqual(self.cloud.native_rates()['get_res_download_url']['qps'], 2)
+            clock += .4
+            current = self.cloud.native_rates()
+            self.assertEqual(current['get_res_download_url']['qps'], 1)
+            self.assertEqual(sum(v['qps'] for v in current.values()), 1)
+            self.assertEqual(self.cloud._raw.await_count, 8)
+            clock += 60
+            self.assertFalse(any(v['calls'] or v['peak'] for v in self.cloud.native_rates().values()))
+
+    async def test_concurrent_native_starts_have_independent_budgets(self):
         from app.cd2 import wait_guangya_send
         from app.cloud import NATIVE_QPS
         from scripts.benchmark_organizer_local import rolling_peak
@@ -408,15 +438,16 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
             starts.append(('other', time.monotonic()))
 
         self.cloud._raw = send
+        await asyncio.gather(*(self.cloud.raw(url, {}, probe=i % 2 == 1)
+                               for url, limit in NATIVE_QPS.items() for i in range(limit + 1)), other())
         for url, limit in NATIVE_QPS.items():
-            await asyncio.gather(*(self.cloud.raw(url, {}, probe=i % 2 == 1) for i in range(limit + 1)),
-                                 other())
             times = [t for endpoint, t in starts if endpoint == url]
             self.assertEqual(len(times), limit + 1)
             self.assertLessEqual(rolling_peak(times), limit)
-        self.assertLessEqual(rolling_peak([t for _, t in starts]), 5)
+            self.assertTrue(all(b-a >= 1/(limit*.9)-.002 for a, b in zip(times, times[1:])))
+        self.assertGreater(rolling_peak([t for _, t in starts]), 5)
 
-    async def test_player_can_overtake_page_already_waiting_on_shared_api_clock(self):
+    async def test_player_can_overtake_queued_page_despite_cd2_load(self):
         from app.cd2 import wait_guangya_send
         starts = []
 
@@ -460,11 +491,11 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
                 await release.wait()
 
         self.cloud._raw = send
-        with patch('app.cloud.wait_guangya_send'):
+        with patch('app.cloud._yield_to_playback'):
             slow = asyncio.create_task(self.cloud.raw(url, 'slow'))
             await asyncio.wait_for(started.wait(), 1)
             self.assertTrue(self.cloud.busy())
-            await asyncio.wait_for(self.cloud.raw(url, 'second'), .5)
+            await asyncio.wait_for(self.cloud.raw(url, 'second'), 1)
             pending = asyncio.create_task(self.cloud.raw(url, 'third'))
             await asyncio.sleep(0)
             await asyncio.wait_for(self.cloud.raw(DOWNLOAD_API, 'play'), .5)
@@ -480,7 +511,7 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         async def send(url, label, token):
             sent.append((label, time.monotonic()))
         self.cloud._raw = send
-        with patch('app.cloud.wait_guangya_send'):
+        with patch('app.cloud._yield_to_playback'):
             await self.cloud.raw(DOWNLOAD_API, 'pre', prefetch=True)
             async with self.cloud.request_lock:
                 pending = [asyncio.create_task(self.cloud.raw(DOWNLOAD_API, i, probe=i == 0)) for i in range(4)]
@@ -498,10 +529,10 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         async def send(url, label, token):
             nonlocal clock
             sent.append((label, clock))
-            clock += .25
+            clock += .5
 
         self.cloud._raw = send
-        with patch('app.cloud.time', SimpleNamespace(monotonic=lambda: clock)), patch('app.cloud.wait_guangya_send'):
+        with patch('app.cloud.time', SimpleNamespace(monotonic=lambda: clock)):
             await self.cloud.raw('background', 'first')
             async with self.cloud.request_lock:
                 waiting = [asyncio.create_task(self.cloud.raw('background', 'b1'))]
@@ -511,7 +542,7 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0)
             await asyncio.wait_for(asyncio.gather(*waiting), 2)
         self.assertEqual([k for k, _ in sent], ['first','r1','p1','b1','r2','p2','b2','p3'])
-        self.assertEqual([at for _, at in sent], [100 + .25*i for i in range(8)])
+        self.assertEqual([at for _, at in sent], [100 + .5*i for i in range(8)])
 
     async def test_cancel_pacing_and_queued_playback_release_the_next_turn(self):
         timed = asyncio.Event()
@@ -522,7 +553,7 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         async def delay(seconds):
             nonlocal clock
             sleeps.append(seconds)
-            if len(sleeps) == 1:
+            if len(sleeps) <= 2:
                 timed.set()
                 await asyncio.Event().wait()
             clock += seconds
@@ -540,15 +571,20 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(first, signing, return_exceptions=True)
             self.assertEqual(await asyncio.wait_for(last, 2), 'ok')
         self.cloud._raw.assert_awaited_once_with('next', {}, '')
-        self.assertEqual(sleeps, [60, 60])
+        self.assertEqual(sleeps, [60, 60, 60])
+        self.assertFalse(self.cloud.busy())
         self.assertFalse(self.cloud.request_lock.locked())
 
-    async def test_rate_limit_starts_global_cooldown_without_retry(self):
+    async def test_rate_limit_only_cools_the_affected_endpoint_without_retry(self):
         self.cloud.http.post = AsyncMock(return_value=httpx.Response(429, headers={'Retry-After': '120'}))
         with patch('app.cloud.time', SimpleNamespace(monotonic=lambda: 100)):
             with self.assertRaises(CloudError):
                 await self.cloud.raw(API+'/file/get_file_list', {})
-        self.assertEqual(self.cloud.next_request_at, 220)
+            self.assertEqual(self.cloud.native_rates()['get_file_list']['retry_in'], 120)
+            self.assertEqual(self.cloud.signing_ready_at, 0)
+            self.cloud._raw = AsyncMock(return_value={})
+            await self.cloud.raw(DOWNLOAD_API, {})
+            self.cloud._raw.assert_awaited_once()
         self.cloud.http.post.assert_awaited_once()
 
     async def test_history_preview_is_read_only_candidates_not_authority(self):

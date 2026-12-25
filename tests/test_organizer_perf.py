@@ -479,7 +479,8 @@ class OrganizerPerformanceTests(unittest.IsolatedAsyncioTestCase):
         try:
             await asyncio.wait_for(moving[first].wait(), 2)
             pipeline = await asyncio.wait_for(wait_for_series(), 2)
-            self.assertEqual(pipeline['check_capacity'], 64)
+            self.assertEqual(pipeline['check_capacity'], 128)
+            self.assertEqual(pipeline['move_capacity'], 128)
             self.assertEqual(pipeline['checking_file'], basename(untagged))
             self.assertEqual(identified, order[:3])
             self.assertEqual(pipeline['waiting_move'], 2)

@@ -2,6 +2,7 @@
 import asyncio
 from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
+from inspect import isawaitable
 from posixpath import dirname, splitext
 
 from .cd2 import DirectoryTooLarge, DriveError, Entry, IncompleteDirectory, cd2_read_lane
@@ -79,18 +80,23 @@ class _Listing:
     readers: int = 0
 
 
+EARLY_FOLDERS = 10
+
+
 class DirectoryReads:
     """Share only overlapping reads of the same directory in one scan."""
 
-    def __init__(self, drive):
+    def __init__(self, drive, *, progressive=False):
         self.drive = drive
+        self.progressive = progressive
         self.pending = {}
 
-    async def children(self, path, refresh=False):
+    async def children(self, path, refresh=False, *, on_partial=None):
         key = (path, refresh)
         listing = self.pending.get(key)
         if listing is None or listing.task.done():
-            listing = _Listing(asyncio.create_task(self.drive.children(path, refresh=refresh)))
+            options = {'on_partial': on_partial} if on_partial else {}
+            listing = _Listing(asyncio.create_task(self.drive.children(path, refresh=refresh, **options)))
             self.pending[key] = listing
         listing.readers += 1
         try:
@@ -147,22 +153,41 @@ async def walk(drive, root, run=None, concurrency=1, *, before_listing=None, on_
     if run:
         run.cursor = cursor
 
-    # Concurrent prefetch with strictly deterministic DFS yield order (identical to serial walk)
-    # so wash/max_versions decisions never depend on CD2 response timing.
+    # CD2 retains serial DFS order. Native discovery can descend before the
+    # parent's last page. Only complete listings can emit files or mark empty.
     stop_task = asyncio.create_task(run.stop.wait()) if run else None
     tasks = {}  # path -> asyncio.Task
+    progressive = getattr(drive, 'progressive', False) is True and index is not None and limit > 1
+    hints = {}
+    parents = set()
     deferred = []
     current_task = None
 
-    async def _fetch_dir(directory):
+    async def _fetch_dir(directory, signal):
         if before_listing is not None:
             await before_listing()
         if rechecks and rechecks.yield_to_transfer(directory, cursor.pending_directory_ids.get(directory)):
             return None
         previous, force_listing = index.previous(directory) if index else (None, False)
         refresh = force_listing or directory == root.path or (run is not None and run.batch is not None)
+        def early(page):
+            folders = [e for e in page if e.directory and not e.name.startswith('.')
+                       and e.id not in cursor.visited][:EARLY_FOLDERS]
+            if folders:
+                signal.set_result(folders)
+            return folders
+
         with cd2_read_lane('directory', borrow_idle=True):
-            return await drive.children(directory, refresh=refresh), previous, force_listing
+            options = {'on_partial': early} if signal else {}
+            try:
+                entries = await drive.children(directory, refresh=refresh, **options)
+            except IncompleteDirectory:
+                if not signal or not signal.done():
+                    raise
+                # The tree can change during pagination. Restart from page
+                # zero once, never stitch a new total onto an old prefix.
+                entries = await drive.children(directory, refresh=True)
+            return entries, previous, force_listing
 
     def _schedule_prefetch():
         # Prefetch from the top of the DFS stack (end of pending list) up to concurrency limit.
@@ -170,7 +195,10 @@ async def walk(drive, root, run=None, concurrency=1, *, before_listing=None, on_
             if len(tasks) >= limit:
                 break
             if directory not in tasks:
-                tasks[directory] = asyncio.create_task(_fetch_dir(directory))
+                signal = None
+                if progressive and len(parents) < limit - 1:
+                    signal = hints[directory] = asyncio.get_running_loop().create_future()
+                tasks[directory] = asyncio.create_task(_fetch_dir(directory, signal))
 
     try:
         while cursor.pending or cursor.offset < len(cursor.entries):
@@ -182,15 +210,36 @@ async def walk(drive, root, run=None, concurrency=1, *, before_listing=None, on_
                     run.progress.current_directory = directory
                     run.progress.directory_lane = 'directory'
                 if directory not in tasks and len(tasks) >= limit:
-                    speculative = tasks.pop(next(iter(tasks)))
+                    victim = next(path for path in reversed(tasks) if path not in parents)
+                    speculative = tasks.pop(victim)
+                    hints.pop(victim, None)
                     speculative.cancel()
                     await asyncio.gather(speculative, return_exceptions=True)
                 _schedule_prefetch()
                 current_task = tasks.pop(directory)
-                if stop_task is not None:
-                    done, _ = await asyncio.wait({current_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+                signal = hints.pop(directory, None)
+                parents.discard(directory)
+                if stop_task is not None or signal:
+                    waiting = {t for t in (current_task, stop_task, signal) if t is not None}
+                    done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
                     if stop_task in done:
                         raise ScanStopped
+                    if signal in done and len(parents) < limit - 1 and (
+                            not current_task.done() or not current_task.exception()):
+                        folders = [e for e in signal.result() if e.id not in cursor.visited]
+                        if folders:
+                            # Keep the parent on the checkpoint stack until its
+                            # full inventory is consumed. IDs suppress a second
+                            # traversal when its first page is encountered again.
+                            index.seed(folders)
+                            for e in reversed(folders):
+                                cursor.visited.add(e.id)
+                                cursor.pending.append(e.path)
+                                cursor.pending_directory_ids[e.path] = e.id
+                            parents.add(directory)
+                            tasks[directory] = current_task
+                            current_task = None
+                            continue
                 try:
                     result = await current_task
                     if result is None:
@@ -250,7 +299,9 @@ async def walk(drive, root, run=None, concurrency=1, *, before_listing=None, on_
                     observation = replace(index.observe(directory, entries, previous, force_listing), listing=entries)
                     cursor.ambiguous = observation.ambiguous
                 if not hidden and not entries and on_empty is not None and directory != root.path:
-                    on_empty(directory, cursor.pending_directory_ids.get(directory))
+                    result = on_empty(directory, cursor.pending_directory_ids.get(directory))
+                    if isawaitable(result):
+                        await result
                 cursor.entries = entries
                 cursor.pending.pop()
                 cursor.pending_directory_ids.pop(directory, None)

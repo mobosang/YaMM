@@ -5,7 +5,7 @@ import time
 import uuid
 from posixpath import basename, dirname
 
-from .cd2 import cd2_read_lane
+from .cd2 import Entry, cd2_read_lane
 from .cloud import TaskFailed
 from .cleanup import file_spec
 from .organizer_native import NativePages
@@ -224,7 +224,8 @@ class DirectoryClear:
         self.cloud.history_cache.clear()
         return True
 
-    def queue_organizer_empty(self, run_id, path, folder_id, source, scope, cd2_url, *, after_organizing=False, residue=None):
+    def queue_organizer_empty(self, run_id, path, folder_id, source, scope, cd2_url, *,
+                              after_organizing=False, residue=None, native=False):
         owner = self.store.get('cloud_cache_owner')
         mount = self.store.guangya_mount()
         if not owner or not folder_id or not path.startswith(source.path + '/') or not source.path.startswith(mount + '/'):
@@ -242,6 +243,8 @@ class DirectoryClear:
             token = uuid.uuid4().hex
             item = {'id': folder_id, 'path': path, 'source': source.path, 'source_id': source.id,
                     'scope': scope, 'cd2_url': cd2_url, 'owner': owner, 'after_organizing': after_organizing}
+            if native:
+                item['native_account'] = source.account
             if residue:
                 item['residue'] = sorted(residue)
             # Older workers ignore this state, including after rolling back the container.
@@ -259,7 +262,10 @@ class DirectoryClear:
         source = item['source']
         mount = self.store.guangya_mount()
         if (config['enabled'] and config['mode'] != 'external'
-                and config['source'] == source and config['cd2_url'] == item['cd2_url']
+                and config['source'] == source
+                and bool(config.get('guangya_native')) == ('native_account' in item)
+                and (config.get('native_account') == item['native_account'] if 'native_account' in item
+                     else config['cd2_url'] == item['cd2_url'])
                 and source.startswith(mount + '/') and item['path'].startswith(source + '/')
                 and dirname(item['path'][len(mount):]) == job['parent_name']
                 and item['owner'] == self.store.get('cloud_cache_owner')):
@@ -313,6 +319,9 @@ class DirectoryClear:
         if occupied():
             self.stop(token, 'blocked', '原目录仍被待处理任务使用')
             return
+        if 'native_account' in item:
+            await self._native_empty(organizer, config, job, item)
+            return
         folders = {}
         try:
             parent = await cloud_folder_at(self.cloud, job['parent_name'], folders)
@@ -353,6 +362,79 @@ class DirectoryClear:
             if not await self.submit_part(job, job['part'], [folder_id], organizer_owner=item['owner']):
                 self.finish_organizer_empty(organizer, job, item, 'uncertain', '原生回收提交结果不明，请核对回收站')
 
+    async def _native_empty(self, organizer, config, job, item):
+        """A confirmed departure queues a candidate, never permission to recycle."""
+        from .organizer import organizer_scope
+        from .organizer_guangya import NativeDrive
+        from .organizer_recovery import named
+
+        path, token = item['path'], job['id']
+        def eligible():
+            return (self.organizer_empty_config(organizer, job, item)
+                    and not organizer.is_transfer_destination(path) and not organizer.active_deletion(path + '/_')
+                    and not organizer.has_unfinished_files(item['scope'], path)
+                    and self.store.rows(f"""SELECT 1 FROM organizer_runs r JOIN directory_clears c
+                        ON c.organizer_run_id=r.id WHERE c.id=? AND c.state='organizer_empty'
+                        AND {_EMPTY_SCAN_CAN_SUBMIT}""", (token,)))
+
+        def verify():
+            view.check()
+            if time.monotonic() - verified_at >= 10:
+                raise ValueError('空目录复核已过期，保留原目录')
+            if not eligible():
+                raise ValueError('目录仍被占用或整理已暂停')
+
+        try:
+            view = NativeDrive(organizer.directory_guard, config)
+            root = Entry(item['source'], item['source_id'], True, account=view.account)
+            folder = Entry(path, item['id'], True, account=view.account)
+            if (not root.id.isdecimal() or folder.id == root.id or item.get('residue')
+                    or organizer_scope(config, root, job['profile_id']) != item['scope']):
+                raise ValueError('源目录身份变化')
+            parent_id = await view.attest(folder, root)
+            # A parent with another file, subtitle or sibling is not empty.
+            # Stop before spending requests listing its own parent.
+            if not await self._native_empty_page(view, folder):
+                self.stop(token, 'blocked', '目录仍有内容，保留原目录')
+                return
+            parent = Entry(dirname(path), parent_id, True, account=view.account)
+            await view.attest(parent, root)
+            member = named(await view.listing(parent), folder.name)
+            if not member or not member.directory or member.id != folder.id:
+                raise ValueError('父目录清单与目录详情不符')
+        except Exception:
+            self.finish_organizer_empty(organizer, job, item, 'blocked', '无法核实光鸭目录身份，保留原目录')
+            return
+        async with self.cloud.operation_lock:
+            if not eligible():
+                return
+            try:
+                await view.attest(folder, root, parent.id)
+                if not await self._native_empty_page(view, folder):
+                    raise ValueError('目录已变化')
+                verified_at = time.monotonic()
+                verify()
+            except Exception:
+                self.finish_organizer_empty(organizer, job, item, 'blocked', '空目录复核失败，保留原目录')
+                return
+            self.store.execute('UPDATE directory_clears SET parent_id=? WHERE id=?', (parent.id, token))
+            if not await self.submit_part(job, job['part'], [folder.id], organizer_owner=item['owner'],
+                                          before_send=verify):
+                self.finish_organizer_empty(organizer, job, item, 'uncertain', '回收未确认，不重复提交')
+
+    @staticmethod
+    async def _native_empty_page(view, folder):
+        # Only after a live detail check. Guangya returns {} for an empty folder.
+        data = await view.read('/file/get_file_list', parentId=folder.id, page=0, pageSize=100)
+        if data == {}:
+            return True
+        # A zero counter alone must not override an unrecognized collection,
+        # a continuation token or a contradictory second listing field.
+        return (isinstance(data, dict) and data.keys() <= {'total', 'hasMore', 'files', 'list'}
+                and type(data.get('total')) in (int, str) and data.get('total') in (0, '0')
+                and data.get('hasMore', False) is False
+                and all(data.get(k) in (None, []) for k in ('files', 'list')))
+
     async def organizer_empty_receipt(self, organizer, job, item):
         token = job['id']
         if job['part_state'] == 'submitted':
@@ -374,7 +456,15 @@ class DirectoryClear:
             self.cloud.history_cache.clear()
         self.store.forget_organizer_directory(job['profile_id'], item['scope'], item['path'], item['id'])
         config = self.organizer_empty_config(organizer, job, item)
-        if config:
+        if config and 'native_account' in item:
+            # Only a successful task unlocks the next level. The same scope
+            # check and new live proofs apply at every level, excluding root.
+            parent = dirname(item['path'])
+            if parent.startswith(item['source'] + '/'):
+                root = Entry(item['source'], item['source_id'], True, account=item['native_account'])
+                self.queue_organizer_empty(job['organizer_run_id'], parent, job['parent_id'], root,
+                                           item['scope'], item['cd2_url'], native=True, after_organizing=True)
+        elif config:
             run = organizer.active_run
             rate = run.request_rate if run and run.profile_id == job['profile_id'] else None
             try:
@@ -519,7 +609,7 @@ class DirectoryClear:
         await self.submit_part(job, part['part'], ids)
         return True
 
-    async def submit_part(self, job, part, ids, *, organizer_owner=None, stage=None):
+    async def submit_part(self, job, part, ids, *, organizer_owner=None, stage=None, before_send=None):
         token = job['id']
         # Persist before the destructive call. Suspend overlapping automatic cleanup.
         with self.store.db:
@@ -550,6 +640,8 @@ class DirectoryClear:
                 self.store.db.execute("UPDATE directory_clears SET state='running' WHERE id=?",(token,))
         try:
             kwargs = {'expected_owner': organizer_owner} if organizer_owner is not None else {}
+            if before_send:
+                kwargs['before_send'] = before_send
             task = await self.cloud.delete_cleanup_targets(ids, **kwargs)
         except Exception:
             self.stop(token,'uncertain','删除结果不明，请核对回收站；不会重发')

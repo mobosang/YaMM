@@ -1,6 +1,7 @@
 """Bound concurrent directory jobs without weakening exclusion against other cloud mutations."""
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from enum import IntEnum
 from posixpath import dirname
 
@@ -9,6 +10,12 @@ from .organizer_moves import INDEXED_MOVE_LIMIT
 MAX_INFLIGHT = 4
 MAX_SENDS = 2
 MAX_BYPASSES = 8
+
+
+@dataclass(frozen=True)
+class EmptyFolderMove:
+    path: str
+    folder_id: str
 
 
 def recycle_hint(move):
@@ -116,6 +123,8 @@ class DirectoryPrefix:
         for move in self.queue.pending():
             if move is None:
                 break
+            if isinstance(move, EmptyFolderMove):
+                continue
             if dirname(move.entry.path) != self.parent:
                 continue
             keys = resource_keys(move)

@@ -47,12 +47,11 @@ class AuthRecovery(unittest.IsolatedAsyncioTestCase):
         await self.cloud.check_auth(tg)
         self.assertEqual(self.cloud.raw.await_count,1)
 
-    async def test_proactive_shared_clock(self):
+    async def test_proactive_refresh_is_coalesced(self):
         self.store.set('cloud_token',dict(access_token='old',refresh_token='secret',expires_at=time.time()+240))
         self.cloud._raw = AsyncMock(return_value=dict(access_token='new',refresh_token='ok'))
-        with patch('app.cloud.wait_guangya_send',new_callable=AsyncMock) as gate:
-            await asyncio.gather(self.cloud.check_auth(None),self.cloud.check_auth(None))
-            gate.assert_awaited_once()
+        await asyncio.gather(self.cloud.check_auth(None),self.cloud.check_auth(None))
+        self.cloud._raw.assert_awaited_once()
         self.assertEqual(self.store.get('cloud_token')['access_token'],'new')
 
     async def test_transient_refresh_failure(self):
@@ -73,11 +72,11 @@ class AuthRecovery(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.calls)
             self.assertFalse(self.cloud.login_expired)
 
-    async def test_combined_qps(self):
+    async def test_token_refresh_is_not_a_cd2_request(self):
         self.store.set('cloud_token',dict(access_token='old',refresh_token='secret',expires_at=time.time()+120))
-        sent=[]
+        sent, tokens = [], []
         async def renew(*args):
-            sent.append(time.monotonic())
+            tokens.append(time.monotonic())
             return dict(access_token='new',refresh_token='ok')
         self.cloud._raw=renew
         self.cloud.download_link=AsyncMock(side_effect=CloudError('expired',login=True))
@@ -90,9 +89,9 @@ class AuthRecovery(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.links.http.aclose)
         await asyncio.gather(self.cloud.check_auth(None),
             *(self.links.resolve(fixtures.request(),fixtures.HEADERS) for _ in range(10)))
-        self.assertEqual(len(sent),11)
-        self.assertTrue(all(b-a>=1 for a,b in zip(sent,sent[5:])))
-        print('11 starts, max rolling QPS',max(sum(t<=p<t+1 for p in sent) for t in sent))
+        self.assertEqual((len(sent), len(tokens)), (10, 1))
+        self.assertTrue(all(b-a >= 1 for a,b in zip(sent,sent[5:])))
+        self.assertEqual(self.cloud.native_rates()['token']['calls'], 1)
 
     async def test_rejected_native_retry_then_latched(self):
         self.store.set('cloud_token',dict(access_token='old',refresh_token='old-r',expires_at=time.time()+1200))

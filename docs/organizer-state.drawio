@@ -7,7 +7,7 @@
         <mxCell id="title" value="YaMM   /   光鸭自动整理状态机" style="text;html=1;align=left;verticalAlign=middle;fontSize=34;fontColor=#132C46;fontStyle=1;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
           <mxGeometry x="35" y="15" width="1450" height="55" as="geometry" />
         </mxCell>
-        <mxCell id="sub" value="内置正式整理    ·    大包模式见第 2 页，写入共用本页流程    ·    A / B / C 表示转入同名节点    ·    光鸭原生与 CD2 共享 5 QPS 上限" style="text;html=1;align=left;verticalAlign=middle;fontSize=18;fontColor=#35485E;fontStyle=0;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
+        <mxCell id="sub" value="内置正式整理    ·    大包模式见第 2 页，写入共用本页流程    ·    A / B / C 表示转入同名节点    ·    原生接口按 90% 调度，CD2 独立限速" style="text;html=1;align=left;verticalAlign=middle;fontSize=18;fontColor=#35485E;fontStyle=0;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
           <mxGeometry x="35" y="70" width="1500" height="38" as="geometry" />
         </mxCell>
         <mxCell id="col0" value="01   入口与例外" style="text;html=1;align=left;verticalAlign=middle;fontSize=19;fontColor=#116957;fontStyle=1;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
@@ -28,7 +28,7 @@
         <mxCell id="retry" value="&lt;b style=&quot;font-size:19px&quot;&gt;手动重新整理&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;保留指纹查重，跳过旧 OM 身份，按现规则识别&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#F4F6F9;strokeColor=#CDD7E2;strokeWidth=1.6;fontFamily=Microsoft YaHei;fontColor=#334B63;spacing=5;align=center;" vertex="1" parent="1">
           <mxGeometry x="1065" y="170" width="440" height="76" as="geometry" />
         </mxCell>
-        <mxCell id="scan" value="&lt;b style=&quot;font-size:19px&quot;&gt;扫描与增量发现&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;增量扫描与历史补核 → 64 项待核对队列&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#EFF6FF;strokeColor=#AAC9EF;strokeWidth=1.6;fontFamily=Microsoft YaHei;fontColor=#184A87;spacing=5;align=center;" vertex="1" parent="1">
+        <mxCell id="scan" value="&lt;b style=&quot;font-size:19px&quot;&gt;扫描与增量发现&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;优先向下查找视频 → 128 项待核对队列&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#EFF6FF;strokeColor=#AAC9EF;strokeWidth=1.6;fontFamily=Microsoft YaHei;fontColor=#184A87;spacing=5;align=center;" vertex="1" parent="1">
           <mxGeometry x="550" y="283" width="440" height="76" as="geometry" />
         </mxCell>
         <mxCell id="gone" value="&lt;b style=&quot;font-size:19px&quot;&gt;历史目录缺失 → 持久化退避&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;合并核对上级目录，发现真实文件后重新核实&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#FFF7E4;strokeColor=#EBC581;strokeWidth=1.6;fontFamily=Microsoft YaHei;fontColor=#8E5205;spacing=5;align=center;" vertex="1" parent="1">
@@ -226,7 +226,7 @@
         <mxCell id="fan" value="&lt;b style=&quot;font-size:19px&quot;&gt;① 识别窗口  ≤ 8 项&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;可信同季最多 4 路保序，源根目录最多 2 项&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#EFF6FF;strokeColor=#AAC9EF;strokeWidth=1.6;fontFamily=Microsoft YaHei;fontColor=#184A87;spacing=5;align=center;" vertex="1" parent="1">
           <mxGeometry x="35" y="1865" width="440" height="76" as="geometry" />
         </mxCell>
-        <mxCell id="ready" value="&lt;b style=&quot;font-size:19px&quot;&gt;② 待移动队列  ≤ 32 项&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;准入、排队和凑批共用冲突判断&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#EFF6FF;strokeColor=#AAC9EF;strokeWidth=1.6;fontFamily=Microsoft YaHei;fontColor=#184A87;spacing=5;align=center;" vertex="1" parent="1">
+        <mxCell id="ready" value="&lt;b style=&quot;font-size:19px&quot;&gt;② 待移动队列  ≤ 128 项&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;视频优先，扫描空目录排队复核&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#EFF6FF;strokeColor=#AAC9EF;strokeWidth=1.6;fontFamily=Microsoft YaHei;fontColor=#184A87;spacing=5;align=center;" vertex="1" parent="1">
           <mxGeometry x="550" y="1865" width="440" height="76" as="geometry" />
         </mxCell>
         <mxCell id="jobs" value="&lt;b style=&quot;font-size:19px&quot;&gt;③ 在途目录任务  ≤ 4 个&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;可信跨季可并行，同源、同目标或同指纹互斥&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#EFF6FF;strokeColor=#AAC9EF;strokeWidth=1.6;fontFamily=Microsoft YaHei;fontColor=#184A87;spacing=5;align=center;" vertex="1" parent="1">
@@ -378,7 +378,7 @@
         <mxCell id="h1" value="YaMM   /   大包本地索引与多版本预选" style="text;align=left;verticalAlign=middle;fontSize=32;fontColor=#132C46;fontStyle=1;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
           <mxGeometry x="45" y="24" width="1390" height="48" as="geometry" />
         </mxCell>
-        <mxCell id="h2" value="07   渐进微批    ·    每批最多 128 条    /    光鸭原生与 CD2 共享 5 QPS，播放优先" style="text;align=left;verticalAlign=middle;fontSize=18;fontColor=#116957;fontStyle=1;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+        <mxCell id="h2" value="07   渐进微批    ·    每批最多 128 条    /    原生分接口限速，播放优先" style="text;align=left;verticalAlign=middle;fontSize=18;fontColor=#116957;fontStyle=1;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
           <mxGeometry x="45" y="78" width="1390" height="48" as="geometry" />
         </mxCell>
         <mxCell id="start" value="&lt;b style=&quot;font-size:19px&quot;&gt;开始或继续整理&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;沿用方案策略与原断点&lt;br&gt;流水线模式直接走第 1 页&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#F2F5F9;strokeColor=#B2C4D9;fontColor=#364E66;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
@@ -503,7 +503,7 @@
         <mxCell id="h1" value="YaMM   /   大包本地索引    ·    批量回写与回执核对" style="text;align=left;verticalAlign=middle;fontSize=32;fontColor=#132C46;fontStyle=1;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
           <mxGeometry x="45" y="24" width="1390" height="48" as="geometry" />
         </mxCell>
-        <mxCell id="h2" value="09   共用写入队列与 WriteGate    /    每个 CD2 与光鸭原生请求均经共享 5 QPS 调度，播放优先" style="text;align=left;verticalAlign=middle;fontSize=18;fontColor=#116957;fontStyle=1;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+        <mxCell id="h2" value="09   共用写入队列与 WriteGate    /    原生接口各用 90% 额度，CD2 独立限速，播放优先" style="text;align=left;verticalAlign=middle;fontSize=18;fontColor=#116957;fontStyle=1;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
           <mxGeometry x="45" y="78" width="1390" height="48" as="geometry" />
         </mxCell>
         <mxCell id="pack" value="&lt;b style=&quot;font-size:19px&quot;&gt;识别完毕，按源目录分组&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;只处理完整索引中的已核实单集&lt;br&gt;同季、同目标、同索引代号&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
@@ -795,7 +795,7 @@
             </Array>
           </mxGeometry>
         </mxCell>
-        <mxCell id="footer" value="12   执行约束    /    CD2 与光鸭原生请求共享 5 QPS 上限，播放优先" style="text;align=left;verticalAlign=middle;fontSize=19;fontColor=#116957;fontStyle=1;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+        <mxCell id="footer" value="12   执行约束    /    原生接口按 90% 调度，CD2 独立限速，播放优先" style="text;align=left;verticalAlign=middle;fontSize=19;fontColor=#116957;fontStyle=1;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
           <mxGeometry x="45" y="1270" width="1400" height="48" as="geometry" />
         </mxCell>
         <mxCell id="note" value="查看计划不能直接提交、删除或强制重试。淘汰前仍核对源文件与归档副本的身份，索引快照不授予删除权限。" style="text;align=left;fontSize=17;fontColor=#35485E;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
@@ -842,7 +842,7 @@
         <mxCell id="e-index-large" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#299379;fontColor=#115E51;" edge="1" parent="1" source="index" target="large">
           <mxGeometry relative="1" as="geometry" />
         </mxCell>
-        <mxCell id="gate" value="&lt;b style=&quot;font-size:19px&quot;&gt;共用写入调度与提交记录&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;写入前重新核实目录，持久化操作意图&lt;br&gt;CD2 与光鸭原生合计最多 5 QPS，播放优先&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
+        <mxCell id="gate" value="&lt;b style=&quot;font-size:19px&quot;&gt;共用写入调度与提交记录&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:15px&quot;&gt;写入前重新核实目录，持久化操作意图&lt;br&gt;光鸭分接口限速，播放优先&lt;/span&gt;" style="rounded=1;arcSize=16;strokeWidth=1.5;spacing=8;align=center;verticalAlign=middle;fillColor=#EAF2FE;strokeColor=#4778B6;fontColor=#163962;html=1;fontFamily=Microsoft YaHei;whiteSpace=wrap;" vertex="1" parent="1">
           <mxGeometry x="545" y="290" width="390" height="91" as="geometry" />
         </mxCell>
         <mxCell id="e-small-gate" value="提交" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=2;fontFamily=Microsoft YaHei;fontSize=14;labelBackgroundColor=#FFFFFF;strokeColor=#4778B6;fontColor=#163962;" edge="1" parent="1" source="small" target="gate">

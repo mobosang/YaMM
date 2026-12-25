@@ -7,6 +7,7 @@ simulated, the parser, planner, send pacing and receipt journal are real.
 import argparse
 import asyncio
 import json
+import math
 import re
 import tempfile
 import time
@@ -72,7 +73,7 @@ class Replay:
         return self.now / SECOND_NS
 
     async def sleep(self, delay):
-        self.now += round(delay * SECOND_NS)
+        self.now += math.ceil(delay * SECOND_NS)
 
     async def admit(self, lane='api'):
         self.now = max(self.now, self.clock.available_at())
@@ -200,7 +201,7 @@ async def replay(rows, include_specials):
         policy = dict(run=99, profile=1, identity=run.scan_identity, owner='fixture', root_id=sim.source.id,
                       source=sim.source.path, archive=sim.archive.path, members=members, seal='fixture')
         with (patch('app.organizer_recovery.grant', return_value=policy),
-              patch('app.cloud.wait_guangya_send', sim.admit), patch('app.cloud.time', sim),
+              patch('app.cloud.time', sim),
               patch('app.cloud.asyncio', SimpleNamespace(Event=asyncio.Event, sleep=sim.sleep))):
             await recover_granted(org, context)
         items = store.rows('SELECT state,source,destination,message FROM organizer_files')
@@ -213,16 +214,16 @@ async def replay(rows, include_specials):
         print('End-to-end', Counter(r['state'] for r in items), 'wrong', wrong, 'AI stub calls', context.lookup.ai.await_count,
               'reason', Counter(r['message'] for r in items if r['state'] != 'done').most_common(3))
         stats = sim.clock.status(sim.now)
-        assert stats['requests'] == sim.stats.total() and stats['peak'] <= 5
-        print(dict(sim.stats), 'batches', dict(Counter(sim.batch)), stats)
+        assert stats['requests'] == sim.stats['cd2'] and stats['peak'] <= 5
+        print(dict(sim.stats), 'batches', dict(Counter(sim.batch)), 'CD2', stats)
         if done:
             print('Seconds %.2f, hourly %.2f, per 100 %.2f, correct hourly %.2f' %
-                  (sim.monotonic(), len(done)*3600/sim.monotonic(), stats['requests']*100/len(done),
+                  (sim.monotonic(), len(done)*3600/sim.monotonic(), sim.stats.total()*100/len(done),
                    (len(done)-len(wrong))*3600/sim.monotonic()))
 
 
 async def contention():
-    """Use the real, shared scheduler and wall clock, with no network transport."""
+    """Use the real independent schedulers and wall clock, with no network transport."""
     with tempfile.TemporaryDirectory() as directory:
         store = Store(directory)
         cloud = Cloud(store)
@@ -235,21 +236,18 @@ async def contention():
 
         cloud._raw = send
         try:
-            # Occupy the first slot. The background receipt will be waiting
-            # for admission when the player arrives.
             await wait_guangya_send('status')
             async with asyncio.timeout(15), asyncio.TaskGroup() as group:
                 group.create_task(cloud.raw(API + '/get_task_status', {}, probe=True))
-                await asyncio.sleep(.02)
                 group.create_task(cloud.raw(API + '/file/get_file_list', {}, probe=True))
                 group.create_task(cloud.raw(DOWNLOAD_API, {}))
                 for _ in range(7):
                     for lane in GUANGYA_LANES:
                         group.create_task(wait_guangya_send(lane))
             status = guangya_status()
-            print('Shared clock', status, 'native seconds', [(op, round(t, 3)) for op, t in calls])
+            print('CD2 clock', status, 'native seconds', [(op, round(t, 3)) for op, t in calls])
             assert [op for op, _ in calls] == ['playback', 'get_task_status', 'get_file_list']
-            assert all(b[1] - a[1] >= 2 for a, b in zip(calls, calls[1:]))
+            assert status['requests'] == 1 + 7 * len(GUANGYA_LANES)
             assert status['peak'] <= status['limit'] == 5
         finally:
             await cloud.http.aclose()

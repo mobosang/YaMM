@@ -6,7 +6,6 @@ import time
 from collections import deque
 import httpx
 from .organizer_metrics import sent
-from .cd2 import DriveError, wait_guangya_send
 from .proxy import validate_http_environment, ProxyConfigError
 
 ACCOUNT = 'https://account.guangyapan.com/v1'
@@ -16,7 +15,8 @@ COPY_API = 'https://api.guangyapan.com/nd.bizuserres.s/v1/file/copy_file'
 CLIENT_ID = 'aMe-8VSlkrbQXpUR'
 
 # Apply the OpenAPI v1.3 §10 budgets to the corresponding native operations.
-# All URLs, including those without a published equivalent, share the CD2 clock.
+# The limits are per endpoint and outbound IP. CD2 has its own clock.
+GUANGYA_BUDGET = .90
 NATIVE_QPS = {
     API + '/file/get_file_list': 5,
     API + '/get_task_status': 5,
@@ -26,21 +26,37 @@ NATIVE_QPS = {
     API + '/file/rename': 2,
     DOWNLOAD_API: 2,
 }
+# The published table has no numeric equivalent for these operations.
+# Count them under fixed names without guessing a quota or recording URLs.
+OBSERVED_ONLY = {COPY_API, ACCOUNT + '/auth/token', ACCOUNT + '/auth/device/code',
+                 *(API + '/' + path for path in ('file/delete_file', 'get_share_summary',
+                   'get_share_access_token', 'get_share_page_files_list', 'restore_share'))}
+
+
+async def _yield_to_playback():
+    """Let foreground requests queued in this loop turn announce themselves."""
+    await asyncio.sleep(0)
 
 
 class _NativeTurn:
-    def __init__(self, starts, *, probe, playback, receipt):
-        self.starts = starts
+    def __init__(self, cloud, url, *, probe, playback, receipt):
+        self.cloud = cloud
+        self.url = url
+        self.starts = cloud._starts_by_url.get(url)
         self.probe = probe
         self.playback = playback
         self.receipt = receipt
         self.ready = asyncio.Event()
 
     def delay(self, now):
-        # Rolling one-second window of actual starts, independent of HTTP latency.
-        if self.starts and len(self.starts) == self.starts.maxlen:
-            return max(0, self.starts[0] + 1 - now)
-        return 0
+        due = self.cloud._retry_at.get(self.url, 0)
+        if not self.starts:
+            return max(0, due - now)
+        # Rate is measured between starts. No extra pause after the response.
+        due = max(due, self.starts[-1] + 1 / (self.starts.maxlen * GUANGYA_BUDGET))
+        if len(self.starts) == self.starts.maxlen:
+            due = max(due, self.starts[0] + 1)
+        return max(0, due - now)
 
 
 class OperationLock(asyncio.Lock):
@@ -96,8 +112,10 @@ class Cloud:
         self.lock = asyncio.Lock()
         self.request_lock = asyncio.Lock()
         self._receipts = deque()
-        self._native_starts = deque(maxlen=5)
+        self._native_starts = deque()
         self._starts_by_url = {url: deque(maxlen=limit) for url, limit in NATIVE_QPS.items()}
+        # One minute of admitted starts. Never retain paths, arguments or tokens.
+        self._native_samples = {url: deque() for url in NATIVE_QPS}
         self._inflight = set()
         self._playback = deque()
         self._ordinary = deque()
@@ -105,6 +123,7 @@ class Cloud:
         self._last_receipt = False
         self.operation_lock = OperationLock()
         self.next_request_at = 0.0
+        self._retry_at = {}
         self.history_lock = asyncio.Lock()
         self.history_cache = {}
         self.login_error = self.proxy_error
@@ -130,10 +149,14 @@ class Cloud:
             return receipt
         return play or ordinary
 
+    @property
+    def signing_ready_at(self):
+        return max(self.next_request_at, self._retry_at.get(DOWNLOAD_API, 0))
+
     def busy(self):
         return bool(self._ordinary or self._receipts or self._playback or self._inflight
                     or self.request_lock.locked() or self.lock.locked()
-                    or self.next_request_at > time.monotonic())
+                    or self.signing_ready_at > time.monotonic())
 
     def detail_blocker(self):
         if self._playback or any(t.playback for t in self._inflight):
@@ -142,13 +165,49 @@ class Cloud:
             return 'native_receipt'
         if self.lock.locked():
             return 'auth_refresh'
-        if self.next_request_at > time.monotonic():
+        if self.signing_ready_at > time.monotonic():
             return 'native_backoff'
         return None
 
     def native_qps(self):
         cutoff = time.monotonic() - 1
-        return sum(t > cutoff for t in self._native_starts)
+        while self._native_starts and self._native_starts[0] <= cutoff:
+            self._native_starts.popleft()
+        return len(self._native_starts)
+
+    def _record_start(self, url, started, endpoint_wait, backoff_wait):
+        self._native_starts.append(started)
+        self.native_qps()
+        if url not in NATIVE_QPS and url not in OBSERVED_ONLY:
+            return
+        samples = self._native_samples.setdefault(url, deque())
+        while samples and samples[0][0] <= started - 60:
+            samples.popleft()
+        qps = 1
+        for sample in reversed(samples):
+            if sample[0] <= started - 1:
+                break
+            qps += 1
+        samples.append((started, qps, endpoint_wait, backoff_wait))
+
+    def native_rates(self):
+        """Rolling rates and accumulated wait of calls started in the last minute."""
+        now = time.monotonic()
+        rates = {}
+        for url, samples in self._native_samples.items():
+            limit = NATIVE_QPS.get(url)
+            while samples and samples[0][0] <= now - 60:
+                samples.popleft()
+            if not limit and not samples and self._retry_at.get(url, 0) <= now:
+                continue
+            rates[url.rsplit('/', 1)[-1]] = dict(
+                qps=sum(s[0] > now - 1 for s in samples), limit=limit,
+                target=limit * GUANGYA_BUDGET if limit else None, calls=len(samples),
+                peak=max((s[1] for s in samples), default=0),
+                endpoint_ms=round(sum(s[2] for s in samples) * 1000),
+                backoff_ms=round(sum(s[3] for s in samples) * 1000),
+                retry_in=max(0, round(max(self.next_request_at, self._retry_at.get(url, 0)) - now)))
+        return rates
 
     async def raw(self, url, payload, token='', *, before_send=None, prefetch=False, probe=False):
         if prefetch and self.busy():
@@ -158,59 +217,48 @@ class Cloud:
             queue = self._playback
         elif url == API + '/get_task_status':
             queue = self._receipts
-        turn = _NativeTurn(self._starts_by_url.get(url), probe=probe, playback=queue is self._playback,
+        turn = _NativeTurn(self, url, probe=probe, playback=queue is self._playback,
                            receipt=queue is self._receipts)
         queue.append(turn)
+        endpoint_wait = backoff_wait = 0.
         try:
+            if probe or prefetch:
+                await _yield_to_playback()
             while True:
-                delay = turn.delay(time.monotonic())
+                now = time.monotonic()
+                delay = max(self.next_request_at - now, turn.delay(now))
                 if delay:
+                    if prefetch and delay > .45:
+                        raise CloudError('光鸭忙，已跳过预取')
+                    backoff = max(self.next_request_at, self._retry_at.get(url, 0)) > now
                     await asyncio.sleep(delay)
+                    if backoff:
+                        backoff_wait += time.monotonic() - now
+                    else:
+                        endpoint_wait += time.monotonic() - now
                     continue
                 if self._next_turn() is not turn:
                     turn.ready.clear()
                     await turn.ready.wait()
                     continue
                 async with self.request_lock:
-                    # Only server backoff affects all endpoints.
-                    delay = self.next_request_at - time.monotonic()
-                    if delay > 0:
-                        await asyncio.sleep(delay)
+                    # Recheck on admission after any competing start or 429.
+                    now = time.monotonic()
+                    if self.next_request_at > now or turn.delay(now):
                         continue
                     selected = self._next_turn()
                     if selected is not turn:
                         if selected:
                             selected.ready.set()
                         continue
-                # Release admission before queueing. A later player must be able
-                # to enter the shared playback lane ahead of queued API traffic.
-                try:
-                    if prefetch:
-                        async with asyncio.timeout(.45):
-                            await wait_guangya_send('prefetch')
-                        if self._playback or self._receipts:
-                            raise CloudError('已有播放或回执等待，已跳过预取')
-                    elif turn.playback:
-                        await wait_guangya_send('playback')
-                    else:
-                        await wait_guangya_send('api')
-                except TimeoutError:
-                    raise CloudError('光鸭忙，已跳过预取') from None
-                except DriveError:
-                    raise CloudError('等待光鸭全局请求名额超时', retryable=True) from None
-                # Another turn may have used the last URL slot or received a
-                # 429. Recheck and charge the actual start without yielding.
-                now = time.monotonic()
-                if self.next_request_at > now or turn.delay(now):
-                    continue
-                if probe and (selected := self._next_turn()) is not turn:
-                    if selected:
-                        selected.ready.set()
-                    continue
+                if prefetch and (self._playback or self._receipts):
+                    raise CloudError('已有播放或回执等待，已跳过预取')
                 if before_send is not None:
                     before_send()
+                started = time.monotonic()
                 if turn.starts is not None:
-                    turn.starts.append(time.monotonic())
+                    turn.starts.append(started)
+                self._record_start(url, started, endpoint_wait, backoff_wait)
                 self._priority_streak = self._priority_streak + 1 if queue is not self._ordinary and self._ordinary else 0
                 if queue is not self._ordinary:
                     self._last_receipt = queue is self._receipts
@@ -233,7 +281,6 @@ class Cloud:
         if self.proxy_error:
             raise CloudError(self.proxy_error)
         headers = {'Authorization': f'Bearer {token}'} if token else {}
-        self._native_starts.append(time.monotonic())
         sent('native_pages' if url.endswith('/file/get_file_list') else 'native_other')
         response = await self.http.post(url, json=payload, headers=headers)
         if response.status_code == 401:
@@ -241,7 +288,11 @@ class Cloud:
         if response.status_code == 429 or response.status_code >= 500:
             retry_after = response.headers.get('Retry-After', '')
             cooldown = max(60, min(int(retry_after), 900)) if retry_after.isdigit() else 60
-            self.next_request_at = max(self.next_request_at, time.monotonic() + cooldown)
+            until = time.monotonic() + cooldown
+            if response.status_code == 429:
+                self._retry_at[url] = max(self._retry_at.get(url, 0), until)
+            else:
+                self.next_request_at = max(self.next_request_at, until)
             raise CloudError('光鸭服务繁忙，请稍后重试', retryable=True)
         if response.status_code >= 400:
             # OAuth uses HTTP 400 for authorization_pending; retain only parsed body internally.
@@ -405,7 +456,7 @@ class Cloud:
             return 'authorized'
 
     async def pages(self, path, payload, cursor_mode=False, *, verify_parent=False, expected_count=None,
-                    directory_owner=None, confirmed_empty_parent=None):
+                    directory_owner=None, confirmed_empty_parent=None, on_partial=None):
         if directory_owner is not None and (not directory_owner or path != '/file/get_file_list' or not verify_parent):
             raise CloudError('光鸭目录读取未绑定账号')
 
@@ -491,6 +542,9 @@ class Cloud:
                     if more or expected_total not in (None, len(items)):
                         raise CloudError('目录分页不完整，无法核对全部文件')
                     return items
+                if on_partial and directory_owner and on_partial(rows):
+                    # Send navigation hints once. Never return a partial inventory.
+                    on_partial = None
         raise CloudError('文件列表超过分页上限')
 
     async def folders(self, parent='', *, directory_owner=None):
@@ -620,7 +674,7 @@ class Cloud:
             raise CloudError('缺少待删除目录 ID')
         return await self.delete_cleanup_targets([folder])
 
-    async def delete_cleanup_targets(self, ids, *, expected_owner=None):
+    async def delete_cleanup_targets(self, ids, *, expected_owner=None, before_send=None):
         if not ids or any(not isinstance(x, str) or not x for x in ids):
             raise CloudError('缺少待删除目标 ID')
         # Deliberately do not use call(): no automatic retry of this destructive request,
@@ -630,6 +684,8 @@ class Cloud:
         def verify_owner():
             if expected_owner != self.store.get('cloud_cache_owner'):
                 raise CloudError('光鸭账号已切换，未提交删除')
+            if before_send:
+                before_send()
 
         options = {}
         if expected_owner is not None:

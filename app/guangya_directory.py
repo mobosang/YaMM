@@ -54,15 +54,13 @@ class DirectoryGuard:
         if len(self.holds) > 512:
             self.holds.popitem(last=False)
 
-    async def native_rows(self, drive, key, folder, *, expected=None, confirmed_empty_parent=None):
+    async def native_rows(self, drive, key, folder, *, expected=None, confirmed_empty_parent=None,
+                          on_partial=None):
         if (not self.cloud or not key[0] or not folder or folder.path != key[2] or not folder.directory
                 or not (folder.id.isdecimal() or (folder.id == '' and folder.path == self.store.guangya_mount()))
                 or key != self.key(drive, key[2])):
             raise IncompleteDirectory('无法绑定光鸭目录身份')
-        try:
-            rows = await self.cloud.pages(LIST, {'parentId': folder.id}, verify_parent=True,
-                                          expected_count=expected, directory_owner=key[0],
-                                          confirmed_empty_parent=confirmed_empty_parent)
+        def decode(rows):
             if key != self.key(drive, key[2]):
                 raise IncompleteDirectory('光鸭账号已变化')
             result = []
@@ -76,6 +74,13 @@ class DirectoryGuard:
                 seen.add(item['id'])
                 result.append((item['id'], path_segment(item['name']), item['kind'] == 2, row))
             return result
+
+        try:
+            options = {'on_partial': lambda page: on_partial(decode(page))} if on_partial else {}
+            rows = await self.cloud.pages(LIST, {'parentId': folder.id}, verify_parent=True,
+                                          expected_count=expected, directory_owner=key[0],
+                                          confirmed_empty_parent=confirmed_empty_parent, **options)
+            return decode(rows)
         except (CloudError, httpx.HTTPError, ValueError) as exc:
             detail = str(exc) if isinstance(exc, CloudError) else '光鸭原生目录校验失败'
             raise IncompleteDirectory(detail) from None

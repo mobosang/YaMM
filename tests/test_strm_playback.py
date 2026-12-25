@@ -140,10 +140,10 @@ class PlaybackProbeTests(StrmTestCase):
         cloud._raw = send
         first = asyncio.Event()
         release = asyncio.Event()
-        async def gate(lane):
+        async def gate():
             first.set()
             await release.wait()
-        with patch('app.cloud.wait_guangya_send', side_effect=gate):
+        with patch('app.cloud._yield_to_playback', side_effect=gate):
             probe = asyncio.create_task(cloud.raw(DOWNLOAD_API, 'probe', probe=True))
             await asyncio.wait_for(first.wait(), 1)
             play = asyncio.create_task(cloud.raw(DOWNLOAD_API, 'play'))

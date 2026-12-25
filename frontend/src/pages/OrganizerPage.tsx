@@ -97,6 +97,15 @@ const probeLabels: Record<string, string> = {
 
 type SyncStep = { name: string; state: string; om?: string; probe?: string; notice?: string }
 
+const nativeOperations = [
+  ["get_file_list", "列目录"], ["get_task_status", "查任务状态"],
+  ["get_file_detail", "查详情"], ["create_dir", "建目录"],
+  ["move_file", "移动"], ["rename", "改名"], ["get_res_download_url", "取链"],
+  ["delete_file", "回收"], ["copy_file", "复制"], ["restore_share", "转存"],
+  ["get_share_summary", "分享概要"], ["get_share_access_token", "分享授权"],
+  ["get_share_page_files_list", "分享列表"], ["token", "令牌"], ["code", "设备授权"],
+] as const
+
 function ResourceProgress({ steps }: { steps?: SyncStep[] }) {
   return steps?.map((step, index) => (
     <div key={index} className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground">
@@ -690,7 +699,7 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
           </div>
           <div className="flex shrink-0 flex-col items-end gap-1 text-xs text-muted-foreground">
             {!progress.failed && pipeline?.native_qps !== undefined && (
-              <span className="tabular-nums">光鸭原生（全局） {pipeline.native_qps} QPS</span>
+              <span className="tabular-nums">光鸭原生 {pipeline.native_qps} QPS</span>
             )}
             {totalQps !== undefined && pipeline?.qps_limit !== undefined && (
               <span className="tabular-nums">CD2 合计 {totalQps} / {pipeline.qps_limit} QPS</span>
@@ -716,10 +725,42 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
                 </div>
               ))}
             </dl>
+            {!progress.failed && pipeline?.native_rates && (
+              <section className="space-y-1.5 text-xs tabular-nums" aria-label="光鸭原生接口限速">
+                <div className="flex flex-wrap justify-between gap-x-3 gap-y-1 text-muted-foreground">
+                  <span>光鸭原生接口 · 各用 90% 额度</span>
+                  <span>近 60 秒统计 · 实时为近 1 秒</span>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full whitespace-nowrap text-right [&_td]:py-1 [&_th]:font-medium [&_th]:pl-2">
+                    <thead className="text-muted-foreground"><tr>
+                      <th className="text-left !pl-0">接口</th><th>实时</th><th>目标 / 上限</th>
+                      <th>均值</th><th>峰值</th><th>次数</th><th>限速等待</th>
+                    </tr></thead>
+                    <tbody>{nativeOperations.map(([key, label]) => {
+                      const rate = pipeline.native_rates?.[key]
+                      return rate && (
+                        <tr key={key} className="border-t border-border/60">
+                          <td className="text-left">{label}{rate.retry_in > 0 && <span className="text-amber-600"> · 退避 {rate.retry_in}s</span>}</td>
+                          <td>{rate.qps}</td><td>{rate.limit ? `${rate.target} / ${rate.limit}` : "未列明"}</td>
+                          <td>{(rate.calls / 60).toFixed(2)}</td><td>{rate.peak}</td><td>{rate.calls}</td>
+                          <td>{(rate.endpoint_ms / 1000).toFixed(1)} 秒</td>
+                        </tr>
+                      )
+                    })}</tbody>
+                  </table>
+                </div>
+                <p className="text-muted-foreground">速率单位为 QPS。限速等待累计各请求的等待时间，不含服务端退避。</p>
+              </section>
+            )}
             {index && (
               <p className="text-xs tabular-nums text-muted-foreground">
                 <span className="mb-1 block text-foreground">
-                  本轮进入执行队列 {index.ready ?? 0} 个 · 等待 CD2 身份核验 {index.identity_pending ?? 0} 个
+                  本轮进入执行队列 {index.ready ?? 0} 个
+                  {data.profile?.guangya_native
+                    ? ` · 复用原生源目录快照 ${index.source_reuse ?? 0} 次`
+                    : ` · 等待 CD2 身份核验 ${index.identity_pending ?? 0} 个`}
+                  {!!index.transfer_yields && ` · 插队到时恢复全量扫描 ${index.transfer_yields} 次`}
                 </span>
                 {!!(index.identity_pending || index.deferred_directories || index.queued_children || index.cooling_directories) && (
                   <span className="mb-1 block">
@@ -1137,7 +1178,7 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
           <OrganizerTriggerSettings form={form} update={patch => setForm((f: any) => ({ ...f, ...patch }))} />
           {form.guangya_native ? (
             <p className="text-xs text-muted-foreground">
-              光鸭共享 5 QPS，播放优先。列目录、查任务各限 5 次/秒，详情、建目录、移动、改名、取链各限 2 次/秒。
+              光鸭按接口独立调度，播放优先。列目录、查任务各限 5 次/秒，按 4.5 QPS 运行。详情、建目录、移动、改名、取链各限 2 次/秒，按 1.8 QPS 运行。
             </p>
           ) : <div className="flex flex-col gap-1">
               <label htmlFor="organizer-cd2-request-qps" className="text-xs font-medium">CD2 请求并发数</label>
@@ -1151,11 +1192,11 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
                 onChange={(e) => setForm((f: any) => ({ ...f, cd2_request_qps: e.target.value }))}
               />
               <p id="organizer-cd2-qps-help" className="text-xs text-muted-foreground">
-                本方案的发现、核对与移动共用 1–5 QPS，默认 2。YaMM 通过 CD2 和原生 API 发往光鸭的请求合计每秒最多 5 次。
+                本方案的 CD2 发现、核对与移动共用 1–5 QPS，默认 2。光鸭原生 API 单独限速。
               </p>
               {showQpsWarning && (
                 <p id="organizer-cd2-qps-warning" role="status" className="text-xs text-amber-600 dark:text-amber-400">
-                  已超过光鸭总上限，保存时将按 5 QPS 生效。
+                  已超过 CD2 配置上限，保存时将按 5 QPS 生效。
                 </p>
               )}
           </div>}

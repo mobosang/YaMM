@@ -86,13 +86,13 @@ class DirectoryFallbackTests(unittest.IsolatedAsyncioTestCase):
             sent.append(request.get('page', 'play'))
             return {'msg': 'success', 'data': {'total': 0, 'list': []}}
 
-        async def gate(lane):
+        async def gate():
             waiting.set()
             await release.wait()
 
         cloud._raw = send
         from app.cloud import DOWNLOAD_API
-        with patch('app.cloud.wait_guangya_send', side_effect=gate):
+        with patch('app.cloud._yield_to_playback', side_effect=gate):
             scan = asyncio.create_task(cloud.pages('/file/get_file_list', {'parentId': ROOT.id},
                                                     verify_parent=True, directory_owner='owner'))
             await asyncio.wait_for(waiting.wait(), 1)
@@ -402,6 +402,72 @@ class DirectoryFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(order.index(new.path), 1)
         self.assertEqual((len(set(order)), len(order), stats['archived']), (13, 13, 13))
         self.assertEqual(stats['index']['transfer_turns'], 1)
+        self.assertEqual(self.store.rows('SELECT path FROM organizer_changes'), [{'path': new.path}])
+
+    async def test_priority_deadline_drains_one_move_and_leaves_unfinished_revisions(self):
+        new = self.full_with_arrival()
+        more = replace(new, id='901', path=ROOT.path+'/more.mkv')
+        original = self.drive.move.side_effect
+        order = []
+
+        async def move(path, target, **options):
+            order.append(path)
+            if len(order) == 1:
+                self.visible.extend([new, more])
+                with self.store.db:
+                    for item in (new, more):
+                        self.org.triggers.enqueue(1, item.path, 'transfer', time.time())
+                self.org.active_run.turns.next_poll = 0
+            if path == new.path:
+                # The already submitted move must finish even past the limit.
+                result = await original(path, target, **options)
+                await asyncio.sleep(.15)
+                with self.store.db:
+                    self.org.triggers.enqueue(1, more.path, 'transfer', time.time())
+                return result
+            return await original(path, target, **options)
+
+        self.drive.move.side_effect = move
+        with patch('app.organizer_local.transfers.TRANSFER_SLICE_SECONDS', .1):
+            stats = await self.execute('manual')
+        self.assertEqual(order[1], new.path)
+        self.assertNotIn(more.path, order)
+        self.assertEqual(len(set(order)), 13)
+        self.assertEqual(stats['index']['transfer_yields'], 1)
+        self.assertEqual(stats['archived'], 13)
+        changes = {r['path']: r['retry_at'] for r in self.store.rows('SELECT path,retry_at FROM organizer_changes')}
+        self.assertGreater(changes[new.path], time.time())
+        self.assertEqual(changes[more.path], 0)
+        self.assertFalse(self.store.rows("SELECT 1 FROM organizer_files WHERE state IN ('moving','uncertain')"))
+
+    async def test_priority_deadline_interrupts_stalled_lookup_without_stopping_full_scan(self):
+        new = self.full_with_arrival()
+        move = self.drive.move.side_effect
+        cancelled = asyncio.Event()
+
+        async def arrival(path, target, **options):
+            if self.drive.move.await_count == 1:
+                self.visible.append(new)
+                with self.store.db:
+                    self.org.triggers.enqueue(1, new.path, 'transfer', time.time())
+                self.org.active_run.turns.next_poll = 0
+            return await move(path, target, **options)
+
+        async def identify(lookup, rules, config, entry):
+            if entry.path == new.path:
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+            return self.org.identify_candidate.return_value
+
+        self.org.identify_candidate.side_effect = identify
+        self.drive.move.side_effect = arrival
+        with patch('app.organizer_local.transfers.TRANSFER_SLICE_SECONDS', .15):
+            stats = await self.execute('manual')
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(stats['archived'], 12)
+        self.assertEqual(stats['index']['transfer_yields'], 1)
         self.assertEqual(self.store.rows('SELECT path FROM organizer_changes'), [{'path': new.path}])
 
     async def test_pause_in_priority_slice_keeps_full_cursor_and_transfer_event(self):

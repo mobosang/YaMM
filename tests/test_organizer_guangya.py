@@ -11,8 +11,8 @@ from app.cd2 import DriveError, IncompleteDirectory
 from app.strm import Strm, StrmSettings
 from app.strm_metadata import ProbeLinkFailure
 from app.directory_clear import DirectoryClear
-from app.organizer import IdentifiedCandidate
-from app.organizer_guangya import NativeDrive
+from app.organizer import IdentifiedCandidate, ScanRun
+from app.organizer_guangya import NativeDrive, SourceReceipt
 from app.organizer_recovery import handoff_entry
 from app.organizer_rules import Clues, filename_quality
 from tests.test_organizer_recovery import NativeCloudFixture
@@ -62,6 +62,193 @@ class NativeArchiveTests(NativeCloudFixture, unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('pending', json.loads(row['plan'])['native_archive'])
         self.assertFalse(self.org.config()['push_trigger'])
         self.org.drive.assert_not_called()
+
+    async def test_first_root_page_descends_and_starts_recognition_before_page_two(self):
+        for i in range(105):
+            self.entries[str(1000+i)] = replace(self.original, id=str(1000+i), path=f'{self.source.path}/{i}.txt')
+        self.entries['2000'] = replace(self.parent, id='2000', path=self.source.path + '/尾页')
+        identified = asyncio.Event()
+        seen = []
+        async def identify(*args, **kwargs):
+            identified.set()
+            return self.org.identify_candidate.return_value
+        async def respond(url, data, *args, **opts):
+            if url.endswith('/get_file_list'):
+                seen.append((data['parentId'], data['page']))
+                if data['parentId'] == self.source.id and data['page'] == 1:
+                    await asyncio.wait_for(identified.wait(), 2)
+            return await self.response(url, data, *args, **opts)
+        self.org.identify_candidate.side_effect = identify
+        self.cloud.raw.side_effect = respond
+        row = await self.scan()
+        self.assertEqual(row['state'], 'done', row['message'])
+        self.assertEqual(seen.count((self.source.id, 0)), 1)
+        self.assertIn(('2000', 0), seen)
+        self.org.identify_candidate.assert_awaited_once()
+
+    def cleanup_worker(self):
+        clear = self.org.directory_clear = DirectoryClear(self.store, self.cloud)
+        self.cloud.operation_lock = self.org.operation_lock
+        self.cloud.task = AsyncMock(return_value=True)
+        async def recycle(ids, *, expected_owner, before_send):
+            self.assertEqual(expected_owner, 'owner')
+            before_send()
+            fid, = ids
+            self.assertNotIn(fid, (self.source.id, self.archive.id))
+            self.assertTrue(self.entries.pop(fid).directory)
+            return 'task-' + fid
+        self.cloud.delete_cleanup_targets = AsyncMock(side_effect=recycle)
+        async def step():
+            self.store.execute('UPDATE directory_clear_parts SET next_at=0')
+            await clear.step_organizer_empty(self.org)
+        return step
+
+    async def test_native_empty_walk_climbs_only_after_receipts_and_excludes_source(self):
+        step = self.cleanup_worker()
+        season = replace(self.parent, id='42', path=self.parent.path+'/Season 01')
+        self.entries['42'] = self.parent = season
+        self.entries['16'] = replace(self.original, path=season.path+'/01.mkv')
+        self.assertEqual((await self.scan())['state'], 'done')
+        self.cloud.delete_cleanup_targets.assert_not_awaited()
+        await step()
+        self.assertNotIn('42', self.entries)
+        self.assertIn('13', self.entries)
+        self.cloud.task.return_value = False
+        await step()
+        self.assertEqual(self.cloud.delete_cleanup_targets.await_count, 1)
+        self.cloud.task.return_value = True
+        for _ in range(4):
+            await step()
+        self.assertNotIn('13', self.entries)
+        self.assertIn('11', self.entries)
+        self.assertEqual(self.cloud.delete_cleanup_targets.await_count, 2)
+        self.assertEqual(self.entries['16'].path, self.dest)
+        self.org.drive.assert_not_called()
+
+    async def test_late_subtitle_or_changed_parent_blocks_empty_cleanup(self):
+        step = self.cleanup_worker()
+        self.assertEqual((await self.scan())['state'], 'done')
+        reads = 0
+        async def respond(url, data, *args, **opts):
+            nonlocal reads
+            if url.endswith('/get_file_list') and data['parentId'] == self.parent.id:
+                reads += 1
+                if reads == 2:
+                    self.entries['31'] = replace(self.original, id='31', path=self.parent.path+'/01.srt')
+            return await self.response(url, data, *args, **opts)
+        self.cloud.raw.side_effect = respond
+        await step()
+        self.assertEqual(reads, 2)
+        self.cloud.delete_cleanup_targets.assert_not_awaited()
+        self.assertIn('13', self.entries)
+
+    async def test_empty_cleanup_never_follows_recreated_path(self):
+        step = self.cleanup_worker()
+        await self.scan()
+        self.entries['13'] = replace(self.parent, path=self.parent.path+'-old')
+        self.entries['44'] = replace(self.parent, id='44')
+        await step()
+        self.cloud.delete_cleanup_targets.assert_not_awaited()
+        self.assertEqual(self.store.rows("SELECT state FROM directory_clears")[-1]['state'], 'blocked')
+
+    async def test_scan_empty_folder_uses_move_queue_and_keeps_nonempty_sibling(self):
+        from app.organizer import EmptyFolderMove, MoveQueue
+        step = self.cleanup_worker()
+        empty = replace(self.parent, path=self.source.path+'/空目录', id='43')
+        self.entries['43'] = empty
+        self.entries['44'] = replace(self.original, path=self.parent.path+'/readme.txt', id='44')
+        moves = []
+        take = MoveQueue.take
+        def capture(queue, move):
+            if isinstance(move, EmptyFolderMove):
+                moves.append((queue.maxsize, move))
+            return take(queue, move)
+        with patch.object(MoveQueue, 'take', capture):
+            self.assertEqual((await self.scan())['state'], 'done')
+        self.assertEqual(moves, [(128, EmptyFolderMove(empty.path, empty.id))])
+        self.cloud.delete_cleanup_targets.assert_not_awaited()
+        for _ in range(3):
+            await step()
+        self.assertNotIn('43', self.entries)
+        self.assertIn('13', self.entries)
+        self.assertIn('44', self.entries)
+        self.assertIn(self.source.id, self.entries)
+
+    async def test_failed_scan_with_only_empty_move_retains_checkpoint_and_replays_once(self):
+        step = self.cleanup_worker()
+        self.entries.pop('16')
+
+        async def fail_after_walk(*, run, **_):
+            run.cursor = None
+            run.pending_empty_folders[self.parent.path] = self.parent.id
+            raise DriveError('收尾失败')
+
+        with patch.object(self.org, 'scan', side_effect=fail_after_walk):
+            run_id = self.org.start(1)
+            await self.org.execute_run(self.org.ready_run())
+        saved, = self.store.rows('SELECT payload FROM organizer_scan_checkpoints WHERE run_id=?', (run_id,))
+        self.assertEqual(json.loads(saved['payload'])['pending_empty_folders'], {self.parent.path: self.parent.id})
+        self.assertEqual(self.org.start(1), run_id)
+        await self.org.execute_run(self.org.ready_run())
+        self.assertEqual(len(self.store.rows('SELECT id FROM directory_clears')), 1)
+        for _ in range(3):
+            await step()
+        self.cloud.delete_cleanup_targets.assert_awaited_once()
+        self.assertNotIn(self.parent.id, self.entries)
+        self.assertIn(self.source.id, self.entries)
+
+    async def test_empty_proof_rejects_inconsistent_or_unknown_lists(self):
+        view = Mock()
+        for data in ({'total': 0, 'entries': [{}]}, {'total': 0, 'list': [], 'files': [{}]},
+                     {'total': 0, 'hasMore': True}, {'total': False}, {'total': 0, 'cursor': 'next'}):
+            with self.subTest(data=data):
+                view.read = AsyncMock(return_value=data)
+                self.assertFalse(await DirectoryClear._native_empty_page(view, self.parent))
+        for data in ({}, {'total': 0, 'files': []}, {'total': '0', 'list': [], 'hasMore': False}):
+            view.read = AsyncMock(return_value=data)
+            self.assertTrue(await DirectoryClear._native_empty_page(view, self.parent))
+
+    async def test_empty_directory_proof_expires_while_waiting_to_send(self):
+        step = self.cleanup_worker()
+        await self.scan()
+        async def delayed(ids, *, expected_owner, before_send):
+            with patch('app.directory_clear.time') as clock:
+                clock.monotonic.return_value = float('inf')
+                before_send()
+            self.entries.pop(ids[0])
+            return 'receipt'
+        self.cloud.delete_cleanup_targets.side_effect = delayed
+        await step()
+        await step()
+        self.cloud.delete_cleanup_targets.assert_awaited_once()
+        self.assertIn(self.parent.id, self.entries)
+
+    async def test_empty_scan_receipt_lost_never_reissues_or_climbs(self):
+        step = self.cleanup_worker()
+        await self.scan()
+        self.cloud.delete_cleanup_targets.side_effect = TimeoutError
+        await step()
+        await step()
+        self.cloud.delete_cleanup_targets.assert_awaited_once()
+        self.assertEqual(self.store.rows("SELECT state FROM directory_clears")[-1]['state'], 'uncertain')
+
+    async def test_child_move_begins_while_next_sibling_is_being_listed(self):
+        self.entries['15'] = self.season
+        sibling = replace(self.parent, path=self.source.path+'/sibling', id='55')
+        self.entries = {'55': sibling, **self.entries}
+        pending = asyncio.Event()
+        moved = asyncio.Event()
+        async def respond(url, data, *args, **opts):
+            if url.endswith('/get_file_list') and data['parentId'] == '55':
+                pending.set()
+                await asyncio.wait_for(moved.wait(), 2)
+            if url.endswith('/move_file'):
+                self.assertTrue(pending.is_set())
+                moved.set()
+            return await self.response(url, data, *args, **opts)
+        self.cloud.raw.side_effect = respond
+        self.assertEqual((await self.scan())['state'], 'done')
+        self.assertTrue(moved.is_set())
 
     async def test_owner_bound_root_rows_and_details_omit_parent(self):
         original = self.info
@@ -381,3 +568,137 @@ class NativeArchiveTests(NativeCloudFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sent, ['move_file'])
         self.cloud.delete_cleanup_targets.assert_not_awaited()
         self.assertIn('17', self.entries)
+
+    def forensic_upgrade(self, episode):
+        """Replay the two real file-size pairs with synthetic IDs, hashes and landing times."""
+        new_size, old_size = {15: (508478027, 499507515), 16: (521593101, 512469958)}[episode]
+        name = f'法.医.罪.影.2026.S01E{episode}.第{episode}集.2160p.WEB-DL.H.265.AAC {{tmdb-345798}}.mkv'
+        self.original = self.entries['16'] = replace(self.original, size=new_size, path=self.parent.path+'/'+name)
+        self.dest = self.season.path+f'/法医罪影 - S01E{episode} - 2160p H.265 AAC WEB-DL .mkv'
+        self.upgrade()
+        self.entries['17'] = replace(self.entries['17'], size=old_size)
+        candidate = self.org.identify_candidate.return_value
+        self.org.identify_candidate.return_value = replace(
+            candidate, clues=Clues('法医罪影', 2026, 'tv', 345798, 1, (episode,)), final_name=basename(self.dest))
+
+        def info(entry):
+            data = NativeCloudFixture.info(self, entry)
+            if entry.id == '16' and dirname(entry.path) == self.season.path:
+                data['ctime'] += 120 if entry.path == self.dest else 60
+            return data
+
+        async def recycle(ids, **options):
+            self.assertEqual(ids, ['17'])
+            self.assertEqual(self.entries['16'].path, self.season.path+'/'+name)
+            self.entries.pop('17')
+            return 'receipt'
+        self.info = info
+        self.cloud.delete_cleanup_targets.side_effect = recycle
+
+    async def test_forensic_episode_15_move_ctime_changes_before_recycle_and_rename(self):
+        self.forensic_upgrade(15)
+        row = await self.scan()
+        self.assertEqual((row['state'], row['cursor']), ('done', 3), row['message'])
+        plan = json.loads(row['plan'])
+        self.assertEqual(plan['incoming']['modified'], row['modified'])
+        self.assertEqual(plan['native_landing'], dict(path=self.dest, modified='2024-01-01T00:02:00Z'))
+        self.assertEqual(self.sent, ['move_file', 'rename'])
+        self.cloud.delete_cleanup_targets.assert_awaited_once()
+
+    async def test_forensic_episode_16_uncertain_move_rechecks_task_without_resending(self):
+        self.forensic_upgrade(16)
+        self.inject = 'task'
+        row = await self.scan()
+        self.assertEqual((row['state'], row['cursor']), ('uncertain', 0))
+        self.cloud.delete_cleanup_targets.assert_not_awaited()
+        self.assertTrue(json.loads(row['plan'])['steps'][0]['native_task'])
+        self.store.execute('UPDATE organizer_files SET retry_at=1')
+        self.inject = None
+        row = await self.scan()
+        self.assertEqual((row['state'], row['cursor']), ('done', 3), row['message'])
+        self.assertEqual(self.polls, ['1', '1'])
+        self.assertEqual(self.sent, ['move_file', 'rename'])
+        self.cloud.delete_cleanup_targets.assert_awaited_once()
+
+    async def test_replacement_changed_gcid_on_landing_keeps_old_copy(self):
+        self.forensic_upgrade(15)
+        info = self.info
+
+        def changed(entry):
+            data = info(entry)
+            if entry.id == '16' and dirname(entry.path) == self.season.path:
+                data['gcid'] = 'd' * 40
+            return data
+        self.info = changed
+        row = await self.scan()
+        self.assertEqual((row['state'], row['cursor']), ('uncertain', 0))
+        self.assertEqual(self.sent, ['move_file'])
+        self.cloud.delete_cleanup_targets.assert_not_awaited()
+        self.assertIn('17', self.entries)
+
+    async def test_replacement_mismatched_detail_time_never_recycles(self):
+        self.forensic_upgrade(16)
+
+        async def stale(url, data, token, **kwargs):
+            response = await self.response(url, data, token, **kwargs)
+            if url.endswith('get_file_detail') and data['fileId'] == '16' and self.moves:
+                response['data']['fileInfo']['ctime'] -= 60
+            return response
+        self.cloud.raw.side_effect = stale
+        row = await self.scan()
+        self.assertEqual((row['state'], row['cursor']), ('uncertain', 0))
+        self.assertIn('时间', row['message'])
+        self.cloud.delete_cleanup_targets.assert_not_awaited()
+
+    async def test_changed_landing_time_requires_positive_confirmation_from_detail(self):
+        self.forensic_upgrade(15)
+        async def missing_time(url, data, token, **kwargs):
+            response = await self.response(url, data, token, **kwargs)
+            if url.endswith('get_file_detail') and data['fileId'] == '16' and self.moves:
+                response['data']['fileInfo'].pop('ctime')
+            return response
+        self.cloud.raw.side_effect = missing_time
+        row = await self.scan()
+        self.assertEqual((row['state'], row['cursor']), ('uncertain', 0))
+        self.assertIn('时间', row['message'])
+        self.cloud.delete_cleanup_targets.assert_not_awaited()
+
+    async def test_source_receipt_is_single_use_bound_to_parent_revision_and_account(self):
+        run = ScanRun(1, 1)
+        view = await NativeDrive.open(self.org.directory_guard, self.org.config(), run)
+        parent = await view.source_folder(self.parent.path)
+        entries = await view.listing(parent)
+        entry = entries[0]
+        with patch('app.organizer_guangya.time') as clock:
+            clock.monotonic.return_value = 20
+            for stored, at, reuse in [(parent, 19, True), (parent, 10, False),
+                                      (replace(parent, id='555'), 20, False),
+                                      (replace(parent, account='other'), 20, False)]:
+                view.source_receipt = SourceReceipt(stored, tuple(entries), at)
+                self.cloud.raw.reset_mock()
+                self.assertEqual(list(await view.source_inventory(entry, parent)), entries)
+                self.assertIsNone(view.source_receipt)
+                self.assertEqual(self.cloud.raw.await_count, 1 if reuse else 2)
+            self.assertEqual(run.index_counts['source_reuse'], 1)
+            view.source_receipt = SourceReceipt(parent, tuple(entries), 20)
+            self.inject = 'detail'
+            with self.assertRaises(IncompleteDirectory):
+                await view.source_inventory(entry, parent)
+            self.assertIsNone(view.source_receipt)
+            view.source_receipt = SourceReceipt(parent, tuple(entries), 20)
+            view.invalidate(parent.path)
+            self.assertIsNone(view.source_receipt)
+
+    async def test_resume_reuses_root_for_navigation_only_and_still_checks_detail(self):
+        run = ScanRun(1, 1)
+        view = await NativeDrive.open(self.org.directory_guard, self.org.config(), run)
+        await view.children(self.source.path, refresh=True)
+        run.continuing = True
+        view = await NativeDrive.open(self.org.directory_guard, self.org.config(), run)
+        self.cloud.raw.reset_mock()
+        self.inject = 'lineage'
+        with self.assertRaises(IncompleteDirectory):
+            await view.children(self.parent.path)
+        self.cloud.raw.assert_awaited_once()
+        self.assertTrue(self.cloud.raw.await_args.args[0].endswith('get_file_detail'))
+        self.assertFalse(self.sent)

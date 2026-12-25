@@ -32,6 +32,18 @@ class Replacement:
     payload: dict
 
 
+@dataclass(frozen=True)
+class SourceReceipt:
+    """Complete source inventory from a confirmed move, local to one live scan."""
+    parent: Entry
+    entries: tuple[Entry, ...]
+    received: float
+
+    def usable(self, parent):
+        return (self.parent.path == parent.path and self.parent.id == parent.id
+                and self.parent.account == parent.account and time.monotonic() - self.received < 10)
+
+
 class NativeDrive(VerifiedView):
     """One scan's read view. Cached paths are navigation hints, never write receipts."""
     address = 'guangya-native'
@@ -45,6 +57,9 @@ class NativeDrive(VerifiedView):
         self.account = config.get('native_account')
         self.cache = {}
         self.branches = {}
+        self.source_receipt = None
+        self.root_hints = run.root_hints if run else None
+        self.index_counts = run.index_counts if run else Counter()
         self.move_receipts = {}
         self.counts = Counter()
         self.expected = dict(run.cursor.pending_directory_ids) if run and run.cursor else {}
@@ -80,6 +95,8 @@ class NativeDrive(VerifiedView):
         require(self.source.id != self.archive.id, '源和归档目录相同')
         binding = [self.account, self.source.path, self.source.id, self.archive.path, self.archive.id]
         self.policy = {'seal': hashlib.sha256(json.dumps(binding).encode()).hexdigest()}
+        if run and run.continuing:
+            self.restore_root()
         return self
 
     async def read(self, endpoint, **args):
@@ -91,14 +108,30 @@ class NativeDrive(VerifiedView):
         return result
 
     async def attest(self, item, root, parent_id=None):
-        _, parent = await self.lineage(item, root, parent_id)
+        _, parent, _ = await self.lineage(item, root, parent_id)
         return parent
 
     async def file_detail(self, entry, parent, root):
-        await self.attest(entry, root, parent.id)
+        _, _, modified = await self.lineage(entry, root, parent.id)
+        return modified
 
-    async def listing(self, folder, *, verified=False):
-        entries = await super().listing(folder, verified=verified)
+    async def source_inventory(self, entry, parent):
+        # A last receipt can locate a *positive* member only. Require a new
+        # detail with the exact revision and lineage. A miss never proves absence.
+        receipt, self.source_receipt = self.source_receipt, None
+        modified = await self.file_detail(entry, parent, self.source)
+        if modified and modified != entry.modified:
+            raise IncompleteDirectory('光鸭源文件详情的时间已变化，需重新核对')
+        if (receipt and receipt.usable(parent) and modified
+                and named(receipt.entries, entry.name) == entry):
+            self.index_counts['source_reuse'] += 1
+            return receipt.entries
+        entries = await self.listing(parent)
+        self.listed_file(entries, entry)
+        return entries
+
+    async def listing(self, folder, *, verified=False, on_partial=None):
+        entries = await super().listing(folder, verified=verified, on_partial=on_partial)
         self.check()
         return [replace(e, read_only=False) for e in entries]
 
@@ -107,7 +140,18 @@ class NativeDrive(VerifiedView):
             raise IncompleteDirectory(f'光鸭断点目录 ID 已变化 · {entry.path}')
 
     def restore_root(self, child=None):
-        return False
+        if not self.root_hints:
+            return False
+        if child and child in self.branches.get(self.source.path, {}):
+            return True
+        folders = self.root_hints.read((self.address, self.policy['seal']))
+        if not folders or (child and child not in folders):
+            return False
+        # Only directory IDs for navigation. children() still attests each
+        # selected folder, and a new child forces a full root read.
+        self.branches[self.source.path] = dict(folders)
+        self.counts['root_hint_hits'] += 1
+        return True
 
     def check_source(self, path):
         self.check()
@@ -118,30 +162,52 @@ class NativeDrive(VerifiedView):
 
     def invalidate(self, *paths):
         for path in paths:
+            if self.source_receipt and self.source_receipt.parent.path == path:
+                self.source_receipt = None
             self.cache.pop(path, None)
             self.branches.pop(path, None)
 
-    async def source_folder(self, path):
+    async def source_folder(self, path, *, verify=False):
         if path == self.source.path:
+            if verify:
+                await self.attest(self.source, self.source)
             return self.source
         require(path.startswith(self.source.path + '/'), '源目录越界')
         parent = dirname(path)
         if path not in self.branches.get(parent, {}):
             await self.children(parent, refresh=True)
-        folder = self.branches[parent].get(path)
+        siblings = self.branches[parent]
+        folder = siblings.get(path)
         require(folder, '源目录不存在或已变化')
         self.bind(folder)
+        if verify or folder.read_only:
+            await self.attest(folder, self.source)
+        if folder.read_only:
+            folder = replace(folder, read_only=False)
+            siblings[path] = folder
         return folder
 
-    async def children(self, path, refresh=False, *, writing=False):
+    async def children(self, path, refresh=False, *, writing=False, on_partial=None):
         self.check()
         if path == self.mount:
             return await self.listing(Entry(path, '', True, account=self.account))
         if self.source and (path == self.source.path or path.startswith(self.source.path + '/')):
-            folder = await self.source_folder(path)
-            await self.attest(folder, self.source)
-            entries = await self.listing(folder, verified=True)
+            folder = await self.source_folder(path, verify=True)
+            def hint(page):
+                self.check()
+                # Only expose positively identified folders for descent. Each
+                # child's detail must still attest the full path and root ID.
+                candidates = on_partial(page)
+                for e in candidates:
+                    self.bind(e)
+                    self.branches.setdefault(path, {})[e.path] = e
+                    self.expected[e.path] = e.id
+                return bool(candidates)
+
+            entries = await self.listing(folder, verified=True, on_partial=hint if on_partial else None)
             self.branches[path] = {e.path: e for e in entries if e.directory}
+            if self.root_hints and path == self.source.path:
+                self.root_hints.remember((self.address, self.policy['seal']), entries)
             return entries
         if not refresh and path in self.cache:
             return self.cache[path]
@@ -180,17 +246,34 @@ class NativeDrive(VerifiedView):
         require(folder, '无法确认归档目录')
         return folder, self.archive
 
-    async def verify_file(self, item, identity=None):
+    async def verify_file(self, item, *, require_time=False):
         """Require the exact listing revision, file ID, native GCID and full lineage."""
-        expected = checkpoint_entry(identity) if identity else item
         if (not item or item.directory or item.account != self.account or item.read_only
                 or not item.modified or item.size <= 0 or not item.optical_hash
-                or item.optical_hash[0] != 3 or item.fingerprint != expected.fingerprint
-                or expected.account != self.account or item.optical_hash != expected.optical_hash):
+                or item.optical_hash[0] != 3):
             raise IncompleteDirectory('光鸭文件身份或指纹已变化，保留原件')
         folder, root = await self.parent(item.path)
-        await self.file_detail(item, folder, root)
+        modified = await self.file_detail(item, folder, root)
+        if (require_time or modified) and modified != item.modified:
+            raise IncompleteDirectory('光鸭清单和详情的文件时间不一致，保留原件')
         return folder
+
+    async def verify_replacement_landing(self, item, step, plan):
+        """A move can change ctime. Never rebase the source or a recycle target."""
+        expected = checkpoint_entry(step['entry'])
+        if (not item or item.path != step['destination'] or not expected.modified
+                or expected.read_only or expected.directory or not item.modified
+                or item.account != self.account or expected.account != self.account
+                or item.id != expected.id or item.size != expected.size
+                or not expected.optical_hash or item.optical_hash != expected.optical_hash):
+            raise IncompleteDirectory('光鸭落点路径、账号、文件 ID、大小或 GCID 不符，保留原件')
+        changed_time = item.modified != expected.modified
+        if changed_time:
+            require(step['mode'] == 'rename' or step.get('native_task'), '移动时间变化且缺少任务号')
+        await self.verify_file(item, require_time=changed_time)
+        # Preserve the immutable discovery revision. The next rename must
+        # compare against the confirmed landing, even after a restart.
+        plan['native_landing'] = dict(path=item.path, modified=item.modified)
 
     async def verify_recycle(self, parent, targets, retained):
         """Verify both sides independently of the planner before claiming the exact IDs."""
@@ -213,10 +296,13 @@ class NativeDrive(VerifiedView):
                 raise IncompleteDirectory('回收前目录成员已变化，保留原件')
         return [dict(name=e.name, id=e.id, kind=1, size=e.size) for e in targets + retained]
 
-    async def prepare_replacement(self, step, reads):
+    async def prepare_replacement(self, step, reads, landing=None):
         """Verify a single move or rename. Never reuse these proofs for recycle."""
         source, dest = step['source'], step['destination']
         expected = replace(checkpoint_entry(step['entry']), path=source)
+        if landing:
+            require(landing['path'] == source, '洗版落点与后续步骤不符')
+            expected = replace(expected, modified=landing['modified'])
         require(expected.account == self.account and expected.modified and expected.size > 0
                 and not expected.read_only and not expected.directory, '新版本缺少可核实身份')
         origin, source_root = await self.parent(source)
@@ -264,6 +350,7 @@ class NativeDrive(VerifiedView):
 class NativePlanReads(dict):
     """Only the current prepare/apply pair under WriteGate can share these listings."""
     proof = None
+    target_checked_at = None
 
     def take(self, expected, origin, target):
         if self.proof:
@@ -279,7 +366,8 @@ class NativePlanReads(dict):
         # the last target page, so there is no second pagination before send.
         view = drive._inner
         parent = await view.source_folder(dirname(entry.path))
-        _, source = await view.file(entry, parent, view.source)
+        source = await view.source_inventory(entry, parent)
+        self.target_checked_at = time.monotonic()
         target = await drive.children(folder.path, refresh=True)
         self[folder.path] = target
         self.proof = entry, parent.id, folder.id, source, target, time.monotonic()
@@ -290,12 +378,36 @@ class NativeAttempt(Attempt):
     meta_key = 'native_archive'
     completed = '光鸭原生整理 · 已核实归档回执'
     reads = None
+    departure = None
+    target_checked_at = None
+
+    async def verify_landing(self, folder, path, *, before_rename=False):
+        await self.verify_departure()
+        # Only a just-submitted move into this exact, freshly attested folder
+        # can reuse the parent detail. The landed file still proves the whole
+        # lineage, parent ID, size and GCID, followed by a fresh name check.
+        same_move = (before_rename and self.target_checked_at is not None
+                     and self.meta.get('pending', {}).get('task') and self.meta.get('dest_id') == folder.id
+                     and time.monotonic() - self.target_checked_at < 10)
+        return await self.view.file(replace(self.entry, path=path), folder, self.view.archive,
+                                    before_rename=before_rename and not same_move)
+
+    async def verify_departure(self):
+        # Once the move is confirmed, an immediate rename in the destination
+        # cannot mutate the inbox. A resumed attempt has no such evidence.
+        if self.departure and self.departure.usable(self.parent):
+            self.view.index_counts['source_reuse'] += 1
+            return self.departure.entries
+        source = await super().verify_departure()
+        self.departure = SourceReceipt(self.parent, tuple(source), time.monotonic())
+        return source
 
     async def move(self, folder, following, fresh_dirs):
         if self.reads is not None and (proof := self.reads.take(self.entry, self.parent.id, folder.id)):
             from .organizer import archive_video_key
             source, target = proof
             self.check_move(source, target, archive_video_key(target))
+            self.target_checked_at = self.reads.target_checked_at
             await self.submit('move_file', dict(fileIds=[self.entry.id], parentId=folder.id))
             return
         # No sharing after a directory creation, slow planning, cancellation
@@ -338,6 +450,7 @@ async def archive_handoff(drive, config, row, plan, profile, source, archive, ro
 async def execute_archive(org, context, row, plan, reads):
     """Only this entry point may submit normal moves. Persist ambiguity across restarts."""
     view = context.read_drive
+    receipt = None
     try:
         meta = plan['native_archive']
         member = dict(jid=row['id'], entry=plan['incoming'], parent_id=meta['parent_id'])
@@ -345,6 +458,7 @@ async def execute_archive(org, context, row, plan, reads):
         if isinstance(reads, NativePlanReads):
             attempt.reads = reads
         await attempt.execute()
+        receipt = attempt.departure
     except (RECOVERY_ERRORS + (TypeError, KeyError)) as exc:
         # Never turn a submitted operation into a fresh attempt, even on a lost HTTP reply.
         message = str(exc) if isinstance(exc, (IncompleteDirectory, Review)) else '请求或回执异常'
@@ -358,3 +472,6 @@ async def execute_archive(org, context, row, plan, reads):
     finally:
         context.write_drive._invalidate(dirname(row['source']), dirname(plan['destination']),
                                         row['source'], plan['destination'])
+        if receipt:
+            view.source_receipt = receipt
+    return receipt

@@ -6,12 +6,24 @@ from ..organizer_triggers import inside
 
 
 SCAN_SLICE_SECONDS = 30
+TRANSFER_SLICE_SECONDS = 30
 TRANSFER_LIMIT = 16
 RECEIPT_TIMEOUT = 120
 
 
 class TransferPending(Exception):
     """Let ready_run wait for the worker without keeping the scan lock."""
+
+
+class TransferSlice:
+    """Bound admission, never cancel a write or acknowledge a partial subtree."""
+
+    def __init__(self):
+        self.deadline = time.monotonic() + TRANSFER_SLICE_SECONDS
+        self.yielded = False
+
+    def remaining(self):
+        return max(0, self.deadline - time.monotonic())
 
 
 class TransferTurns:
@@ -89,6 +101,22 @@ class TransferTurns:
     def permits(self, jid, target, target_id):
         return (jid is not None and self.permitted == jid and self.job['target_name'] == target
                 and self.job['target_id'] == target_id and self.enabled())
+
+    def defer(self, child, now):
+        # Keep the exact revisions for a fresh targeted walk. A newer enqueue
+        # resets retry_at and must not inherit an earlier slice's delay.
+        due = now + SCAN_SLICE_SECONDS * 2
+        db = self.org.store.db
+        db.executemany("""UPDATE organizer_changes SET retry_at=max(retry_at,?)
+            WHERE profile_id=? AND path=? AND revision=? AND reason='transfer'""",
+            ((due, child.profile_id, r['path'], r['revision']) for r in child.batch))
+        # The parent's waiting-file sweep would otherwise immediately re-enter
+        # the same slow lookup. Do not change submitted work or manual retries.
+        db.executemany("""UPDATE organizer_files SET retry_at=max(retry_at,?)
+            WHERE profile_id=? AND scope=? AND source=? AND file_id=? AND size=? AND modified=?
+              AND state='waiting' AND review_action='' AND plan='' AND retry_count=0""",
+            ((due, child.profile_id, child.scan_identity[0], e.path, *e.fingerprint)
+             for e in child.pending_entries.values()))
 
     async def transfer(self):
         """Permit one job ID. The worker still owns quota, credentials, submission and polling."""

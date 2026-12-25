@@ -136,13 +136,16 @@ class DirectorySchedulingTests(unittest.IsolatedAsyncioTestCase):
     async def test_archive_before_recycle_preserves_conflicts_and_fifo_turn(self):
         from types import SimpleNamespace as NS
         from app.cd2 import Entry
-        from app.organizer import MoveQueue, ReadyMove
+        from app.organizer import EmptyFolderMove, MoveQueue, ReadyMove
 
         def move(folder, key, hints=None):
             item = None if hints is None else NS(relative=folder, duplicate_paths=hints, clues=NS(tmdb=None))
             return ReadyMove(Entry(f'/{folder}/{key}.mkv', key), {}, item, folder, asyncio.Event())
 
         queue = MoveQueue(32)
+        empty = EmptyFolderMove('/clips/empty', '123')
+        queue.put_nowait(empty)
+        self.assertIs(queue.available({}), empty)
         clip, duplicate = move('clips', '1'), move('other', '2', ('/archive',))
         archive = move('show', '3', ())
         for job in (clip, duplicate, move('clips', '4', ()), move('different', '2', ()), archive):

@@ -13,7 +13,7 @@ import httpx
 from . import strm_queue
 from .cd2 import DriveError, Entry, IncompleteDirectory, drive_path, path_segment
 from .cloud import CloudError
-from .organizer_directories import agrees, native_entry
+from .organizer_directories import agrees, native_entry, native_modified
 from .organizer_discovery import checkpoint_entry, video
 from .organizer_lookup import LookupError
 from .organizer_rules import Review, SEASON_EPISODE, check_special
@@ -142,12 +142,12 @@ class VerifiedView:
                     and isinstance(info.get('gcid'), str) and info['gcid'].lower() == item.optical_hash[1]
                     and type(info.get('fileSize')) is int
                     and info.get('fileSize') == item.size, '文件指纹或大小变化')
-        return ids, actual_parent
+        return ids, actual_parent, native_modified(info)
 
     async def attest(self, item, root, parent_id=None):
         """The sealed recovery exception still requires a visible CD2 ancestor."""
         require(item.path.startswith(root.path + '/'), '对象超出授权根目录')
-        ids, actual_parent = await self.lineage(item, root, parent_id)
+        ids, actual_parent, _ = await self.lineage(item, root, parent_id)
         # The native list and detail do not count as two independent clouds.
         # A positive but contradictory CD2 answer always vetoes this exception.
         path = item.path if item.directory else dirname(item.path)
@@ -164,13 +164,17 @@ class VerifiedView:
             expected.pop()
         return actual_parent
 
-    async def listing(self, folder, *, verified=False):
+    async def listing(self, folder, *, verified=False, on_partial=None):
         self.check()
+        def decode(rows):
+            entries = [native_entry(folder, *row) for row in rows]
+            require(len({name_key(e.name) for e in entries}) == len(entries), '目录存在重名')
+            return entries
+
+        options = {'on_partial': lambda page: on_partial(decode(page))} if on_partial else {}
         rows = await self.guard.native_rows(self.drive, (*self.binding, folder.path), folder,
-                                             confirmed_empty_parent=folder.id if verified else None)
-        entries = [native_entry(folder, *row) for row in rows]
-        require(len({name_key(e.name) for e in entries}) == len(entries), '目录存在重名')
-        return entries
+                                             confirmed_empty_parent=folder.id if verified else None, **options)
+        return decode(rows)
 
     async def locate(self, path):
         require(path == self.archive.path or path.startswith(self.archive.path + '/'), '目标路径越界')
@@ -392,12 +396,16 @@ class Attempt:
             await asyncio.sleep(1)
         raise IncompleteDirectory('光鸭原生移动尚未完成')
 
-    async def verify_landing(self, folder, path, *, before_rename=False):
-        expected = replace(self.entry, path=path)
+    async def verify_departure(self):
         await self.view.attest(self.parent, self.view.source)
         source = await self.view.listing(self.parent, verified=True)
-        require(not any(item.id == expected.id for item in source) and not named(source, self.entry.name),
+        require(not any(item.id == self.entry.id for item in source) and not named(source, self.entry.name),
                 '源端回执未收敛')
+        return source
+
+    async def verify_landing(self, folder, path, *, before_rename=False):
+        expected = replace(self.entry, path=path)
+        await self.verify_departure()
         return await self.view.file(expected, folder, self.view.archive, before_rename=before_rename)
 
     async def prepare(self, fresh_dirs):

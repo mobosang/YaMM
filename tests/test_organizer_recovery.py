@@ -289,14 +289,14 @@ class NativeRecoveryTests(NativeCloudFixture, unittest.IsolatedAsyncioTestCase):
         cloud = Cloud(self.store)
         self.addAsyncCleanup(cloud.http.aclose)
         sent, waiting, release = [], asyncio.Event(), asyncio.Event()
-        async def gate(lane):
+        async def gate():
             waiting.set()
             await release.wait()
         async def send(url, payload, token):
             sent.append(url)
         cloud._raw = send
         status = API + '/get_task_status'
-        with patch('app.cloud.wait_guangya_send', side_effect=gate):
+        with patch('app.cloud._yield_to_playback', side_effect=gate):
             pending = asyncio.create_task(cloud.raw(status, {}, probe=True))
             await asyncio.wait_for(waiting.wait(), 1)
             play = asyncio.create_task(cloud.raw(DOWNLOAD_API, {}))

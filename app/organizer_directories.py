@@ -60,15 +60,19 @@ class NativeOnlyDirectory(IncompleteDirectory):
         self.entries = entries
 
 
+def native_modified(row):
+    """The Guangya mount maps ctime to writeTime, including after a move."""
+    created = row.get('ctime')
+    if type(created) is int and 0 < created < 253402300800:
+        return datetime.fromtimestamp(created, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    return ''
+
+
 def native_entry(parent, fid, name, directory, row):
     size = 0 if directory else row.get('fileSize', row.get('size'))
     if type(size) is not int or not 0 <= size < 2**63 or row.get('isForbidden'):
         raise IncompleteDirectory('光鸭文件大小或访问状态异常')
-    # Guangya's CD2 mount maps ctime to writeTime and GCID to PikPakSha1.
-    created = row.get('ctime')
-    modified = ''
-    if type(created) is int and 0 < created < 253402300800:
-        modified = datetime.fromtimestamp(created, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    modified = native_modified(row)
     value = row.get('gcid')
     digest = value.lower() if isinstance(value, str) else ''
     fingerprint = None

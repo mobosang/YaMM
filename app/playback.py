@@ -646,7 +646,7 @@ class PlaybackLinks:
     async def wait_prefetch_slot(self):
         # Do not enqueue a speculative request behind real work or wait out a
         # provider cooldown. Only recheck readiness locally.
-        if self.cloud.next_request_at > time.monotonic() + sum(PREFETCH_RECHECKS):
+        if self.cloud.signing_ready_at > time.monotonic() + sum(PREFETCH_RECHECKS):
             return False
         for delay in PREFETCH_RECHECKS:
             if not self.cloud.busy():
@@ -741,7 +741,7 @@ class PlaybackLinks:
                                              self.store.get('cloud_token')['expires_at'] < time.time() + 60):
                                 result = 'skip'
                                 return 409, {}, b''
-                            if self.cloud.next_request_at > time.monotonic() + 13:
+                            if self.cloud.signing_ready_at > time.monotonic() + 13:
                                 raise LinkError('光鸭接口退避中，请稍后重试', 503)
 
                             try:

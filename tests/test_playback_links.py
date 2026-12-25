@@ -517,7 +517,7 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.configure(prefetch_next=True)
         res = await self.links.resolve(request(), HEADERS)
         self.assertEqual(res[0], 503)
-        self.assertGreater(self.cloud.next_request_at, time.monotonic()+110)
+        self.assertGreater(self.cloud.signing_ready_at, time.monotonic()+110)
         with patch.object(self.cloud, 'download_link', new_callable=AsyncMock) as sign:
             self.assertEqual((await self.links.resolve(request(), HEADERS))[0], 503)
             sign.assert_not_awaited()
@@ -685,7 +685,7 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(direct_url((await self.links.resolve(request(EXTERNAL_VIDEO), HEADERS))[2]), URL+'&id=9999')
         self.assertEqual(self.calls, [('native', '9988'), ('native', '9999')])
 
-    async def test_mixed_native_cd2_and_compat_share_five_starts_per_second(self):
+    async def test_native_signing_does_not_consume_a_cd2_or_compat_slot(self):
         self.configure('cd2')
         clock = 0
         starts = []
@@ -737,13 +737,13 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual({kind for kind, _ in starts}, {'playback','native','cd2','compat','stream','warm','probe'})
             # The CD2 signer can still be in SQLite while these wait at the gate.
             self.assertEqual([kind for kind, _ in starts[:2]], ['native', 'stream'])
-            self.assertIn(starts[2][0], ('compat', 'cd2'))
-            self.assertEqual(starts[3][0], 'stream')
+            self.assertEqual(starts[0][1], starts[1][1])
             order = [kind for kind, _ in starts]
             self.assertNotIn('cd2', order[order.index('warm'):])
             self.assertNotIn('stream', order[order.index('probe'):])
-            self.assertEqual(max(sum(t - 10**9 < s <= t for _, s in starts) for _, t in starts), 5)
-            self.assertTrue(all(b-a >= 200_000_000 for (_,a),(_,b) in zip(starts, starts[1:])))
+            cd2 = [t for kind, t in starts if kind != 'native']
+            self.assertEqual(max(sum(t - 10**9 < s <= t for s in cd2) for t in cd2), 5)
+            self.assertTrue(all(b-a >= 200_000_000 for a, b in zip(cd2, cd2[1:])))
             with patch.object(queue, 'slot', side_effect=AssertionError('unnecessary quota')):
                 await self.links.pace_proxy('GetSubFiles', framed(wire.ListSubFileRequest(path='/115/a')))
                 self.assertEqual((await self.links.resolve(request(), HEADERS))[0], 200)

@@ -7,6 +7,7 @@ export const organizerStrategies = {
 export type OrganizerStrategy = keyof typeof organizerStrategies
 
 export interface OrganizerLive {
+  guangya?: { qps: number; limit: number }
   running: {
     profile_id: number
     profile_name: string
@@ -41,6 +42,8 @@ export interface OrganizerLive {
       local_receipt_files?: number
       local_receipt_batches?: number
       local_first_receipt?: number
+      source_reuse?: number
+      transfer_yields?: number
     }
     history_seconds?: number
     history_skipped?: number
@@ -61,6 +64,10 @@ export interface OrganizerLive {
       qps?: { discovery: number; checking: number; moving: number }
       qps_limit?: number
       native_qps?: number
+      native_rates?: Record<string, {
+        qps: number; limit: number | null; target: number | null
+        calls: number; peak: number; endpoint_ms: number; backoff_ms: number; retry_in: number
+      }>
       awaiting_recycle?: number
       recycle_batches?: number
       recycle_files?: number

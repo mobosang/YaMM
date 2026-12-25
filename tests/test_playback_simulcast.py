@@ -77,9 +77,6 @@ class SimulcastTests(unittest.IsolatedAsyncioTestCase):
         cd.start().return_value.__aenter__.return_value = self.drive
         self.addCleanup(cd.stop)
         self.cloud._starts_by_url.clear()  # This fixture exercises copy safety, not wall-clock pacing.
-        gate = patch('app.cloud.wait_guangya_send', AsyncMock())
-        gate.start()
-        self.addCleanup(gate.stop)
 
     async def respond(self, req):
         url, args = str(req.url), json.loads(req.content)

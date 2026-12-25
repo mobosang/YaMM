@@ -31,7 +31,7 @@ from .organizer_directories import OrganizerDirectories, RootHints, archive_plan
 from .organizer_guangya import NativeDrive, NativePlanReads, account_key, execute_archive, retirement
 from .organizer_recovery import recover_granted
 from .om_cache import fingerprint_sha1, identity_key
-from .organizer_schedule import DirectoryPrefix, MAX_INFLIGHT, WriteGate, conflicts, recycle_hint, resource_keys
+from .organizer_schedule import DirectoryPrefix, EmptyFolderMove, MAX_INFLIGHT, WriteGate, conflicts, recycle_hint, resource_keys
 from .organizer_nonmedia import clip_kind
 from .organizer_checks import Check, CheckInput, OrderedChecks
 from .organizer_discovery import (
@@ -43,7 +43,7 @@ from .organizer_local.index import INDEX_BATCH
 from .organizer_local.planner import VirtualArchive, recognition_order, split_pack
 from .organizer_local.rechecks import retry_delay
 from .organizer_local.scheduler import LocalScheduler, verify_generation
-from .organizer_local.transfers import TransferPending, TransferTurns
+from .organizer_local.transfers import TransferPending, TransferSlice, TransferTurns
 from .organizer_metrics import measuring
 from .organizer_receipts import ReceiptPoller
 from .organizer_moves import (
@@ -73,8 +73,9 @@ GUANGYA_MOUNT = '/光鸭云盘'
 NATIVE_RECYCLE = '光鸭原生回收站'
 SYNC_INTERVAL = 6 * 3600
 STABLE_SECONDS = 5
-DISCOVERY_QUEUE_SIZE = 64
-MOVE_QUEUE_SIZE = 32
+DISCOVERY_QUEUE_SIZE = 128
+MOVE_QUEUE_SIZE = 128
+RECHECK_BATCH_SIZE = 64
 EMPTY_FOLDER_BATCH_SIZE = 32
 SECRET_KEYS = ('cd2_token', 'tmdb_token', 'ai_token')
 RECOGNITION_KEYS = (
@@ -257,9 +258,13 @@ class MoveQueue(asyncio.Queue):
     def available(self, active, *, prefer_archive=True):
         blocked = []
         fallback = None
+        empty = None
         for move in self._queue:
             if move is None:
                 break
+            if isinstance(move, EmptyFolderMove):
+                empty = empty or move
+                continue
             keys = resource_keys(move)
             if (not any(view.conflicts(move, keys) for view in active)
                     and not any(conflicts(self, season, owned, move, keys) for season, owned in blocked)):
@@ -269,7 +274,7 @@ class MoveQueue(asyncio.Queue):
                     fallback = move
             # A queued earlier season has the same conflict rules as an active owner.
             blocked.append((self.season_key(move) if self.season_key else None, keys))
-        return fallback
+        return fallback or empty
 
 
 @dataclass
@@ -433,6 +438,7 @@ class ScanRun:
     archive_holds: dict = field(default_factory=dict, repr=False)
     root_hints: RootHints = field(default_factory=RootHints, repr=False)
     turns: TransferTurns | None = field(default=None, repr=False)
+    transfer_slice: TransferSlice | None = field(default=None, repr=False)
     continuing: bool = False
     history_seconds: float = 0
     directory_metrics: DirectoryMetrics = field(default_factory=DirectoryMetrics)
@@ -2169,7 +2175,9 @@ class Organizer:
         run = self.active_run
         running = run.status(by_id.get(run.profile_id, {})) if run is not None else None
         if running and running.get('pipeline') and self.directory_clear and self.native_recycle(running['source']):
-            running['pipeline']['native_qps'] = self.directory_clear.cloud.native_qps()
+            cloud = self.directory_clear.cloud
+            running['pipeline']['native_qps'] = cloud.native_qps()
+            running['pipeline']['native_rates'] = cloud.native_rates()
         queued_rows = self.store.rows(
             "SELECT id, profile_id, started, message FROM organizer_runs WHERE state='queued' ORDER BY id"
         )
@@ -2334,7 +2342,8 @@ class Organizer:
                         self.store.db.execute('''UPDATE organizer_trigger_state SET retry_at=0
                             WHERE profile_id=? AND scope=? AND retry_at=?''',
                             (run.profile_id, run.scan_identity[0], run.turns.initial_retry))
-                    has_work = run.cursor is not None or run.pending_entries or run.deferred_entries or run.stability_due
+                    has_work = (run.cursor is not None or run.pending_entries or run.deferred_entries
+                                or run.pending_empty_folders or run.stability_due)
                     if (state in ('paused', 'interrupted', 'queued') or (state == 'failed' and has_work)) and run.resume_config:
                         self.save_checkpoint(run, state == 'paused', now)
                     else:
@@ -2526,7 +2535,7 @@ class Organizer:
         batch = turns.batch(time.time())
         if not batch:
             return False
-        child = ScanRun(run.id, run.profile_id, stop=run.stop, batch=batch,
+        child = ScanRun(run.id, run.profile_id, stop=run.stop, batch=batch, transfer_slice=TransferSlice(),
                         scan_identity=run.scan_identity, resume_config=run.resume_config,
                         recovery_ids=run.recovery_ids, continuing=True,
                         progress=run.progress, results=run.results, recent=run.recent,
@@ -2543,6 +2552,14 @@ class Organizer:
             run.duplicate_retired += child.duplicate_retired
             run.history_seconds += child.history_seconds
         run.check()
+        if child.transfer_slice.yielded:
+            run.index_counts['transfer_yields'] += 1
+            with self.store.db:
+                now = time.time()
+                turns.defer(child, now)
+                self.save_checkpoint(run, False, now)
+            self.note(run, '转存插队已到时限，保留未确认的路径，继续全量整理')
+            return True
         if (not turns.enabled() or child.deferred_entries or child.pending_entries
                 or child.unstable or (child.cursor and child.cursor.pending)):
             return True
@@ -2796,6 +2813,7 @@ class Organizer:
         pending = state.pending_entries
         empty_folders = state.pending_empty_folders
         native_empty_folders = self.native_recycle(source.path) and not config.get('guangya_native')
+        native_scan = run is not None and isinstance(read_drive, NativeDrive)
         clear_empty = not config.get('guangya_native') and (config['retired'] or native_empty_folders)
         empty_ready = asyncio.Event()
         failures = []
@@ -2952,12 +2970,17 @@ class Organizer:
                 fresh = observation.fresh or (state.batch is not None and not state.resumed)
                 if (isinstance(read_drive, NativeDrive) and not config['stable_seconds']
                         and not (state.resumed or state.continuing or backlog)):
-                    # The provider has no CD2 listing cache. Pre-write proof
-                    # still rereads the live member and its complete directory.
+                    # Native write preparation independently checks the member
+                    # against a complete inventory and live provider detail.
                     fresh = True
                 await put_check(CheckInput(entry, fresh, dirname(entry.path) == saved_directory), walking=not backlog)
 
-        def enqueue_empty_folder(folder, folder_id):
+        async def enqueue_empty_folder(folder, folder_id):
+            if native_scan:
+                if folder_id and folder.startswith(source.path + '/') and folder_id != source.id:
+                    empty_folders[folder] = folder_id
+                    await state.wait_interruptible(moves.put(EmptyFolderMove(folder, folder_id)))
+                return
             empty_folders[folder] = folder_id
             empty_ready.set()
 
@@ -2968,7 +2991,8 @@ class Organizer:
             try:
                 while True:
                     state.check()
-                    if state.turns and state.turns.requested:
+                    if ((state.turns and state.turns.requested)
+                            or (state.transfer_slice and state.transfer_slice.yielded)):
                         return
                     if not empty_folders:
                         if progress.discovery_done:
@@ -3016,7 +3040,8 @@ class Organizer:
                 progress.recycling_folder = ''
 
         # Only discovery shares in-flight requests. Writes require independent CD2 evidence.
-        discovery = DirectoryReads(drive.directories or read_drive)
+        discovery = DirectoryReads(drive.directories or read_drive,
+                                   progressive=isinstance(read_drive, NativeDrive) and state.batch is None)
         local = (IndexedDiscovery(discovery, self.store, context, index, is_subtitle)
                  if config['organizer_strategy'] == 'local_index' else None)
         source_reads = local or discovery
@@ -3050,6 +3075,9 @@ class Organizer:
             try:
                 for entry in replay:
                     await put_check(CheckInput(entry, False, True))
+                if native_scan:
+                    for folder, folder_id in list(empty_folders.items()):
+                        await enqueue_empty_folder(folder, folder_id)
                 if state.batch is not None and state.cursor is None:
                     state.missing_hints.clear()
                     state.cursor = await self.triggers.resolve(source_reads, source, state)
@@ -3062,7 +3090,7 @@ class Organizer:
                 walker = (self.walk_targeted(source_reads, source, only_paths, state, failures=directory_failures, observed=True)
                           if only_paths else self.walk(source_reads, source, state, concurrency=config['scan_concurrency'],
                                                        before_listing=wait_for_discovery_capacity, index=index,
-                                                       on_empty=enqueue_empty_folder if clear_empty else None))
+                                                       on_empty=enqueue_empty_folder if clear_empty or native_scan else None))
                 async with aclosing(walker):
                     async for entry, observation in walker:
                         await enqueue(entry, observation)
@@ -3387,7 +3415,7 @@ class Organizer:
                             await window.drain()
                             await recheck_paths(sorted(due), ai_retry=True)
                     ready_paths = list(islice((path for path, due in state.stability_due.items()
-                                               if due <= now and path not in moving_paths), DISCOVERY_QUEUE_SIZE))
+                                               if due <= now and path not in moving_paths), RECHECK_BATCH_SIZE))
                     if ready_paths and not only_paths:
                         await window.drain()
                         ready_paths = [path for path in ready_paths if path not in moving_paths
@@ -3437,7 +3465,7 @@ class Organizer:
                         if not remaining and not moving_paths and recovery_done.is_set():
                             break
                         now = time.time()
-                        ready_paths = list(islice((path for path, due in remaining.items() if due <= now), DISCOVERY_QUEUE_SIZE))
+                        ready_paths = list(islice((path for path, due in remaining.items() if due <= now), RECHECK_BATCH_SIZE))
                         if ready_paths:
                             checked_paths.update(ready_paths)
                             await recheck_paths(ready_paths)
@@ -3493,7 +3521,9 @@ class Organizer:
         async def move_files():
             active = {}
             gate = WriteGate(self.operation_lock)
-            job_limit = MAX_INFLIGHT if lookup and not only_paths else 1
+            priority = state.transfer_slice
+            # Limit the overrun to one already-admitted unit of work.
+            job_limit = MAX_INFLIGHT if lookup and not only_paths and not priority else 1
 
             async def process(move, view):
                 state.check()
@@ -3535,7 +3565,9 @@ class Organizer:
                 while True:
                     state.check()
                     moves.changed.clear()
-                    if (state.turns and not urgent and not removals and not failures
+                    if priority and not priority.remaining():
+                        priority.yielded = True
+                    if (priority and priority.yielded) or (state.turns and not urgent and not removals and not failures
                             and (maintenance or not (checker.done() and moves.pending() == (None,)))
                             and state.turns.due()):
                         # Do not interrupt any reservation, write, or receipt. Only
@@ -3602,16 +3634,28 @@ class Organizer:
                             moves.get_nowait()
                             moves.task_done()
                             return
-                        if state.turns:
+                        if state.turns or priority:
                             # Transfers can arrive while discovery is waiting on a directory.
                             try:
-                                await state.wait_interruptible(asyncio.wait_for(moves.changed.wait(), 1))
+                                timeout = priority.remaining() if priority else 1
+                                await state.wait_interruptible(asyncio.wait_for(moves.changed.wait(), timeout))
                             except TimeoutError:
                                 pass
                         else:
                             await state.wait_interruptible(moves.changed.wait())
                         continue
                     moves.take(move)
+                    if isinstance(move, EmptyFolderMove):
+                        # The durable worker performs the live preflight and
+                        # receipt check. Never batch directory IDs with videos.
+                        if empty_folders.get(move.path) == move.folder_id:
+                            self.queue_native_empty(run, scope, read_drive,
+                                                    Entry(move.path, move.folder_id, True, account=source.account))
+                            empty_folders.pop(move.path)
+                        moves.task_done()
+                        writer_progress.set()
+                        discovery_capacity_changed.set()
+                        continue
                     dispatches += 1
                     view = DirectoryPrefix(moves, move, active, gate)
                     active[view] = move
@@ -3674,7 +3718,8 @@ class Organizer:
                                f'跳过 {stats["archive_hits"]} 次重复核验')
             self.note(run, f'光鸭目录降级 · 补齐 {stats["supplemented"]} 次，补回 {stats["extra"]} 项，'
                            f'仅可索引 {stats["index_only"]} 次，原生读取 {stats["native_reads"]} 次')
-        if state.turns and state.turns.requested:
+        if ((state.turns and state.turns.requested)
+                or (state.transfer_slice and state.transfer_slice.yielded)):
             return
         if isolate and state.index_counts['deferred_directories']:
             self.note(run, f'目录独立复查 · 本轮延后 {state.index_counts["deferred_directories"]} 个目录，'
@@ -3780,6 +3825,15 @@ class Organizer:
                     WHERE scope=? AND source=? AND state='waiting'""", ((str(reason), now, scope, path) for path in paths))
             if run:
                 self.note(run, f'定向复查目录刷新失败：{directory} · {reason}', 'warning')
+
+    def queue_native_empty(self, run, scope, view, folder):
+        queue = getattr(self.directory_clear, 'queue_organizer_empty', None)
+        if (run and queue and folder and folder.directory and folder.account == view.account
+                and folder.path.startswith(view.source.path + '/') and folder.id != view.source.id):
+            # The journal owns every subsequent check, including the upward
+            # walk. Never authorize deletion from a discovery snapshot.
+            queue(run.id, folder.path, folder.id, view.source, scope, NativeDrive.address,
+                  after_organizing=True, native=True)
 
     def note_touched_folder(self, state, config, path, may_be_empty):
         if config.get('guangya_native'):
@@ -3937,7 +3991,7 @@ class Organizer:
     def queue_ai_rechecks(self, context, *, initial=False, legacy=False):
         state = context.state
         rows = queue_due_reviews(self.store, state.profile_id, context.scope, time.time(),
-                                 limit=256 if initial else DISCOVERY_QUEUE_SIZE, legacy=legacy or initial)
+                                 limit=256 if initial else RECHECK_BATCH_SIZE, legacy=legacy or initial)
         if rows and context.run:
             self.note(context.run, f'AI 自动补核：{len(rows)} 条到期记录重新核对源文件和归档身份')
         for rid, _ in rows:
@@ -5260,7 +5314,10 @@ class Organizer:
                         or same_trusted_sha1(replacement, plan['incoming']) is False):
                     raise Review('新版本在归档目录中无法核实，旧版本需保留')
                 if native:
+                    landing = plan.get('native_landing')
                     if (replacement.path != plan['replacement'] or
+                            (landing and (landing['path'] != replacement.path
+                                          or landing['modified'] != replacement.modified)) or
                             same_trusted_sha1(replacement, plan['incoming']) is not True):
                         raise Review('新版本的完整路径或指纹无法核实，旧版本需保留')
                     retained.append(replacement)
@@ -5443,7 +5500,10 @@ class Organizer:
             return True
         with cd2_read_lane('receipt'):
             try:
-                await drive.children(parent_path, refresh=True)
+                remaining = await drive.children(parent_path, refresh=True)
+                if incoming and config.get('guangya_native') and not remaining:
+                    view = drive._inner
+                    self.queue_native_empty(run, record['scope'], view, view.branches.get(dirname(parent_path), {}).get(parent_path))
             except DriveError:
                 if run:
                     self.note(run, f'光鸭已回收，父目录刷新失败：{parent_path}', 'warning')
@@ -5525,8 +5585,10 @@ class Organizer:
                         context = ScanContext(native, drive, native.source, lookup, None, config,
                                               record['scope'], run or ScanRun(0, profile_id))
                         result = dict(record)
-                        await execute_archive(self, context, result, plan, fresh_dirs)
+                        departure = await execute_archive(self, context, result, plan, fresh_dirs)
                         if result['state'] == 'done':
+                            if departure and not departure.entries:
+                                self.queue_native_empty(run, record['scope'], native, departure.parent)
                             self.remember_archive(plan, config)
                             if lookup and plan.get('tmdb'):
                                 lookup.record_confirmed_evidence(series_directory(record['source'], config['source']),
@@ -5742,7 +5804,7 @@ class Organizer:
                     with cd2_read_lane('receipt' if unknown else 'status', borrow_idle=not unknown):
                         checked_receipt = unknown and record['state'] == 'uncertain'
                         if config.get('guangya_native') and not unknown:
-                            change = await native.prepare_replacement(step, fresh_dirs)
+                            change = await native.prepare_replacement(step, fresh_dirs, plan.get('native_landing'))
                             current, target = change.entry, None
                         else:
                             current, target = await self.applying_entries(drive, step, reused_dirs=fresh_dirs if not unknown else None)
@@ -5920,7 +5982,7 @@ class Organizer:
                             self.update(jid, state='uncertain', message=f'{provider} 操作结果待核对：{destination}')
                             return ApplyResult()
                     if config.get('guangya_native'):
-                        await native.verify_file(target, identity)
+                        await native.verify_replacement_landing(target, step, plan)
                     cursor += 1
                     self.update(jid, state='planned', cursor=cursor, destination=plan['destination'],
                                 plan=json.dumps(plan, ensure_ascii=False), message=plan['message'])
@@ -5957,6 +6019,8 @@ class Organizer:
                     # STRM may already have consumed the video while CD2 moved its subtitles.
                     with self.store.db as db:
                         strm_queue.handoff(db, profile_id, plan['destination'])
+            if config.get('guangya_native') and latest_src_entries is not None and not latest_src_entries:
+                self.queue_native_empty(run, record['scope'], native, native.branches.get(dirname(src_dir), {}).get(src_dir))
             # A completed move with an empty receipt or only companion subtitles may leave an empty folder.
             return ApplyResult(may_be_empty=latest_src_entries is None or
                                all(is_subtitle(item) for item in latest_src_entries))

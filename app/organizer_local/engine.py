@@ -30,6 +30,7 @@ class LocalPreview(TMDB):
 class IndexedDiscovery:
     def __init__(self, discovery, store, context, directories, is_subtitle):
         self.discovery = discovery
+        self.progressive = getattr(discovery, 'progressive', False)
         self.run = context.state
         self.source = context.source
         self.preview_rules = context.rules
@@ -45,7 +46,7 @@ class IndexedDiscovery:
         self.rechecks = (DirectoryRechecks(store.db, context)
                          if context.run and context.write_drive.directories else None)
 
-    async def children(self, path, refresh=False):
+    async def children(self, path, refresh=False, *, on_partial=None):
         retry = self.rechecks
         if retry and retry.cooling(path):
             self.run.index_counts['cooling_directories'] += 1
@@ -56,7 +57,8 @@ class IndexedDiscovery:
                 self.directories.seed([folder])
         parent_id = None
         try:
-            entries = await self.discovery.children(path, refresh=refresh)
+            options = {'on_partial': on_partial} if on_partial else {}
+            entries = await self.discovery.children(path, refresh=refresh, **options)
         except NativeOnlyDirectory as held:
             if not retry:
                 raise
