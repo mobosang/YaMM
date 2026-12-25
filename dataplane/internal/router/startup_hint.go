@@ -56,29 +56,60 @@ func (c *startupCache) rememberSource(token, item, source string) {
 
 const detailDelay = 75 * time.Millisecond
 
-func (c *startupCache) cancelDetail() {
+// Navigation and progress belong to one viewer. The network warm-up
+// budget remains global across viewers.
+type detailWindow struct {
+	owner        [32]byte
+	item         string
+	at           time.Time
+	canceled     bool
+	seriesCancel context.CancelFunc
+	seriesLast   [32]byte
+	seriesAt     time.Time
+}
+
+func (c *startupCache) currentDetailLocked(d *detailWindow) bool {
+	return !d.canceled && c.details[d.owner] == d && c.ctx.Err() == nil
+}
+
+func (c *startupCache) cancelDetail(token string) {
 	c.mu.Lock()
-	c.invalidateDetailLocked()
+	if d := c.details[sha256.Sum256([]byte(token))]; d != nil {
+		d.cancelLocked()
+	}
 	c.mu.Unlock()
 }
 
-func (c *startupCache) invalidateDetailLocked() {
-	c.detailSeq++
-	if c.seriesCancel != nil {
-		c.seriesCancel()
-		c.seriesCancel = nil
-		c.seriesAt = time.Time{}
+func (d *detailWindow) cancelLocked() {
+	d.canceled = true
+	if d.seriesCancel != nil {
+		d.seriesCancel()
+		d.seriesCancel = nil
+		d.seriesAt = time.Time{}
 	}
 }
 
-func (c *startupCache) beginDetail(item string) (uint64, bool) {
+func (c *startupCache) beginDetail(token, item string) (*detailWindow, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.invalidateDetailLocked()
-	now := time.Now()
-	burst := c.detailItem != item && now.Sub(c.detailAt) < detailDelay
-	c.detailAt, c.detailItem = now, item
-	return c.detailSeq, burst
+	d := &detailWindow{owner: sha256.Sum256([]byte(token)), item: item, at: time.Now()}
+	burst := false
+	if prev := c.details[d.owner]; prev != nil {
+		prev.cancelLocked()
+		burst = prev.item != item && d.at.Sub(prev.at) < detailDelay
+		d.seriesLast, d.seriesAt = prev.seriesLast, prev.seriesAt
+	} else if len(c.details) >= 256 {
+		for key, prev := range c.details {
+			if d.at.Sub(prev.at) > 15*time.Second {
+				delete(c.details, key)
+			}
+		}
+		if len(c.details) >= 256 {
+			return nil, true
+		}
+	}
+	c.details[d.owner] = d
+	return d, burst
 }
 
 // Some clients open a burst of unrelated details on returning to the list.
@@ -88,7 +119,7 @@ func (s *Service) detailWarm(snap snapshot, entry cacheEntry, item, token string
 	if token == "" || !startupItem.MatchString(item) {
 		return
 	}
-	seq, burst := c.beginDetail(item)
+	detail, burst := c.beginDetail(token, item)
 	c.mu.Lock()
 	pref := c.preferred[sha256.Sum256([]byte(token+"\x00"+item))]
 	c.mu.Unlock()
@@ -110,7 +141,7 @@ func (s *Service) detailWarm(snap snapshot, entry cacheEntry, item, token string
 	}
 	trace.result("detail_pending")
 	time.AfterFunc(detailDelay, func() {
-		current := func() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.ctx.Err() == nil && c.detailSeq == seq }
+		current := func() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.currentDetailLocked(detail) }
 		if !current() {
 			return
 		}
@@ -125,7 +156,7 @@ func (s *Service) detailWarm(snap snapshot, entry cacheEntry, item, token string
 			}
 		}
 		scope := sha256.Sum256([]byte(token + "\x00" + item + "\x00" + hint.id))
-		if !c.beginDetailWarm(scope, seq) {
+		if !c.beginDetailWarm(scope, detail) {
 			return
 		}
 		child := trace.child("warm_head", "HEAD", "direct", time.Now())

@@ -64,6 +64,11 @@ class Store(NameMemory):
           message_id INTEGER, created REAL NOT NULL, title TEXT NOT NULL,
           UNIQUE(job_id,source_id,message_id));
         CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS simulcast_copies (
+          name TEXT PRIMARY KEY, owner TEXT NOT NULL, original TEXT NOT NULL, source TEXT NOT NULL,
+          fingerprint TEXT NOT NULL, om_hash TEXT NOT NULL, gcid TEXT NOT NULL, directory TEXT NOT NULL DEFAULT '',
+          replica TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, cleanup_at REAL NOT NULL,
+          copy_task TEXT NOT NULL DEFAULT '');
         CREATE TABLE IF NOT EXISTS daily_transfer_usage (
           day TEXT PRIMARY KEY, used_bytes INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS organizer_files (
@@ -87,6 +92,10 @@ class Store(NameMemory):
         CREATE TABLE IF NOT EXISTS organizer_scan_checkpoints (
           profile_id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, payload TEXT NOT NULL,
           scanned INTEGER NOT NULL, processed INTEGER NOT NULL, paused INTEGER NOT NULL, updated REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS guangya_directory_sizes (
+            owner TEXT NOT NULL, endpoint TEXT NOT NULL, path TEXT NOT NULL, entries INTEGER NOT NULL,
+            PRIMARY KEY(owner,endpoint,path)
+        ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS organizer_directory_index (
           profile_id INTEGER NOT NULL, path TEXT NOT NULL, scope TEXT NOT NULL,
           directory_id TEXT NOT NULL, modified TEXT NOT NULL, videos TEXT NOT NULL,
@@ -225,6 +234,8 @@ class Store(NameMemory):
           next_at REAL NOT NULL DEFAULT 0, remote_task TEXT, error TEXT NOT NULL DEFAULT '',
           created REAL NOT NULL, updated REAL NOT NULL);
         ''')
+        if 'copy_task' not in {row[1] for row in self.db.execute('PRAGMA table_info(simulcast_copies)')}:
+            self.db.execute("ALTER TABLE simulcast_copies ADD COLUMN copy_task TEXT NOT NULL DEFAULT ''")
         file_columns = {row[1] for row in self.db.execute('PRAGMA table_info(organizer_files)')}
         if 'profile_id' not in file_columns:
             self.db.execute('ALTER TABLE organizer_files ADD COLUMN profile_id INTEGER NOT NULL DEFAULT 1')

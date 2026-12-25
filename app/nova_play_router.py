@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -143,20 +144,13 @@ def item_matches_prefixes(item_data, prefixes, media_source_id=''):
 
 
 def extract_client_token(request: Request):
-    for header in ('x-emby-token', 'x-mediabrowser-token'):
-        val = request.headers.get(header)
-        if val:
-            return val.strip()
-    for param in ('api_key', 'X-Emby-Token', 'Token'):
-        val = request.query_params.get(param)
-        if val:
-            return val.strip()
+    values = [v for h in ('x-emby-token', 'x-mediabrowser-token') for v in request.headers.getlist(h)]
+    values.extend(v for k, v in request.query_params.multi_items() if k.lower() in ('api_key', 'x-emby-token', 'token'))
     for header in ('x-emby-authorization', 'authorization'):
-        auth = request.headers.get(header) or ''
-        m = re.search(r'Token="([^"]+)"', auth, re.I)
-        if m:
-            return m.group(1).strip()
-    return ''
+        for auth in request.headers.getlist(header):
+            values.extend(re.findall(r'(?:^|[,\s])Token\s*=\s*"([^"]+)"', auth, re.I))
+    tokens = {v.strip() for v in values if v.strip()}
+    return tokens.pop() if len(tokens) == 1 else ''
 
 
 class RouterRuntime:
@@ -165,7 +159,7 @@ class RouterRuntime:
         self.direct_base = direct_upstream.rstrip('/')
         self.prefixes = normalize_prefixes(direct_prefixes)
         self.nova_api_key = nova_api_key or ''
-        self.cache: dict[tuple[str, str], tuple[bool, float]] = {}
+        self.cache: dict[tuple[str, str] | tuple[bytes, str, str], tuple[bool, float]] = {}
         self.generation = 0
         self.direct_hits = 0
         self.default_hits = 0
@@ -284,12 +278,15 @@ def create_app(
         if not prefixes or not direct_base:
             return False, direct_base, default_base
         media_source_id = extract_media_source_id(request) or media_source_id
-        cache_key = (item_id, media_source_id)
+        token = rt.nova_api_key or extract_client_token(request)
+        # A configured catalog key has a single view. RouterRuntime.update
+        # invalidates it on key rotation. Caller-specific views need a scope.
+        cache_key = (item_id, media_source_id) if rt.nova_api_key else (
+            hashlib.sha256(token.encode()).digest(), item_id, media_source_id)
         now = time.monotonic()
         cached = rt.cache.get(cache_key)
         if cached is not None and cached[1] > now:
             return cached[0], direct_base, default_base
-        token = rt.nova_api_key or extract_client_token(request)
         headers = {'X-Emby-Token': token} if token else {}
         try:
             resp = await app.state.client.get(
@@ -420,6 +417,7 @@ def create_app(
 class NovaPlayRouterSettings(BaseModel):
     enabled: bool = Field(default=False, strict=True)
     startup_acceleration: bool = Field(default=True, strict=True)
+    guangya_simulcast: bool = Field(default=False, strict=True)
     startup_115: bool = Field(default=False, strict=True)
     listen_host: str = Field(default='0.0.0.0', max_length=255)
     listen_port: int = Field(default=29991, ge=1024, le=65535, strict=True)
@@ -527,6 +525,11 @@ class NovaPlayRouterService:
         else:
             cfg['nova_api_key'] = current.get('nova_api_key', '')
         cfg['extra_direct_prefixes'] = list(normalize_prefixes(cfg['extra_direct_prefixes']))
+        if cfg['guangya_simulcast'] and cfg['enabled']:
+            cd2 = self.playback.service.config() if self.playback else {}
+            if (not cfg['startup_acceleration'] or not cd2.get('enabled') or cd2.get('link_provider') != 'native'
+                    or not self.playback.port or not self.playback.ranges):
+                raise ValueError('光鸭同播复制需要 Go 分流、光鸭起播加速和光鸭原生取链')
         if cfg['startup_115']:
             upstream = urlsplit(cfg['default_upstream'])
             if upstream.path.strip('/') or upstream.query or upstream.fragment or upstream.username is not None:
@@ -557,6 +560,7 @@ class NovaPlayRouterService:
             startup_port = self.playback.port
         return {
             'startup_port': startup_port,
+            'guangya_simulcast': bool(startup_port and cfg.get('guangya_simulcast')),
             'edge115_socket': self.edge115.endpoint(cfg),
             'probe_token': getattr(self.playback, 'probe_token', '') if startup_port else '',
             'enabled': bool(cfg.get('enabled')),
@@ -792,6 +796,9 @@ class NovaPlayRouterService:
 
     def _format_status(self, cfg, *, remote=None):
         public = {k: v for k, v in cfg.items() if k != 'nova_api_key'}
+        copies = getattr(self.playback, 'simulcast', None)
+        if copies is not None:
+            public['simulcast'] = copies.status()
         public['startup_115_running'] = bool(
             remote and remote.get('running') and remote.get('edge115_socket')
             and self.edge115.endpoint(cfg) == remote['edge115_socket'])

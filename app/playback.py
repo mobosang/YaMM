@@ -28,6 +28,7 @@ from .nova_cd2_service import (
 from .organizer import VIDEO_EXTENSIONS
 from .playback_probes import ROUTER_EVENTS
 from .playback_ranges import ByteSpan, ProbeSource
+from .playback_simulcast import Simulcast
 
 log = logging.getLogger(__name__)
 EPISODE = re.compile(r'(?<![a-z0-9])S(\d{1,3})E(\d{1,4})(?!\d|E\d|[-~]E?\d)', re.I)
@@ -147,6 +148,9 @@ class _PlaybackHandler(CompatHandler):
             return
         if self.path.startswith('/internal/startup/'):
             action = self.path.removeprefix('/internal/startup/')
+            if action == 'simulcast':
+                self.startup_simulcast()
+                return
             if action == 'probe':
                 self.startup_probe()
                 return
@@ -188,6 +192,37 @@ class _PlaybackHandler(CompatHandler):
             self.end_headers()
             return
         super().do_POST()
+
+    def startup_simulcast(self):
+        play = self.server.playback
+        names = ('Probe', 'Event', 'Client', 'Item', 'Variant', 'Session', 'Signature')
+        values = [self.headers.get_all('X-YaMM-' + n, []) for n in names]
+        if self.headers['Content-Length'] != '0' or any(len(v) != 1 for v in values):
+            self._bad_request()
+            return
+        token, event, client, item, variant, session, signature = (v[0] for v in values)
+        stream = event == 'stream'
+        if (play.closed or not token.isascii() or not hmac.compare_digest(token, play.probe_token)
+                or event not in ('stream', 'playing', 'progress', 'stopped')
+                or not re.fullmatch('[0-9]{1,20}', item) or not client or not (variant or session)
+                or any(not re.fullmatch('[0-9a-f]{16}', v) for v in (client, variant, session) if v)
+                or (stream and (not variant or not re.fullmatch('[0-9a-f]{64}', signature)))
+                or (not stream and signature)):
+            self._bad_request()
+            return
+        future = asyncio.run_coroutine_threadsafe(
+            play.simulcast.request(event, client, item, variant, session, signature), play.loop)
+        try:
+            body = (future.result(timeout=12 if stream else .8) or '').encode('ascii')
+        except Exception:
+            future.cancel()
+            body = b''
+        self.send_response(200 if body else 204)
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
 
     def startup_probe(self):
         """Bounded, private handoff. Never forward a user's URL or credentials."""
@@ -284,6 +319,7 @@ class PlaybackLinks:
         self.ranges = None
         self.probes = None
         self.probe_token = secrets.token_hex(32)
+        self.simulcast = Simulcast(self)
         self.external_ids = {}
         self.external_checks = {}
         self.server = None
@@ -300,6 +336,7 @@ class PlaybackLinks:
 
     async def close(self):
         self.closed = True
+        await self.simulcast.close()
         if self.server:
             await asyncio.to_thread(self.server.shutdown)
             self.server.server_close()
@@ -544,6 +581,10 @@ class PlaybackLinks:
         except (CloudError, LinkError, httpx.HTTPError, TimeoutError, DriveError, ValueError) as exc:
             log.info('OneMedia native link unavailable (%s), trying CD2', type(exc).__name__)
             return None
+
+    async def replica_url(self, owner, replica, verify):
+        response, ttl = await self.native_fetch((owner, replica, None), verify, False)
+        return direct_url(response[2]), ttl
 
     async def native_fetch(self, identity, before_send, prefetch, *, probe=False):
         owner, file_id, _ = identity

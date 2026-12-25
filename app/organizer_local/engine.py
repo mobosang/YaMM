@@ -2,6 +2,8 @@
 import hashlib
 import json
 
+from ..organizer_directories import NativeOnlyDirectory
+
 from .index import FileIndex, INDEX_BATCH
 from .planner import cluster_versions
 
@@ -22,7 +24,13 @@ class IndexedDiscovery:
                                digest, self.run.index_counts, is_subtitle)
 
     async def children(self, path, refresh=False):
-        entries = await self.discovery.children(path, refresh=refresh)
+        try:
+            entries = await self.discovery.children(path, refresh=refresh)
+        except NativeOnlyDirectory as held:
+            # Store a read-only snapshot, but never hand it to the planner or
+            # the empty-folder collector. The cursor retains its original ID.
+            await self.index.capture(path, held.folder.id, held.entries, self.run.check)
+            raise
         self.run.check()
         if path == self.source.path:
             parent_id = self.source.id

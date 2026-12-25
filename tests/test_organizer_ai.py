@@ -11,6 +11,7 @@ import httpx
 from app.organizer import Organizer, ScanRun, checkpoint_settings, organizer_scope
 from app.organizer_ai import (AI_LIMIT_REVIEW, AI_TIMEOUT_REVIEW, AIUnavailable, queue_due_reviews,
                               retry_delay, series_key)
+from app.organizer_context import Listing
 from app.organizer_lookup import TMDB, UnconfirmedTitle
 from app.organizer_rules import Rules, parse_name
 from scripts.benchmark_organizer_ai import PROVIDERS, add_release
@@ -75,6 +76,59 @@ class OrganizerAIReplay(unittest.IsolatedAsyncioTestCase):
         if automatic:
             self.assertEqual(run['trigger'], 'maintenance')
         self.assertFalse(self.store.rows('SELECT 1 FROM organizer_scan_checkpoints'))
+
+    async def replay_range(self, mode):
+        self.scan.save({'organizer_strategy': mode})
+        folder = SOURCE + '/吹落的树叶01-14'
+        self.drive.add_folder(folder)
+        for n in range(1, 15):
+            self.drive.add(f'{folder}/吹落的树叶{n:02}.1080p.HD中字[最新电影www.66e.cc].mp4', str(n))
+        with patch.dict(SHOW, id=90275, name='吹落的树叶', first_air_date='2019-01-01'):
+            await self.execute()
+        items = self.store.rows("SELECT * FROM organizer_files ORDER BY source")
+        self.assertEqual(len(items), 14)
+        self.assertFalse(self.requests)
+        self.assertEqual(len(self.store.rows("SELECT id FROM organizer_lookup_calls WHERE provider='tmdb'")), 3)
+        for ep, row in enumerate(items, 1):
+            self.assertEqual(row['state'], 'done')
+            self.assertIn(f'S01E{ep:02}', row['destination'])
+            self.assertEqual(json.loads(row['plan'])['identity_alias'], '吹落的树叶')
+
+    async def test_title_adjacent_to_pack_number_pipeline(self):
+        await self.replay_range('pipeline')
+
+    async def test_title_adjacent_to_pack_number_local_index(self):
+        await self.replay_range('local_index')
+
+    async def test_ranged_episodes_defer_one_ai_chain_per_pack(self):
+        folder = SOURCE + '/未知片名01-06'
+        self.drive.add_folder(folder)
+        for n in range(1, 7):
+            self.drive.add(f'{folder}/未知片名{n:02}.1080p.mkv', str(n))
+        self.failure = 'timeout'
+        await self.execute()
+        self.assertEqual(len(self.requests), 2)  # primary and fallback, once
+        self.assertEqual(len(self.store.rows("SELECT id FROM organizer_files WHERE message=?", (AI_TIMEOUT_REVIEW,))), 6)
+
+    async def test_release_title_rechecked_when_year_differs_and_one_episode_missing(self):
+        folder = SOURCE + '/异名剧集[全6集]'
+        self.drive.add_folder(folder)
+        for n in range(1, 7):
+            self.drive.add(f'{folder}/Another.Title.S01E{n:02}.2024.1080p.mkv', str(n))
+        self.failure = None
+        self.episodes.remove(2)
+        await self.execute()
+        self.assertEqual(len(self.requests), 1)
+        items = self.store.rows("SELECT * FROM organizer_files ORDER BY source")
+        self.assertEqual(len(items), 6)
+        for n, item in enumerate(items, 1):
+            if n == 2:
+                self.assertEqual(item['state'], 'review')
+                self.assertIn('季集在 TMDB 上未能核实', item['message'])
+                self.assertIn(item['source'], self.drive.entries)
+            else:
+                self.assertEqual(item['state'], 'done')
+                self.assertIn(f'S01E{n:02}', item['destination'])
 
     async def test_three_wmsc_folders_and_unrelated_movie_survive_timeout_and_429(self):
         add_release(self.drive)
@@ -254,6 +308,21 @@ class OrganizerAIReplay(unittest.IsolatedAsyncioTestCase):
 
 
 class AIBackoffTests(unittest.IsolatedAsyncioTestCase):
+    def test_range_requires_matching_directory_and_consecutive_same_release(self):
+        for parent, title, numbers, tail in [
+                ('叶问', '叶问', ['01', '02', '03'], '.1080p'),
+                ('其他剧01-03', '样本剧', ['01', '02', '03'], '.1080p'),
+                ('样本剧01-06', '样本剧', ['01', '02', '04'], '.1080p'),
+                ('样本剧01-03', '样本剧', ['01', '02', '03'], '-04'),
+                ('样本剧01-03', '样本剧', ['01', '02', '03'], '.1080p.花絮'),
+                ('样本剧01-03', '样本剧', ['04', '05', '06'], '.1080p'),
+                ('请回答1994-1996', '请回答', ['1994', '1995', '1996'], '.1080p')]:
+            with self.subTest(parent=parent, numbers=numbers, tail=tail):
+                listing = Listing()
+                for n in numbers:
+                    listing.add(fixtures.Entry(f'{SOURCE}/{parent}/{title}{n}{tail}.mkv', n))
+                self.assertFalse(any(listing.ranged_episode(e) for e in listing.files.values()))
+
     def test_retry_after_and_group_boundaries(self):
         with patch('time.time', return_value=100000):
             self.assertEqual(retry_delay(formatdate(100180, usegmt=True)), 180)

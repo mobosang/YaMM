@@ -7,7 +7,7 @@ from email.utils import parsedate_to_datetime
 from posixpath import dirname, splitext
 
 from .name_memory import memory_key, usable_alias
-from .organizer_rules import Review, parse_name
+from .organizer_rules import EPISODE, SEASON_EPISODE, Review, parse_name
 
 
 AI_TIMEOUT_REVIEW = 'AI 识别超时，待核对'
@@ -73,6 +73,8 @@ def series_key(filename, payload):
     relative = payload.get('relative_path')
     if not relative:
         return None
+    if hint := payload.get('pack_episode'):
+        return dirname(relative), memory_key(hint['title']), hint['year'], hint['season']
     try:
         parsed = parse_name(splitext(filename)[0])
     except Review:
@@ -81,6 +83,22 @@ def series_key(filename, payload):
     if not parsed.episodes or not usable_alias(title):
         return None
     return release_family(dirname(relative)), title, parsed.year, parsed.season
+
+
+def release_title_key(path, clues, resource):
+    """Mask just one explicit episode number. Keep the exact folder, year and release tags."""
+    if (not clues.season or len(clues.episodes) != 1 or clues.tmdb or clues.uncertain
+            or not usable_alias(memory_key(clues.title))):
+        return None
+    folder, name = path.rsplit('/', 1)
+    match = SEASON_EPISODE.search(name) or EPISODE.search(name)
+    if not match:
+        return None
+    group = 2 if match.re is SEASON_EPISODE else (1 if match[1] else 3)
+    if match[group+1] or int(match[group]) != clues.episodes[0]:
+        return None
+    return (folder, name[:match.start(group)], name[match.end(group):],
+            clues.title, clues.year, clues.season, resource)
 
 
 @dataclass(frozen=True)

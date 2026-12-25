@@ -4,7 +4,7 @@ from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
 from posixpath import dirname, splitext
 
-from .cd2 import DriveError, Entry, cd2_read_lane
+from .cd2 import DriveError, Entry, IncompleteDirectory, cd2_read_lane
 
 VIDEO_EXTENSIONS = {'.mkv', '.mp4', '.m4v', '.avi', '.mov', '.webm', '.ts', '.m2ts', '.wmv', '.iso'}
 
@@ -145,6 +145,7 @@ async def walk(drive, root, run=None, concurrency=1, *, before_listing=None, on_
     # so wash/max_versions decisions never depend on CD2 response timing.
     stop_task = asyncio.create_task(run.stop.wait()) if run else None
     tasks = {}  # path -> asyncio.Task
+    deferred = []
     current_task = None
 
     async def _fetch_dir(directory):
@@ -185,17 +186,30 @@ async def walk(drive, root, run=None, concurrency=1, *, before_listing=None, on_
                 try:
                     entries, previous, force_listing = await current_task
                 except DriveError as error:
-                    if not run or directory == root.path or not _missing_listing(error):
+                    if not run or directory == root.path:
                         raise
-                    if run.batch is None and not await _confirmed_missing(drive, root.path, directory, run):
+                    incomplete = error if isinstance(error, IncompleteDirectory) else None
+                    if _missing_listing(error):
+                        try:
+                            if run.batch is None and not await _confirmed_missing(drive, root.path, directory, run):
+                                raise
+                        except IncompleteDirectory as parent_error:
+                            incomplete = parent_error
+                    elif not incomplete:
                         raise
-                    # A folder may leave the source after the parent was read.
-                    # Never send it to empty-directory cleanup or pin a failed cursor.
-                    if index:
-                        index.forget(directory, cursor.pending_directory_ids.get(directory))
-                    note(run, f'{"增量" if run.batch is not None else "扫描"}目录已不在原位置，跳过 · {directory}')
+                    if incomplete:
+                        # A partial child or parent listing cannot retire index rows.
+                        if index:
+                            index.incomplete = True
+                        deferred.append(directory)
+                        if len(deferred) <= 3:
+                            note(run, f'目录未完整列出，保留原索引 · {incomplete}', 'warning')
+                    else:
+                        if index:
+                            index.forget(directory, cursor.pending_directory_ids.get(directory))
+                        note(run, f'{"增量" if run.batch is not None else "扫描"}目录已不在原位置，跳过 · {directory}')
+                        cursor.pending_directory_ids.pop(directory, None)
                     cursor.pending.pop()
-                    cursor.pending_directory_ids.pop(directory, None)
                     current_task = None
                     continue
                 current_task = None
@@ -221,6 +235,9 @@ async def walk(drive, root, run=None, concurrency=1, *, before_listing=None, on_
             cursor.offset += 1
             cursor.counted = False
     finally:
+        # Keep the original IDs and DFS order across both pauses and errors,
+        # but never feed an inaccessible directory back into this same pass.
+        cursor.pending[:0] = reversed(deferred)
         if stop_task is not None and not stop_task.done():
             stop_task.cancel()
         cleanup = list(tasks.values())

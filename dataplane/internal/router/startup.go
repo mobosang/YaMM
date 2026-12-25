@@ -43,22 +43,19 @@ type startupCache struct {
 	local, cdn                 http.RoundTripper
 	links, hits, reads, bypass atomic.Int64
 
-	mu           sync.Mutex
-	entries      map[blockKey]*mediaBlock
-	loading      map[blockKey]*blockLoad
-	size         int
-	lastWarm     time.Time
-	warming      bool
-	recent       map[[32]byte]time.Time
-	preferred    map[[32]byte]versionPreference
-	detailSeq    uint64
-	detailAt     time.Time
-	detailItem   string
-	seriesCancel context.CancelFunc
-	seriesLast   [32]byte
-	seriesAt     time.Time
-	probeToken   string
-	probeSlots   chan struct{}
+	mu         sync.Mutex
+	entries    map[blockKey]*mediaBlock
+	loading    map[blockKey]*blockLoad
+	size       int
+	lastWarm   time.Time
+	warming    bool
+	recent     map[[32]byte]time.Time
+	preferred  map[[32]byte]versionPreference
+	details    map[[32]byte]*detailWindow
+	simulcast  bool
+	copySlots  chan struct{}
+	probeToken string
+	probeSlots chan struct{}
 }
 
 func newStartupCache(port int, local http.RoundTripper) *startupCache {
@@ -66,6 +63,8 @@ func newStartupCache(port int, local http.RoundTripper) *startupCache {
 	return &startupCache{
 		ctx: ctx, cancel: cancel, local: local,
 		probeSlots: make(chan struct{}, 2),
+		copySlots:  make(chan struct{}, 16),
+		details:    make(map[[32]byte]*detailWindow),
 		gate:       fmt.Sprintf("http://127.0.0.1:%d/internal/startup/", port),
 		cdn: &http.Transport{DisableCompression: true, MaxIdleConns: 8,
 			ResponseHeaderTimeout: 3 * time.Second, TLSHandshakeTimeout: 3 * time.Second, IdleConnTimeout: 30 * time.Second},
@@ -92,6 +91,7 @@ func (c *startupCache) close() {
 	c.mu.Lock()
 	clear(c.entries)
 	clear(c.preferred)
+	clear(c.details)
 	c.size = 0
 	c.mu.Unlock()
 	if tr, ok := c.cdn.(*http.Transport); ok {
@@ -205,13 +205,13 @@ func fileKey(scope [32]byte, location string) [32]byte {
 
 // Coalesce detail and PlaybackInfo. Browsing a list must not fill a work queue.
 func (c *startupCache) beginWarm(scope [32]byte) bool {
-	return c.beginDetailWarm(scope, 0)
+	return c.beginDetailWarm(scope, nil)
 }
 
-func (c *startupCache) beginDetailWarm(scope [32]byte, seq uint64) bool {
+func (c *startupCache) beginDetailWarm(scope [32]byte, detail *detailWindow) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if seq != 0 && seq != c.detailSeq {
+	if detail != nil && !c.currentDetailLocked(detail) {
 		return false
 	}
 	now := time.Now()

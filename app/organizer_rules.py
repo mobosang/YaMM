@@ -37,6 +37,7 @@ EPISODE = re.compile(r'第\s*(\d{1,4})(?:\s*[-~到至]\s*(\d{1,4}))?\s*[集话�
 FANSUB_EPISODE = re.compile(r'(?:\s+-\s+|\[\s*)(\d{1,4})(?:v\d)?(?:\s*\]|\s+(?=\[|\(|\d{3,4}[pi]|4K|WEB|BDRip|BD|HD|END|完|$)|\s*$)', re.I)
 LEADING_NUMERIC_EP = re.compile(r'^(\d{1,4})(?:v\d)?(?:\s*$|[\s._-]+(?:\d{3,4}[pi]|4K|UHD|WEB|Blu|BD|HDR|DV|DoVi|HEVC|H\.?26[45]|AAC|DDP|FLAC|高码|国语|中字))', re.I)
 SPECIAL_EPISODE = re.compile(r'(?<![a-z0-9])(?:SP|OVA|OAD)[ ._-]*(\d{1,3})?(?![a-z0-9])', re.I)
+SPECIAL_LABEL = re.compile(r'番[\s._·-]*外|特[\s._·-]*[别別][\s._·-]*篇')
 NUMBERED_RELEASE = re.compile(
     r'(?P<number>[0-9]{1,3})(?:\s+(?P<caption>[^\s~\[\]][^~\[\]]*?))?'
     r'(?P<separator>~)?\s*(?P<tags>\[[^\]]+\](?:\s*\[[^\]]+\])*)')
@@ -156,6 +157,29 @@ def needs_edition_review(stem):
     label = re.sub(r'[\[【](?:4K|8K|HEVC|HDR|\d{3,4}p).*$', '', label, flags=re.I)
     extra = _RUNTIME_TUNING.get('edition_keywords')
     return bool(EDITION.search(label) or (extra and extra.search(label)))
+
+
+def unmapped_special(stem):
+    """A release's sort number is not an episode number, including in a numbered folder."""
+    stem = unicodedata.normalize('NFKC', stem)
+    marker = SPECIAL_LABEL.search(stem)
+    if not marker:
+        return False
+    # An explicit special number has its own season. An explicit episode
+    # *before* the label makes it a caption, e.g. 第49话 兔年特别篇.
+    numbered = SEASON_EPISODE.search(stem) or X_EPISODE.search(stem)
+    if numbered and (int(numbered[1]) == 0 or numbered.start() < marker.start()):
+        return False
+    sp = SPECIAL_EPISODE.search(stem)
+    if sp and sp[1]:
+        return False
+    prefix = stem[:marker.start()]
+    return not (EPISODE.search(prefix) or BILIBILI_EPISODE.match(prefix) or CN_SEASON_GLUED_EP.search(prefix))
+
+
+def check_special(stem):
+    if unmapped_special(stem):
+        raise Review('番外或特别篇缺少明确季集，保留原文件，不能用排序号代替正片集号')
 
 
 def release_season(title):

@@ -6,9 +6,10 @@ from posixpath import basename, dirname, splitext
 import re
 from statistics import median
 
-from .organizer_rules import EXTRA_TITLE, SEASON_EPISODE, TMDB_TAG, recognition_text
+from .organizer_rules import EXTRA_TITLE, RELEASE, SEASON, SEASON_EPISODE, TMDB_TAG, recognition_text
 
 BARE = re.compile(r'(.+?)[ ._-]+([0-9]{2,4})$')
+PACK_RANGE = re.compile(r'(.+?[^\d ._-])[ ._]*([0-9]{2,3})[-~至到]([0-9]{2,3})')
 
 
 def bare_number(name):
@@ -52,6 +53,32 @@ class Listing:
         if bare:
             self.numbers[bare[0]][bare[1]] += 1
         self.stats = self.durations = None
+
+    def ranged_episode(self, file):
+        """A title glued to digits needs both a matching pack range and adjacent releases."""
+        parent = basename(dirname(file.path))
+        pack = PACK_RANGE.fullmatch(parent)
+        if not pack or file.name not in self.files or EXTRA_TITLE.search(file.name) or SEASON.search(parent):
+            return None
+        title, first, last = pack.groups()
+        if not file.name.startswith(title) or len(first) != len(last):
+            return None
+        stem = splitext(file.name)[0]
+        digits = stem[len(title):len(title) + len(first)]
+        suffix = stem[len(title) + len(first):]
+        if (not digits.isascii() or not digits.isdigit() or len(digits) != len(first)
+                or (suffix and not RELEASE.match(suffix)) or SEASON.search(stem)):
+            return None
+        start, number, end = int(first), int(digits), int(last)
+        if not 1 <= start <= number <= end or number in (264, 265, 480, 720):
+            return None
+        # Look up neighbours by exact name, preserving the entire suffix (including resolution
+        # and source). A single sequel, a hole or an unrelated version cannot supply evidence.
+        tail = file.name[len(title) + len(first):]
+        for left in range(max(start, number - 2), min(number, end - 2) + 1):
+            if all(f'{title}{n:0{len(first)}d}{tail}' in self.files for n in range(left, left + 3)):
+                return title, number
+        return None
 
     def samples(self, file):
         pattern, values = shape(file.name)

@@ -11,6 +11,52 @@ function readSrc(rel) {
   return fs.readFileSync(path.join(SRC_DIR, rel), 'utf8');
 }
 
+test('Guangya simultaneous copies are opt-in and identifiable in the playback timeline', () => {
+  const settings = readSrc('pages/MediaPage.tsx');
+  assert.match(settings, /guangya_simulcast: false/);
+  assert.match(settings, /guangya_simulcast: r\.guangya_simulcast === true/);
+  assert.match(settings, /checked=\{routerForm\.guangya_simulcast\}/);
+  assert.match(settings, /需手动核对/);
+  const trace = readSrc('components/PlaybackTrace.tsx');
+  assert.match(trace, /同播副本/);
+  assert.match(trace, /e\.client\.slice/);
+  assert.match(trace, /e\.variant\.slice/);
+});
+
+test('timeline recovers a reset canvas transform without a resize or bitmap reallocation', () => {
+  const { prepareTimelineFrame } = require('../frontend/src/lib/timeline-canvas.ts');
+  const ctx = {
+    canvas: Object.freeze({ width: 3024, height: 1824 }),
+    setTransform(...matrix) { this.matrix = matrix; },
+  };
+  assert.equal(prepareTimelineFrame(ctx, 1512, 912, 2), true);
+  ctx.matrix = [1, 0, 0, 1, 0, 0]; // Simulate a restored 2D context on a high-DPI screen.
+  assert.equal(prepareTimelineFrame(ctx, 1512, 912, 2), true);
+  assert.deepEqual(ctx.matrix, [2, 0, 0, 2, 0, 0]);
+  assert.match(readSrc('components/SacredTimelineStage.tsx'),
+    /const render = \(now: number\) => \{[\s\S]*?prepareTimelineFrame\(ctx, w, h, window\.devicePixelRatio\)[\s\S]*?drawStrands\("back"\)/);
+});
+
+test('timeline skips unavailable frames and aligns fractional pixel ratios on return', () => {
+  const ctx = {
+    canvas: { width: 1281, height: 807 },
+    isContextLost() { return this.lost; },
+    setTransform(...matrix) { this.matrix = matrix; },
+  };
+  const { prepareTimelineFrame } = require('../frontend/src/lib/timeline-canvas.ts');
+  ctx.lost = true;
+  assert.equal(prepareTimelineFrame(ctx, 1281, 807, 2), false);
+  ctx.lost = false;
+  assert.equal(prepareTimelineFrame(ctx, 0, 0, 2), false);
+  assert.equal(ctx.matrix, undefined);
+  assert.deepEqual(ctx.canvas, { width: 1281, height: 807 });
+  assert.equal(prepareTimelineFrame(ctx, 1281, 807, 1.25), true);
+  assert.deepEqual(ctx.canvas, { width: 1601, height: 1009 });
+  assert.deepEqual(ctx.matrix, [1601 / 1281, 0, 0, 1009 / 807, 0, 0]);
+  assert.equal(prepareTimelineFrame(ctx, 1281, 807, 3), true);
+  assert.deepEqual(ctx.canvas, { width: 2562, height: 1614 });
+});
+
 test('archive recheck fetches fresh results and reports completion even for zero matches', () => {
   const src = readSrc('components/ArchiveDedup.tsx');
   assert.match(src, /onClick=\{\(\) => void load\(page, scope, query, pageSize, true\)/);

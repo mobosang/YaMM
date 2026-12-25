@@ -15,6 +15,7 @@ class DirectoryIndex:
         self.refresh_new_media = refresh_new_media
         self.parents = {root.path: (root.id, root.modified)}
         self.visited = set()
+        self.incomplete = False
 
     def previous(self, path):
         identity, modified = self.parents.get(path, ('', ''))

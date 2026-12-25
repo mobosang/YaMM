@@ -8,6 +8,7 @@ from contextlib import suppress
 from pathlib import PurePosixPath
 
 from .cd2 import DirectoryTooLarge, DriveError, cd2_read_lane
+from .organizer_recovery import handoff_entry
 from .organizer_rules import Review
 from .playback_ranges import ProbeSource
 from .strm import PROBE_RETRY_DELAYS
@@ -106,10 +107,16 @@ async def snapshot(drive, items):
     return found
 
 
-async def verified_entry(drive, item, listing):
+async def verified_entry(strm, drive, item, listing):
     path = item['source']
     entry = (listing and listing.get(path)) or await drive.stat(path)
-    account = json.loads(item['source_identity'])[1]
+    root_id, account = json.loads(item['source_identity'])
+    if entry is None and (not listing or path not in listing):
+        # Both before OneMedia and after reading, require a new live receipt.
+        # A conflicting CD2 entry or ambiguous listing must not be overridden.
+        config = item['settings']
+        entry = await handoff_entry(strm.store, drive, config['profile_id'], path, config['source'],
+                                    root_id=root_id)
     if (entry and not entry.directory and entry.path == path and (not account or entry.account == account)
             and list(entry.fingerprint) == json.loads(item['fingerprint'])
             and (list(entry.optical_hash) if entry.optical_hash else None) == (
@@ -131,7 +138,7 @@ async def read_target(strm, drive, item, profile, listing):
         return reschedule(strm, item, {'state': 'stale'})
     if not live(strm, item, profile):
         return reschedule(strm, item)
-    entry = await verified_entry(drive, item, listing)
+    entry = await verified_entry(strm, drive, item, listing)
     if not entry:
         return reschedule(strm, item, {'state': 'stale'})
     if not live(strm, item, profile) or foreground_busy(strm):
@@ -158,7 +165,7 @@ async def publish(strm, drive, target, profile, listing):
     item = target.item
     if not live(strm, item, profile):
         return reschedule(strm, item)
-    if not await verified_entry(drive, item, listing):
+    if not await verified_entry(strm, drive, item, listing):
         return reschedule(strm, item, {'state': 'stale'})
     if not live(strm, item, profile):
         return reschedule(strm, item)

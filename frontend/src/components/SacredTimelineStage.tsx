@@ -1,6 +1,7 @@
 import * as React from "react"
 import { Plus, Pause, Play, Sun, Moon, Image as ImageIcon, Sparkles } from "lucide-react"
 import { cn } from "@/lib/utils"
+import { getPortalRadius, prepareTimelineFrame } from "@/lib/timeline-canvas"
 import {
   TIMELINE_NODES,
   NODE_BY_ID,
@@ -67,11 +68,6 @@ const MIN_TILT_X = 0.12
 const MAX_TILT_X = 1.15
 const ROLL_Z = -0.175 // ~-10 deg diagonal sweep (lower-left to upper-right)
 const FOV = 1100
-
-/** Shared circular portal radius used by both the top-down Sacred Timeline ring and FloatingWorkspace */
-export function getPortalRadius(w: number, h: number): number {
-  return Math.max(230, Math.min(w, h) * 0.46)
-}
 
 function project3D(
   x: number,
@@ -325,19 +321,6 @@ export function SacredTimelineStage({
     let lastTs = performance.now()
     let elapsed = 0
 
-    const resize = () => {
-      const dpr = Math.min(window.devicePixelRatio || 1, 2)
-      const w = window.innerWidth
-      const h = window.innerHeight
-      canvas.width = Math.round(w * dpr)
-      canvas.height = Math.round(h * dpr)
-      canvas.style.width = `${w}px`
-      canvas.style.height = `${h}px`
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-    }
-    resize()
-    window.addEventListener("resize", resize)
-
     const onWindowPointerMove = (e: PointerEvent) => {
       mouseRef.current.active = true
       mouseRef.current.x = e.clientX
@@ -353,6 +336,12 @@ export function SacredTimelineStage({
     const render = (now: number) => {
       const dt = Math.min(0.05, (now - lastTs) / 1000)
       lastTs = now
+      const w = window.innerWidth
+      const h = window.innerHeight
+      if (document.hidden || !prepareTimelineFrame(ctx, w, h, window.devicePixelRatio)) {
+        rafId = requestAnimationFrame(render)
+        return
+      }
 
       const isDark = darkRef.current
       const isPaused = pausedRef.current
@@ -407,8 +396,6 @@ export function SacredTimelineStage({
       const cosZ = Math.cos(effectiveRollZ)
       const sinZ = Math.sin(effectiveRollZ)
 
-      const w = window.innerWidth
-      const h = window.innerHeight
       const cx = w * 0.5
       const cy = h * 0.5
       // Dynamically fit both width and height in 3D home view, morph to true circle in portal view
@@ -1003,7 +990,6 @@ export function SacredTimelineStage({
     rafId = requestAnimationFrame(render)
     return () => {
       cancelAnimationFrame(rafId)
-      window.removeEventListener("resize", resize)
       window.removeEventListener("pointermove", onWindowPointerMove)
       window.removeEventListener("pointerleave", onWindowPointerLeave)
       window.removeEventListener("blur", onWindowPointerLeave)
@@ -1092,7 +1078,7 @@ export function SacredTimelineStage({
       {/* 3D Tilted -> Top-Down Circular Portal Sacred Timeline Canvas (stays razor-sharp as living ring border) */}
       <canvas
         ref={canvasRef}
-        className="pointer-events-none fixed inset-0 z-10"
+        className="pointer-events-none fixed inset-0 z-10 size-full"
       />
 
       {/* 10 Orbiting Magical Optical-Glass Bubbles — top-level z-40 so they ALWAYS sit above the circular portal and stay clickable */}

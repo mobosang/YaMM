@@ -230,6 +230,8 @@ async def lifespan(app):
              asyncio.create_task(app.state.organizer.run()), asyncio.create_task(app.state.organizer_traffic.run()),
              asyncio.create_task(app.state.organizer_retirement.run()), asyncio.create_task(app.state.strm.run()),
              asyncio.create_task(app.state.dataplane.supervise(recover_dataplane, on_check=reconcile_dataplane))]
+    if playback:
+        tasks.append(asyncio.create_task(playback.simulcast.maintenance()))
     if playback and playback.probes:
         tasks.append(asyncio.create_task(playback.probes.repair_loop()))
     if app.state.strm.om:

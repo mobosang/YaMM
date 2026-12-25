@@ -2,6 +2,8 @@
 import re
 from posixpath import basename, dirname, splitext
 
+from .organizer_rules import unmapped_special
+
 _MUSIC = re.compile(r'(?<![a-z])(?:music[ ._-]*videos?|mvs?)(?![a-z])|音乐录影带|音乐视频', re.I)
 _EXTRA = re.compile(r'(?:花絮|预告片|幕后花絮|trailers?|featurettes?|behind the scenes)', re.I)
 _CLIP = re.compile(r'(?<![a-z0-9])(?:official[ ._-]+(?:music[ ._-]+)?video|mv|bugs!|melon|performance video)(?![a-z0-9])', re.I)
@@ -18,7 +20,8 @@ def clip_kind(entry, source, duration):
     folder = dirname(entry.path)[len(source) + 1:]
     name = splitext(entry.name)[0]
     master = (re.search(r'music[ ._-]+videos?', basename(folder), re.I) and _MASTER.search(name))
-    if not 0 < entry.size <= (4 if master else 1) * 1024**3 or _PROTECTED.search(folder + '/' + name):
+    if (not 0 < entry.size <= (4 if master else 1) * 1024**3 or _PROTECTED.search(folder + '/' + name)
+            or unmapped_special(name)):
         return
     if _MUSIC.search(folder) and re.search(r'\S\s+-\s+\S', name) and (master or _CLIP.search(name)):
         kind = '音乐 MV'

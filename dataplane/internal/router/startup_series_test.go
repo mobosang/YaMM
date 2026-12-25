@@ -184,7 +184,7 @@ func TestSeriesSwitchCancelsOnlyObsoleteLookup(t *testing.T) {
 			t.Fatal("new series skipped")
 		}
 	}
-	c.cancelDetail()
+	c.cancelDetail("token")
 	for i := 0; i < 2; i++ {
 		select {
 		case ok := <-canceled:
@@ -195,7 +195,7 @@ func TestSeriesSwitchCancelsOnlyObsoleteLookup(t *testing.T) {
 			t.Fatal("not canceled")
 		}
 	}
-	c.beginDetail("101")
+	c.beginDetail("token", "101")
 	span := &traceSpan{}
 	c.seriesWarm("http://nova", nil, "102", "user", "token", span)
 	if span.Result != "warm_skipped" {

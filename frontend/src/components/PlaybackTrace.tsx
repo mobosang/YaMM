@@ -12,6 +12,9 @@ type PlayEvent = {
   item_id: string
   session?: string
   client?: string
+  variant?: string
+  simulcast?: "original" | "replica"
+  simulcast_ms?: number
   kind: string
   method: string
   route: "direct" | "default" | "cdn"
@@ -135,6 +138,9 @@ export function PlaybackTrace() {
                 <td title={e.session ? "会话 " + e.session.slice(0, 8) : undefined}>
                   <button type="button" className="hover:underline" onClick={() => setItem(e.item_id)}>#{e.item_id}</button>
                   <span className="ml-2 text-muted-foreground">{e.parent ? e.parent + " → " : ""}{e.id}</span>
+                  {e.client && <span className="block text-muted-foreground">
+                    客户端 {e.client.slice(0, 6)}{e.variant && " · 版本 " + e.variant.slice(0, 6)}
+                  </span>}
                 </td>
                 <td><span className="mr-1.5 text-muted-foreground">{e.method}</span>{stages[e.kind] ?? e.kind}</td>
                 <td>{routes[e.route]}</td>
@@ -143,6 +149,9 @@ export function PlaybackTrace() {
                     {e.upstream_status && e.upstream_status !== e.status ? e.upstream_status + " → " : ""}{e.status ?? "—"}
                   </Badge>
                   {e.result && <span className="ml-2">{decisions[e.result] ?? e.result}</span>}
+                  {e.simulcast && <Badge className="ml-2" variant={e.simulcast === "replica" ? "success" : "outline"}>
+                    {e.simulcast === "replica" ? "同播副本" : "原始直链"} · {ms(e.simulcast_ms ?? 0)}
+                  </Badge>}
                   {e.layout && <Badge variant="success" className="ml-2">{e.layout === "saved" ? "布局命中" : "提前识别"}</Badge>}
                   {!!e.attachment_bytes && <span className="ml-2 text-muted-foreground">MKV 前置附件 {bytes(e.attachment_bytes)}</span>}
                   {e.hint && <span className="ml-2 text-muted-foreground">{hints[e.hint]}</span>}

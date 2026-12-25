@@ -524,10 +524,15 @@ class DirectoryTooLarge(DriveError):
     """A bounded listing was stopped before all members could be verified."""
 
 
+class IncompleteDirectory(DriveError):
+    """A partial directory is not evidence of absence or permission to write."""
+
+
 class CD2:
-    def __init__(self, address, token, *, guangya_mount=DEFAULT_GUANGYA_MOUNT):
+    def __init__(self, address, token, *, guangya_mount=DEFAULT_GUANGYA_MOUNT, directory_guard=None):
         self.address = cd2_address(address)
         self.guangya_mount = guangya_mount
+        self.directory_guard = directory_guard
         parsed = urlsplit(self.address)
         options = [('grpc.enable_retries', 0), ('grpc.enable_http_proxy', 0)]
         self.channel = (grpc.aio.secure_channel(parsed.netloc, grpc.ssl_channel_credentials(), options=options)
@@ -665,7 +670,14 @@ class CD2:
                      row.readOnly or api.readOnly, api.userName, optical_hash)
 
     async def children(self, path, refresh=False, *, limit=None):
-        entries, _ = await self._list_children(path, refresh, limit=limit)
+        guard = self.directory_guard if self.uses_guangya(path) else None
+        if guard:
+            guard.before_listing(self, path)
+        entries, raw_count = await self._list_children(path, refresh, limit=limit)
+        # Native verification may itself need a request slot. Release the CD2
+        # stream and its lane first, including on a forced refresh.
+        if guard:
+            await guard.validate(self, path, entries, raw_count)
         return entries
 
     async def empty_directory(self, path):
@@ -673,8 +685,11 @@ class CD2:
         if not directory or not directory.directory or directory.read_only:
             return None
         # Unavailable entries are excluded from children() but still occupy the directory.
-        _, has_entries = await self._list_children(path, refresh=True, occupancy_only=True)
-        return None if has_entries else directory
+        _, count = await self._list_children(path, refresh=True, occupancy_only=True)
+        if not count and self.directory_guard and self.uses_guangya(path):
+            self.directory_guard.before_listing(self, path)
+            await self.directory_guard.validate(self, path, [], 0)
+        return None if count else directory
 
     async def _list_children(self, path, refresh, *, occupancy_only=False, limit=None):
         request = wire.ListSubFileRequest(path=path, forceRefresh=refresh, checkExpires=True)
@@ -696,7 +711,7 @@ class CD2:
                 self._directory_metrics.directory_requests += 1
                 active[token] = DirectoryPhase.RESPONSE
                 result = []
-                has_entries = False
+                raw_count = 0
                 prefix = path + '/'
                 processed = 0
                 async for packet in response_stream:
@@ -706,7 +721,7 @@ class CD2:
                     if limit is not None and processed + len(rows) > limit:
                         response_stream.cancel()
                         raise DirectoryTooLarge('目录过大，跳过预取')
-                    has_entries = has_entries or bool(rows)
+                    raw_count += len(rows)
                     if occupancy_only:
                         # Drain the forced refresh, including errors. Any raw row blocks cleanup.
                         continue
@@ -717,10 +732,12 @@ class CD2:
                         processed += 1
                         if processed % _DIRECTORY_YIELD_ROWS == 0:
                             await sleep(0)  # Let pending receipts and other tasks run between batches.
-                return result, has_entries
+                return result, raw_count
         except grpc.aio.AioRpcError as error:
             self.observe_rate_limit(error, regulated)
-            raise self.rpc_error(error, operation='GetSubFiles') from None
+            reason = self.rpc_error(error, operation='GetSubFiles')
+            reason.directory = path
+            raise reason from None
         except DecodeError:
             raise DriveError('CD2 返回的目录列表无法识别', operation='GetSubFiles') from None
         finally:
@@ -759,9 +776,9 @@ class CD2:
         request = wire.GetDownloadUrlPathRequest(path=path, lazy_read=True, get_direct_url=True)
         return await self.unary('GetDownloadUrlPath', request, wire.DownloadUrlPathInfo, paths=(path,))
 
-    async def mkdir(self, parent, name):
+    async def mkdir(self, parent, name, *, before_send=None):
         response = await self.unary('CreateFolder', wire.CreateFolderRequest(parentPath=parent, folderName=name),
-                                    wire.CreateFolderResult, paths=(parent,))
+                                    wire.CreateFolderResult, paths=(parent,), before_send=before_send)
         if not response.result.success:
             detail = _clean_detail(response.result.errorMessage)
             if _extract_upstream_code(detail) == 166:

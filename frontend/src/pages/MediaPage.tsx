@@ -53,6 +53,7 @@ export function MediaPage() {
   const [routerForm, setRouterForm] = React.useState({
     enabled: false,
     startup_acceleration: true,
+    guangya_simulcast: false,
     startup_115: false,
     listen_host: "0.0.0.0",
     listen_port: 29991,
@@ -102,6 +103,7 @@ export function MediaPage() {
         setRouterForm({
           enabled: Boolean(r.enabled),
           startup_acceleration: r.startup_acceleration !== false,
+          guangya_simulcast: r.guangya_simulcast === true,
           startup_115: r.startup_115 === true,
           listen_host: r.listen_host || "0.0.0.0",
           listen_port: r.listen_port || 29991,
@@ -361,7 +363,27 @@ export function MediaPage() {
                 <Switch
                   aria-label="启用光鸭起播加速"
                   checked={routerForm.startup_acceleration}
-                  onCheckedChange={(v) => setRouterForm((f) => ({ ...f, startup_acceleration: v }))}
+                  onCheckedChange={(v) => setRouterForm((f) => ({ ...f, startup_acceleration: v, guangya_simulcast: v && f.guangya_simulcast }))}
+                />
+              </div>
+
+              <div className="flex items-center justify-between gap-3 border-t border-border/60 pt-2">
+                <div className="min-w-0">
+                  <div className="text-[13px] font-medium">光鸭同播复制</div>
+                  <p className="text-[11.5px] text-muted-foreground mt-0.5">
+                    需开启光鸭原生取链。不同登录凭证同时播放同一文件时，为后来的播放端在光鸭根目录创建临时副本。同一账号在不同设备登录也可能触发。副本占用网盘空间，首次取链最多等约 12 秒，失败沿用原直链。到期核对后移入回收站。
+                  </p>
+                  {!!status?.play_router?.simulcast?.copies && (
+                    <p className="text-xs mt-1">
+                      临时记录 {status.play_router.simulcast.copies} 条 · 需手动核对 {status.play_router.simulcast.review} 条
+                    </p>
+                  )}
+                </div>
+                <Switch
+                  aria-label="启用光鸭同播复制"
+                  checked={routerForm.guangya_simulcast}
+                  disabled={!routerForm.startup_acceleration}
+                  onCheckedChange={(v) => setRouterForm((f) => ({ ...f, guangya_simulcast: v }))}
                 />
               </div>
 

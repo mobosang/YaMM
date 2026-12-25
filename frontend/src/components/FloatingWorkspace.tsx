@@ -17,7 +17,7 @@ import {
   getNodeStatus,
   type PageId,
 } from "@/lib/timeline-nodes"
-import { getPortalRadius } from "@/components/SacredTimelineStage"
+import { getPortalRadius } from "@/lib/timeline-canvas"
 
 interface FloatingWorkspaceProps {
   page: PageId | null
@@ -55,12 +55,19 @@ export function FloatingWorkspace({
 
   React.useEffect(() => {
     const updateSize = () => {
+      if (document.hidden || !window.innerWidth || !window.innerHeight) return
       const r = getPortalRadius(window.innerWidth, window.innerHeight)
       setPortalDiameter(Math.round(r * 2 - 34))
     }
     updateSize()
     window.addEventListener("resize", updateSize)
-    return () => window.removeEventListener("resize", updateSize)
+    window.addEventListener("pageshow", updateSize)
+    document.addEventListener("visibilitychange", updateSize)
+    return () => {
+      window.removeEventListener("resize", updateSize)
+      window.removeEventListener("pageshow", updateSize)
+      document.removeEventListener("visibilitychange", updateSize)
+    }
   }, [])
 
   React.useEffect(() => {

@@ -13,6 +13,7 @@ ACCOUNT = 'https://account.guangyapan.com/v1'
 NATIVE_INTERVAL_SECONDS = 2
 API = 'https://api.guangyapan.com/userres/v1'
 DOWNLOAD_API = 'https://api.guangyapan.com/nd.bizuserres.s/v1/get_res_download_url'
+COPY_API = 'https://api.guangyapan.com/nd.bizuserres.s/v1/file/copy_file'
 CLIENT_ID = 'aMe-8VSlkrbQXpUR'
 
 
@@ -87,7 +88,9 @@ class Cloud:
             self.login_error = '光鸭授权已失效，请重新扫码'
 
     def _next_queue(self):
-        if self._playback and self._ordinary and self._ordinary[0] in self._probe_turns:
+        # A background get_task_status also yields at admission. Re-electing
+        # that same receipt here would bounce its turn back from the player.
+        if self._playback and any(q and q[0] in self._probe_turns for q in (self._ordinary, self._receipts)):
             return self._playback
         # Never starve ordinary requests. Alternate task confirmations and
         # playback when both are waiting, preserving FIFO within each queue.
@@ -294,6 +297,22 @@ class Cloud:
         owner = self.store.get('cloud_cache_owner') if path == '/restore_share' else None
         return await self._call_url(API + path, payload, owner)
 
+    async def background_read(self, path, payload, owner, *, before_send=None):
+        """Owner-bound reads yield to playback, including after a token refresh."""
+        if not owner or path not in ('/file/get_file_list', '/file/get_file_detail', '/get_task_status'):
+            raise CloudError('光鸭后台查询参数无效')
+
+        def verify():
+            if self.store.get('cloud_cache_owner') != owner:
+                raise CloudError('光鸭账号已切换，停止后台查询')
+            if before_send is not None:
+                before_send()
+
+        verify()
+        data = await self._call_url(API + path, payload, owner, before_send=verify, probe=True)
+        verify()
+        return data
+
     async def download_link(self, file_id, owner, before_send=None, prefetch=False, *, probe=False):
         if not owner or not file_id:
             raise CloudError('缺少光鸭账号或文件 ID')
@@ -343,7 +362,11 @@ class Cloud:
             self.save_token(body, new_session=True)
             return 'authorized'
 
-    async def pages(self, path, payload, cursor_mode=False):
+    async def pages(self, path, payload, cursor_mode=False, *, verify_parent=False, expected_count=None,
+                    directory_owner=None, confirmed_empty_parent=None):
+        if directory_owner is not None and (not directory_owner or path != '/file/get_file_list' or not verify_parent):
+            raise CloudError('光鸭目录读取未绑定账号')
+
         items = []
         seen = set()
         cursor = None
@@ -351,9 +374,28 @@ class Cloud:
         expected_total = None
         for page in range(10000):
             paging = ({'cursor': cursor} if cursor else {}) if cursor_mode else {'page': page}
-            data = await self.call(path, {**payload, **paging, 'pageSize': 100})
+            request = {**payload, **paging, 'pageSize': 100}
+            if directory_owner is None:
+                data = await self.call(path, request)
+            else:
+                data = await self.background_read(path, request, directory_owner)
             if not isinstance(data, dict):
                 raise CloudError('文件列表格式异常')
+            # Only the non-destructive recovery reader can supply a parent
+            # independently verified by file detail. Never relax deletion proofs.
+            if (directory_owner and page == 0 and not data and expected_count is None
+                    and confirmed_empty_parent and payload['parentId'] == confirmed_empty_parent):
+                return []
+            if verify_parent:
+                # An absent total (even an empty success object) cannot prove
+                # a deletion. Stop on the first page if CD2 already disagrees.
+                total = data.get('total')
+                if isinstance(total, str) and total.isdecimal() and len(total) <= 10:
+                    total = int(total)
+                if type(total) is not int or total < 0:
+                    raise CloudError('光鸭目录缺少可靠的总数')
+                if expected_count is not None and total != expected_count:
+                    raise CloudError(f'CD2 返回 {expected_count} 条，光鸭原生共 {total} 条')
             rows = data.get('files', data.get('list'))
             # Observed userres empty directory response: {"msg":"success","data":{}}.
             # Also accept explicit zero/null arrays, only for normal directory lists.
@@ -365,6 +407,9 @@ class Cloud:
                     rows = []
             if not isinstance(rows, list):
                 raise CloudError('文件列表字段无法识别，需核对接口')
+            if verify_parent and any(not isinstance(row, dict) or str(row.get('parentId')) != payload['parentId']
+                                     for row in rows):
+                raise CloudError('光鸭目录成员归属异常')
             ids = [str(x.get('id') or x.get('fileId') or '') for x in rows]
             if len(set(ids)) != len(ids) or any(not x or x in seen for x in ids):
                 raise CloudError('文件分页返回重复或缺少 ID，已停止以避免漏转存')
@@ -398,8 +443,9 @@ class Cloud:
                     return items
         raise CloudError('文件列表超过分页上限')
 
-    async def folders(self, parent=''):
-        rows = await self.pages('/file/get_file_list', {'parentId': parent})
+    async def folders(self, parent='', *, directory_owner=None):
+        rows = await self.pages('/file/get_file_list', {'parentId': parent},
+                                directory_owner=directory_owner, verify_parent=directory_owner is not None)
         return [{'id': str(x.get('id', x.get('fileId'))), 'name': x.get('name', x.get('fileName', '未命名'))}
                 for x in rows if x.get('resType') == 2 or x.get('isDir') in (True, 1) or x.get('kind') == 'drive#folder']
 
@@ -468,6 +514,34 @@ class Cloud:
             raise CloudError('临时目录 ID 异常')
         return folder
 
+    async def simulcast_write(self, action, owner, before_send, *, name='', folder='', file_id=''):
+        """One write attempt on the shared clock. An ambiguous receipt is not replayable."""
+        if action == 'create' and name.startswith('YaMM-simulcast-') and '/' not in name:
+            url, payload = API + '/file/create_dir', {'parentId': '', 'dirName': name, 'failIfNameExist': True}
+        elif action == 'copy' and file_id.isdecimal() and folder.isdecimal() and file_id != folder:
+            url, payload = COPY_API, {'parentId': folder, 'fileIds': [file_id]}
+        elif action == 'recycle' and file_id.isdecimal():
+            url, payload = API + '/file/delete_file', {'fileIds': [file_id]}
+        else:
+            raise CloudError('同播临时文件参数无效')
+        return await self._write_once(url, payload, owner, before_send)
+
+    async def recovery_write(self, op, payload, owner, before_send):
+        if op not in ('move_file', 'rename', 'create_dir'):
+            raise CloudError('光鸭补录操作无效')
+        return await self._write_once(API + '/file/' + op, payload, owner, before_send)
+
+    async def _write_once(self, url, payload, owner, before_send):
+        # Never send a second mutation on a lost receipt or HTTP 401.
+        def verify():
+            if not owner or self.store.get('cloud_cache_owner') != owner:
+                raise CloudError('光鸭账号已变化')
+            before_send()
+
+        token = await self.token()
+        body = await self.raw(url, payload, token, before_send=verify, probe=True)
+        return check(body).get('data') or {}
+
     async def cleanup_manifest(self, parent, folder, name, root_verified=False):
         """Read only the normal directory tree; never enumerate the recycle bin."""
         roots = [] if root_verified else await self.folders(parent)
@@ -509,8 +583,12 @@ class Cloud:
             raise CloudError('删除提交结果不明，请手动核对')
         return str(data['taskId'])
 
-    async def task(self, task_id):
-        data = await self.call('/get_task_status', {'taskId': task_id})
+    async def task(self, task_id, *, owner=None):
+        args = {'taskId': task_id}
+        if owner is None:
+            data = await self.call('/get_task_status', args)
+        else:
+            data = await self.background_read('/get_task_status', args, owner)
         if not isinstance(data, dict) or 'status' not in data:
             raise CloudError('转存进度格式异常')
         status = data['status']

@@ -114,7 +114,7 @@ func (c *startupCache) seriesWarm(base string, prefixes []string, series, user, 
 		return
 	}
 	key := sha256.Sum256([]byte(token + "\x00" + user + "\x00" + series))
-	seq, burst := c.beginDetail(series)
+	detail, burst := c.beginDetail(token, series)
 	if burst {
 		trace.result("warm_skipped")
 		return
@@ -122,20 +122,18 @@ func (c *startupCache) seriesWarm(base string, prefixes []string, series, user, 
 	trace.result("series_pending")
 	time.AfterFunc(detailDelay, func() {
 		c.mu.Lock()
-		if c.ctx.Err() != nil || seq != c.detailSeq || c.warming || (c.seriesLast == key && time.Since(c.seriesAt) < 15*time.Second) {
+		if !c.currentDetailLocked(detail) || c.warming || (detail.seriesLast == key && time.Since(detail.seriesAt) < 15*time.Second) {
 			c.mu.Unlock()
 			return
 		}
 		ctx, cancel := context.WithTimeout(c.ctx, 650*time.Millisecond)
-		c.seriesCancel = cancel
-		c.seriesLast, c.seriesAt = key, time.Now()
+		detail.seriesCancel = cancel
+		detail.seriesLast, detail.seriesAt = key, time.Now()
 		c.mu.Unlock()
 		child := trace.child("series_lookup", "GET", "direct", time.Now())
 		item, source := c.lookupEpisode(ctx, base, prefixes, series, user, token, child)
 		c.mu.Lock()
-		if c.detailSeq == seq {
-			c.seriesCancel = nil
-		}
+		detail.seriesCancel = nil
 		c.mu.Unlock()
 		cancel()
 		if item == "" || source == "" {
@@ -146,7 +144,7 @@ func (c *startupCache) seriesWarm(base string, prefixes []string, series, user, 
 			return
 		}
 		scope := sha256.Sum256([]byte(token + "\x00" + item + "\x00" + source))
-		if !c.beginDetailWarm(scope, seq) {
+		if !c.beginDetailWarm(scope, detail) {
 			child.result("warm_skipped")
 			child.finish()
 			return

@@ -7,6 +7,25 @@ from app.nova_play_router import create_app, item_matches_prefixes, match_video_
 
 
 class NovaPlayRouterTests(unittest.TestCase):
+    def test_lookup_cache_is_scoped_to_viewer_when_no_catalog_key(self):
+        lookups = []
+
+        def handler(req):
+            if req.url.path == '/emby/Items':
+                who = req.headers.get('x-emby-token')
+                lookups.append(who)
+                path = '/gy/a.strm' if who == 'a' else '/115/a.strm'
+                return httpx.Response(200, json={'Items': [{'Id': '42', 'Path': path}]})
+            return httpx.Response(200, headers={'x-host': req.url.host})
+
+        app = create_app('http://rt.local', 'http://nova.local', ('/gy/',),
+                         http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+        with TestClient(app) as tc:
+            for who, host in [('a', 'nova.local'), ('b', 'rt.local'), ('a', 'nova.local')]:
+                res = tc.get('/emby/videos/42/original.mkv', headers={'x-emby-token': who})
+                self.assertEqual(res.headers['x-host'], host)
+            self.assertEqual(lookups, ['a', 'b'])
+
     def test_video_stream_path_matching(self):
         self.assertEqual(match_video_item_id('/emby/videos/573264/original.mkv'), '573264')
         self.assertEqual(match_video_item_id('/videos/573264/stream.mp4'), '573264')

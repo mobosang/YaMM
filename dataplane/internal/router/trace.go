@@ -32,6 +32,8 @@ type PlayEvent struct {
 	Client          string `json:"client,omitempty"`
 	Session         string `json:"session,omitempty"`
 	Variant         string `json:"variant,omitempty"`
+	Simulcast       string `json:"simulcast,omitempty"`
+	SimulcastMS     int64  `json:"simulcast_ms,omitempty"`
 	Kind            string `json:"kind"`
 	Method          string `json:"method"`
 	Route           string `json:"route"`
@@ -203,7 +205,7 @@ func (s *traceSpan) finish() *probeRef {
 func (e *PlayEvent) inReportScope(report *PlayEvent) bool {
 	if e.Item != report.Item || report.arrivedBefore(e) || e.At < report.At-60000 ||
 		e.Status < 200 || e.Status >= 400 || (e.Variant != "" && report.Variant != "" && e.Variant != report.Variant) ||
-		(e.Client != "" && report.Client != "" && e.Client != report.Client) {
+		e.Client != report.Client {
 		return false
 	}
 	return e.Client != "" && e.Client == report.Client || e.Session != "" && e.Session == report.Session

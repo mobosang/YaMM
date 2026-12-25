@@ -2,6 +2,7 @@ package router
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,22 +28,23 @@ var (
 	itemDetailRe   = regexp.MustCompile(`(?i)^/(?:emby/)?(?:users/[^/]+/)?items/([0-9]+)/?$`)
 	playbackInfoRe = regexp.MustCompile(`(?i)^/(?:emby/)?items/([^/]+)/playbackinfo/?$`)
 	videoStreamRe  = regexp.MustCompile(`(?i)^/(?:emby/)?videos/([^/]+)/(?:original(?:\.[^/]+)?|stream(?:\.[^/]+)?|master\.m3u8|main\.m3u8)$`)
-	authTokenRe    = regexp.MustCompile(`(?i)Token="([^"]+)"`)
+	authTokenRe    = regexp.MustCompile(`(?i)(?:^|[,\s])Token\s*=\s*"([^"]+)"`)
 )
 
 // Config defines runtime routing settings pushed from the Python control plane or CLI.
 type Config struct {
-	Enabled         bool     `json:"enabled"`
-	ListenHost      string   `json:"listen_host"`
-	ListenPort      int      `json:"listen_port"`
-	DefaultUpstream string   `json:"default_upstream"`
-	DirectUpstream  string   `json:"direct_upstream"`
-	NovaAPIKey      string   `json:"nova_api_key"`
-	DirectPrefixes  []string `json:"direct_prefixes"`
-	ConfigVersion   uint64   `json:"config_version,omitempty"`
-	Edge115Socket   string   `json:"edge115_socket,omitempty"`
-	StartupPort     int      `json:"startup_port,omitempty"`
-	ProbeToken      string   `json:"probe_token,omitempty"`
+	Enabled          bool     `json:"enabled"`
+	ListenHost       string   `json:"listen_host"`
+	ListenPort       int      `json:"listen_port"`
+	DefaultUpstream  string   `json:"default_upstream"`
+	DirectUpstream   string   `json:"direct_upstream"`
+	NovaAPIKey       string   `json:"nova_api_key"`
+	DirectPrefixes   []string `json:"direct_prefixes"`
+	ConfigVersion    uint64   `json:"config_version,omitempty"`
+	Edge115Socket    string   `json:"edge115_socket,omitempty"`
+	StartupPort      int      `json:"startup_port,omitempty"`
+	ProbeToken       string   `json:"probe_token,omitempty"`
+	GuangyaSimulcast bool     `json:"guangya_simulcast,omitempty"`
 }
 
 // Status reports live state and counters back to the control plane.
@@ -63,6 +65,7 @@ type Status struct {
 }
 
 type cacheKey struct {
+	view          [32]byte
 	itemID        string
 	mediaSourceID string
 }
@@ -147,25 +150,49 @@ func ExtractMediaSourceID(r *http.Request) string {
 
 // ExtractClientToken extracts X-Emby-Token / api_key / Authorization Token from request.
 func ExtractClientToken(r *http.Request) string {
+	var token string
+	add := func(raw string) bool {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			return true
+		}
+		if token != "" && token != v {
+			return false
+		}
+		token = v
+		return true
+	}
 	for _, h := range []string{"X-Emby-Token", "X-MediaBrowser-Token"} {
-		if v := strings.TrimSpace(r.Header.Get(h)); v != "" {
-			return v
-		}
-	}
-	q := r.URL.Query()
-	for _, p := range []string{"api_key", "X-Emby-Token", "Token"} {
-		if v := strings.TrimSpace(q.Get(p)); v != "" {
-			return v
-		}
-	}
-	for _, h := range []string{"X-Emby-Authorization", "Authorization"} {
-		if auth := r.Header.Get(h); auth != "" {
-			if m := authTokenRe.FindStringSubmatch(auth); len(m) >= 2 {
-				return strings.TrimSpace(m[1])
+		for _, value := range r.Header.Values(h) {
+			if !add(value) {
+				return ""
 			}
 		}
 	}
-	return ""
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return ""
+	}
+	for k, values := range q {
+		switch strings.ToLower(k) {
+		case "api_key", "x-emby-token", "token":
+			for _, v := range values {
+				if !add(v) {
+					return ""
+				}
+			}
+		}
+	}
+	for _, h := range []string{"X-Emby-Authorization", "Authorization"} {
+		for _, auth := range r.Header.Values(h) {
+			for _, m := range authTokenRe.FindAllStringSubmatch(auth, -1) {
+				if !add(m[1]) {
+					return ""
+				}
+			}
+		}
+	}
+	return token
 }
 
 func isVirtualStreamPath(candidate string) bool {
@@ -465,7 +492,13 @@ func (s *Service) resolveStreamUpstream(ctx context.Context, snap snapshot, item
 	if len(snap.prefixes) == 0 || snap.directBase == "" || snap.directURL == nil {
 		return cacheEntry{}
 	}
-	key := cacheKey{itemID: itemID, mediaSourceID: mediaSourceID}
+	token := snap.novaAPIKey
+	if token == "" {
+		token = ExtractClientToken(r)
+	}
+	// A caller-scoped lookup can see a different set of versions. A configured
+	// catalog key has a single view and never authorizes playback.
+	key := cacheKey{view: sha256.Sum256([]byte(token)), itemID: itemID, mediaSourceID: mediaSourceID}
 	now := time.Now()
 
 	s.mu.RLock()
@@ -477,10 +510,6 @@ func (s *Service) resolveStreamUpstream(ctx context.Context, snap snapshot, item
 	}
 	s.mu.RUnlock()
 
-	token := snap.novaAPIKey
-	if token == "" {
-		token = ExtractClientToken(r)
-	}
 	reqHeaders := make(http.Header)
 	if token != "" {
 		reqHeaders.Set("X-Emby-Token", token)
@@ -536,7 +565,8 @@ func (s *Service) resolveStreamUpstream(ctx context.Context, snap snapshot, item
 		}
 		s.cache[key] = entry
 		if mediaSourceID == "" && entry.sourceID != "" {
-			s.cache[cacheKey{itemID, entry.sourceID}] = entry
+			key.mediaSourceID = entry.sourceID
+			s.cache[key] = entry
 		}
 	}
 	s.mu.Unlock()
@@ -570,7 +600,7 @@ func (s *Service) handleProxy(w http.ResponseWriter, r *http.Request) {
 	trace := snap.trace.request(r, kind, itemID, source, start)
 	if snap.startup != nil && (kind == "playback_info" || kind == "stream") && r.Method != http.MethodHead {
 		// Stop speculative lookups before waiting for the real stream upstream.
-		snap.startup.cancelDetail()
+		snap.startup.cancelDetail(ExtractClientToken(r))
 	}
 	if itemID != "" {
 		entry = s.resolveStreamUpstream(r.Context(), snap, itemID, source, r)
@@ -660,14 +690,20 @@ func (s *Service) handleProxy(w http.ResponseWriter, r *http.Request) {
 					}
 				} else if kind != "detail" {
 					// Also invalidate details that arrived while the upstream was in flight.
-					snap.startup.cancelDetail()
+					snap.startup.cancelDetail(ExtractClientToken(r))
 					if entry.sourceID != "" {
+						if entry.direct && kind == "stream" && snap.startup.simulcast {
+							snap.startup.selectCopy(r, resp, trace)
+						}
 						snap.startup.handle(r, resp, snap.directBase, itemID, entry.sourceID, kind != "stream", trace)
 					}
 				}
 			}
 			if trace != nil {
 				trace.Status = resp.StatusCode
+				if snap.startup != nil && snap.startup.simulcast && kind == "" {
+					snap.startup.reportCopy(trace)
+				}
 				if ref := trace.finish(); ref != nil && snap.startup != nil {
 					snap.startup.offerProbe("progress", *ref)
 				}
@@ -707,6 +743,7 @@ func (s *Service) resetStartup(cfg Config) {
 	if cfg.Enabled && cfg.StartupPort > 0 && cfg.StartupPort <= 65535 {
 		s.snap.startup = newStartupCache(cfg.StartupPort, s.transport)
 		s.snap.startup.probeToken = cfg.ProbeToken
+		s.snap.startup.simulcast = cfg.GuangyaSimulcast && cfg.ProbeToken != ""
 	}
 }
 
@@ -715,6 +752,7 @@ func sameRouterConfig(a, b Config) bool {
 		a.Edge115Socket == b.Edge115Socket &&
 		a.StartupPort == b.StartupPort &&
 		a.ProbeToken == b.ProbeToken &&
+		a.GuangyaSimulcast == b.GuangyaSimulcast &&
 		a.ListenHost == b.ListenHost &&
 		a.ListenPort == b.ListenPort &&
 		a.DefaultUpstream == b.DefaultUpstream &&
@@ -745,17 +783,18 @@ func (s *Service) UpdateConfig(cfg Config) error {
 		}
 	}
 	normCfg := Config{
-		Edge115Socket:   cfg.Edge115Socket,
-		StartupPort:     cfg.StartupPort,
-		ProbeToken:      cfg.ProbeToken,
-		Enabled:         cfg.Enabled,
-		ListenHost:      strings.TrimSpace(cfg.ListenHost),
-		ListenPort:      cfg.ListenPort,
-		DefaultUpstream: defaultBase,
-		DirectUpstream:  directBase,
-		NovaAPIKey:      cfg.NovaAPIKey,
-		DirectPrefixes:  prefixes,
-		ConfigVersion:   cfg.ConfigVersion,
+		Edge115Socket:    cfg.Edge115Socket,
+		StartupPort:      cfg.StartupPort,
+		ProbeToken:       cfg.ProbeToken,
+		GuangyaSimulcast: cfg.GuangyaSimulcast,
+		Enabled:          cfg.Enabled,
+		ListenHost:       strings.TrimSpace(cfg.ListenHost),
+		ListenPort:       cfg.ListenPort,
+		DefaultUpstream:  defaultBase,
+		DirectUpstream:   directBase,
+		NovaAPIKey:       cfg.NovaAPIKey,
+		DirectPrefixes:   prefixes,
+		ConfigVersion:    cfg.ConfigVersion,
 	}
 
 	s.mu.Lock()
@@ -773,7 +812,7 @@ func (s *Service) UpdateConfig(cfg Config) error {
 		s.appliedVer = cfg.ConfigVersion
 	}
 	startupChanged := s.appliedCfg.StartupPort != normCfg.StartupPort || s.appliedCfg.Enabled != normCfg.Enabled ||
-		s.appliedCfg.ProbeToken != normCfg.ProbeToken
+		s.appliedCfg.ProbeToken != normCfg.ProbeToken || s.appliedCfg.GuangyaSimulcast != normCfg.GuangyaSimulcast
 	changedConfig := !sameRouterConfig(s.appliedCfg, normCfg)
 	if changedConfig || s.snap.trace == nil {
 		s.snap.trace = newPlayTrace()

@@ -22,7 +22,8 @@ import httpx
 from pydantic import BaseModel, Field
 
 from . import strm_io, strm_queue
-from .cd2 import CD2, DirectoryPhase, DriveError, drive_path, path_segment
+from .cd2 import CD2, DirectoryPhase, DriveError, IncompleteDirectory, drive_path, path_segment
+from .guangya_directory import HOLD_SECONDS
 from .organizer import SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS, subtitle_suffix_for_video
 from .organizer_lookup import LookupError
 from .organizer_rules import Review
@@ -663,13 +664,14 @@ class Strm:
     def drive(self, config, push=False):
         base = self.organizer.config(config['profile_id'])
         token = (config['push_token'] if push else '') or base['cd2_token']
-        return CD2(base['cd2_url'], token, guangya_mount=self.store.guangya_mount())
+        return CD2(base['cd2_url'], token, guangya_mount=self.store.guangya_mount(),
+                   directory_guard=self.organizer.directory_guard)
 
     async def walk(self, drive, entry, dir_cache=None, progress=None):
         async for batch in self.walk_batches(drive, entry, dir_cache, progress, size=1):
             yield batch[0]
 
-    async def walk_batches(self, drive, entry, dir_cache, progress, *, size=strm_io.BATCH_SIZE):
+    async def walk_batches(self, drive, entry, dir_cache, progress, *, size=strm_io.BATCH_SIZE, protected=None):
         # Drain siblings before the next network request. Keep DFS and preview order.
         stack = [entry]
         batch = []
@@ -681,7 +683,13 @@ class Strm:
                     batch = []
                 if progress is not None:
                     progress.set_stage('listing', directory=item.path)
-                children = await drive.children(item.path)
+                try:
+                    children = await drive.children(item.path)
+                except IncompleteDirectory as error:
+                    if protected is None:
+                        raise
+                    protected.append(str(error))
+                    continue
                 if progress is not None:
                     progress.directories += 1
                 if dir_cache is not None:
@@ -1293,6 +1301,9 @@ class Strm:
                 pointer_data = assets.pop('pointer')
                 data = assets.get('mediainfo')
             check = await drive.stat(source)
+            if check is None and revision is not None:
+                from .organizer_recovery import handoff_entry
+                check = await handoff_entry(self.store, drive, config['profile_id'], source, config['source'])
             if (not check or check.fingerprint != entry.fingerprint
                     or (entry.optical_hash and check.optical_hash and check.optical_hash != entry.optical_hash)):
                 raise _SourceChanged('CD2 文件在生成期间发生变化')
@@ -1383,18 +1394,37 @@ class Strm:
         # BINARY collation: '0' immediately follows '/', so this range covers
         # descendants without applying substr() to every item in the plan.
         prefix = scope + '/'
-        known = self.store.rows("""SELECT source,artifacts,notice_status FROM strm_items WHERE plan_id=? AND state!='removed'
+        known = self.store.rows("""SELECT source,artifacts,notice_status,fingerprint,updated FROM strm_items WHERE plan_id=? AND state!='removed'
             AND (source=? OR (source>=? AND source<?))""", (plan_id, scope, prefix, scope + '0'))
-        if not any(row['source'] not in seen and row['artifacts'] != '{}' for row in known):
+        missing = [row for row in known if row['source'] not in seen and row['artifacts'] != '{}']
+        if not missing:
             return
         check_root = await drive.stat(config['source'])
         if not check_root or check_root.fingerprint[0] != root.fingerprint[0] or check_root.account != root.account:
             raise DriveError('CD2 归档目录已变化，本地文件保留')
-        for row in known:
+        guard = getattr(drive, 'directory_guard', None) if under(root.path, self.store.guangya_mount()) else None
+        if guard and len(missing) >= 16 and 2 * len(missing) >= len(known):
+            raise IncompleteDirectory(f'归档目录疑似大量缺失，保留全部 {len(missing)} 条 STRM · {scope}')
+        for row in missing:
             source = row['source']
             artifacts = json.loads(row['artifacts'])
             if not artifacts or source in seen or await drive.stat(source):
                 continue
+            if guard:
+                binding = await guard.confirm_missing(drive, root, source, row['fingerprint'])
+                # Both checks can wait behind playback or native pagination.
+                # A replacement or a different mount must survive that wait.
+                check_root = await drive.stat(root.path)
+                if not check_root or (check_root.id, check_root.account) != (root.id, root.account):
+                    raise IncompleteDirectory('归档根目录身份已变化')
+                if await drive.stat(source):
+                    continue
+                if binding != guard.key(drive, root.path):
+                    raise IncompleteDirectory('光鸭账号已变化')
+                if not self.store.rows("""SELECT 1 FROM strm_items WHERE plan_id=? AND source=?
+                        AND updated=? AND fingerprint=? AND artifacts=? AND state!='removed'""",
+                        (plan_id, source, row['updated'], row['fingerprint'], row['artifacts'])):
+                    continue
             # A parent scan cannot consume or prune another batch's missing
             # handoff, including a revision that arrived during the last stat.
             if self.store.rows("""SELECT 1 FROM strm_push_pending
@@ -1502,7 +1532,16 @@ class Strm:
                 for scope in scopes:
                     if scope != root.path:
                         progress.set_stage('checking_source', directory=scope)
-                    node = await self.scope_node(drive, root, scope, plan_id, dir_cache, siblings, grouped, folded)
+                    protected = []
+                    try:
+                        node = await self.scope_node(drive, root, scope, plan_id, dir_cache, siblings, grouped, folded)
+                        if node is None and scope in handoffs and scope not in folded:
+                            from .organizer_recovery import handoff_entry
+                            node = await handoff_entry(self.store, drive, config['profile_id'], scope, root.path,
+                                                       root_id=root.id)
+                    except IncompleteDirectory as error:
+                        protected.append(str(error))
+                        node = None
                     if scope in folded:
                         claimed.pop(scope, None)
                         continue
@@ -1512,7 +1551,7 @@ class Strm:
                         continue
                     seen = set()
                     if node:
-                        async for batch in self.walk_batches(drive, node, dir_cache, progress):
+                        async for batch in self.walk_batches(drive, node, dir_cache, progress, protected=protected):
                             progress.set_stage('checking_video', directory=str(PurePosixPath(batch[0].path).parent),
                                                resource=batch[0].name)
                             verified = await strm_io.verify_existing(self.dataplane, self.store, plan_id, config,
@@ -1547,8 +1586,21 @@ class Strm:
                     if missing:
                         seen.update(missing)
                         self.finish_paths(plan_id, missing, scope, retry=True)
-                    await self.prune(plan_id, config, drive, exports, root, scope, seen, counts, claimed)
-                    self.finish_paths(plan_id, claimed, scope)
+                    try:
+                        if protected:
+                            # Discovery did not cover this scope. Even a successful
+                            # sibling scan cannot make it safe to prune.
+                            raise IncompleteDirectory(protected[0])
+                        await self.prune(plan_id, config, drive, exports, root, scope, seen, counts, claimed)
+                    except IncompleteDirectory as error:
+                        counts['issues'] += 1
+                        message = f'已保护本地 STRM · {error}'
+                        with self.store.db:
+                            self.store.strm_records.insert_event(plan_id, run_id, time.time(), 'review',
+                                                                 source=scope, message=message)
+                        self.finish_paths(plan_id, claimed, scope, retry=True, delay=HOLD_SECONDS)
+                    else:
+                        self.finish_paths(plan_id, claimed, scope)
                     scope = None
         except asyncio.CancelledError:
             state = 'interrupted'
@@ -1590,14 +1642,14 @@ class Strm:
             result.setdefault(row['plan_id'], {})[row['path']] = row['due']
         return result
 
-    def finish_paths(self, plan_id, claimed, scope, *, retry=False):
+    def finish_paths(self, plan_id, claimed, scope, *, retry=False, delay=60):
         keys = [(plan_id, p, rev) for p, rev in claimed.items() if under(p, scope)]
         if not keys:
             return
         with self.store.db as db:
             if retry:
                 db.executemany('UPDATE strm_push_pending SET due=? WHERE plan_id=? AND path=? AND revision=?',
-                               [(time.time() + 60, *key) for key in keys])
+                               [(time.time() + delay, *key) for key in keys])
             else:
                 db.executemany('DELETE FROM strm_push_pending WHERE plan_id=? AND path=? AND revision=?', keys)
         for _, path, _ in keys:

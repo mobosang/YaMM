@@ -16,7 +16,7 @@ import httpx
 
 from app import cd2_pb2 as wire
 from app.cd2 import (
-    CD2, CD2RequestRate, DirectoryPhase, DriveError, Entry, GuangyaRequestQueue, _GuangyaSendClock,
+    CD2, CD2RequestRate, DirectoryPhase, DriveError, Entry, GuangyaRequestQueue, IncompleteDirectory, _GuangyaSendClock,
     cd2_pipeline_pressure, cd2_read_lane, cd2_request_rate, update_cd2_request_qps,
 )
 from app.cleanup import targets_manifest
@@ -27,6 +27,7 @@ from app.om_remote import OMRemote
 from app.organizer import Organizer, ScanProgress, ScanRun, ScanStopped, organizer_scope
 from app.organizer_discovery import ScanCursor
 from app.organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB, TMDBRequestPool, TMDBUnavailable
+from app.organizer_nonmedia import clip_kind
 from app.organizer_rules import Review, Rules, filename_quality, name_key, parse_name
 from app.store import Store
 from app.strm_metadata import StrmMetadata
@@ -1839,6 +1840,113 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.scan.status()['items'][0]['state'], 'done')
         self.assertEqual(archive_reads, [(0, True), (1, True), (2, True)])
 
+    async def test_replay_quarantines_truncated_source_without_blocking_other_movies(self):
+        self.scan.save({'stable_seconds': 0, 'organizer_strategy': 'local_index'})
+        directory = SOURCE + '/2011'
+        blocked = directory + '/预留 (2011) 1080p.mkv'
+        healthy = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        self.drive.add_folder(directory)
+        self.drive.add(blocked, 'hold')
+        self.drive.add(healthy, 'healthy')
+        original = self.drive.children
+
+        async def page(path, refresh=False):
+            if path == directory:
+                raise IncompleteDirectory('仅第一页')
+            return await original(path, refresh)
+
+        run = ScanRun(self.scan.start(1), 1, resumed=True)
+        run.pending_entries[blocked] = self.drive.entries[blocked]
+        with patch.object(self.drive, 'children', side_effect=page):
+            await self.scan.scan(run=run)
+        records = {r['source']: r for r in self.store.rows('SELECT * FROM organizer_files')}
+        self.assertEqual(records[healthy]['state'], 'done')
+        self.assertEqual(records[blocked]['state'], 'waiting')
+        self.assertIn('源目录待复核', records[blocked]['message'])
+        self.assertGreater(records[blocked]['retry_at'], records[blocked]['updated'])
+        self.assertIn(blocked, self.drive.entries)
+        self.assertFalse(run.pending_entries)
+        restored = ScanRun(run.id, 1)
+        restored.restore(run.checkpoint())
+        self.assertEqual(restored.pending_entries[blocked].id, 'hold')
+        self.assertEqual(restored.cursor.pending, [directory])
+
+    async def test_failure_after_walk_keeps_deferred_only_checkpoint(self):
+        self.scan.save({'stable_seconds': 0, 'organizer_strategy': 'local_index'})
+        pending = Entry(SOURCE + '/暂缓.mkv', '773', size=100)
+
+        async def fail_after_walk(*, run, **_):
+            run.cursor = None
+            run.deferred_entries[pending.path] = pending
+            raise DriveError('收尾失败')
+
+        with patch.object(self.scan, 'scan', side_effect=fail_after_walk):
+            run_id = self.scan.start(1)
+            await self.scan.execute_run(self.scan.ready_run())
+        self.assertEqual(self.store.rows('SELECT state FROM organizer_runs WHERE id=?', (run_id,))[0]['state'], 'failed')
+        saved, = self.store.rows('SELECT payload FROM organizer_scan_checkpoints WHERE run_id=?', (run_id,))
+        restored = ScanRun(run_id, 1)
+        restored.restore(saved['payload'])
+        self.assertEqual(restored.pending_entries[pending.path], pending)
+
+    async def test_partial_branch_keeps_same_run_and_retries_only_after_cooldown(self):
+        self.scan.save({'stable_seconds': 0, 'organizer_strategy': 'local_index',
+                        'enabled': True, 'full_scan': True})
+        hidden = SOURCE + '/影视大包'
+        self.drive.add_folder(hidden)
+        movie = hidden + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        self.drive.add(movie, 'movie')
+        original = self.drive.children
+
+        async def truncated(path, refresh=False):
+            if path == hidden:
+                raise IncompleteDirectory('仅返回100条')
+            return await original(path, refresh)
+
+        with patch.object(self.drive, 'children', side_effect=truncated):
+            run_id = self.scan.start(1)
+            await self.scan.execute_run(self.scan.ready_run())
+        saved = self.store.rows('SELECT * FROM organizer_scan_checkpoints')[0]
+        cursor = json.loads(saved['payload'])['walk']
+        self.assertEqual((saved['run_id'], saved['paused'], cursor['pending']), (run_id, 0, [hidden]))
+        self.assertEqual(cursor['pending_directory_ids'][hidden], self.drive.entries[hidden].id)
+        due = self.scan.profile(1)['next_scan']
+        self.assertGreater(due, time.time() + 890)
+        self.scan.schedule_due(due-1)
+        self.assertIsNone(self.scan.ready_run())
+        self.scan.schedule_due(due+1)
+        resumed = self.scan.ready_run()
+        self.assertEqual(resumed['id'], run_id)
+        await self.scan.execute_run(resumed)
+        self.assertFalse(self.store.rows('SELECT 1 FROM organizer_scan_checkpoints'))
+        self.assertEqual(self.store.rows('SELECT state FROM organizer_files WHERE source=?', (movie,))[0]['state'], 'done')
+
+    async def test_archive_not_found_before_submission_isolated_from_rest_of_run(self):
+        self.scan.save({'stable_seconds': 0, 'organizer_strategy': 'local_index'})
+        self.drive.add_folder(dirname(MOVIE))
+        self.drive.add_folder(MOVIE)
+        incoming = SOURCE + '/哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
+        self.drive.add(incoming, 'candidate')
+        original = self.drive.children
+
+        async def missing(path, refresh=False):
+            if path == MOVIE and refresh:
+                error = DriveError('目录不可见', operation='GetSubFiles', grpc_code='NOT_FOUND')
+                error.directory = path
+                raise error
+            return await original(path, refresh)
+
+        with patch.object(self.drive, 'children', side_effect=missing):
+            run_id = self.scan.start(1)
+            await self.scan.execute_run(self.scan.ready_run())
+        run = self.store.rows('SELECT * FROM organizer_runs WHERE id=?', (run_id,))[0]
+        self.assertEqual(run['state'], 'done', run['message'])
+        row = self.store.rows('SELECT * FROM organizer_files WHERE source=?', (incoming,))[0]
+        self.assertEqual((row['state'], row['cursor'], row['plan']), ('waiting', 0, ''))
+        self.assertGreater(row['retry_at'], row['updated'])
+        self.assertIn('归档目录待复核', row['message'])
+        self.assertFalse(self.drive.writes)
+
     async def test_new_archive_reuses_parent_check_and_reads_move_and_rename_receipts(self):
         self.scan.save({'wash': True, 'rename': True, 'stable_seconds': 0})
         parent = dirname(MOVIE)
@@ -3075,6 +3183,63 @@ tv:
                     await lookup.recognize(Entry(folder + '/99~[4K].mp4', '99'))
                 self.assertEqual(ai.await_count, 3)
 
+    async def test_special_sort_number_cannot_become_regular_by_ai_om_or_duplicate_hint(self):
+        config, rules = self.scan.config(), Rules([RULES], '', '')
+        lookup = TMDB(self.tmdb, config, rules, store=self.store)
+        lookup.ai, lookup.match = AsyncMock(), AsyncMock()
+        resource = {'identity': dict(media_type='tv', tmdb_id=240193, season=1, episodes=[32])}
+        for name in ('14-番外1', '32-番外 阿.离.惊.鸿.舞', '43-虎年特别篇', '94-番 外 特.別.篇',
+                     '番外第1话', '32-番外 S01E32', '02 番外~[4K]'):
+            entry = Entry(f'{SOURCE}/王者？别闹！/001-050/{name}.mp4', '32', size=200, modified='stamp')
+            with self.subTest(name=name), self.assertRaisesRegex(Review, '番外'):
+                await lookup.recognize(entry, cached_resource=resource)
+            with patch.object(self.scan, 'duplicate_paths') as hints:
+                with self.assertRaisesRegex(Review, '番外'):
+                    await self.scan.identify_candidate(lookup, rules, config, entry)
+                hints.assert_not_called()
+        lookup.ai.assert_not_awaited()
+        lookup.match.assert_not_awaited()
+        self.assertFalse(self.tmdb_calls)
+        extra = replace(entry, path=SOURCE + '/花絮/32-番外 花絮.mp4')
+        self.assertIsNone(clip_kind(extra, SOURCE, lambda _: 60))
+
+    async def test_explicit_episode_before_special_caption_and_season_zero_remain_distinct(self):
+        lookup = TMDB(self.tmdb, self.scan.config(), Rules([RULES], '', ''), store=self.store)
+        lookup.match = AsyncMock(return_value=('tv', 240193))
+        lookup.detail = AsyncMock(return_value={'name': '王者？别闹！', 'first_air_date': '2017-06-03'})
+        lookup.ai = AsyncMock()
+        for name, season, number in (
+                ('35-第32话 正片', 1, 32), ('47-第43話 正片', 1, 43),
+                ('53-第49话 兔年特别篇', 1, 49), ('66-WangZhe？BieNao！第62话 龙年新春特别篇', 1, 62),
+                ('新春特别篇.S00E03', 0, 3), ('番外.SP02', 0, 2)):
+            lookup.request = AsyncMock(return_value={'season_number': season, 'episodes': [{'episode_number': number}]})
+            file = Entry(f'{SOURCE}/王者？别闹！/{name}.mp4', str(number))
+            clues, _ = await lookup.recognize(file)
+            self.assertEqual((clues.season, clues.episodes), (season, (number,)), name)
+            self.assertEqual(lookup.request.await_args.args[0], f'/tv/240193/season/{season}')
+        lookup.ai.assert_not_awaited()
+
+    async def test_old_misnumbered_special_blocks_wash_of_regular_episode(self):
+        config = dict(self.scan.config(), wash=True, rename=True)
+        rules = Rules([RULES], '', '')
+        lookup = TMDB(self.tmdb, config, rules, store=self.store)
+        lookup.match = AsyncMock(return_value=('tv', 240193))
+        lookup.detail = AsyncMock(return_value={'name': '王者？别闹！', 'first_air_date': '2017-06-03'})
+        lookup.request = AsyncMock(return_value={'episodes': [{'episode_number': 32}]})
+        series = ARCHIVE + '/电视剧/王者？别闹！ (2017) [tmdbid-240193]'
+        folder = series + '/Season 01'
+        for path in (ARCHIVE + '/电视剧', series, folder):
+            self.drive.add_folder(path)
+        old = folder + '/王者？别闹！ - S01E32 - 1080p.mp4'
+        self.drive.add(old, 'special')
+        source = replace(self.drive.entries[old], path=SOURCE + '/32-番外 阿离.mp4')
+        row = self.scan.discover('scope', source)
+        self.scan.update(row['id'], state='done', destination=old)
+        regular = replace(source, path=SOURCE + '/35-第32话 正片 2160p.mp4', id='regular')
+        with self.assertRaisesRegex(Review, '历史番外'):
+            await self.scan.plan(self.drive, lookup, rules, config, regular, 'scope')
+        self.assertFalse(self.drive.writes)
+
     async def test_numbered_release_respects_other_titles_specials_and_mixed_folders(self):
         lookup = TMDB(self.tmdb, self.scan.config(), Rules([RULES], '', ''), store=self.store)
         folder = SOURCE + '/样本剧/Season 02'
@@ -3089,8 +3254,10 @@ tv:
                 original = parse_name(splitext(basename(path))[0], basename(parent), basename(dirname(parent)))
                 self.assertEqual(match.await_args.args[0], original, path)
 
+        with self.assertRaisesRegex(Review, '番外'):
+            await lookup.recognize(Entry(folder + '/02 番外~[4K].mp4', 'special'))
         for filename in ('12 Angry Men (1957).mkv', '02 另一部 (2008)~[4K].mp4', '02 另一部~[4K][1999].mp4',
-                         '02 番外~[4K].mp4', '02 特辑~[4K].mp4', '02-03 连集~[4K].mp4',
+                         '02 特辑~[4K].mp4', '02-03 连集~[4K].mp4',
                          '02 SP01~[4K].mp4', '02 另一部 S01E02~[4K].mp4', '02 其他 [tmdbid-77]~[4K].mp4'):
             await independent(folder + '/' + filename)
         for base in (SOURCE, SOURCE + '/电影/某影片', SOURCE + '/多部合集', SOURCE + '/样本剧/Season 00'):

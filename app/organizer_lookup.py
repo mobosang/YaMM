@@ -14,12 +14,12 @@ from weakref import WeakValueDictionary
 import httpx
 
 from .organizer_ai import (AIBackoff, AIUnavailable, AI_LIMIT_REVIEW, AI_OFFLINE_REVIEW,
-                           AI_TIMEOUT_REVIEW, release_family, request_options, series_key)
+                           AI_TIMEOUT_REVIEW, release_family, release_title_key, request_options, series_key)
 from .organizer_context import Listing, bare_number
 from .name_memory import memory_key, usable_alias
 from .organizer_rules import (BILIBILI_EPISODE, CN_SEASON_GLUED_EP, EPISODE, SEASON, SEASON_EPISODE, SEQUEL_DASH_EP,
-                              SPECIAL_EPISODE, TMDB_TAG, X_EPISODE, Clues, Review, category_field, name_key,
-                              fansub_number, needs_edition_review, numbered_release_clues, parse_name, recognition_text,
+                              SEASON_RANGE, SPECIAL_EPISODE, TMDB_TAG, X_EPISODE, Clues, Review, category_field, name_key,
+                              check_special, fansub_number, needs_edition_review, numbered_release_clues, parse_name, recognition_text,
                               release_season, series_directory)
 
 
@@ -246,6 +246,7 @@ class TMDB:
         self.release_sources = {}
         self.mixed_series_folders = set()
         self.ai_folder_cache = {}
+        self.ai_release_titles = {}
         self.ai_folder_misses = {}
         self.ai_deferred = {}
         self.ai_abstentions = set()
@@ -822,6 +823,25 @@ class TMDB:
             self.listings[folder] = Listing()
         self.listings[folder].add(file)
 
+    def _pack_episode(self, listing, file, clues):
+        if (not listing or clues.tmdb or clues.kind or clues.episodes or clues.season is not None
+                or self.directory_type(clues, file.path)[0] == 'movie'):
+            return None
+        pair = listing.ranged_episode(file)
+        if not pair:
+            return None
+        title, number = pair
+        folder = dirname(file.path)
+        parent, ancestor = basename(folder), basename(dirname(folder))
+        if (not usable_alias(memory_key(title)) or clues != parse_name(splitext(file.name)[0], parent, ancestor)
+                or self._sibling_status(folder, file.path)[1]
+                or (self.store and self.store.recall_name_memory([memory_key(clues.title)], manual_only=True))):
+            return None
+        season = release_season(ancestor)
+        if season == 0 or SEASON_RANGE.search(ancestor) or (season is None and SEASON.search(ancestor)):
+            return None
+        return replace(clues, title=title, kind='tv', season=season or 1, episodes=(number,))
+
     def sequence_match(self, listing, file, folder, clues):
         if (not listing or clues.tmdb or clues.kind or clues.episodes or clues.season is not None
                 or self.directory_type(clues, file.path)[0] == 'movie' or not bare_number(file.name)):
@@ -867,6 +887,7 @@ class TMDB:
         ancestor_dir = dirname(parent_dir)
         ancestor = basename(ancestor_dir)
         stem = splitext(file.name)[0]
+        check_special(stem)
         clues = self.rules.name_rules(stem, parent, ancestor)
         file_title = clues.title or ''
         root = self.config.get('source', '')
@@ -880,6 +901,12 @@ class TMDB:
         folder_key = memory_key(folder_alias_raw)
         can_cache_series = (series_folder.count('/') >= 3 and series_folder != root
                             and usable_alias(folder_key) and series_folder not in self.mixed_series_folders)
+        listing = self.listings.get(parent_dir)
+        pack = None
+        if can_cache_series and not edition and cached_resource is None:
+            pack = self._pack_episode(listing, file, clues)
+            if pack:
+                clues = pack
         numbered = prior = hinted_season = None
         if can_cache_series and cached_resource is None and stem[:1].isdigit():
             numbered, prior = self._numbered_release(source, series_folder, clues)
@@ -891,7 +918,7 @@ class TMDB:
                         numbered = replace(numbered, season=hinted_season)
                 clues = numbered
         # A caption belongs to one episode. Only the show folder is a title alias.
-        raw_title = file_title
+        raw_title = pack.title if pack else file_title
         stem_key = '' if numbered is not None else name_key(parse_name(stem).title)
         from_folder = not stem_key or stem_key.isdigit()
         if edition and (not can_cache_series or self._sibling_status(series_folder, source)[1]):
@@ -919,11 +946,11 @@ class TMDB:
         kind_hint = 'tv' if clues.episodes else (clues.kind or self.directory_type(clues, source)[0])
         year_hint = clues.year
 
-        listing = self.listings.get(parent_dir)
-
         def context():
             info = self.store.title_context(alias, kind_hint, year_hint) if self.store and alias else {}
             info['relative_path'] = relative
+            if pack:
+                info['pack_episode'] = dict(title=pack.title, year=pack.year, season=pack.season, episode=pack.episodes[0])
             info['normalized_path'] = [recognition_text(part) for part in splitext(relative)[0].split('/')]
             if self.cached_duration and (duration := self.cached_duration(file)):
                 info['duration_seconds'] = duration
@@ -944,6 +971,7 @@ class TMDB:
         reused_evidence = None
         memory_hit = None
         used_ai = False
+        decoded = release_key = None
         ai_cache_key = None
         reused_folder = False
         verified_season = False
@@ -1029,8 +1057,14 @@ class TMDB:
                             'season': clues.season,
                             'episodes': list(clues.episodes),
                         }
+                # A source year can differ from the premiere year. Replay the same title
+                # query, never turn a year mismatch into a trusted folder ID.
+                release_key = release_title_key(source, clues, resource) if (
+                    regular_episode and not from_folder and not edition and cached_resource is None
+                ) else None
+                decoded = self.ai_release_titles.get(release_key)
                 # 2. Persistent RAG / alias memory recall (cross-scan, cross-folder, survives restarts).
-                if reused_evidence is None and self.store is not None:
+                if reused_evidence is None and self.store is not None and decoded is None:
                     recalled = self.store.recall_name_memory([alias], kind_hint=kind_hint, year_hint=year_hint)
                     if recalled is not None:
                         if recalled['media_type'] == 'tv' and clues.episodes:
@@ -1061,13 +1095,15 @@ class TMDB:
                     # Bare episode numbers provide no new title evidence. A caption can.
                     if stem.isdigit() and ai_cache_key in self.ai_folder_misses:
                         raise NoTitleMatch(self.ai_folder_misses[ai_cache_key])
-                    if ai_cache_key is not None and ai_cache_key in self.ai_folder_cache:
+                    if decoded is not None:
+                        suggested = decoded
+                    elif ai_cache_key is not None and ai_cache_key in self.ai_folder_cache:
                         reused_folder = True
                         suggested = self.ai_folder_cache[ai_cache_key]
                     else:
                         suggested = await self.ai(file.name, parent, ancestor, '补全片名线索', context=context())
                         used_ai = True
-                        if numbered is not None and (suggested.kind != 'tv'
+                        if (numbered is not None or pack) and (suggested.kind != 'tv'
                                 or (suggested.episodes and suggested.episodes != clues.episodes)
                                 or suggested.season not in (None, clues.season)):
                             raise Review('文件集号与 AI 识别结果不符，请核对')
@@ -1113,7 +1149,7 @@ class TMDB:
             raise Review('文件名包含季集，但识别成了电影')
 
         if self.store and (self.store.rejected(alias, kind, fid)
-                           or (numbered is not None and self.store.rejected(memory_key(file_title), kind, fid))):
+                           or ((numbered is not None or pack) and self.store.rejected(memory_key(file_title), kind, fid))):
             raise Review('此片名与作品的对应关系已被人工否定')
         if cached_clues is not None:
             detail = await self.cached_archive_detail(kind, fid, file.name, cached_resource['archive_metadata'])
@@ -1158,7 +1194,7 @@ class TMDB:
         if self.store is not None and not self.preview and alias:
             media['identity_alias'] = alias
             if (alias != memory_key(title) and not memory_hit and not reused_evidence
-                    and not reused_folder):
+                    and not reused_folder and decoded is None):
                 media['alias_sample'] = {
                     'raw_alias': raw_title, 'media_type': kind, 'tmdb_id': fid, 'title': title,
                     'year': year, 'original_title': detail.get(original_key), 'en_title': clues.en_title,
@@ -1187,6 +1223,10 @@ class TMDB:
                     self.release_sources[release] = None
         if edition:
             raise Review(f'已核实《{title}》(TMDB {fid})，花絮、回放或分段资源待确认，未参与洗版')
+        if (release_key and used_ai and kind == suggested.kind == 'tv' and not suggested.uncertain
+                and suggested.season in (None, clues.season) and series_folder not in self.mixed_series_folders):
+            # Learn only after this episode, the TMDB result and manual vetoes have passed.
+            self.ai_release_titles[release_key] = replace(suggested, tmdb=None, season=None, episodes=())
         if ai_cache_key is not None and used_ai and kind == 'tv':
             self.ai_folder_misses.pop(ai_cache_key, None)
             self.ai_folder_cache[ai_cache_key] = replace(clues, kind=kind, tmdb=matched_fid, season=None, episodes=())
