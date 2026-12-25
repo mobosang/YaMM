@@ -403,8 +403,25 @@ CATEGORY_FIELDS = {
     'production_companies', 'networks', 'keyword_ids', 'keywords', 'year',
     'tmdb_id', 'title', 'original_title', 'status',
     'include_keywords', 'filename_keywords', 'series_keywords', 'series_actors', 'series_directors',
-    'vote_average', 'release_year', 'file_extension', 'resolution', 'hdr', 'dynamic_range',
+    'vote_average', 'release_year', 'file_extension', 'resolution', 'hdr', 'dynamic_range', 'concert',
 }
+
+# Genre 10402 also covers dramas, musicals and biographies. A title, filename
+# or an explicit TMDB performance tag must supply independent evidence.
+_CONCERT_TITLE = re.compile(
+    r'演唱[会會]|音[乐樂][会會节節]|巡回演出|巡迴演出|巡演|[现現][场場]演出|'
+    r'(?<![a-z0-9])(?:concerts?|(?:world|arena|stadium|eras)[ ._-]+tour|'
+    r'live[ ._-]+(?:at|in|from|performance)|music[ ._-]+festival)(?![a-z0-9])', re.I)
+_CONCERT_TAGS = frozenset({
+    'concert', 'concert film', 'live concert', 'rock concert', 'live performance',
+    'live music', 'world tour', 'music festival', 'concert tour', 'stage performance',
+})
+
+
+def concert_evidence(media, filename, keywords):
+    titles = (media['title'], media['original_title'], basename(filename))
+    return (any(_CONCERT_TITLE.search(unicodedata.normalize('NFKC', title or '')) for title in titles)
+            or any(str(tag).strip().casefold() in _CONCERT_TAGS for tag in keywords))
 
 
 def category_field(key):
@@ -442,6 +459,8 @@ def category_rules(text):
                 for key, tokens in conditions:
                     if category_field(key) not in CATEGORY_FIELDS or not isinstance(tokens, (str, int, float, list)):
                         raise ValueError(f'当前无法处理分类条件 {key}')
+                    if category_field(key) == 'concert' and not isinstance(tokens, bool):
+                        raise ValueError('concert 分类条件须为 true 或 false')
                 result[kind].append((path, conditions))
         return result
     except yaml.YAMLError:
@@ -659,7 +678,11 @@ class Rules:
             required, optional, series_checks = [], [], []
             for key, value in fields:
                 field = category_field(key)
-                if field in ('year', 'release_year', 'vote_average'):
+                if field == 'concert':
+                    if field not in data:
+                        data[field] = concert_evidence(media, filename, data['include_keywords'])
+                    match = data[field] == value
+                elif field in ('year', 'release_year', 'vote_average'):
                     match = in_ranges(data[field], value)
                 else:
                     substring = field in ('keywords', 'filename_keywords') or field.startswith('series_')

@@ -34,6 +34,7 @@ GUANGYA_IDLE_DIRECTORY_INTERVAL_NS = GUANGYA_LANE_INTERVAL_NS // 4
 GUANGYA_ORDINARY_LANES = ('directory', 'status', 'mutation')
 GUANGYA_LANES = (*GUANGYA_ORDINARY_LANES, 'receipt')
 ORGANIZER_STAGE_PRIORITY = {'moving': 0, 'checking': 1, 'discovery': 2}
+ORGANIZER_MAX_BYPASS_NS = 5 * SECOND_NS
 _guangya_clock_lock = Lock()
 _guangya_queues = WeakKeyDictionary()
 _read_context = ContextVar('cd2_read_context', default=(None, False))
@@ -187,6 +188,7 @@ class _RequestWaiter:
     borrow_idle: bool
     queue_at_capacity: Callable[[str], bool] | None
     rate: CD2RequestRate | None
+    enqueued: int = field(default_factory=lambda: monotonic_ns())
 
 
 @dataclass(frozen=True)
@@ -195,9 +197,13 @@ class _DispatchChoice:
     waiter: _RequestWaiter
     quota: str | None = None  # Without a lane quota, only the shared send clocks apply.
 
-    @property
-    def stage_priority(self):
-        return ORGANIZER_STAGE_PRIORITY[_pipeline_stage(self.lane, self.waiter.borrow_idle)]
+    def stage_priority(self, now):
+        # A long write queue must not keep overtaking a stability or replay
+        # check until its 30 s slot timeout. Only compare eligible requests
+        # sharing one organizer rate. Playback and receipts are selected first.
+        if now - self.waiter.enqueued >= ORGANIZER_MAX_BYPASS_NS:
+            return -1, self.waiter.enqueued
+        return ORGANIZER_STAGE_PRIORITY[_pipeline_stage(self.lane, self.waiter.borrow_idle)], 0
 
 
 class GuangyaRequestQueue:
@@ -333,7 +339,7 @@ class GuangyaRequestQueue:
                 # Preserve the shared scheduler's turn across callers. Within the selected
                 # organizer run, let a ready downstream request take that turn first.
                 if selected is None or (choice.waiter.rate is not None and choice.waiter.rate is selected.waiter.rate
-                                        and choice.stage_priority < selected.stage_priority):
+                                        and choice.stage_priority(now) < selected.stage_priority(now)):
                     selected = choice
             elif earliest is None or due < earliest:
                 earliest = due

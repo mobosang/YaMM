@@ -240,22 +240,29 @@ class OrganizerTriggers:
         db.execute("""INSERT INTO organizer_trigger_state(profile_id,retry_at) VALUES (?,?)
                    ON CONFLICT(profile_id) DO UPDATE SET retry_at=excluded.retry_at""", (profile_id, now + 60))
 
+    def acknowledge(self, run, now):
+        """Consume only the exact revisions processed, including an inline transfer slice."""
+        db = self.store.db
+        consumed = 0
+        for item in run.batch:
+            if item['reason'] == 'directory':
+                continue
+            key = (run.profile_id, item['path'], item['revision'])
+            if item['path'] in run.missing_hints:
+                # CD2 may lag behind a native transfer. Bounded targeted
+                # retries, then reconcile the affected parent once.
+                db.execute("""UPDATE organizer_changes SET attempts=attempts+1,retry_at=?,first_at=updated,
+                    reason=CASE WHEN attempts>=1 THEN 'compensate' ELSE reason END
+                    WHERE profile_id=? AND path=? AND revision=?""",
+                    (now + (60 if item['attempts'] else 15), *key))
+            else:
+                consumed += db.execute('DELETE FROM organizer_changes WHERE profile_id=? AND path=? AND revision=?', key).rowcount
+        return consumed
+
     def finish(self, run, state, now):
         db = self.store.db
         if state == 'done':
-            for item in run.batch:
-                if item['reason'] == 'directory':
-                    continue
-                key = (run.profile_id, item['path'], item['revision'])
-                if item['path'] in run.missing_hints:
-                    # CD2 may lag behind a native transfer. Bounded targeted
-                    # retries, then reconcile the affected parent once.
-                    db.execute("""UPDATE organizer_changes SET attempts=attempts+1,retry_at=?,first_at=updated,
-                        reason=CASE WHEN attempts>=1 THEN 'compensate' ELSE reason END
-                        WHERE profile_id=? AND path=? AND revision=?""",
-                        (now + (60 if item['attempts'] else 15), *key))
-                else:
-                    db.execute('DELETE FROM organizer_changes WHERE profile_id=? AND path=? AND revision=?', key)
+            self.acknowledge(run, now)
         if state not in ('paused', 'interrupted', 'failed'):
             db.execute('DELETE FROM organizer_batches WHERE run_id=?', (run.id,))
         # A long succession of directory slices must not keep pushing normal

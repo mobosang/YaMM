@@ -1,11 +1,29 @@
 """Per-scan Guangya directory fallback. Native-only data is never a CD2 receipt."""
 import asyncio
 import re
+import time
 from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from posixpath import dirname
 
 from .cd2 import DriveError, Entry, IncompleteDirectory
+from .guangya_directory import HOLD_SECONDS
+
+
+# Only a new plan can use negative evidence. Receipt polling, recovery and
+# verification immediately before a mutation must always see live responses.
+_planning = ContextVar('organizer_archive_planning', default=None)
+
+
+@contextmanager
+def archive_planning(holds):
+    token = _planning.set(holds)
+    try:
+        yield
+    finally:
+        _planning.reset(token)
 
 
 class NativeOnlyDirectory(IncompleteDirectory):
@@ -52,6 +70,7 @@ class OrganizerDirectories:
         self.drive, self.guard = drive, guard
         self.binding = guard.key(drive, source.path)[:2]
         self.roots = {e.path: e for e in (source, archive)}
+        self.archive = archive.path
         self.expected = dict(run.cursor.pending_directory_ids) if run.cursor else {}
         self.recheck_paths = set()
         self.note = note
@@ -76,6 +95,32 @@ class OrganizerDirectories:
 
     def under_root(self, path):
         return any(path == root or path.startswith(root + '/') for root in self.roots)
+
+    @contextmanager
+    def archive_probe(self, path):
+        self.check(path)
+        holds = _planning.get()
+        if holds is None or not path.startswith(self.archive + '/'):
+            yield
+            return
+        parent = path
+        while parent != self.archive:
+            block = holds.get(parent)
+            if block:
+                if block[0] > time.monotonic():
+                    self.counts['archive_hits'] += 1
+                    raise IncompleteDirectory(block[1])
+                del holds[parent]
+            parent = dirname(parent)
+        try:
+            yield
+        except DriveError as error:
+            if (isinstance(error, IncompleteDirectory) or
+                    (error.operation == 'GetSubFiles' and error.grpc_code == 'NOT_FOUND')):
+                if self.guard.key(self.drive, path)[:2] == self.binding:
+                    self.counts['archive_blocks'] += 1
+                    holds[path] = (time.monotonic() + HOLD_SECONDS, str(error))
+            raise
 
     def invalidate(self, *paths):
         for path in paths:

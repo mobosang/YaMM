@@ -635,7 +635,7 @@ class TMDB:
             fields = {category_field(key) for _, fields in self.rules.categories[kind] for key, _ in fields}
             parts = []
             if language == 'zh-CN':
-                if fields & {'include_keywords', 'keyword_ids'}:
+                if fields & {'include_keywords', 'keyword_ids', 'concert'}:
                     parts.append('keywords')
                 if fields & {'series_actors', 'series_directors'}:
                     parts.append('credits')

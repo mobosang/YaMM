@@ -27,7 +27,7 @@ from .cd2 import (
 from .cleanup import cleanup_file_paths
 from .cloud import TaskFailed
 from .guangya_directory import DirectoryGuard, HOLD_SECONDS
-from .organizer_directories import OrganizerDirectories
+from .organizer_directories import OrganizerDirectories, archive_planning
 from .organizer_recovery import recover_granted
 from .om_cache import fingerprint_sha1, identity_key
 from .organizer_schedule import DirectoryPrefix, MAX_INFLIGHT, WriteGate, conflicts, recycle_hint, resource_keys
@@ -42,6 +42,7 @@ from .organizer_local.index import INDEX_BATCH
 from .organizer_local.planner import VirtualArchive, recognition_order, split_pack
 from .organizer_local.rechecks import retry_delay
 from .organizer_local.scheduler import LocalScheduler, verify_generation
+from .organizer_local.transfers import TransferPending, TransferTurns
 from .organizer_metrics import measuring
 from .organizer_receipts import ReceiptPoller
 from .organizer_moves import (
@@ -424,6 +425,9 @@ class ScanRun:
     replanned: int = 0
     history_skipped: int = 0
     index_counts: Counter = field(default_factory=Counter)
+    archive_holds: dict = field(default_factory=dict, repr=False)
+    turns: TransferTurns | None = field(default=None, repr=False)
+    continuing: bool = False
     history_seconds: float = 0
     directory_metrics: DirectoryMetrics = field(default_factory=DirectoryMetrics)
     drive: CD2 | None = field(default=None, repr=False)
@@ -619,14 +623,13 @@ class CachedDrive:
             self._stats.pop(path, None)
 
     async def children(self, path, refresh=False):
-        if self.directories:
-            self.directories.check(path)
-        if not refresh and path in self._children:
-            return self._children[path]
-        if self.directories:
-            listed = await self.directories.children(path, refresh=refresh, writing=True)
-        else:
-            listed = await self._inner.children(path, refresh=refresh)
+        with self.directories.archive_probe(path) if self.directories else nullcontext():
+            if not refresh and path in self._children:
+                return self._children[path]
+            if self.directories:
+                listed = await self.directories.children(path, refresh=refresh, writing=True)
+            else:
+                listed = await self._inner.children(path, refresh=refresh)
         entries = DirectorySnapshot.of(listed)
         self._children[path] = entries
         for entry in entries:
@@ -703,7 +706,8 @@ class CachedDrive:
 async def confirm_indexed_folder(drive, entry):
     """A native-only directory needs a fresh CD2 identity before use by a writer."""
     if entry and entry.directory and entry.read_only and isinstance(drive, CachedDrive) and drive.directories:
-        return await drive.directories.confirm_folder(entry)
+        with drive.directories.archive_probe(entry.path):
+            return await drive.directories.confirm_folder(entry)
     return entry
 
 
@@ -1182,13 +1186,15 @@ class Organizer:
             return NATIVE_RECYCLE
         return config['retired'] + '/' + basename(path)
 
-    def cloud_sources(self, holding=False):
+    def cloud_sources(self, holding=False, *, exclude=None):
         mount = self.guangya_mount()
-        profiles = self.store.rows("""SELECT settings FROM organizer_profiles p WHERE ?=0 OR next_scan<=?
+        profiles = self.store.rows("""SELECT id,settings FROM organizer_profiles p WHERE ?=0 OR next_scan<=?
             OR EXISTS (SELECT 1 FROM organizer_runs r WHERE r.profile_id=p.id AND r.state IN ('queued','running','stopping'))""",
                                   (int(holding), time.time()))
         sources = set()
         for row in profiles:
+            if row['id'] == exclude:
+                continue
             config = json.loads(row['settings'])
             if holding and config.get('mode') == 'external':
                 continue
@@ -1197,8 +1203,18 @@ class Organizer:
                 sources.add(source[len(mount):].rstrip('/'))
         return sorted(sources)
 
-    def holds_transfer(self, target):
-        return any(overlaps(target, root) for root in self.cloud_sources(holding=True))
+    def permitted_transfer(self):
+        run = self.active_run
+        if run and run.turns and not run.stop.is_set():
+            return run.turns.permitted
+        return None
+
+    def holds_transfer(self, target, job_id=None, target_id=None):
+        run = self.active_run
+        exclude = None
+        if run and run.turns and run.turns.permits(job_id, target, target_id):
+            exclude = run.profile_id
+        return any(overlaps(target, root) for root in self.cloud_sources(holding=True, exclude=exclude))
 
     def protects_cleanup(self, job, manifest):
         sources = [root for root in self.cloud_sources() if overlaps(job['target_name'], root)]
@@ -2249,6 +2265,10 @@ class Organizer:
             raise
         except CheckpointChanged as error:
             state, message = 'paused', str(error)
+        except TransferPending:
+            # Keep even a manual run with scheduled scans disabled runnable.
+            # ready_run will admit it only after the worker has settled the job.
+            state, message = 'queued', WAITING_CLOUD
         except IncompleteDirectory as error:
             directory_retry = True
             state, message = 'interrupted', f'CD2 目录保护 · {error}，已保存断点，{HOLD_SECONDS // 60} 分钟后复查'
@@ -2277,16 +2297,20 @@ class Organizer:
                             due = now + HOLD_SECONDS
                         self.store.db.execute('UPDATE organizer_trigger_state SET retry_at=? WHERE profile_id=?',
                                               (now + HOLD_SECONDS, run.profile_id))
+                    elif state == 'done' and run.turns and run.resumed:
+                        # A completed full checkpoint supersedes its old directory
+                        # hold. Per-path retry deadlines remain in force.
+                        self.store.db.execute('''UPDATE organizer_trigger_state SET retry_at=0
+                            WHERE profile_id=? AND scope=? AND retry_at=?''',
+                            (run.profile_id, run.scan_identity[0], run.turns.initial_retry))
                     has_work = run.cursor is not None or run.pending_entries or run.deferred_entries or run.stability_due
-                    if (state in ('paused', 'interrupted') or (state == 'failed' and has_work)) and run.resume_config:
-                        self.store.db.execute('''INSERT OR REPLACE INTO organizer_scan_checkpoints
-                            (profile_id,run_id,payload,scanned,processed,paused,updated) VALUES (?,?,?,?,?,?,?)''',
-                                              (run.profile_id, run.id, run.checkpoint(), run.scanned, run.processed, state == 'paused', now))
+                    if (state in ('paused', 'interrupted', 'queued') or (state == 'failed' and has_work)) and run.resume_config:
+                        self.save_checkpoint(run, state == 'paused', now)
                     else:
                         self.store.db.execute('DELETE FROM organizer_scan_checkpoints WHERE profile_id=?', (run.profile_id,))
                         self.store.db.execute('DELETE FROM organizer_batches WHERE run_id=?', (run.id,))
                     self.store.db.execute('UPDATE organizer_runs SET state=?,finished=?,message=? WHERE id=?',
-                                          (state, now, message, run.id))
+                                          (state, None if state == 'queued' else now, message, run.id))
                     if run.scan_identity and config['organizer_strategy'] == 'local_index':
                         self.store.db.execute("""UPDATE organizer_trigger_state SET local_progress=?
                             WHERE profile_id=? AND scope=? AND CASE WHEN json_valid(local_progress)
@@ -2436,81 +2460,149 @@ class Organizer:
         if self.lock.locked():
             raise ValueError('已有一次整理扫描正在进行')
         async with self.lock:
+            while True:
+                result = await self._scan_once(preview, profile_id, run, only_paths, finish_stability)
+                if not run or not run.turns or not run.turns.requested:
+                    return result
+                processed = await self._transfer_turn(run)
+                run.continuing = True
+                run.turns.resume(processed)
+
+    def save_checkpoint(self, run, paused, now):
+        self.store.db.execute('''INSERT OR REPLACE INTO organizer_scan_checkpoints
+            (profile_id,run_id,payload,scanned,processed,paused,updated) VALUES (?,?,?,?,?,?,?)''',
+            (run.profile_id, run.id, run.checkpoint(), run.scanned, run.processed, paused, now))
+
+    async def _transfer_turn(self, run):
+        # All directory owners have finished. The job and the scan retain separate
+        # durable recovery points: a transfer revision and the original DFS cursor.
+        turns = run.turns
+        run.check()
+        with self.store.db:
+            self.save_checkpoint(run, False, time.time())
+        self.note(run, '全量整理已保存断点，优先处理转存')
+        run.index_counts['transfer_turns'] += 1
+        await turns.transfer()
+        run.check()
+        if not turns.enabled():
+            return False
+        batch = turns.batch(time.time())
+        if not batch:
+            return False
+        child = ScanRun(run.id, run.profile_id, stop=run.stop, batch=batch,
+                        scan_identity=run.scan_identity, resume_config=run.resume_config,
+                        recovery_ids=run.recovery_ids, continuing=True,
+                        progress=run.progress, results=run.results, recent=run.recent,
+                        index_counts=run.index_counts, archive_holds=run.archive_holds)
+        self.note(run, f'转存插队 · 定向核对 {len(batch)} 条路径')
+        try:
+            await self._scan_once(False, run.profile_id, child, None, True)
+        finally:
+            run.scanned += child.scanned
+            run.processed += child.processed
+            run.replanned += child.replanned
+            run.history_skipped += child.history_skipped
+            run.duplicate_skipped += child.duplicate_skipped
+            run.duplicate_retired += child.duplicate_retired
+            run.history_seconds += child.history_seconds
+        run.check()
+        if (not turns.enabled() or child.deferred_entries or child.pending_entries
+                or child.unstable or (child.cursor and child.cursor.pending)):
+            return True
+        with self.store.db:
+            now = time.time()
+            acknowledged = self.triggers.acknowledge(child, now)
+            run.index_counts['transfer_acknowledged'] += acknowledged
+            self.save_checkpoint(run, False, now)
+        self.note(run, f'转存插队 · 确认 {acknowledged} 条路径，继续全量整理')
+        return True
+
+    async def _scan_once(self, preview, profile_id, run, only_paths, finish_stability):
+        if run:
+            run.check()
+        config = self.config(profile_id)
+        if run and run.resume_config and checkpoint_settings(config) != run.resume_config:
+            raise CheckpointChanged('整理目录或连接已变更，请使用全新整理')
+        config.update(self.recognition_update(config, {}))
+        config = self.validate(config)
+        mode = config.get('mode', 'builtin')
+        if mode == 'external':
+            raise ValueError('当前方案为 MoviePilot V3 外部整理模式，由 MoviePilot 执行整理')
+        required = ('cd2_url', 'cd2_token', 'source', 'archive') if mode == 'mp_wash' else ('cd2_url', 'cd2_token', 'source', 'archive', 'tmdb_token')
+        if not all(config[k] for k in required):
+            raise ValueError('请先保存 CD2 和整理目录配置' if mode == 'mp_wash' else '请先保存 CD2、TMDB 和整理目录配置')
+        if not preview and not config['enabled']:
             if run:
-                run.check()
-            config = self.config(profile_id)
-            config.update(self.recognition_update(config, {}))
-            config = self.validate(config)
-            mode = config.get('mode', 'builtin')
-            if mode == 'external':
-                raise ValueError('当前方案为 MoviePilot V3 外部整理模式，由 MoviePilot 执行整理')
-            required = ('cd2_url', 'cd2_token', 'source', 'archive') if mode == 'mp_wash' else ('cd2_url', 'cd2_token', 'source', 'archive', 'tmdb_token')
-            if not all(config[k] for k in required):
-                raise ValueError('请先保存 CD2 和整理目录配置' if mode == 'mp_wash' else '请先保存 CD2、TMDB 和整理目录配置')
-            if not preview and not config['enabled']:
-                if run:
-                    raise ScanStopped
-                return []
-            rules = self.rules(config)
-            if mode == 'builtin' and config['naming'] not in rules.naming:
-                raise ValueError('请先同步 MediaTidy 规则并选择命名规则')
-            lookup = None if mode == 'mp_wash' else TMDB(
-                self.http, config, rules, store=self.store, profile_id=profile_id,
-                run_id=run.id if run else None, preview=preview, pool=self.tmdb_pool,
-                cached_duration=self.cached_duration,
-                on_retry=(lambda message: self.note(run, message, 'warning')) if run else None)
-            async with self.scan_drive(config, run, request_rate=self.request_rate(profile_id, config)) as read_drive:
-                # Keep archive snapshots on the writer side when directory reads overlap a move.
-                drive = CachedDrive(read_drive)
-                if run:
-                    run.set_stage('scanning', f'正在核对 CD2 源目录：{config["source"]}')
-                source_check = self.require_folder(drive, config['source'], preview)
-                source = await (run.wait_interruptible(source_check) if run else source_check)
-                if run:
-                    run.set_stage('scanning', f'正在核对 CD2 归档目录：{config["archive"]}')
-                archive_check = self.require_folder(drive, config['archive'], preview)
-                archive = await (run.wait_interruptible(archive_check) if run else archive_check)
-                if source.account and archive.account and source.account != archive.account:
-                    raise ValueError('待整理和归档目录对应不同的 CD2 账号')
-                scope = organizer_scope(config, source, profile_id)
-                if preview:
-                    return await self.preview_scan(drive, source, lookup, rules, config, scope)
-                if run:
-                    scan_identity = [scope, archive.id, archive.account]
-                    if run.scan_identity is not None and run.scan_identity != scan_identity:
-                        raise CheckpointChanged('源目录或归档目录身份已变化，请使用全新整理')
-                    run.scan_identity = scan_identity
-                    if (isinstance(read_drive, CD2) and self.directory_guard.cloud
-                            and source.account and archive.account == source.account
-                            and read_drive.uses_guangya(source.path) and read_drive.uses_guangya(archive.path)
-                            and self.store.get('cloud_cache_owner', '')):
-                        drive.directories = OrganizerDirectories(
-                            read_drive, self.directory_guard, source, archive, run, lambda msg: self.note(run, msg))
-                    if (run.resumed and (run.pending_entries or run.cursor)
-                            and isinstance(read_drive, CD2) and read_drive.uses_guangya(source.path)):
-                        # Prime protection before replaying old paths. A missing
-                        # branch of a partial root must stay in the checkpoint.
-                        try:
-                            reader = drive.directories or read_drive
-                            await run.wait_interruptible(reader.children(source.path, refresh=True))
-                        except IncompleteDirectory as error:
-                            self.note(run, str(error), 'warning')
-                    progress = json.dumps(run.local_progress()) if config['organizer_strategy'] == 'local_index' else ''
-                    self.store.execute("""INSERT INTO organizer_trigger_state(profile_id,scope,local_progress) VALUES (?,?,?)
-                        ON CONFLICT(profile_id) DO UPDATE SET scope=excluded.scope,local_progress=excluded.local_progress""",
-                        (profile_id, scope, progress))
-                self.store.execute("""UPDATE organizer_files SET state='review',plan='',destination='',message=?,updated=?
-                    WHERE profile_id=? AND scope<>? AND cursor=0 AND (
-                        (review_action='remove' AND state='planned') OR (review_action='reprocess' AND state='waiting')
-                    )""", ('方案或源目录已变化，请重新确认操作', time.time(), profile_id, scope))
-                context = ScanContext(
-                    read_drive=read_drive, write_drive=drive, source=source, lookup=lookup, rules=rules,
-                    config=config, scope=scope, state=run if run is not None else ScanRun(0, profile_id),
-                )
-                if lookup and lookup.has_ai() and not only_paths and not (run and run.resumed):
-                    self.queue_ai_rechecks(context, initial=True)
-                await self.scan_pipeline(context, only_paths=only_paths, finish_stability=finish_stability)
-                return []
+                raise ScanStopped
+            return []
+        rules = self.rules(config)
+        if mode == 'builtin' and config['naming'] not in rules.naming:
+            raise ValueError('请先同步 MediaTidy 规则并选择命名规则')
+        lookup = None if mode == 'mp_wash' else TMDB(
+            self.http, config, rules, store=self.store, profile_id=profile_id,
+            run_id=run.id if run else None, preview=preview, pool=self.tmdb_pool,
+            cached_duration=self.cached_duration,
+            on_retry=(lambda message: self.note(run, message, 'warning')) if run else None)
+        # A priority slice owns only its cursor. Keep QPS, bytes and live status
+        # on the full run, including during the slice.
+        meter = self.active_run if run and self.active_run and run.id == self.active_run.id else run
+        if meter and meter.turns and not meter.turns.same_account():
+            raise CheckpointChanged('光鸭账号或挂载已变化，已保存断点，请核对后继续')
+        async with self.scan_drive(config, meter, request_rate=self.request_rate(profile_id, config)) as read_drive:
+            # Keep archive snapshots on the writer side when directory reads overlap a move.
+            drive = CachedDrive(read_drive)
+            if run:
+                run.set_stage('scanning', f'正在核对 CD2 源目录：{config["source"]}')
+            source_check = self.require_folder(drive, config['source'], preview)
+            source = await (run.wait_interruptible(source_check) if run else source_check)
+            if run:
+                run.set_stage('scanning', f'正在核对 CD2 归档目录：{config["archive"]}')
+            archive_check = self.require_folder(drive, config['archive'], preview)
+            archive = await (run.wait_interruptible(archive_check) if run else archive_check)
+            if source.account and archive.account and source.account != archive.account:
+                raise ValueError('待整理和归档目录对应不同的 CD2 账号')
+            scope = organizer_scope(config, source, profile_id)
+            if preview:
+                return await self.preview_scan(drive, source, lookup, rules, config, scope)
+            if run:
+                scan_identity = [scope, archive.id, archive.account]
+                if run.scan_identity is not None and run.scan_identity != scan_identity:
+                    raise CheckpointChanged('源目录或归档目录身份已变化，请使用全新整理')
+                run.scan_identity = scan_identity
+                if (isinstance(read_drive, CD2) and self.directory_guard.cloud
+                        and source.account and archive.account == source.account
+                        and read_drive.uses_guangya(source.path) and read_drive.uses_guangya(archive.path)
+                        and self.store.get('cloud_cache_owner', '')):
+                    drive.directories = OrganizerDirectories(
+                        read_drive, self.directory_guard, source, archive, run, lambda msg: self.note(run, msg))
+                    if (not run.turns and run.batch is None and not only_paths and run is self.active_run
+                            and config['organizer_strategy'] == 'local_index' and config['transfer_trigger']):
+                        run.turns = TransferTurns(self, run, config)
+                if ((run.resumed or run.continuing) and (run.pending_entries or run.cursor)
+                        and isinstance(read_drive, CD2) and read_drive.uses_guangya(source.path)):
+                    # Prime protection before replaying old paths. A missing
+                    # branch of a partial root must stay in the checkpoint.
+                    try:
+                        reader = drive.directories or read_drive
+                        await run.wait_interruptible(reader.children(source.path, refresh=True))
+                    except IncompleteDirectory as error:
+                        self.note(run, str(error), 'warning')
+                progress = json.dumps(meter.local_progress()) if config['organizer_strategy'] == 'local_index' else ''
+                self.store.execute("""INSERT INTO organizer_trigger_state(profile_id,scope,local_progress) VALUES (?,?,?)
+                    ON CONFLICT(profile_id) DO UPDATE SET scope=excluded.scope,local_progress=excluded.local_progress""",
+                    (profile_id, scope, progress))
+            self.store.execute("""UPDATE organizer_files SET state='review',plan='',destination='',message=?,updated=?
+                WHERE profile_id=? AND scope<>? AND cursor=0 AND (
+                    (review_action='remove' AND state='planned') OR (review_action='reprocess' AND state='waiting')
+                )""", ('方案或源目录已变化，请重新确认操作', time.time(), profile_id, scope))
+            context = ScanContext(
+                read_drive=read_drive, write_drive=drive, source=source, lookup=lookup, rules=rules,
+                config=config, scope=scope, state=run if run is not None else ScanRun(0, profile_id),
+            )
+            if lookup and lookup.has_ai() and not only_paths and not (run and (run.resumed or run.continuing)):
+                self.queue_ai_rechecks(context, initial=True)
+            await self.scan_pipeline(context, only_paths=only_paths, finish_stability=finish_stability)
+            return []
 
     async def source_snapshot(self, drive, source, entry, refreshed_parents, *, check_root=False):
         parent = dirname(entry.path)
@@ -2640,7 +2732,7 @@ class Organizer:
             self.http, config, rules, store=self.store, profile_id=profile_id, run_id=state.id,
             preview=True, pool=self.tmdb_pool, cached_duration=self.cached_duration,
         ) if isolate and lookup else None
-        protected = await recover_granted(self, context) if run and run.resumed else set()
+        protected = await recover_granted(self, context) if run and run.resumed and not run.continuing else set()
         checks = asyncio.Queue(DISCOVERY_QUEUE_SIZE)
         def season_key(move):
             item = move.identified
@@ -2817,6 +2909,8 @@ class Organizer:
             try:
                 while True:
                     state.check()
+                    if state.turns and state.turns.requested:
+                        return
                     if not empty_folders:
                         if progress.discovery_done:
                             return
@@ -3207,7 +3301,7 @@ class Organizer:
             carry = []
             # Never keep the run open just to wait for AI. Short runs hand the
             # same persisted deadlines to maintenance after completion.
-            next_ai_check = 0 if state.resumed else time.time() + RETRY_SECONDS
+            next_ai_check = 0 if state.resumed and not state.continuing else time.time() + RETRY_SECONDS
             try:
                 while True:
                     state.check()
@@ -3381,6 +3475,20 @@ class Organizer:
                 while True:
                     state.check()
                     moves.changed.clear()
+                    if (state.turns and not urgent and not removals and not failures
+                            and not (checker.done() and moves.pending() == (None,))
+                            and state.turns.due()):
+                        # Do not interrupt any reservation, write, or receipt. Only
+                        # speculative reads/checks can be cancelled. Unpublished and
+                        # queued candidates already live in pending_entries.
+                        if active:
+                            await state.wait_interruptible(moves.changed.wait())
+                            continue
+                        producer.cancel()
+                        checker.cancel()
+                        progress.discovery_done = True
+                        empty_ready.set()
+                        return
                     # Give the oldest runnable directory every fourth dispatch.
                     move = moves.available(active, prefer_archive=dispatches % MAX_INFLIGHT != MAX_INFLIGHT - 1)
                     if urgent or (removals and (not normal_turn or move is None)):
@@ -3429,7 +3537,14 @@ class Organizer:
                             moves.get_nowait()
                             moves.task_done()
                             return
-                        await state.wait_interruptible(moves.changed.wait())
+                        if state.turns:
+                            # Transfers can arrive while discovery is waiting on a directory.
+                            try:
+                                await state.wait_interruptible(asyncio.wait_for(moves.changed.wait(), 1))
+                            except TimeoutError:
+                                pass
+                        else:
+                            await state.wait_interruptible(moves.changed.wait())
                         continue
                     moves.take(move)
                     dispatches += 1
@@ -3487,8 +3602,14 @@ class Organizer:
         state.check()
         if run and drive.directories and drive.directories.counts:
             stats = drive.directories.counts
+            if stats['archive_blocks'] or stats['archive_hits']:
+                state.index_counts.update({key: stats[key] for key in ('archive_hits', 'archive_blocks')})
+                self.note(run, f'归档目录保护 · {stats["archive_blocks"]} 次核验失败，'
+                               f'跳过 {stats["archive_hits"]} 次重复核验')
             self.note(run, f'光鸭目录降级 · 补齐 {stats["supplemented"]} 次，补回 {stats["extra"]} 项，'
                            f'仅可索引 {stats["index_only"]} 次，原生读取 {stats["native_reads"]} 次')
+        if state.turns and state.turns.requested:
+            return
         if isolate and state.index_counts['deferred_directories']:
             self.note(run, f'目录独立复查 · 本轮延后 {state.index_counts["deferred_directories"]} 个目录，'
                            f'排入子目录 {state.index_counts["queued_children"]} 个，'
@@ -3497,7 +3618,7 @@ class Organizer:
             # A split pass cannot retire unseen index rows, run final folder
             # cleanup or consume the pending AI rechecks yet.
             return
-        if not only_paths and state.batch is None and not state.resumed and not index.incomplete:
+        if not only_paths and state.batch is None and not (state.resumed or state.continuing) and not index.incomplete:
             index.finish_full_scan()
             if local:
                 local.finish_full_scan()
@@ -5194,7 +5315,9 @@ class Organizer:
                 fresh_dirs = {}
                 # Read the archive for a new decision and its first write under the same lock.
                 if prepare is not None:
-                    record = await prepare(fresh_dirs, ticket)
+                    holds = run.archive_holds if run and config['organizer_strategy'] == 'local_index' else None
+                    with archive_planning(holds):
+                        record = await prepare(fresh_dirs, ticket)
                     if record is None:
                         return ApplyResult()
                 if (not record['plan'] and record['state'] == 'planned' and not record['cursor']

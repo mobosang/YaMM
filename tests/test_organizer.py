@@ -2478,6 +2478,39 @@ tv:
         self.assertEqual(rules.category('movie', movie), '电影/欧美电影/2019年及以后欧美电影')
         self.assertEqual(rules.category('movie', {**movie, 'year': 2018}), '电影/未分类')
 
+    async def test_concert_rule_requests_keywords_with_tmdb_detail(self):
+        rules = Rules([RULES], '', 'movie: {电影: {concert: true}}')
+        lookup = TMDB(self.tmdb, self.scan.config(), rules, store=self.store)
+        await lookup.detail('movie', 18289)
+        self.assertEqual(len(self.tmdb_calls), 1)
+        self.assertEqual(httpx.URL(self.tmdb_calls[0]).params['append_to_response'], 'keywords')
+
+    def test_concert_requires_performance_evidence_and_regional_match(self):
+        categories = '''movie:
+  电影/演唱会/港台: {genre_ids: "10402,!16", concert: true, origin_country: "HK,TW,MO"}
+  电影/演唱会/大陆: {genre_ids: "10402,!16", concert: true, origin_country: CN}
+  电影/演唱会/欧美: {genre_ids: "10402,!16", concert: true, origin_country: "US,GB"}
+  电影/华语/2000年之前大陆电影: {origin_country: CN, year: 1550-1999}
+  电影/其他: {}
+'''
+        rules = Rules([RULES], '', categories)
+        film = dict(id=92990, title='黄土地', original_title='Yellow Earth', year=1984,
+                    genres=[{'id': n} for n in (18, 10402, 36)], origin_country=['CN'])
+        self.assertEqual(rules.category('movie', film, 'Yellow Earth (1984).mkv'), '电影/华语/2000年之前大陆电影')
+        for text in ('歌手传记', 'Live', 'The Tourist', 'A Disconcerting Story', '歌剧魅影'):
+            movie = dict(film, title=text, keywords=['music documentary', 'tour', 'k-pop'])
+            self.assertEqual(rules.category('movie', movie, '/演唱会/传记.mkv'), '电影/华语/2000年之前大陆电影')
+        for field, value in [('title', '巡回演唱會'), ('original_title', 'Live at the Arena'),
+                             ('keywords', {'keywords': [{'name': 'Concert Film'}]}),
+                             ('keywords', {'results': [{'name': 'live performance'}]})]:
+            self.assertEqual(rules.category('movie', {**film, field: value}), '电影/演唱会/大陆')
+        self.assertEqual(rules.category('movie', film, 'artist.World.Tour.1080p.mkv'), '电影/演唱会/大陆')
+        us = dict(film, id=115194, title='Elvis Lives The 25th Anniversary Concert', origin_country=['US'])
+        self.assertEqual(rules.category('movie', us), '电影/演唱会/欧美')
+        self.assertEqual(rules.category('movie', dict(us, genres=[{'id': 10402}, {'id': 16}])), '电影/其他')
+        with self.assertRaisesRegex(ValueError, 'concert'):
+            Rules([RULES], '', 'movie: {电影: {concert: maybe}}')
+
     async def test_confirmed_previous_file_can_be_organized_again_after_returning(self):
         name = '哥斯拉vs碧奥兰蒂 (1989) 2160p.mkv'
         src, dst = SOURCE + '/' + name, MOVIE + '/' + name
@@ -5081,6 +5114,23 @@ class CD2ProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertCountEqual(names[1:3], ['preflight', 'move'])
         self.assertEqual(names[3:], ['check', 'discovery'])
         self.assertEqual([at for _, at in starts], [n * 250_000_000 for n in range(5)])
+
+    async def test_long_write_queue_cannot_starve_stability_or_directory_reads(self):
+        clock = CD2TestClock()
+        queue = GuangyaRequestQueue()
+        starts = []
+
+        async def send(name, lane):
+            async with queue.slot(lane, borrow_idle=name == 'preflight'):
+                starts.append((name, clock.now_ns))
+
+        with (clock.patched(), patch.object(queue, 'wait_for_turn', new=clock.advance),
+              cd2_request_rate(CD2RequestRate(4))):
+            await asyncio.gather(send('stable', 'status'), send('walk', 'directory'),
+                                 *(send('preflight', 'status') for _ in range(128)))
+        self.assertEqual([name for name, _ in starts[:20]], ['preflight'] * 20)
+        self.assertCountEqual([name for name, _ in starts[20:22]], ['stable', 'walk'])
+        self.assertEqual([t for _, t in starts], [n * 250_000_000 for n in range(130)])
 
     async def test_high_qps_organizer_keeps_strm_gap_and_shared_backoff(self):
         clock = CD2TestClock()

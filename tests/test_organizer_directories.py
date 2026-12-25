@@ -11,11 +11,13 @@ from app.cd2 import CD2, DriveError, Entry, IncompleteDirectory
 from app.cloud import Cloud
 from app.guangya_directory import DirectoryGuard
 from app.organizer import CachedDrive, IdentifiedCandidate, Organizer, ScanRun, organizer_scope
-from app.organizer_directories import NativeOnlyDirectory, OrganizerDirectories
+from app.organizer_directories import NativeOnlyDirectory, OrganizerDirectories, archive_planning
 from app.organizer_local.overview import plan_page
+from app.organizer_local.transfers import TRANSFER_LIMIT, TransferTurns
 from app.organizer_lookup import TMDBUnavailable
 from app.organizer_rules import Clues, Rules
 from app.store import Store
+from app.worker import Worker
 from tests.organizer_fixtures import configure_pipeline
 
 ROOT = Entry('/光鸭云盘/待刮削', '401', True, account='guangya')
@@ -313,6 +315,250 @@ class DirectoryFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.store.rows('SELECT * FROM organizer_changes'))
         self.assertEqual(len(self.store.rows('SELECT * FROM organizer_directory_rechecks')), 2)
         self.assertEqual(self.org.profile(1)['next_scan'], 1)
+
+    def full_with_arrival(self):
+        self.local_scan()
+        self.visible[:] = [replace(self.movie, path=f'{ROOT.path}/{i}.mkv', id=str(800+i),
+                                   size=100+i) for i in range(12)]
+        return replace(self.movie, path=ROOT.path + '/new.mkv', id='900')
+
+    def queue_transfer(self, name):
+        return self.store.enqueue(dict(share_id=name, url='fixture', code=''),
+                                  dict(id=None, target_id=ROOT.id, target_name='/待刮削'), None)
+
+    async def test_broken_archive_branch_is_checked_once_and_siblings_still_move(self):
+        self.full_with_arrival()
+        original, listing = self.org.plan, self.drive._list_children.side_effect
+        broken = ARCHIVE.path + '/待核对'
+        probes = []
+
+        async def plan(drive, lookup, rules, config, entry, *args, **kwargs):
+            if int(entry.id) < 809:
+                await drive.children(broken, refresh=True)
+            return await original(drive, lookup, rules, config, entry, *args, **kwargs)
+
+        async def conflict(path, refresh):
+            if path == broken:
+                probes.append(path)
+                raise IncompleteDirectory('CD2 和光鸭目录成员冲突')
+            return await listing(path, refresh)
+
+        self.org.plan = plan
+        self.drive._list_children.side_effect = conflict
+        stats = await self.execute('manual')
+        self.assertEqual(probes, [broken])
+        self.assertEqual((stats['index']['archive_blocks'], stats['index']['archive_hits']), (1, 8))
+        self.assertEqual(stats['archived'], 3)
+        self.assertEqual(len(self.store.rows("""SELECT id FROM organizer_files WHERE state='waiting'
+            AND message LIKE '归档目录待复核%' AND retry_at>0 AND plan=''""")), 9)
+
+    async def test_archive_cooldown_never_proves_identity_or_blocks_live_receipts(self):
+        holds = {}
+        bad = ARCHIVE.path + '/电影'
+        self.drive._list_children.side_effect = IncompleteDirectory('无独立证明')
+        with archive_planning(holds):
+            with self.assertRaisesRegex(IncompleteDirectory, '无独立证明'):
+                await self.writer.children(bad, refresh=True)
+            self.drive._list_children.side_effect = None
+            self.drive._list_children.return_value = ([], 0)
+            with self.assertRaisesRegex(IncompleteDirectory, '无独立证明'):
+                await self.writer.children(bad + '/子目录', refresh=True)
+            self.drive._list_children.assert_awaited_once()
+            for path in (ROOT.path, ARCHIVE.path, bad + '合集'):
+                await self.writer.children(path, refresh=True)
+        await self.writer.children(bad, refresh=True)
+        self.assertEqual(self.drive._list_children.await_count, 5)
+        with archive_planning(holds):
+            holds[bad] = (0, '旧故障')
+            await self.writer.children(bad, refresh=True)
+            self.assertNotIn(bad, holds)
+            self.store.set('cloud_cache_owner', 'other')
+            with self.assertRaisesRegex(IncompleteDirectory, '账号'):
+                await self.writer.children(bad, refresh=True)
+
+    async def test_new_arrival_drains_receipt_then_resumes_and_keeps_newer_revision(self):
+        new = self.full_with_arrival()
+        move = self.drive.move.side_effect
+        order = []
+
+        async def arrival(path, target, **options):
+            order.append(path)
+            if len(order) == 1:
+                self.visible.append(new)
+                with self.store.db:
+                    self.org.triggers.enqueue(1, new.path, 'transfer', time.time())
+                self.org.active_run.turns.next_poll = 0
+                await asyncio.sleep(.02)
+                self.assertFalse(self.store.rows('SELECT 1 FROM organizer_scan_checkpoints'))
+            if path == new.path:
+                saved = self.store.rows('SELECT payload FROM organizer_scan_checkpoints')[0]
+                self.assertTrue(json.loads(saved['payload'])['pending_entries'])
+                with self.store.db:
+                    self.org.triggers.enqueue(1, new.path, 'transfer', time.time())
+            return await move(path, target, **options)
+
+        self.drive.move.side_effect = arrival
+        stats = await self.execute('manual')
+        self.assertEqual(order.index(new.path), 1)
+        self.assertEqual((len(set(order)), len(order), stats['archived']), (13, 13, 13))
+        self.assertEqual(stats['index']['transfer_turns'], 1)
+        self.assertEqual(self.store.rows('SELECT path FROM organizer_changes'), [{'path': new.path}])
+
+    async def test_pause_in_priority_slice_keeps_full_cursor_and_transfer_event(self):
+        new = self.full_with_arrival()
+        move = self.drive.move.side_effect
+        started = asyncio.Event()
+
+        async def arrival(path, target, **options):
+            if self.drive.move.await_count == 1:
+                self.visible.append(new)
+                with self.store.db:
+                    self.org.triggers.enqueue(1, new.path, 'transfer', time.time())
+                self.org.active_run.turns.next_poll = 0
+            return await move(path, target, **options)
+
+        async def identify(lookup, rules, config, entry):
+            if entry.path == new.path:
+                started.set()
+                await asyncio.Event().wait()
+            return self.org.identify_candidate.return_value
+
+        self.org.identify_candidate.side_effect = identify
+        self.drive.move.side_effect = arrival
+        self.org.start(1)
+        task = asyncio.create_task(self.org.execute_run(self.org.ready_run()))
+        await asyncio.wait_for(started.wait(), 4)
+        self.org.stop(1, pause=True)
+        await asyncio.wait_for(task, 4)
+        self.assertTrue(self.store.rows('SELECT 1 FROM organizer_scan_checkpoints WHERE paused=1'))
+        self.assertEqual(self.store.rows('SELECT path FROM organizer_changes'), [{'path': new.path}])
+        # An old global directory hold must not stall a new transfer after the
+        # same checkpoint has successfully completed.
+        self.store.execute('UPDATE organizer_trigger_state SET retry_at=?', (time.time() + 900,))
+        self.org.identify_candidate.side_effect = None
+        stats = await self.execute('manual')
+        # The restored full run also revisits the waiting row left by the slice.
+        self.assertEqual(len(self.cd2[ARCHIVE.path]), 13)
+        self.assertEqual(stats['archived'], 13)
+        await self.execute('transfer')
+        self.assertEqual(self.drive.move.await_count, 13)
+
+    async def test_disabled_trigger_never_permits_a_job_during_full_scan(self):
+        self.full_with_arrival()
+        self.org.save({'transfer_trigger': False})
+        self.store.set('cloud_token', 'fixture')
+        self.queue_transfer('closed')
+        worker = Worker(self.store, self.cloud, organizer=self.org)
+        move = self.drive.move.side_effect
+
+        async def during_full(*args, **kwargs):
+            self.assertFalse(worker.next_jobs('queued'))
+            self.assertIsNone(self.org.active_run.turns)
+            return await move(*args, **kwargs)
+
+        self.drive.move.side_effect = during_full
+        stats = await self.execute('manual')
+        self.assertEqual(stats['archived'], 12)
+        self.assertTrue(worker.next_jobs('queued'))
+
+    async def test_worker_handoff_only_allows_one_job_and_waits_for_confirmed_transfer(self):
+        new = self.full_with_arrival()
+        self.store.set('cloud_token', 'fixture')
+        self.org.operation_lock = self.cloud.operation_lock
+        worker = Worker(self.store, self.cloud, organizer=self.org)
+        self.cloud.share_size = AsyncMock(return_value=new.size)
+        self.cloud.prepare = AsyncMock(return_value=('access', ['original'], '', [row(new, ROOT)]))
+        self.cloud.submit = AsyncMock(return_value='task')
+        self.cloud.task = AsyncMock(side_effect=[False, True])
+        target = '/待刮削'
+        first, second = self.queue_transfer('A'), self.queue_transfer('B')
+        self.org.start(1)
+        self.assertFalse(worker.next_jobs('queued'))
+        task = asyncio.create_task(self.org.execute_run(self.org.ready_run()))
+        async with asyncio.timeout(3):
+            while self.org.permitted_transfer() is None and not task.done():
+                await asyncio.sleep(.01)
+        self.assertEqual(self.org.permitted_transfer(), first)
+        self.assertTrue(self.org.holds_transfer(target, second, ROOT.id))
+        self.assertTrue(self.org.holds_transfer(target + '/sub', first, ROOT.id))
+        self.assertTrue(self.org.holds_transfer(target, first, 'wrong-folder'))
+        self.assertFalse(self.org.holds_transfer(target, first, ROOT.id))
+        self.assertTrue(self.store.rows('SELECT 1 FROM organizer_scan_checkpoints'))
+        async with self.cloud.operation_lock:
+            job = worker.next_jobs('queued')[0]
+            self.assertEqual(job['id'], first)
+            await worker.process(job)
+            self.assertFalse(worker.next_jobs('queued'))
+            submitted = self.store.rows('SELECT * FROM jobs WHERE id=?', (first,))[0]
+            self.assertEqual(submitted['status'], 'submitted')
+            await worker.process(submitted)
+            self.assertFalse(self.store.rows('SELECT * FROM organizer_changes'))
+            self.drive.move.assert_not_awaited()
+            self.visible.append(new)
+            await worker.process(submitted)
+        await asyncio.wait_for(task, 5)
+        self.assertEqual(self.drive.move.await_args_list[0].args[0], new.path)
+        self.assertEqual(self.drive.move.await_count, 13)
+        self.assertFalse(self.store.rows('SELECT 1 FROM organizer_changes'))
+        self.cloud.submit.assert_awaited_once()
+        self.assertEqual(worker.next_jobs('queued')[0]['id'], second)
+        self.assertIsNone(self.org.permitted_transfer())
+
+    async def test_transfer_timeout_keeps_checkpoint_without_resubmission_or_overlapping_writes(self):
+        self.full_with_arrival()
+        self.org.save({'full_scan': False})
+        self.store.set('cloud_token', 'fixture')
+        first = self.queue_transfer('A')
+        rid = self.org.start(1)
+        with patch('app.organizer_local.transfers.RECEIPT_TIMEOUT', 0):
+            task = asyncio.create_task(self.org.execute_run(self.org.ready_run()))
+            async with asyncio.timeout(3):
+                while self.org.permitted_transfer() is None and not task.done():
+                    await asyncio.sleep(.01)
+            self.assertEqual(self.org.permitted_transfer(), first)
+            self.store.update_job(first, status='submitted', remote_task='unconfirmed')
+            await asyncio.wait_for(task, 3)
+        self.drive.move.assert_not_awaited()
+        self.assertTrue(self.store.rows('SELECT 1 FROM organizer_scan_checkpoints WHERE run_id=?', (rid,)))
+        self.assertEqual(self.store.rows("SELECT id FROM organizer_runs WHERE state='queued'"), [{'id': rid}])
+        self.assertIsNone(self.org.ready_run())
+        self.store.update_job(first, status='success')
+        queued = self.org.ready_run()
+        self.assertEqual(queued['id'], rid)
+        await asyncio.wait_for(self.org.execute_run(queued), 5)
+        self.assertEqual(self.drive.move.await_count, 12)
+        self.assertFalse(self.store.rows('SELECT 1 FROM organizer_scan_checkpoints'))
+
+    async def test_transfer_merge_fairness_scope_and_account_checks(self):
+        self.local_scan()
+        self.org.save({'merge_seconds': 15, 'merge_max_seconds': 60})
+        turns = TransferTurns(self.org, self.run, self.org.config())
+        now = turns.started
+
+        def enqueue(name, reason='transfer', when=now):
+            self.org.triggers.enqueue(1, ROOT.path + '/' + name, reason, when)
+
+        with self.store.db:
+            for i in range(TRANSFER_LIMIT * 2):
+                enqueue(f'old{i}', when=now-100)
+            enqueue('arrived', when=now+1)
+            enqueue('lagging')
+            enqueue('push', 'push')
+            enqueue('compensate', 'compensate')
+            self.store.db.execute("UPDATE organizer_changes SET attempts=1 WHERE path LIKE '%lagging'")
+        self.assertFalse(turns.batch(now + 14))
+        self.assertEqual([r['path'] for r in turns.batch(now+16)], [ROOT.path + '/arrived'])
+        with self.store.db:
+            enqueue('arrived', when=now+59)
+        self.assertEqual([r['path'] for r in turns.batch(now+61)], [ROOT.path + '/arrived'])
+        self.store.execute("DELETE FROM organizer_changes WHERE path LIKE '%arrived'")
+        self.assertEqual(len(turns.batch(now + 61)), TRANSFER_LIMIT)
+        self.assertTrue(turns.enabled())
+        self.org.save({'transfer_trigger': False})
+        self.assertFalse(turns.enabled())
+        self.org.save({'transfer_trigger': True})
+        self.store.set('cloud_cache_owner', 'other')
+        self.assertFalse(turns.enabled())
 
     async def test_new_transfer_defers_hidden_work_without_acking_the_event(self):
         self.local_scan()

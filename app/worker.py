@@ -83,7 +83,7 @@ class Worker:
                 else:
                     self.store.update_job(jid, next_at=time.time() + 60, error='查询进度暂不可用；保留原云端任务，稍后继续查询')
             return
-        if self.organizer and self.organizer.holds_transfer(job['target_name']):
+        if self.organizer and self.organizer.holds_transfer(job['target_name'], jid, job['target_id']):
             return
         if self.defer_for_quota(job, self.store.transfer_quota()):
             return
@@ -137,7 +137,7 @@ class Worker:
         # Settings may change while share and destination metadata are being read.
         if not self.transfer_owner_matches(job):
             return
-        if self.organizer and self.organizer.holds_transfer(job['target_name']):
+        if self.organizer and self.organizer.holds_transfer(job['target_name'], jid, job['target_id']):
             self.store.update_job(jid, status='queued', attempts=job['attempts'], quota_wait=job['quota_wait'])
             return
         if self.discard_oversized(jid, size):
@@ -264,9 +264,10 @@ class Worker:
 
     def next_jobs(self, preferred_status):
         holds = self.organizer.cloud_sources(holding=True) if self.organizer else []
+        permitted = self.organizer.permitted_transfer() if self.organizer else None
         return self.store.rows("""SELECT * FROM jobs WHERE status IN ('queued','submitted') AND next_at<=?
-            AND (status='submitted' OR (remote_task IS NOT NULL AND remote_task!='') OR NOT EXISTS (
+            AND (status='submitted' OR id=? OR (remote_task IS NOT NULL AND remote_task!='') OR NOT EXISTS (
                 SELECT 1 FROM json_each(?) AS held WHERE rtrim(target_name,'/')=held.value
                 OR instr(target_name,held.value || '/')=1 OR instr(held.value,rtrim(target_name,'/') || '/')=1))
-            ORDER BY CASE WHEN status=? THEN 0 ELSE 1 END,next_at,id LIMIT 1""",
-                               (time.time(), json.dumps(holds), preferred_status))
+            ORDER BY CASE WHEN status=? THEN 0 ELSE 1 END,id=? DESC,next_at,id LIMIT 1""",
+                               (time.time(), permitted, json.dumps(holds), preferred_status, permitted))
