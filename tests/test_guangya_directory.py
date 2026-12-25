@@ -92,6 +92,19 @@ class DirectoryChecks(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(CloudError):
                 await self.cloud.pages('/file/get_file_list', {'parentId': '456'}, verify_parent=True)
 
+    async def test_omitted_parent_only_allowed_for_bound_root_without_ancestors(self):
+        for parent, owner, extra in (
+            ('456', 'original', {}), ('', None, {}), ('', 'original', {'parentId': None}),
+            ('', 'original', {'parentId': '456'}), ('', 'original', {'fullParentIds': '456/'}),
+        ):
+            with self.subTest(parent=parent, owner=owner, extra=extra):
+                data = {'total': 1, 'list': [{'fileId': '123', **extra}]}
+                with patch.object(self.cloud, 'background_read', return_value=data), \
+                        patch.object(self.cloud, 'call', return_value=data):
+                    with self.assertRaisesRegex(CloudError, '归属异常'):
+                        await self.cloud.pages('/file/get_file_list', {'parentId': parent},
+                                               verify_parent=True, directory_owner=owner)
+
     async def test_total_without_has_more_keeps_reading_until_last_member(self):
         second = listing('456', 1, 101)
         second['list'][0].update(fileId='101', fileName='最后一项')

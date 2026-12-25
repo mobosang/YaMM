@@ -63,6 +63,21 @@ class NativeArchiveTests(NativeCloudFixture, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.org.config()['push_trigger'])
         self.org.drive.assert_not_called()
 
+    async def test_owner_bound_root_rows_and_details_omit_parent(self):
+        original = self.info
+
+        def native_info(entry):
+            info = original(entry)
+            if not info['parentId']:
+                del info['parentId'], info['fullParentIds']
+            return info
+
+        with patch.object(self, 'info', native_info):
+            row = await self.scan()
+        self.assertEqual(row['state'], 'done')
+        self.assertEqual(self.entries['16'].path, self.dest)
+        self.org.drive.assert_not_called()
+
     async def test_pipeline_source_root_move_without_rename(self):
         self.org.save({'organizer_strategy': 'pipeline'})
         self.parent = self.source

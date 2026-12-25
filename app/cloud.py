@@ -449,9 +449,17 @@ class Cloud:
                     rows = []
             if not isinstance(rows, list):
                 raise CloudError('文件列表字段无法识别，需核对接口')
-            if verify_parent and any(not isinstance(row, dict) or str(row.get('parentId')) != payload['parentId']
-                                     for row in rows):
-                raise CloudError('光鸭目录成员归属异常')
+            if verify_parent:
+                # userres omits parentId for direct children of the account root.
+                # Never infer a parent for a nested, unbound or conflicting row.
+                root = directory_owner is not None and payload['parentId'] == ''
+                for row in rows:
+                    if not isinstance(row, dict):
+                        raise CloudError('光鸭目录成员归属异常')
+                    if root and 'parentId' not in row and row.get('fullParentIds', '') in ('', '/'):
+                        continue
+                    if str(row.get('parentId')) != payload['parentId']:
+                        raise CloudError('光鸭目录成员归属异常')
             ids = [str(x.get('id') or x.get('fileId') or '') for x in rows]
             if len(set(ids)) != len(ids) or any(not x or x in seen for x in ids):
                 raise CloudError('文件分页返回重复或缺少 ID，已停止以避免漏转存')
