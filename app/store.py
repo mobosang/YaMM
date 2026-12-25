@@ -100,6 +100,12 @@ class Store(NameMemory):
           profile_id INTEGER NOT NULL, path TEXT NOT NULL, scope TEXT NOT NULL,
           directory_id TEXT NOT NULL, modified TEXT NOT NULL, videos TEXT NOT NULL,
           PRIMARY KEY(profile_id,path)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS organizer_directory_rechecks (
+          profile_id INTEGER NOT NULL, scope TEXT NOT NULL, path TEXT NOT NULL, directory_id TEXT NOT NULL,
+          attempts INTEGER NOT NULL, retry_at REAL NOT NULL, reason TEXT NOT NULL,
+          PRIMARY KEY(profile_id,scope,path)) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS organizer_directory_due
+          ON organizer_directory_rechecks(profile_id,scope,retry_at);
         CREATE TABLE IF NOT EXISTS organizer_index_generations (
           generation INTEGER PRIMARY KEY AUTOINCREMENT,
           profile_id INTEGER NOT NULL, scope TEXT NOT NULL, root_id TEXT NOT NULL,
@@ -115,7 +121,7 @@ class Store(NameMemory):
           profile_id INTEGER NOT NULL, scope TEXT NOT NULL, generation INTEGER NOT NULL,
           file_id TEXT NOT NULL, parent_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL,
           kind TEXT NOT NULL, size INTEGER NOT NULL, modified TEXT NOT NULL, read_only INTEGER NOT NULL,
-          hash_type INTEGER, sha1 TEXT, ambiguous INTEGER NOT NULL,
+          hash_type INTEGER, sha1 TEXT, ambiguous INTEGER NOT NULL, preview TEXT NOT NULL DEFAULT '',
           PRIMARY KEY(profile_id,scope,generation,file_id)) WITHOUT ROWID;
         -- Listings are published by generation and matched by file ID. Both
         -- lookups and retirement use the primary key, including its prefix.
@@ -259,6 +265,8 @@ class Store(NameMemory):
         self.init_name_memory()
         if 'local_progress' not in {row[1] for row in self.db.execute('PRAGMA table_info(organizer_trigger_state)')}:
             self.db.execute("ALTER TABLE organizer_trigger_state ADD COLUMN local_progress TEXT NOT NULL DEFAULT ''")
+        if 'preview' not in {row[1] for row in self.db.execute('PRAGMA table_info(organizer_index_entries)')}:
+            self.db.execute("ALTER TABLE organizer_index_entries ADD COLUMN preview TEXT NOT NULL DEFAULT ''")
         if 'cd2_metadata_bytes' not in {row[1] for row in self.db.execute('PRAGMA table_info(organizer_runs)')}:
             self.db.execute('ALTER TABLE organizer_runs ADD COLUMN cd2_metadata_bytes INTEGER')
         strm_run_columns = {row[1] for row in self.db.execute('PRAGMA table_info(strm_runs)')}

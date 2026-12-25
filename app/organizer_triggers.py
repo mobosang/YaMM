@@ -10,13 +10,15 @@ from pydantic import BaseModel, Field
 from . import cd2_pb2 as wire
 from .cd2 import DriveError, cd2_read_lane, drive_path, path_segment
 from .organizer_ai import AI_REASONS, AI_REVIEW_SQL
-from .organizer_discovery import DirectoryObservation, ScanCursor, conflict_key
+from .organizer_discovery import DirectoryObservation, ScanCursor, conflict_key, isolated_listing_error
+from .organizer_local.rechecks import due_directories, retry_delay
 
 
 logger = logging.getLogger(__name__)
 TRIGGER_LABELS = {
     'manual': '手动整理', 'scheduled': '定时全量补扫', 'transfer': 'YaMM 转存成功',
     'push': 'CD2 推送', 'poll': '入口轮询', 'maintenance': '到期复核', 'compensate': '转存补查',
+    'directory': '光鸭目录复查',
 }
 
 
@@ -55,7 +57,8 @@ class OrganizerTriggers:
 
     def reset(self, profile_id):
         for table in ('organizer_changes', 'organizer_batches', 'organizer_trigger_state',
-                      'organizer_transfer_sources', 'organizer_directory_index', 'organizer_index_generations'):
+                      'organizer_transfer_sources', 'organizer_directory_index', 'organizer_index_generations',
+                      'organizer_directory_rechecks'):
             self.store.db.execute(f'DELETE FROM {table} WHERE profile_id=?', (profile_id,))
         self.health.pop(profile_id, None)
 
@@ -168,14 +171,24 @@ class OrganizerTriggers:
         if window[0] is not None:
             deadline = min(window[0] + config['merge_max_seconds'], window[1] + config['merge_seconds'])
         if deadline is not None and deadline <= now:
-            changes = self.store.rows("""SELECT path,reason,revision,attempts FROM organizer_changes
-                WHERE profile_id=? AND retry_at<=? ORDER BY path""", (profile_id, now))
+            local = (config.get('organizer_strategy') == 'local_index'
+                     and config['source'].startswith(self.owner.guangya_mount() + '/'))
+            order = "(reason='transfer' AND attempts=0) DESC,updated DESC,path LIMIT 64" if local else 'path'
+            changes = self.store.rows(f"""SELECT path,reason,revision,attempts FROM organizer_changes
+                WHERE profile_id=? AND retry_at<=? ORDER BY {order}""", (profile_id, now))
             reasons = {r['reason'] for r in changes}
+            if local and changes[0]['reason'] == 'transfer' and not changes[0]['attempts']:
+                return 'transfer', [r for r in changes if r['reason'] == 'transfer' and not r['attempts']]
             return next(reason for reason in ('compensate', 'transfer', 'push', 'poll') if reason in reasons), changes
         if deadline is not None and (self.next_merge is None or deadline < self.next_merge):
             self.next_merge = deadline
+        retry = None
+        if state and config.get('organizer_strategy') == 'local_index' and deadline is None:
+            directories = due_directories(self.store.db, profile_id, state['scope'], now)
+            if directories:
+                retry = 'directory', directories
         if state and state['maintenance_at'] > now:
-            return None
+            return retry
         scope = state['scope'] if state else None
         if self.store.db.execute("""SELECT 1 FROM organizer_files WHERE profile_id=?
                 AND (retry_at>0 OR review_action<>'' OR state IN ('moving','planned','uncertain')) AND retry_at<=?
@@ -190,7 +203,7 @@ class OrganizerTriggers:
                 (profile_id, scope, now, *AI_REASONS)).fetchone()
                 and self.owner.recognition_config()['ai_providers']):
             return 'maintenance', []
-        return None
+        return retry
 
     def claim(self, profile_id, run_id, changes):
         db = self.store.db
@@ -198,7 +211,8 @@ class OrganizerTriggers:
                    (run_id, profile_id, json.dumps(changes, ensure_ascii=False)))
         # The following arrival starts a new merge window, even at the same path.
         db.executemany('UPDATE organizer_changes SET first_at=NULL WHERE profile_id=? AND path=? AND revision=?',
-                       ((profile_id, item['path'], item['revision']) for item in changes))
+                       ((profile_id, item['path'], item['revision']) for item in changes
+                        if item['reason'] != 'directory'))
 
     def load_batch(self, run_id, profile_id, *, waited_for_transfer=False):
         db = self.store.db
@@ -206,7 +220,7 @@ class OrganizerTriggers:
         if not row:
             return None
         changes = json.loads(row[0])
-        if waited_for_transfer and changes:
+        if waited_for_transfer and changes and changes[0]['reason'] != 'directory':
             # A push can precede the cloud receipt. Absorb confirmed duplicates
             # before the very first listing, never after processing has started.
             receipts = {r['path']: r for r in self.store.rows("""SELECT path,reason,revision,attempts
@@ -230,6 +244,8 @@ class OrganizerTriggers:
         db = self.store.db
         if state == 'done':
             for item in run.batch:
+                if item['reason'] == 'directory':
+                    continue
                 key = (run.profile_id, item['path'], item['revision'])
                 if item['path'] in run.missing_hints:
                     # CD2 may lag behind a native transfer. Bounded targeted
@@ -242,20 +258,39 @@ class OrganizerTriggers:
                     db.execute('DELETE FROM organizer_changes WHERE profile_id=? AND path=? AND revision=?', key)
         if state not in ('paused', 'interrupted', 'failed'):
             db.execute('DELETE FROM organizer_batches WHERE run_id=?', (run.id,))
+        # A long succession of directory slices must not keep pushing normal
+        # receipt and stable-file maintenance into the future.
+        slice_only = bool(run.batch and run.batch[0]['reason'] == 'directory')
         db.execute("""INSERT INTO organizer_trigger_state(profile_id,retry_at,maintenance_at)
             VALUES (?,?,?) ON CONFLICT(profile_id) DO UPDATE SET retry_at=excluded.retry_at,
-            maintenance_at=excluded.maintenance_at""",
-            (run.profile_id, now + 60 if state in ('failed', 'stopped') else 0, now + 30))
+            maintenance_at=CASE WHEN ? THEN maintenance_at ELSE excluded.maintenance_at END""",
+            (run.profile_id, now + 60 if state in ('failed', 'stopped') else 0, now + 30, slice_only))
 
     async def resolve(self, drive, source, run) -> ScanCursor | None:
         """Return a scoped cursor, or None when compensation requires a full scan."""
+        rechecks = getattr(drive, 'rechecks', None)
+        if run.batch and run.batch[0]['reason'] == 'directory':
+            if not rechecks:
+                # The account binding may disappear between scheduling and
+                # opening the drive. Never fall through to a CD2-only retry.
+                with self.store.db:
+                    self.store.db.executemany("""UPDATE organizer_directory_rechecks SET retry_at=?
+                        WHERE profile_id=? AND scope=? AND path=? AND directory_id=?""",
+                        ((time.time() + retry_delay(0), run.profile_id, r['scope'], r['path'], r['directory_id'])
+                         for r in run.batch))
+                self.owner.note(run, '目录复查等待光鸭账号和挂载确认', 'warning')
+                return ScanCursor([], {source.id})
+            return rechecks.cursor()
         groups = {}
         for item in run.batch:
             path = item['path']
             if item['reason'] == 'compensate':
                 path = dirname(path) if item['attempts'] else path
                 if path == source.path:
-                    return None
+                    if not (rechecks and item['attempts']):
+                        return None
+                    # A stale top-level hint needs one root listing, not a full tree walk.
+                    path = item['path']
             if not inside(source.path, path):
                 continue
             parent = dirname(path)
@@ -279,6 +314,9 @@ class OrganizerTriggers:
                 with cd2_read_lane('directory', borrow_idle=True):
                     entries = await run.wait_interruptible(drive.children(parent, refresh=True))
             except DriveError as error:
+                if rechecks and parent != source.path and isolated_listing_error(error):
+                    rechecks.defer(parent, None, 'incomplete')
+                    continue
                 if error.grpc_code != 'NOT_FOUND':
                     raise
                 entries = []

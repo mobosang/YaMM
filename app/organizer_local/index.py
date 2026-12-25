@@ -55,6 +55,26 @@ class FileIndex:
              entry.path, entry.size, entry.modified, typ, digest)).fetchone()
         return row[0] if row else None
 
+    def preview_row(self, entry):
+        """Bind a read-only hint to one immutable file in one complete listing."""
+        if not entry.read_only or not entry.id:
+            return None
+        typ, sha = entry.optical_hash or (None, None)
+        return self.db.execute("""SELECT generation,preview FROM organizer_index_ready
+            WHERE profile_id=? AND scope=? AND root_id=? AND config_digest=? AND subtree=?
+            AND file_id=? AND path=? AND size=? AND modified=? AND read_only AND NOT ambiguous
+            AND kind='video' AND hash_type IS ? AND sha1 IS ?""",
+            (*self.key, self.root_id, self.config_digest, dirname(entry.path), entry.id,
+             entry.path, entry.size, entry.modified, typ if sha else None,
+             fingerprint_sha1(typ, sha, entry.size))).fetchone()
+
+    def save_preview(self, generation, entry, preview):
+        with self.db:
+            self.db.execute("""UPDATE organizer_index_entries SET preview=?
+                WHERE profile_id=? AND scope=? AND generation=? AND file_id=? AND read_only
+                AND path=? AND NOT ambiguous""",
+                (json.dumps(preview, ensure_ascii=False), *self.key, generation, entry.id, entry.path))
+
     async def capture(self, directory, parent_id, entries, check):
         key = (*self.key, directory)
         parent_id = parent_id or ''

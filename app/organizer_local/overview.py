@@ -173,6 +173,16 @@ def plan_page(path, profile_id, live, **filters):
         now = time.time()
         directories = {r['status']: r['n'] for r in db.execute("""SELECT status,COUNT(*) AS n
             FROM organizer_index_generations WHERE profile_id=? AND scope=? GROUP BY status""", (profile_id, scope))}
+        for reason, count in db.execute("""SELECT reason,count(*) FROM organizer_directory_rechecks
+                WHERE profile_id=? AND scope=? GROUP BY reason""", (profile_id, scope)):
+            directories[reason] = count
+        if directories.get('identity'):
+            directories['identity_videos'] = db.execute("""SELECT COUNT(*)
+                FROM organizer_directory_rechecks r
+                JOIN organizer_index_ready e ON e.profile_id=r.profile_id AND e.scope=r.scope
+                    AND e.subtree=r.path AND e.parent_id=r.directory_id
+                WHERE r.profile_id=? AND r.scope=? AND r.reason='identity'
+                    AND e.read_only AND e.kind='video'""", (profile_id, scope)).fetchone()[0]
         return dict(profile_name=profile['name'], run=run, attempt=dict(attempt) if attempt else None,
                     progress=_counters(stats) if run else None,
                     directories=directories, as_of=now,

@@ -715,6 +715,17 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
             </dl>
             {index && (
               <p className="text-xs tabular-nums text-muted-foreground">
+                <span className="mb-1 block text-foreground">
+                  本轮进入执行队列 {index.ready ?? 0} 个 · 等待 CD2 身份核验 {index.identity_pending ?? 0} 个
+                </span>
+                {!!(index.identity_pending || index.deferred_directories || index.queued_children || index.cooling_directories) && (
+                  <span className="mb-1 block">
+                    只读预整理 {(index.previewed ?? 0) + (index.preview_reused ?? 0)} 个
+                    {!!index.preview_failed && <span> · 识别待重试 {index.preview_failed} 个</span>}
+                    {" · "}延后复查 {index.deferred_directories ?? 0} 个目录 · 新排队 {index.queued_children ?? 0} 个子目录
+                    {!!index.cooling_directories && <span> · 冷却中跳过 {index.cooling_directories} 个目录</span>}
+                  </span>
+                )}
                 本轮本地索引 · {index.index_directories ?? 0} 个目录 · {index.indexed_entries ?? 0} 个条目 · 复用 {index.index_reused ?? 0} 个目录
                 {!!index.index_incomplete && <span> · 身份待核实 {index.index_incomplete} 个目录</span>}
                 {!!index.local_receipt_files && <span className="mt-1 block">断点回执合并核对 {index.local_receipt_files} 个文件 · {index.local_receipt_batches} 批</span>}

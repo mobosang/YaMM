@@ -230,6 +230,17 @@ test('Local plan exposes scoped read-only groups, live stats, errors and exact r
                      'attempt', '仅看异常', '已隔离', '上次读取的结果']) assert.ok(plan.includes(key), key);
 });
 
+test('Local progress distinguishes read-only observations, cooldown and write admission', () => {
+  const plan = readSrc('components/OrganizerPlan.tsx');
+  for (const src of [plan, readSrc('pages/OrganizerPage.tsx')]) {
+    for (const key of ['index.ready', 'index.identity_pending', 'index.previewed', 'index.preview_reused',
+                       'index.cooling_directories', '只读预整理', '等待 CD2 身份核验']) assert.ok(src.includes(key), key);
+  }
+  for (const key of ['directories.child', 'directories.identity', 'directories.incomplete', '不会触发移动或删除']) {
+    assert.ok(plan.includes(key), key);
+  }
+});
+
 test('Plan polling recovers from transient failures and stops on completion, cleanup or permanent errors', async () => {
   // Exercise the hook with a deterministic clock and no DOM, React or network dependencies.
   const src = readSrc('components/OrganizerPlan.tsx');

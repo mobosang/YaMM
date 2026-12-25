@@ -37,9 +37,10 @@ from .organizer_discovery import (
     DirectoryReads, ScanCursor, ScanStopped, VIDEO_EXTENSIONS, checkpoint_entry, video, walk, walk_targeted,
 )
 from .organizer_index import DirectoryIndex
-from .organizer_local.engine import IndexedDiscovery
+from .organizer_local.engine import IndexedDiscovery, LocalPreview
 from .organizer_local.index import INDEX_BATCH
 from .organizer_local.planner import VirtualArchive, recognition_order, split_pack
+from .organizer_local.rechecks import retry_delay
 from .organizer_local.scheduler import LocalScheduler, verify_generation
 from .organizer_metrics import measuring
 from .organizer_receipts import ReceiptPoller
@@ -1524,6 +1525,7 @@ class Organizer:
                 self.store.db.execute("""UPDATE organizer_files SET depends_on_id=NULL,plan_generation=NULL
                     WHERE profile_id=? AND state='waiting' AND depends_on_id IS NOT NULL""", (profile_id,))
                 self.store.db.execute('DELETE FROM organizer_index_generations WHERE profile_id=?', (profile_id,))
+                self.store.db.execute('DELETE FROM organizer_directory_rechecks WHERE profile_id=?', (profile_id,))
                 self.store.db.execute("UPDATE organizer_trigger_state SET local_progress='' WHERE profile_id=?", (profile_id,))
             due = profile['next_scan']
             paused = self.store.rows('SELECT 1 FROM organizer_scan_checkpoints WHERE profile_id=? AND paused=1', (profile_id,))
@@ -2232,6 +2234,9 @@ class Organizer:
             if counts['retired']:
                 message += f' · 已淘汰 {counts["retired"]} 个'
             message += f' · 待处理 {pending} 个'
+            if run.index_counts['identity_pending'] or run.index_counts['queued_children']:
+                message += (f' · 待核验视频 {run.index_counts["identity_pending"]} 个'
+                            f' · 子目录排队 {run.index_counts["queued_children"]} 个')
             if run.deferred_entries or (run.cursor and run.cursor.pending):
                 raise IncompleteDirectory(f'保留 {len(run.cursor.pending) if run.cursor else 0} 个目录、'
                                           f'{len(run.deferred_entries)} 个文件')
@@ -2336,6 +2341,12 @@ class Organizer:
                 trigger, batch = profile['trigger'], None
             elif full:
                 trigger, batch = 'scheduled', None
+                if (not profile['checkpoint'] and config['organizer_strategy'] == 'local_index'
+                        and self.native_recycle(config['source'])):
+                    pending = self.triggers.due(pid, config, now)
+                    if pending and pending[0] == 'transfer' and not pending[1][0]['attempts']:
+                        # Incremental completion retains next_scan, so the full scan stays due.
+                        trigger, batch = pending
             else:
                 if not self.automatic_ready(pid, config):
                     continue
@@ -2567,7 +2578,11 @@ class Organizer:
         if record['state'] != 'waiting':
             state.history_skipped += 1
             return None
-        if record['retry_count']:
+        directory_wait = record['message'].startswith(('归档目录待复核', '源目录待复核'))
+        if directory_wait and context.write_drive.directories and config['organizer_strategy'] == 'local_index':
+            if record['retry_at'] > time.time() and not record['review_action']:
+                return None
+        elif record['retry_count']:
             # A real listing supersedes a previous missing-parent error.
             self.store.execute('UPDATE organizer_files SET retry_at=0,retry_count=0 WHERE id=?', (record['id'],))
         settle_wait = config['stable_seconds']
@@ -2582,15 +2597,17 @@ class Organizer:
                 directories.check_source(dirname(entry.path))
             current = entry if fresh else await self.source_snapshot(
                 directories or drive, source, entry, refreshed, check_root=replay or bool(settle_wait))
-            if directories and current and current.read_only:
+            if current and current.read_only:
                 raise IncompleteDirectory('光鸭原生条目尚未通过 CD2 写入身份核对')
         except IncompleteDirectory as error:
             if dirname(entry.path) == source.path and not directories:
                 raise
             # Pending entries replay before discovery. Do not retire a waiter
             # or drop the checkpoint just because its parent lost a page.
-            self.defer_directory(record, '源目录', error)
-            state.deferred_entries[entry.path] = entry
+            isolated = bool(directories and config['organizer_strategy'] == 'local_index')
+            self.defer_directory(record, '源目录', error, isolated=isolated)
+            if not isolated:
+                state.deferred_entries[entry.path] = entry
             self.log_result(run, record['id'])
             return None
         if current is None:
@@ -2617,6 +2634,12 @@ class Organizer:
         scope, state, run = context.scope, context.state, context.run
         profile_id = state.profile_id
         progress = state.progress
+        isolate = bool(run and drive.directories and config['organizer_strategy'] == 'local_index')
+        # Keep speculative aliases and failed lookups out of the live recognizer.
+        preview_lookup = LocalPreview(
+            self.http, config, rules, store=self.store, profile_id=profile_id, run_id=state.id,
+            preview=True, pool=self.tmdb_pool, cached_duration=self.cached_duration,
+        ) if isolate and lookup else None
         protected = await recover_granted(self, context) if run and run.resumed else set()
         checks = asyncio.Queue(DISCOVERY_QUEUE_SIZE)
         def season_key(move):
@@ -2646,10 +2669,21 @@ class Organizer:
         recovery = []
         damaged = 0
         for row in unfinished:
+            # An untouched, previously blocked plan has no outstanding RPC.
+            # Keep it for maintenance without delaying transfers or directory slices.
             if row['id'] in protected or saved_object(row['plan']).get('native_recovery'):
                 # A native operation must never fall through to a CD2 replay.
                 state.results[row['id']] = row['state']
                 continue
+            if isolate and row['state'] == 'planned' and not row['cursor'] and not row['review_action']:
+                # Older checkpoints recorded the CD2 failure without a deadline.
+                legacy_hold = not row['retry_count'] and row['message'].startswith('CD2 暂不能确认光鸭目录身份')
+                if legacy_hold:
+                    with self.store.db:
+                        self.defer_recheck(row, 'planned', now)
+                if legacy_hold or row['retry_at'] > now or (state.batch and row['retry_count']):
+                    state.results[row['id']] = row['state']
+                    continue
             if config['organizer_strategy'] == 'local_index':
                 plan = local_recovery_plan(row['plan'], row['cursor'], row['state'], row['review_action'])
                 if plan is None:
@@ -2733,6 +2767,7 @@ class Organizer:
             return True
 
         last_listing = None
+        last_preview = None
 
         def observe_listing(observation):
             nonlocal last_listing
@@ -2741,10 +2776,20 @@ class Organizer:
                 lookup.observe_listing(e for e in observation.listing if video(e) and not observation.conflicts_with(e))
 
         async def enqueue(entry, observation, *, backlog=False):
+            nonlocal last_preview
             state.check()
             if not backlog and not only_paths and not state.cursor.counted:
                 state.scanned += 1
                 state.cursor.counted = True
+            if isolate and entry.read_only:
+                if entry.path not in pending and not observation.conflicts_with(entry):
+                    if preview_lookup and observation is not last_preview:
+                        last_preview = observation
+                        preview_lookup.observe_listing(e for e in observation.listing
+                                                       if video(e) and not observation.conflicts_with(e))
+                    pending[entry.path] = entry
+                    await put_check(CheckInput(entry, False, False), walking=not backlog)
+                return
             if conflicting(entry, observation):
                 return
             if entry.path not in pending:
@@ -2832,6 +2877,7 @@ class Organizer:
 
         async def publish(ready):
             state.check()
+            state.index_counts['ready'] += 1
             if lookup and ready.series.count('/') >= 3 and ready.identified and ready.identified.clues.kind == 'tv':
                 series_moves[ready.series] = ready
             moving_paths.add(ready.entry.path)
@@ -2877,7 +2923,7 @@ class Organizer:
                 empty_ready.set()
 
         async def discover_backlog():
-            if not run or only_paths:
+            if not run or only_paths or (isolate and state.batch):
                 return
             try:
                 by_parent = {}
@@ -2968,6 +3014,12 @@ class Organizer:
             record = None
             finished = False
             try:
+                if isolate and entry.read_only:
+                    check.action = '只读预整理，等待 CD2 身份核验'
+                    await local.preview(entry, lambda e: self.identify_candidate(preview_lookup, rules, config, e))
+                    state.index_counts['identity_pending'] += 1
+                    finished = True
+                    return
                 # The writer owns this exact revision. Do not block the ordered
                 # check window behind a long list of user-selected removals.
                 if (entry.path, *entry.fingerprint) in manual_entries and not recovering[entry.path].is_set():
@@ -3019,6 +3071,7 @@ class Organizer:
                 if clip:
                     await check.wait_turn()
                     state.check()
+                    state.index_counts['ready'] += 1
                     moving_paths.add(entry.path)
                     video_moves_idle.clear()
                     await state.wait_interruptible(moves.put(ReadyMove(entry, record, None, series, asyncio.Event())))
@@ -3436,6 +3489,10 @@ class Organizer:
             stats = drive.directories.counts
             self.note(run, f'光鸭目录降级 · 补齐 {stats["supplemented"]} 次，补回 {stats["extra"]} 项，'
                            f'仅可索引 {stats["index_only"]} 次，原生读取 {stats["native_reads"]} 次')
+        if isolate and state.index_counts['deferred_directories']:
+            self.note(run, f'目录独立复查 · 本轮延后 {state.index_counts["deferred_directories"]} 个目录，'
+                           f'排入子目录 {state.index_counts["queued_children"]} 个，'
+                           f'等待身份核验 {state.index_counts["identity_pending"]} 个视频')
         if not only_paths and (index.incomplete or state.deferred_entries):
             # A split pass cannot retire unseen index rows, run final folder
             # cleanup or consume the pending AI rechecks yet.
@@ -3487,7 +3544,7 @@ class Organizer:
 
     def defer_recheck(self, row, expected_state, now):
         # Only defer the same unresolved step. A later move needs its own first reconciliation.
-        delay = min(900 * 2 ** min(row['retry_count'], 5), 6 * 3600)
+        delay = retry_delay(row['retry_count'])
         self.store.db.execute("""UPDATE organizer_files SET retry_at=?,retry_count=retry_count+1
             WHERE id=? AND state=? AND cursor=?""",
             (now + delay, row['id'], expected_state, row['cursor']))
@@ -3539,12 +3596,13 @@ class Organizer:
                 'settings': {k: config[k] for k in PLAN_SETTINGS}, 'retired': [move_step],
                 'steps': [{**move_step, 'mode': 'recycle', 'entry': asdict(entry), 'retire': True}]}
 
-    def defer_directory(self, record, directory, error):
+    def defer_directory(self, record, directory, error, *, isolated=False):
         now = time.time()
-        self.store.execute("""UPDATE organizer_files SET message=?,retry_at=?,updated=?
+        delay = retry_delay(record['retry_count']) if isolated else HOLD_SECONDS
+        self.store.execute("""UPDATE organizer_files SET message=?,retry_at=?,retry_count=retry_count+?,updated=?
             WHERE id=? AND scope=? AND source=? AND file_id=? AND size=? AND modified=?
             AND state='waiting' AND cursor=0""",
-            (f'{directory}待复核 · {error}', now + HOLD_SECONDS, now, record['id'], record['scope'],
+            (f'{directory}待复核 · {error}', now + delay, int(isolated), now, record['id'], record['scope'],
              record['source'], record['file_id'], record['size'], record['modified']))
 
     async def move_candidate(self, context: ScanContext, move: ReadyMove, queue=None):
@@ -3638,8 +3696,9 @@ class Organizer:
                        and error.grpc_code == 'NOT_FOUND'
                        and getattr(error, 'directory', '').startswith(config['archive'] + '/'))
             if isinstance(error, IncompleteDirectory) or missing:
-                self.defer_directory(record, '归档目录', error)
-                if isinstance(error, IncompleteDirectory):
+                isolated = bool(drive.directories and config['organizer_strategy'] == 'local_index')
+                self.defer_directory(record, '归档目录', error, isolated=isolated)
+                if isinstance(error, IncompleteDirectory) and not isolated:
                     state.deferred_entries[entry.path] = entry
             else:
                 self.update(jid, message=str(error))
@@ -4043,7 +4102,10 @@ class Organizer:
                 resource = miss = None
                 if not refresh_identity:
                     try:
-                        resource, miss = await self.om_cache.resolve_for_archive(*fingerprint, entry.size, name=entry.name)
+                        if isinstance(lookup, LocalPreview):
+                            resource = self.om_cache.lookup_resource(*fingerprint, entry.size)
+                        else:
+                            resource, miss = await self.om_cache.resolve_for_archive(*fingerprint, entry.size, name=entry.name)
                     except (sqlite3.Error, ValueError, TypeError):
                         logger.warning('Unable to look up OM archive metadata', exc_info=True)
                 clues, media = await lookup.recognize(entry, cached_resource=resource, archive_cache=True)
@@ -5556,8 +5618,15 @@ class Organizer:
             if prepare is not None and record['state'] == 'waiting':
                 raise
             state = self.store.rows('SELECT state FROM organizer_files WHERE id=?', (jid,))[0]['state']
-            self.update(jid, state='uncertain' if state in ('moving', 'uncertain') else 'planned',
-                        message=str(error))
+            if (state == 'planned' and not record['cursor'] and not record.get('review_action')
+                    and isinstance(error, IncompleteDirectory) and isinstance(drive, CachedDrive)
+                    and drive.directories and config.get('organizer_strategy') == 'local_index'):
+                with self.store.db:
+                    self.defer_recheck(record, 'planned', time.time())
+                    self.update(jid, message=str(error))
+            else:
+                self.update(jid, state='uncertain' if state in ('moving', 'uncertain') else 'planned',
+                            message=str(error))
         finally:
             if checked_receipt:
                 with self.store.db:

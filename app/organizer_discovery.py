@@ -4,7 +4,7 @@ from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
 from posixpath import dirname, splitext
 
-from .cd2 import DriveError, Entry, IncompleteDirectory, cd2_read_lane
+from .cd2 import DirectoryTooLarge, DriveError, Entry, IncompleteDirectory, cd2_read_lane
 
 VIDEO_EXTENSIONS = {'.mkv', '.mp4', '.m4v', '.avi', '.mov', '.webm', '.ts', '.m2ts', '.wmv', '.iso'}
 
@@ -112,6 +112,11 @@ def _missing_listing(error):
     return error.operation == 'GetSubFiles' and error.grpc_code == 'NOT_FOUND'
 
 
+def isolated_listing_error(error):
+    return (isinstance(error, (IncompleteDirectory, DirectoryTooLarge)) or
+            (error.operation == 'GetSubFiles' and error.grpc_code == 'PERMISSION_DENIED'))
+
+
 async def _confirmed_missing(drive, root, directory, run):
     # A saved DFS path can outlive its parent. Only a successful fresh listing
     # can confirm the gap. Never infer that the configured source disappeared.
@@ -134,6 +139,7 @@ async def _confirmed_missing(drive, root, directory, run):
 
 async def walk(drive, root, run=None, concurrency=1, *, before_listing=None, on_empty=None, note, index=None):
     limit = max(1, int(concurrency or 1))
+    rechecks = getattr(drive, 'rechecks', None) if index else None
     cursor = run.cursor if run and run.cursor else ScanCursor([root.path], {root.id})
     if index:
         cursor.ambiguous |= DirectoryObservation.conflicts(cursor.entries)
@@ -151,6 +157,8 @@ async def walk(drive, root, run=None, concurrency=1, *, before_listing=None, on_
     async def _fetch_dir(directory):
         if before_listing is not None:
             await before_listing()
+        if rechecks and rechecks.yield_to_transfer(directory, cursor.pending_directory_ids.get(directory)):
+            return None
         previous, force_listing = index.previous(directory) if index else (None, False)
         refresh = force_listing or directory == root.path or (run is not None and run.batch is not None)
         with cd2_read_lane('directory', borrow_idle=True):
@@ -184,15 +192,27 @@ async def walk(drive, root, run=None, concurrency=1, *, before_listing=None, on_
                     if stop_task in done:
                         raise ScanStopped
                 try:
-                    entries, previous, force_listing = await current_task
+                    result = await current_task
+                    if result is None:
+                        cursor.pending.pop()
+                        cursor.pending_directory_ids.pop(directory, None)
+                        index.incomplete = True
+                        current_task = None
+                        continue
+                    entries, previous, force_listing = result
                 except DriveError as error:
                     if not run or directory == root.path:
                         raise
                     incomplete = error if isinstance(error, IncompleteDirectory) else None
-                    if _missing_listing(error):
+                    if rechecks and (isolated_listing_error(error) or
+                                     (rechecks.targeted and _missing_listing(error))):
+                        incomplete = error
+                    elif _missing_listing(error):
                         try:
                             if run.batch is None and not await _confirmed_missing(drive, root.path, directory, run):
-                                raise
+                                if not rechecks:
+                                    raise
+                                incomplete = error
                         except IncompleteDirectory as parent_error:
                             incomplete = parent_error
                     elif not incomplete:
@@ -201,8 +221,13 @@ async def walk(drive, root, run=None, concurrency=1, *, before_listing=None, on_
                         # A partial child or parent listing cannot retire index rows.
                         if index:
                             index.incomplete = True
-                        deferred.append(directory)
-                        if len(deferred) <= 3:
+                        if rechecks:
+                            report = rechecks.defer(directory, cursor.pending_directory_ids.get(directory), 'incomplete')
+                            cursor.pending_directory_ids.pop(directory, None)
+                        else:
+                            deferred.append(directory)
+                            report = len(deferred) <= 3
+                        if report:
                             note(run, f'目录未完整列出，保留原索引 · {incomplete}', 'warning')
                     else:
                         if index:
@@ -213,10 +238,18 @@ async def walk(drive, root, run=None, concurrency=1, *, before_listing=None, on_
                     current_task = None
                     continue
                 current_task = None
-                if index:
+                hidden = rechecks and directory in rechecks.hidden
+                if hidden:
+                    # Children are durably queued for bounded recursive discovery.
+                    # Never clear a directory or infer missing history from this list.
+                    index.incomplete = True
+                    cursor.ambiguous = DirectoryObservation.conflicts(entries)
+                    observation = DirectoryObservation(cursor.ambiguous, listing=entries)
+                    entries = [e for e in entries if not e.directory]
+                elif index:
                     observation = replace(index.observe(directory, entries, previous, force_listing), listing=entries)
                     cursor.ambiguous = observation.ambiguous
-                if not entries and on_empty is not None and directory != root.path:
+                if not hidden and not entries and on_empty is not None and directory != root.path:
                     on_empty(directory, cursor.pending_directory_ids.get(directory))
                 cursor.entries = entries
                 cursor.pending.pop()
@@ -228,8 +261,9 @@ async def walk(drive, root, run=None, concurrency=1, *, before_listing=None, on_
             entry = cursor.entries[cursor.offset]
             if entry.directory and entry.id not in cursor.visited and not entry.name.startswith('.'):
                 cursor.visited.add(entry.id)
-                cursor.pending.append(entry.path)
-                cursor.pending_directory_ids[entry.path] = entry.id
+                if not (rechecks and rechecks.targeted):
+                    cursor.pending.append(entry.path)
+                    cursor.pending_directory_ids[entry.path] = entry.id
             elif video(entry):
                 yield (entry, observation) if index else entry
             cursor.offset += 1

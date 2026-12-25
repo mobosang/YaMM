@@ -1,18 +1,22 @@
 """A native page may restore visibility. It must never replace a CD2 write check."""
 import asyncio
+import json
 import tempfile
+import time
 import unittest
 from dataclasses import replace
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from app.cd2 import CD2, DriveError, Entry, IncompleteDirectory
 from app.cloud import Cloud
 from app.guangya_directory import DirectoryGuard
-from app.organizer import CachedDrive, Organizer, ScanRun
+from app.organizer import CachedDrive, IdentifiedCandidate, Organizer, ScanRun, organizer_scope
 from app.organizer_directories import NativeOnlyDirectory, OrganizerDirectories
-from app.organizer_local.engine import IndexedDiscovery
+from app.organizer_local.overview import plan_page
+from app.organizer_lookup import TMDBUnavailable
+from app.organizer_rules import Clues, Rules
 from app.store import Store
+from tests.organizer_fixtures import configure_pipeline
 
 ROOT = Entry('/光鸭云盘/待刮削', '401', True, account='guangya')
 ARCHIVE = Entry('/光鸭云盘/归档', '402', True, account='guangya')
@@ -164,18 +168,251 @@ class DirectoryFallbackTests(unittest.IsolatedAsyncioTestCase):
             await self.writer.children(child.path, refresh=True)
         self.drive._list_children.assert_awaited_once()
 
-    async def test_hidden_branch_index_capture_is_read_only_and_does_not_consume_cursor(self):
-        await self.reader.children(ROOT.path)
-        hidden = self.entries[-1]
-        self.pages[hidden.id] = [row(folder(303, hidden), hidden)]
-        self.drive.stat.return_value = None
-        discovery = SimpleNamespace(discovery=self.reader, index=SimpleNamespace(capture=AsyncMock()), run=self.run)
-        with self.assertRaises(NativeOnlyDirectory):
-            await IndexedDiscovery.children(discovery, hidden.path)
-        path, fid, items, _ = discovery.index.capture.await_args.args
-        self.assertEqual((path, fid), (hidden.path, hidden.id))
-        self.assertTrue(items[0].read_only)
-        self.assertEqual(items[0].id, '303')
+    def local_scan(self):
+        self.org = Organizer(self.store, asyncio.Lock())
+        self.addAsyncCleanup(self.org.close)
+        configure_pipeline(self.org, self.drive, ROOT.path, ARCHIVE.path, 0)
+        self.org.save({'organizer_strategy': 'local_index', 'merge_seconds': 0})
+        self.org.directory_guard = self.guard
+        self.org.cleanup_residual_folders = AsyncMock()
+        self.org.identify_candidate = AsyncMock(return_value=IdentifiedCandidate(
+            Clues(), {}, 'movie', 'preview.mkv', '', {}))
+        self.org.recover_archive_batch = AsyncMock(side_effect=AssertionError('no recovery writes'))
+        self.hidden = self.entries[-1]
+        self.child = folder(303, self.hidden)
+        self.movie = Entry(self.hidden.path + '/movie.mkv', '701', size=42, account=ROOT.account,
+                           modified='2024-01-01T00:00:00Z', optical_hash=(3, DIGEST))
+        self.visible = [Entry(f'{ROOT.path}/{i}.txt', str(i), size=1, account=ROOT.account,
+                              optical_hash=(3, DIGEST)) for i in range(1, 101)]
+        self.pages[ROOT.id] = [row(e, ROOT) for e in self.visible + [self.hidden]]
+        self.pages[self.hidden.id] = [row(e, self.hidden) for e in (self.child, self.movie)]
+        self.pages[self.child.id] = [row(replace(self.movie, path=self.child.path + '/other.mkv',
+                                                 id='702'), self.child)]
+        self.cd2 = {ROOT.path: self.visible, ARCHIVE.path: []}
+        self.folders = {ROOT.path: ROOT, ARCHIVE.path: ARCHIVE}
+
+        async def stat(path):
+            return self.folders.get(path) or next((e for items in self.cd2.values()
+                                                    for e in items if e.path == path), None)
+
+        async def listing(path, refresh):
+            return list(self.cd2[path]), len(self.cd2[path])
+
+        async def move(path, target, *, before_send):
+            original = await stat(path)
+            before_send()
+            self.cd2[path.rpartition('/')[0]].remove(original)
+            self.cd2[target].append(replace(original, path=target + '/' + original.name))
+            for fid, items in self.pages.items():
+                self.pages[fid] = [item for item in items if item['fileId'] != original.id]
+            return True
+
+        self.drive.move = AsyncMock(side_effect=move)
+        self.drive._list_children = AsyncMock(side_effect=listing)
+        self.drive.stat = AsyncMock(side_effect=stat)
+
+    async def execute(self, trigger):
+        if trigger == 'manual':
+            self.org.start(1)
+        else:
+            self.assertTrue(self.org.schedule_due(time.time()))
+        queued = self.org.ready_run()
+        self.assertEqual(queued['trigger'], trigger)
+        await asyncio.wait_for(self.org.execute_run(queued), 5)
+        run = self.store.rows('SELECT * FROM organizer_runs WHERE id=?', (queued['id'],))[0]
+        self.assertEqual(run['state'], 'done', run['message'])
+        self.assertFalse(self.store.rows('SELECT 1 FROM organizer_scan_checkpoints'))
+        return json.loads(self.store.rows('SELECT local_progress FROM organizer_trigger_state')[0]['local_progress'])
+
+    async def test_hidden_branch_is_indexed_then_recursed_without_writes_or_checkpoint(self):
+        self.local_scan()
+        stats = await self.execute('manual')
+        self.assertEqual((stats['scanned'], stats['index']['identity_pending']), (1, 1))
+        self.assertEqual(stats['index']['queued_children'], 1)
+        self.assertEqual(self.store.rows("SELECT file_id FROM organizer_index_ready WHERE read_only "
+                                         "AND kind='video'"), [{'file_id': '701'}])
+        await self.execute('directory')
+        previews = self.store.rows("SELECT file_id,preview FROM organizer_index_ready WHERE kind='video'")
+        self.assertEqual({p['file_id'] for p in previews}, {'701', '702'})
+        self.assertTrue(all(json.loads(p['preview'])['name'] == 'preview.mkv' for p in previews))
+        summary = plan_page(self.store.path, 1, None, view='groups', status='all', action='all',
+                            directory='', q='', page=1)
+        self.assertEqual(summary['directories']['identity_videos'], 2)
+        self.assertEqual(summary['total'], 0)
+        self.assertEqual(self.org.identify_candidate.await_count, 2)
+        self.assertFalse(self.store.rows('SELECT * FROM organizer_files'))
+        self.assertFalse(self.org.schedule_due(time.time()))
+        self.drive.move.assert_not_awaited()
+        self.org.cleanup_residual_folders.assert_not_awaited()
+
+    async def test_normal_sibling_precedes_hidden_and_denied_folders(self):
+        self.local_scan()
+        self.org.save({'scan_concurrency': 1})
+        normal, denied = folder(603), folder(604)
+        self.visible[:2] = [denied, normal]
+        self.pages[ROOT.id][:2] = [row(e, ROOT) for e in self.visible[:2]]
+        ready = replace(self.movie, id='805', path=normal.path + '/ready.mkv')
+        self.cd2[normal.path] = [ready]
+        listed = []
+        original = self.drive._list_children.side_effect
+
+        async def partial(path, refresh):
+            listed.append(path)
+            if path == denied.path:
+                raise DriveError('拒绝访问', operation='GetSubFiles', grpc_code='PERMISSION_DENIED')
+            return await original(path, refresh)
+
+        async def pages(method, payload, *args, **kwargs):
+            if payload['parentId'] == self.hidden.id:
+                listed.append(self.hidden.path)
+            return await self.call(method, payload, *args, **kwargs)
+
+        self.cloud._call_url.side_effect = pages
+        self.drive._list_children.side_effect = partial
+        stats = await self.execute('manual')
+        self.assertLess(listed.index(normal.path), listed.index(self.hidden.path))
+        self.assertEqual((stats['scanned'], stats['archived'], stats['index']['identity_pending']), (2, 1, 1))
+        self.assertEqual(self.drive.move.await_args.args, (ready.path, ARCHIVE.path))
+        self.assertEqual(self.store.rows("SELECT path FROM organizer_directory_rechecks WHERE reason='incomplete'"),
+                         [{'path': denied.path}])
+
+    async def test_pause_preserves_hidden_directory_and_preview_does_not_become_a_plan(self):
+        self.local_scan()
+        started = asyncio.Event()
+
+        async def wait_for_pause(*args):
+            started.set()
+            await asyncio.Event().wait()
+
+        self.org.identify_candidate.side_effect = wait_for_pause
+        self.org.start(1)
+        run = asyncio.create_task(self.org.execute_run(self.org.ready_run()))
+        await asyncio.wait_for(started.wait(), 5)
+        self.org.stop(1, pause=True)
+        await asyncio.wait_for(run, 5)
+        self.assertFalse(self.org.schedule_due(time.time()+3600))
+        self.assertTrue(self.store.rows("SELECT 1 FROM organizer_scan_checkpoints WHERE paused=1"))
+        self.org.identify_candidate.side_effect = None
+        stats = await self.execute('manual')
+        self.assertEqual((stats['index']['previewed'], stats['index']['identity_pending']), (1, 1))
+        self.assertFalse(self.store.rows('SELECT * FROM organizer_files'))
+        self.drive.move.assert_not_awaited()
+
+    async def test_transfer_beats_directory_retry_and_uses_fresh_writer(self):
+        self.local_scan()
+        await self.execute('manual')
+        self.store.execute('UPDATE organizer_profiles SET next_scan=1 WHERE id=1')
+        new = replace(self.movie, path=ROOT.path + '/new.mkv', id='803')
+        self.visible[0] = new
+        self.pages[ROOT.id][0] = row(new, ROOT)
+        with self.store.db:
+            self.org.triggers.enqueue(1, new.path, 'transfer', time.time()-1)
+        stats = await self.execute('transfer')
+        self.assertEqual((stats['archived'], stats['index']['ready']), (1, 1))
+        self.assertEqual(self.drive.move.await_args.args, (new.path, ARCHIVE.path))
+        self.assertFalse(self.store.rows('SELECT * FROM organizer_changes'))
+        self.assertEqual(len(self.store.rows('SELECT * FROM organizer_directory_rechecks')), 2)
+        self.assertEqual(self.org.profile(1)['next_scan'], 1)
+
+    async def test_new_transfer_defers_hidden_work_without_acking_the_event(self):
+        self.local_scan()
+        with self.store.db:
+            for i in range(70):
+                self.org.triggers.enqueue(1, ROOT.path + f'/{i}.mkv', 'transfer', time.time()-1)
+        stats = await self.execute('manual')
+        self.assertEqual(stats['scanned'], 0)
+        self.assertFalse(any(c.args[1]['parentId'] == self.hidden.id for c in self.cloud._call_url.await_args_list))
+        self.assertEqual(self.store.rows('SELECT path,directory_id FROM organizer_directory_rechecks'),
+                         [dict(path=self.hidden.path, directory_id=self.hidden.id)])
+        trigger, batch = self.org.triggers.due(1, self.org.config(), time.time())
+        self.assertEqual((trigger, len(batch)), ('transfer', 64))
+        self.assertEqual(len(self.store.rows('SELECT path FROM organizer_changes')), 70)
+
+    async def test_directory_recovery_requires_live_recognition_and_keeps_child(self):
+        self.local_scan()
+        await self.execute('manual')
+        self.folders[self.hidden.path] = self.hidden
+        self.cd2[self.hidden.path] = [self.child, self.movie]
+        self.store.execute('UPDATE organizer_directory_rechecks SET retry_at=CASE WHEN path=? THEN 1 ELSE ? END',
+                           (self.hidden.path, time.time()+500))
+        stats = await self.execute('directory')
+        self.assertEqual((stats['archived'], stats['index']['ready']), (1, 1))
+        self.assertEqual(self.org.identify_candidate.await_count, 2)
+        self.assertTrue(self.org.identify_candidate.await_args_list[0].args[3].read_only)
+        self.assertFalse(self.org.identify_candidate.await_args_list[1].args[3].read_only)
+        self.assertEqual(self.drive.move.await_args.args, (self.movie.path, ARCHIVE.path))
+        self.assertEqual(self.store.rows('SELECT path FROM organizer_directory_rechecks'), [{'path': self.child.path}])
+
+    async def test_local_hints_need_no_network_and_never_authorize_duplicate_recycling(self):
+        self.local_scan()
+        del self.org.identify_candidate
+        rules = Rules([], '', '')
+        rules.naming = {'standard': {}}
+        self.org.rules = lambda cfg: rules
+        self.org.om_cache = Mock()
+        self.org.om_cache.lookup_resource.return_value = None
+        self.org.om_cache.resolve_for_archive = AsyncMock(side_effect=AssertionError('remote lookup'))
+        self.org.http.get = AsyncMock(side_effect=AssertionError('TMDB'))
+        self.org.http.post = AsyncMock(side_effect=AssertionError('AI'))
+        self.org.duplicate_paths = lambda cfg, e: ('/archive/duplicate.mkv',) if e.id == '702' else ()
+        await self.execute('manual')
+        await self.execute('directory')
+        plans = self.store.rows("SELECT file_id,preview FROM organizer_index_ready WHERE kind='video' ORDER BY file_id")
+        self.assertEqual([json.loads(r['preview'])['action'] for r in plans], ['hint', 'duplicate'])
+        self.assertFalse(self.store.rows('SELECT * FROM organizer_files'))
+        self.assertFalse(self.store.rows('SELECT * FROM organizer_lookup_calls'))
+        self.org.om_cache.resolve_for_archive.assert_not_awaited()
+        self.drive.move.assert_not_awaited()
+
+    async def test_legacy_blocked_plans_are_cooled_once_without_losing_intent(self):
+        self.local_scan()
+        scope = organizer_scope(self.org.config(), ROOT, 1)
+        for n in range(11):
+            e = replace(self.movie, path=self.hidden.path + f'/{n}.mkv', id=str(800+n))
+            job = self.org.discover(scope, e)
+            self.org.update(job['id'], state='planned', plan='{"steps":[]}', message='CD2 暂不能确认光鸭目录身份 · 目录')
+        await self.execute('manual')
+        await self.execute('directory')
+        rows = self.store.rows("SELECT cursor,retry_count,retry_at,plan FROM organizer_files WHERE state='planned'")
+        self.assertEqual(len(rows), 11)
+        self.assertTrue(all(r['cursor'] == 0 and r['retry_count'] == 1 and r['retry_at'] > time.time()
+                            and r['plan'] == '{"steps":[]}' for r in rows))
+        self.drive.move.assert_not_awaited()
+
+    async def test_retry_cooldown_reuses_exact_preview_and_isolates_lookup_failure(self):
+        self.local_scan()
+        self.org.identify_candidate.side_effect = TMDBUnavailable('timeout')
+        stats = await self.execute('manual')
+        self.assertEqual(stats['index']['preview_failed'], 1)
+        self.org.identify_candidate.side_effect = None
+        self.cloud._call_url.reset_mock()
+        second = await self.execute('manual')
+        self.assertEqual(second['index']['cooling_directories'], 1)
+        self.assertFalse(any(c.args[1]['parentId'] == self.hidden.id for c in self.cloud._call_url.await_args_list))
+        await self.execute('directory')
+        for attempt in (2, 3):
+            self.store.execute('UPDATE organizer_directory_rechecks SET retry_at=1 WHERE path=?', (self.hidden.path,))
+            stats = await self.execute('directory')
+            saved = self.store.rows('SELECT * FROM organizer_directory_rechecks WHERE path=?', (self.hidden.path,))[0]
+            self.assertEqual(saved['attempts'], attempt)
+            self.assertAlmostEqual(saved['retry_at']-time.time(), 900 * 2 ** (attempt-1), delta=5)
+        self.assertEqual(stats['index']['preview_reused'], 1)
+        self.assertEqual(self.org.identify_candidate.await_count, 3)
+        self.drive.move.assert_not_awaited()
+
+    async def test_directory_rebind_rejects_new_id_and_mismatched_file_hash(self):
+        self.local_scan()
+        await self.execute('manual')
+        self.pages[self.hidden.id][0]['fileId'] = '999'
+        await self.execute('directory')
+        self.assertEqual(self.store.rows('SELECT attempts FROM organizer_directory_rechecks WHERE path=?',
+                                         (self.child.path,))[0]['attempts'], 1)
+        self.folders[self.hidden.path] = self.hidden
+        self.cd2[self.hidden.path] = [replace(self.movie, optical_hash=(3, 'b'*40))]
+        self.store.execute('UPDATE organizer_directory_rechecks SET retry_at=1 WHERE path=?', (self.hidden.path,))
+        await self.execute('directory')
+        self.assertFalse(self.store.rows('SELECT * FROM organizer_files'))
+        self.drive.move.assert_not_awaited()
 
     async def test_hidden_source_replay_defers_siblings_without_repeating_native_pages(self):
         await self.reader.children(ROOT.path)

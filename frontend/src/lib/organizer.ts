@@ -26,6 +26,14 @@ export interface OrganizerLive {
       index_directories?: number
       index_reused?: number
       index_incomplete?: number
+      ready?: number
+      identity_pending?: number
+      previewed?: number
+      preview_reused?: number
+      preview_failed?: number
+      deferred_directories?: number
+      cooling_directories?: number
+      queued_children?: number
       local_series?: number
       local_deferred?: number
       local_replanned?: number

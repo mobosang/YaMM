@@ -112,6 +112,18 @@ function RunStats({ data }: { data: Plan }) {
             <dd className="mt-1 text-xl font-semibold tabular-nums">{value}</dd>
           </div>)}
       </dl>
+      <p className="text-xs tabular-nums text-muted-foreground">
+        本轮进入执行队列 {index.ready ?? 0} 个 · 等待 CD2 身份核验 {index.identity_pending ?? 0} 个
+        {" · "}只读预整理 {(index.previewed ?? 0) + (index.preview_reused ?? 0)} 个
+        {!!index.cooling_directories && <span> · 冷却中跳过 {index.cooling_directories} 个目录</span>}
+      </p>
+      {!!(directories.child || directories.identity || directories.incomplete) && (
+        <p className="text-xs text-amber-700 dark:text-amber-300">
+          方案待扫描子目录 {directories.child ?? 0} 个 · 待核验目录 {directories.identity ?? 0} 个
+          （只读视频 {directories.identity_videos ?? 0} 个）
+          {" · "}清单不完整 {directories.incomplete ?? 0} 个。只读结果不会触发移动或删除。
+        </p>
+      )}
       <details className="space-y-1 text-xs leading-relaxed text-muted-foreground">
         <summary className="cursor-pointer font-medium text-foreground">索引与回写 · 已索引 {index.index_directories ?? 0} 个目录 · 归档批移 {t.move_batches} 批</summary>
         <p>本轮索引 {index.indexed_entries ?? 0} 个条目 · 复用 {index.index_reused ?? 0} 个目录 · 同剧聚合 {index.local_series ?? 0} 组</p>

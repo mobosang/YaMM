@@ -53,6 +53,7 @@ class OrganizerDirectories:
         self.binding = guard.key(drive, source.path)[:2]
         self.roots = {e.path: e for e in (source, archive)}
         self.expected = dict(run.cursor.pending_directory_ids) if run.cursor else {}
+        self.recheck_paths = set()
         self.note = note
         self.reported = set()
         self.branches = {}  # path -> direct children, only for native-backed paths
@@ -147,6 +148,7 @@ class OrganizerDirectories:
             raise IncompleteDirectory(f'写入前 CD2 无法独立核实目录 · {folder.path}')
         if items is None:
             items = await self.native(folder)
+        self.branches[folder.path] = {e.path: e for e in items if e.directory}
         self.unconfirmed_sources.add(folder.path)
         self.counts['index_only'] += 1
         raise NativeOnlyDirectory(folder, items)
@@ -172,7 +174,7 @@ class OrganizerDirectories:
         self.check(path)
         key = (*self.binding, path)
         before = self.guard.baseline(key)
-        if not (hint and hint.read_only) and not self.guard.suspicious(before, count):
+        if path not in self.recheck_paths and not (hint and hint.read_only) and not self.guard.suspicious(before, count):
             self.guard.remember(key, before, count)
             return entries
         if count != len(entries):
