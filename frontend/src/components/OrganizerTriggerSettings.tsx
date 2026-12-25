@@ -14,7 +14,7 @@ export const triggerDefaults = {
 
 type TriggerForm = {
   [K in keyof typeof triggerDefaults]: (typeof triggerDefaults)[K] extends boolean ? boolean : number | string
-}
+} & { guangya_native?: boolean }
 
 const switches = [
   ["transfer_trigger", "YaMM 转存成功触发", "收到成功回执后，核对转存到源目录的资源。"],
@@ -60,11 +60,11 @@ export function OrganizerTriggerSettings({ form, update }: {
     )
   }
 
-  const incremental = form.transfer_trigger || form.push_trigger || form.poll_trigger
+  const incremental = form.transfer_trigger || (!form.guangya_native && form.push_trigger) || form.poll_trigger
   return (
     <section className="space-y-3 rounded-lg border p-3">
       <h3 className="text-sm font-semibold">整理触发方式</h3>
-      {switches.map(([key, label, description]) => (
+      {switches.filter(([key]) => !form.guangya_native || key !== "push_trigger").map(([key, label, description]) => (
         <div key={key} className="space-y-2">
           <div className="flex items-start justify-between gap-3">
             <div className="space-y-1">

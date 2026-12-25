@@ -9,7 +9,7 @@ import time
 import uuid
 from weakref import WeakValueDictionary
 from collections import Counter, defaultdict, deque
-from contextlib import aclosing, asynccontextmanager, nullcontext, suppress
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, field, replace
 from itertools import batched, chain, islice
 from posixpath import basename, dirname, splitext
@@ -27,7 +27,8 @@ from .cd2 import (
 from .cleanup import cleanup_file_paths
 from .cloud import TaskFailed
 from .guangya_directory import DirectoryGuard, HOLD_SECONDS
-from .organizer_directories import OrganizerDirectories, archive_planning
+from .organizer_directories import OrganizerDirectories, RootHints, archive_planning
+from .organizer_guangya import NativeDrive, NativePlanReads, account_key, execute_archive, retirement
 from .organizer_recovery import recover_granted
 from .om_cache import fingerprint_sha1, identity_key
 from .organizer_schedule import DirectoryPrefix, MAX_INFLIGHT, WriteGate, conflicts, recycle_hint, resource_keys
@@ -157,6 +158,7 @@ class OrganizerSettings(OrganizerRecognition, TriggerSettings):
     enabled: bool = Field(default=False, strict=True)
     mode: Literal['builtin', 'mp_wash', 'external'] = Field(default='builtin')
     organizer_strategy: Literal['pipeline', 'local_index'] = 'pipeline'
+    guangya_native: bool = Field(default=False, strict=True)
     cd2_url: str = Field(default='', max_length=2048)
     cd2_token: str | None = Field(default=None, max_length=8192)
     source: str = Field(default='', max_length=4096)
@@ -186,6 +188,9 @@ def checkpoint_settings(config):
     # Preserve the six-field signature of existing pipeline checkpoints.
     if config.get('organizer_strategy') == 'local_index':
         settings.append('local_index')
+    if config.get('guangya_native'):
+        settings[0] = NativeDrive.address
+        settings.extend(('guangya_native', config.get('native_account')))
     return settings
 
 
@@ -426,6 +431,7 @@ class ScanRun:
     history_skipped: int = 0
     index_counts: Counter = field(default_factory=Counter)
     archive_holds: dict = field(default_factory=dict, repr=False)
+    root_hints: RootHints = field(default_factory=RootHints, repr=False)
     turns: TransferTurns | None = field(default=None, repr=False)
     continuing: bool = False
     history_seconds: float = 0
@@ -713,7 +719,7 @@ async def confirm_indexed_folder(drive, entry):
 
 @dataclass(frozen=True)
 class ScanContext:
-    read_drive: CD2
+    read_drive: CD2 | NativeDrive
     write_drive: CachedDrive
     source: Entry
     lookup: TMDB | None
@@ -755,7 +761,8 @@ def retry_wash_review(reason):
 
 
 def organizer_scope(config, source, profile_id):
-    identity = [config['cd2_url'], source.path, source.id, source.account]
+    identity = [NativeDrive.address if config.get('guangya_native') else config['cd2_url'],
+                source.path, source.id, source.account]
     if profile_id != 1:
         identity.append(profile_id)
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
@@ -1405,8 +1412,18 @@ class Organizer:
             raise ValueError('未知的整理策略')
         if mode == 'external' and config['organizer_strategy'] == 'local_index':
             raise ValueError('外部整理由 MoviePilot 调度，无法使用大包本地索引模式')
+        if config.get('guangya_native'):
+            if mode != 'builtin' or any(not self.native_recycle(p) for p in (source, archive) if p or config['enabled']):
+                raise ValueError('光鸭原生整理仅支持内置模式，源和归档目录均须位于光鸭挂载下')
+            if config['enabled'] and (not config.get('native_account') or
+                    config['native_account'] != account_key(self.store.get('cloud_cache_owner', ''))):
+                raise ValueError('光鸭账号未登录或已变化，请核对原方案绑定的账号')
+            config['push_trigger'] = False
         if config['enabled']:
-            if mode == 'external':
+            if config.get('guangya_native'):
+                if not config['tmdb_token']:
+                    raise ValueError('启用前请填写 TMDB 凭据')
+            elif mode == 'external':
                 if any(not config[k] for k in ('archive', 'cd2_url', 'cd2_token')):
                     raise ValueError('外部整理模式启用前请填写归档目录和 CD2 凭据')
             elif mode == 'mp_wash':
@@ -1423,6 +1440,11 @@ class Organizer:
 
     def checked_config(self, current, values, profile_id=None):
         config = {**current, **{k: v for k, v in values.items() if k in current and v is not None}}
+        if config['guangya_native']:
+            binding = current.get('native_account') if current.get('guangya_native') else None
+            config['native_account'] = binding or account_key(self.store.get('cloud_cache_owner', ''))
+        else:
+            config.pop('native_account', None)
         config.update(self.recognition_update(current, values))
         address = cd2_address(config['cd2_url']) if config['cd2_url'].strip() else ''
         if address != current['cd2_url'] and not values.get('cd2_token'):
@@ -1431,7 +1453,8 @@ class Organizer:
         if config['enabled'] and config['source']:
             for profile in self.store.rows('SELECT * FROM organizer_profiles WHERE id!=?', (profile_id or 0,)):
                 other = self.profile_config(profile)
-                if (other['enabled'] and other['source'] and config['cd2_url'] == other['cd2_url']
+                if (other['enabled'] and other['source']
+                        and (config['guangya_native'] or other['guangya_native'] or config['cd2_url'] == other['cd2_url'])
                         and overlaps(config['source'], other['source'])):
                     raise ValueError(f'待整理目录与已启用的「{profile["name"]}」重叠')
         return config
@@ -1536,6 +1559,7 @@ class Organizer:
             current = {**self.profile_config(profile), **current_recognition}
             config = self.checked_config(current, values, profile_id)
             if (config['organizer_strategy'] != current['organizer_strategy']
+                    or config['guangya_native'] != current['guangya_native']
                     or (current['organizer_strategy'] == 'local_index' and config['mode'] != current['mode'])):
                 self.check_strategy_switch(profile_id)
                 self.store.db.execute("""UPDATE organizer_files SET depends_on_id=NULL,plan_generation=NULL
@@ -1556,10 +1580,10 @@ class Organizer:
                 next_retirement = next_retirement_cleanup(time.time(), config['retired_cleanup_time'])
             recognition = {k: config[k] for k in RECOGNITION_KEYS}
             recognition_changed = updates_recognition and recognition != current_recognition
-            profile_changed = any(config[k] != current[k] for k in config
+            profile_changed = any(config[k] != current.get(k) for k in config
                                   if k not in RECOGNITION_KEYS and k not in TriggerSettings.model_fields
                                   and k not in ('stable_seconds', 'cd2_request_qps'))
-            if any(config[k] != current[k] for k in ('source', 'cd2_url', 'mode')):
+            if any(config[k] != current[k] for k in ('source', 'cd2_url', 'mode', 'guangya_native')):
                 self.store.db.execute("""UPDATE organizer_runs SET state='stopped',finished=?,message='方案已变更，取消旧路径的增量整理'
                     WHERE profile_id=? AND state='queued' AND id IN (SELECT run_id FROM organizer_batches)""",
                     (time.time(), profile_id))
@@ -1594,7 +1618,7 @@ class Organizer:
             config = self.profile_config(item)
             del item['settings']
             item.update({key: config[key] for key in ('source', 'archive', 'enabled', 'minutes', 'full_scan',
-                                                     'retired_cleanup', 'mode', 'organizer_strategy')})
+                                                     'retired_cleanup', 'mode', 'organizer_strategy', 'guangya_native')})
             item.update(self.triggers.summary(item['id'], config))
             item['trigger_label'] = TRIGGER_LABELS.get(item['last_trigger'], '')
         return profiles
@@ -1643,7 +1667,7 @@ class Organizer:
             profile_id = profiles[0]['id']
         recognition, version = self.recognition_snapshot()
         config = {**self.profile_config(self.profile(profile_id)), **recognition}
-        public = {k: v for k, v in config.items() if k not in SECRET_KEYS and k != 'tmdb_credentials'}
+        public = {k: v for k, v in config.items() if k not in SECRET_KEYS and k not in ('tmdb_credentials', 'native_account')}
         for key in SECRET_KEYS:
             public[key + '_set'] = bool(config.get(key))
         public.update(self.public_recognition(recognition, version))
@@ -1888,12 +1912,15 @@ class Organizer:
         state, plan, destination = 'waiting', '', ''
         message = '已加入重新入库队列'
         if action == 'remove':
+            if config.get('guangya_native') and row['scope'] != scope:
+                raise ValueError('原记录与当前光鸭账号或目录不符，请先重新核对')
             state = 'planned'
             destination = self.retirement_target(config, path)
             native = self.native_recycle(path)
             move = {'source': path, 'destination': destination}
             message = '已加入光鸭原生回收队列' if native else '已加入移入淘汰目录队列'
             plan = json.dumps({'destination': destination, 'manual_remove': True, 'message': '人工移入光鸭原生回收站' if native else '人工移入淘汰目录',
+                               **({'native_retirement': drive.policy['seal']} if config.get('guangya_native') else {}),
                                'settings': {k: config[k] for k in PLAN_SETTINGS}, 'retired': [move],
                                'steps': [{**move, 'mode': 'recycle' if native else 'move', 'entry': asdict(entry), 'retire': True}]},
                               ensure_ascii=False)
@@ -2017,6 +2044,8 @@ class Organizer:
                     and (not row['modified'] or entry.modified == row['modified'])
                 )
                 if exists:
+                    if config.get('guangya_native') and row['scope'] != scope:
+                        continue
                     try:
                         self.review_file(row['id'], profile_id, row['updated'])
                     except ValueError:
@@ -2028,6 +2057,7 @@ class Organizer:
                     move = {'source': path, 'destination': destination}
                     plan = json.dumps({
                         'destination': destination, 'manual_remove': True,
+                        **({'native_retirement': drive.policy['seal']} if config.get('guangya_native') else {}),
                         'message': '人工批量移入光鸭原生回收站' if native else '人工批量移入淘汰目录',
                         'settings': {k: config[k] for k in PLAN_SETTINGS}, 'retired': [move],
                         'steps': [{**move, 'mode': 'recycle' if native else 'move', 'entry': asdict(entry), 'retire': True}],
@@ -2271,7 +2301,8 @@ class Organizer:
             state, message = 'queued', WAITING_CLOUD
         except IncompleteDirectory as error:
             directory_retry = True
-            state, message = 'interrupted', f'CD2 目录保护 · {error}，已保存断点，{HOLD_SECONDS // 60} 分钟后复查'
+            provider = '光鸭原生' if self.config(run.profile_id).get('guangya_native') else 'CD2'
+            state, message = 'interrupted', f'{provider} 目录保护 · {error}，已保存断点，{HOLD_SECONDS // 60} 分钟后复查'
         except TMDBUnavailable as error:
             attempts = len(TMDB.ORGANIZER_RETRY_DELAYS) + 1
             state, message = 'paused', f'{error}，连续 {attempts} 次失败，已暂停并保存断点'
@@ -2437,7 +2468,11 @@ class Organizer:
 
     @asynccontextmanager
     async def scan_drive(self, config, run, *, request_rate=None):
-        async with self.drive(config['cd2_url'], config['cd2_token']) as raw_drive:
+        async with AsyncExitStack() as stack:
+            if config.get('guangya_native'):
+                raw_drive = await NativeDrive.open(self.directory_guard, config, run)
+            else:
+                raw_drive = await stack.enter_async_context(self.drive(config['cd2_url'], config['cd2_token']))
             before = getattr(raw_drive, 'directory_bytes', 0)
             rate = request_rate or CD2RequestRate(config['cd2_request_qps'])
             if run:
@@ -2482,6 +2517,8 @@ class Organizer:
             self.save_checkpoint(run, False, time.time())
         self.note(run, '全量整理已保存断点，优先处理转存')
         run.index_counts['transfer_turns'] += 1
+        if turns.job:
+            run.root_hints.clear()
         await turns.transfer()
         run.check()
         if not turns.enabled():
@@ -2493,7 +2530,7 @@ class Organizer:
                         scan_identity=run.scan_identity, resume_config=run.resume_config,
                         recovery_ids=run.recovery_ids, continuing=True,
                         progress=run.progress, results=run.results, recent=run.recent,
-                        index_counts=run.index_counts, archive_holds=run.archive_holds)
+                        index_counts=run.index_counts, archive_holds=run.archive_holds, root_hints=run.root_hints)
         self.note(run, f'转存插队 · 定向核对 {len(batch)} 条路径')
         try:
             await self._scan_once(False, run.profile_id, child, None, True)
@@ -2529,6 +2566,8 @@ class Organizer:
         if mode == 'external':
             raise ValueError('当前方案为 MoviePilot V3 外部整理模式，由 MoviePilot 执行整理')
         required = ('cd2_url', 'cd2_token', 'source', 'archive') if mode == 'mp_wash' else ('cd2_url', 'cd2_token', 'source', 'archive', 'tmdb_token')
+        if config['guangya_native']:
+            required = ('source', 'archive', 'tmdb_token')
         if not all(config[k] for k in required):
             raise ValueError('请先保存 CD2 和整理目录配置' if mode == 'mp_wash' else '请先保存 CD2、TMDB 和整理目录配置')
         if not preview and not config['enabled']:
@@ -2551,12 +2590,13 @@ class Organizer:
         async with self.scan_drive(config, meter, request_rate=self.request_rate(profile_id, config)) as read_drive:
             # Keep archive snapshots on the writer side when directory reads overlap a move.
             drive = CachedDrive(read_drive)
+            provider = '光鸭原生' if config['guangya_native'] else 'CD2'
             if run:
-                run.set_stage('scanning', f'正在核对 CD2 源目录：{config["source"]}')
+                run.set_stage('scanning', f'正在核对 {provider} 源目录：{config["source"]}')
             source_check = self.require_folder(drive, config['source'], preview)
             source = await (run.wait_interruptible(source_check) if run else source_check)
             if run:
-                run.set_stage('scanning', f'正在核对 CD2 归档目录：{config["archive"]}')
+                run.set_stage('scanning', f'正在核对 {provider} 归档目录：{config["archive"]}')
             archive_check = self.require_folder(drive, config['archive'], preview)
             archive = await (run.wait_interruptible(archive_check) if run else archive_check)
             if source.account and archive.account and source.account != archive.account:
@@ -2569,22 +2609,26 @@ class Organizer:
                 if run.scan_identity is not None and run.scan_identity != scan_identity:
                     raise CheckpointChanged('源目录或归档目录身份已变化，请使用全新整理')
                 run.scan_identity = scan_identity
-                if (isinstance(read_drive, CD2) and self.directory_guard.cloud
+                if isinstance(read_drive, NativeDrive):
+                    drive.directories = read_drive
+                elif (isinstance(read_drive, CD2) and self.directory_guard.cloud
                         and source.account and archive.account == source.account
                         and read_drive.uses_guangya(source.path) and read_drive.uses_guangya(archive.path)
                         and self.store.get('cloud_cache_owner', '')):
                     drive.directories = OrganizerDirectories(
                         read_drive, self.directory_guard, source, archive, run, lambda msg: self.note(run, msg))
-                    if (not run.turns and run.batch is None and not only_paths and run is self.active_run
-                            and config['organizer_strategy'] == 'local_index' and config['transfer_trigger']):
-                        run.turns = TransferTurns(self, run, config)
+                if (drive.directories and not run.turns and run.batch is None and not only_paths
+                        and run is self.active_run and config['organizer_strategy'] == 'local_index'
+                        and config['transfer_trigger']):
+                    run.turns = TransferTurns(self, run, config)
                 if ((run.resumed or run.continuing) and (run.pending_entries or run.cursor)
                         and isinstance(read_drive, CD2) and read_drive.uses_guangya(source.path)):
                     # Prime protection before replaying old paths. A missing
                     # branch of a partial root must stay in the checkpoint.
                     try:
                         reader = drive.directories or read_drive
-                        await run.wait_interruptible(reader.children(source.path, refresh=True))
+                        if not (run.continuing and drive.directories and drive.directories.restore_root()):
+                            await run.wait_interruptible(reader.children(source.path, refresh=True))
                     except IncompleteDirectory as error:
                         self.note(run, str(error), 'warning')
                 progress = json.dumps(meter.local_progress()) if config['organizer_strategy'] == 'local_index' else ''
@@ -2732,7 +2776,8 @@ class Organizer:
             self.http, config, rules, store=self.store, profile_id=profile_id, run_id=state.id,
             preview=True, pool=self.tmdb_pool, cached_duration=self.cached_duration,
         ) if isolate and lookup else None
-        protected = await recover_granted(self, context) if run and run.resumed and not run.continuing else set()
+        protected = (await recover_granted(self, context) if run and run.resumed and not run.continuing
+                     and not config.get('guangya_native') else set())
         checks = asyncio.Queue(DISCOVERY_QUEUE_SIZE)
         def season_key(move):
             item = move.identified
@@ -2750,7 +2795,8 @@ class Organizer:
                       if isinstance(read_drive, CD2) and read_drive.uses_guangya(source.path, config['archive']) else None)
         pending = state.pending_entries
         empty_folders = state.pending_empty_folders
-        native_empty_folders = self.native_recycle(source.path)
+        native_empty_folders = self.native_recycle(source.path) and not config.get('guangya_native')
+        clear_empty = not config.get('guangya_native') and (config['retired'] or native_empty_folders)
         empty_ready = asyncio.Event()
         failures = []
         replay = list(pending.values())
@@ -2759,6 +2805,9 @@ class Organizer:
             AND state IN ('planned','moving','uncertain') ORDER BY id""", (scope,)) if not only_paths or state.resumed else []
         now = time.time()
         recovery = []
+        # Never-sent plans with a previous directory failure have no receipt
+        # to reconcile. Keep them out of the ordered checker and writer queues.
+        maintenance = deque()
         damaged = 0
         for row in unfinished:
             # An untouched, previously blocked plan has no outstanding RPC.
@@ -2783,6 +2832,11 @@ class Organizer:
                     state.results[row['id']] = 'uncertain'
                     continue
                 held = plan.get('receipt_hold')
+                if (isolate and row['state'] == 'planned' and not row['cursor'] and row['retry_count']
+                        and not row['review_action'] and not plan.get('batch_move') and not held):
+                    maintenance.append(row)
+                    state.results[row['id']] = 'planned'
+                    continue
             else:
                 held = (row['state'] == 'uncertain' and row['retry_at'] <= now
                         and row['plan'] and json.loads(row['plan']).get('receipt_hold'))
@@ -2896,6 +2950,11 @@ class Organizer:
                 if backlog:
                     state.backlog_queued += 1
                 fresh = observation.fresh or (state.batch is not None and not state.resumed)
+                if (isinstance(read_drive, NativeDrive) and not config['stable_seconds']
+                        and not (state.resumed or state.continuing or backlog)):
+                    # The provider has no CD2 listing cache. Pre-write proof
+                    # still rereads the live member and its complete directory.
+                    fresh = True
                 await put_check(CheckInput(entry, fresh, dirname(entry.path) == saved_directory), walking=not backlog)
 
         def enqueue_empty_folder(folder, folder_id):
@@ -3003,7 +3062,7 @@ class Organizer:
                 walker = (self.walk_targeted(source_reads, source, only_paths, state, failures=directory_failures, observed=True)
                           if only_paths else self.walk(source_reads, source, state, concurrency=config['scan_concurrency'],
                                                        before_listing=wait_for_discovery_capacity, index=index,
-                                                       on_empty=enqueue_empty_folder if config['retired'] or native_empty_folders else None))
+                                                       on_empty=enqueue_empty_folder if clear_empty else None))
                 async with aclosing(walker):
                     async for entry, observation in walker:
                         await enqueue(entry, observation)
@@ -3034,7 +3093,8 @@ class Organizer:
                 missing_roots = set()
                 roots = {self._source_top_folder(source.path, directory) for directory in by_parent}
                 roots.discard(None)
-                if roots and len(by_parent) >= 2:
+                known = drive.directories.branches.get(source.path, {}) if drive.directories else {}
+                if roots and len(by_parent) >= 2 and not roots.issubset(known):
                     try:
                         with cd2_read_lane('status'):
                             listing = await state.wait_interruptible(discovery.children(source.path, refresh=True))
@@ -3476,7 +3536,7 @@ class Organizer:
                     state.check()
                     moves.changed.clear()
                     if (state.turns and not urgent and not removals and not failures
-                            and not (checker.done() and moves.pending() == (None,))
+                            and (maintenance or not (checker.done() and moves.pending() == (None,)))
                             and state.turns.due()):
                         # Do not interrupt any reservation, write, or receipt. Only
                         # speculative reads/checks can be cancelled. Unpublished and
@@ -3534,6 +3594,11 @@ class Organizer:
                     normal_turn = False
                     if move is None or len(active) >= job_limit:
                         if not active and moves.pending() == (None,):
+                            if maintenance:
+                                row = maintenance.popleft()
+                                with cd2_read_lane('status', borrow_idle=True):
+                                    await self.retry_idle_plan(context, row)
+                                continue
                             moves.get_nowait()
                             moves.task_done()
                             return
@@ -3571,7 +3636,7 @@ class Organizer:
             checker = asyncio.create_task(check_files())
             writer = asyncio.create_task(move_files())
         tasks = [producer, checker, writer]
-        if (config['retired'] or native_empty_folders) and (not only_paths or empty_folders):
+        if clear_empty and (not only_paths or empty_folders):
             tasks.append(asyncio.create_task(recycle_empty_folders()))
         async def monitor_checks():
             # Writer progress must not conceal a stalled recognition queue.
@@ -3602,6 +3667,7 @@ class Organizer:
         state.check()
         if run and drive.directories and drive.directories.counts:
             stats = drive.directories.counts
+            state.index_counts['root_hint_hits'] += stats['root_hint_hits']
             if stats['archive_blocks'] or stats['archive_hits']:
                 state.index_counts.update({key: stats[key] for key in ('archive_hits', 'archive_blocks')})
                 self.note(run, f'归档目录保护 · {stats["archive_blocks"]} 次核验失败，'
@@ -3632,7 +3698,7 @@ class Organizer:
             with cd2_read_lane('status', borrow_idle=True):
                 await self.backfill_ai_timeouts(context)
             state.ai_timeouts.clear()
-        if (config.get('processed_dir') or native_empty_folders) and state.touched_folders:
+        if not config.get('guangya_native') and (config.get('processed_dir') or native_empty_folders) and state.touched_folders:
             if run:
                 run.set_stage('cleanup', f'正在检查 {len(state.touched_folders)} 个残留源目录')
             await self.cleanup_residual_folders(
@@ -3663,6 +3729,36 @@ class Organizer:
                     WHERE id=? AND scope=? AND state='waiting' AND updated=? AND retry_at<=?""",
                     (now + delay, now, row['id'], scope, row['updated'], now))
 
+    async def retry_idle_plan(self, context, row):
+        run = context.run
+        if not self.store.rows("""SELECT 1 FROM organizer_files WHERE id=? AND scope=? AND state='planned'
+                AND cursor=0 AND review_action='' AND plan=? AND updated=? AND retry_at<=?""",
+                (row['id'], context.scope, row['plan'], row['updated'], time.time())):
+            return
+        run.set_stage('resuming', '空闲复核未提交计划', basename(row['source']))
+        run.index_counts['idle_plan_checks'] += 1
+        # A negative stat on the exact blocked ancestor saves an entire
+        # category walk. A positive answer still goes through all of apply().
+        prefix = 'CD2 暂不能确认光鸭目录身份 · '
+        folder = row['message'].removeprefix(prefix)
+        if (row['message'].startswith(prefix) and folder.startswith(context.config['archive'] + '/')
+                and row['destination'].startswith(folder + '/') and isinstance(context.read_drive, CD2)):
+            try:
+                reader = context.write_drive.directories
+                reader.check(folder)
+                current = await run.wait_interruptible(context.read_drive.stat(folder))
+                reader.check(folder)
+                if not current or not current.directory or current.read_only:
+                    raise IncompleteDirectory(row['message'])
+            except DriveError:
+                with self.store.db:
+                    self.defer_recheck(row, 'planned', time.time())
+                run.index_counts['idle_plan_blocked'] += 1
+                return
+        outcome = await self.apply(context.write_drive, row, context.config, run, lookup=context.lookup)
+        self.log_result(run, row['id'])
+        self.note_touched_folder(run, context.config, row['source'], outcome.may_be_empty)
+
     def defer_recheck(self, row, expected_state, now):
         # Only defer the same unresolved step. A later move needs its own first reconciliation.
         delay = retry_delay(row['retry_count'])
@@ -3686,6 +3782,8 @@ class Organizer:
                 self.note(run, f'定向复查目录刷新失败：{directory} · {reason}', 'warning')
 
     def note_touched_folder(self, state, config, path, may_be_empty):
+        if config.get('guangya_native'):
+            return
         if not config['processed_dir'] and not self.native_recycle(path):
             return
         folder = dirname(path)
@@ -3772,20 +3870,26 @@ class Organizer:
             state.check()
             if not self.config(state.profile_id)['enabled']:
                 raise ScanStopped
+            if config.get('guangya_native'):
+                await drive._inner.bind_plan(plan)
+                state.check()
             payload = json.dumps(plan, ensure_ascii=False)
             # A queued sibling may have changed while the previous batch was
             # being verified. Never overwrite a newer review or submitted plan.
             with self.store.db as db:
                 changed = db.execute("""UPDATE organizer_files SET state='planned',message=?,destination=?,plan=?,
+                    review_action=CASE WHEN ? AND review_action='reprocess' THEN '' ELSE review_action END,
                     retry_at=0,retry_count=0,updated=? WHERE id=? AND state='waiting' AND cursor=0
                     AND scope=? AND source=? AND file_id=? AND size=? AND modified=? AND review_action=?""",
-                    (plan['message'], plan['destination'], payload, time.time(), jid, scope,
+                    (plan['message'], plan['destination'], payload, 'native_archive' in plan, time.time(), jid, scope,
                      entry.path, *entry.fingerprint, record['review_action']))
                 if not changed.rowcount:
                     return None
             if run and plan.get('skipped_recognition'):
                 run.duplicate_skipped += 1
             self.note_identification(run, entry, plan)
+            if config.get('guangya_native'):
+                return self.store.rows('SELECT * FROM organizer_files WHERE id=?', (jid,))[0]
             return {**record, 'state': 'planned', 'plan': payload}
 
         try:
@@ -3903,11 +4007,13 @@ class Organizer:
                     refs = ', '.join(f'#{rid}' for rid in ev['records'][:6])
                     eps = '-'.join(f'E{ep:02d}' for ep in (ev['episodes'][0], ev['episodes'][-1])) if len(ev['episodes']) > 1 else f'E{ev["episodes"][0]:02d}'
                     self.note(run, f'本轮定向补核：复用同批已确认记录 {refs} 的 TMDB {ev["tmdb"]} 核对 S{ev["season"]:02d}{eps} · {entry.path}')
+                if config.get('guangya_native'):
+                    await drive._inner.bind_plan(plan)
                 self.update(record_id, state='planned', message=plan['message'],
-                            destination=plan['destination'], plan=json.dumps(plan, ensure_ascii=False))
-                outcome = await self.apply(
-                    drive, {**record, 'state': 'planned', 'plan': json.dumps(plan)}, config, run, lookup=lookup,
-                )
+                            destination=plan['destination'], plan=json.dumps(plan, ensure_ascii=False),
+                            review_action='' if 'native_archive' in plan else record['review_action'])
+                planned = self.store.rows('SELECT * FROM organizer_files WHERE id=?', (record_id,))[0]
+                outcome = await self.apply(drive, planned, config, run, lookup=lookup)
                 self.log_result(run, record_id)
                 self.note_touched_folder(context.state, config, entry.path, outcome.may_be_empty)
             except TMDBUnavailable:
@@ -4382,7 +4488,9 @@ class Organizer:
         existing = await self.folder(drive, archive, folder_path)
         children = []
         if existing:
-            if fresh_dirs is not None:
+            if isinstance(fresh_dirs, NativePlanReads) and folder_path not in fresh_dirs:
+                children = await fresh_dirs.target(drive, entry, existing)
+            elif fresh_dirs is not None:
                 children = await self.fresh_children(drive, folder_path, fresh_dirs)
             else:
                 children = await drive.children(folder_path)
@@ -4434,7 +4542,7 @@ class Organizer:
         for key in ('memory_hit', 'identity_alias', 'alias_sample', 'om_identity'):
             if media.get(key):
                 plan[key] = media[key]
-        if config['wash']:
+        if config['wash'] or config.get('guangya_native'):
             plan['wash_basis'] = {'folder': folder_path, 'videos': archive_video_key(children)}
         incoming_fp = _trusted_sha1(entry.optical_hash)
         if incoming_fp and fingerprint_sha1(*incoming_fp, entry.size):
@@ -4464,6 +4572,8 @@ class Organizer:
                 move = {'source': entry.path, 'destination': destination}
                 if guard:
                     plan['local_winner'] = guard
+                if config.get('guangya_native'):
+                    plan['native_residents'] = [asdict(resident) for resident in old]
                 return {**plan, 'destination': destination, 'retired': [move],
                         'steps': [{**move, 'mode': 'recycle' if self.native_recycle(entry.path) else 'move', 'entry': plan['incoming'], 'retire': True}],
                         'wash_rejection': plan['wash_rule'],
@@ -4622,6 +4732,21 @@ class Organizer:
                                                year_hint=plan.get('year'), manual_only=True)
         return bool((manual and manual['tmdb_id'] != plan['tmdb'])
                     or self.store.rejected(alias, plan.get('kind'), plan.get('tmdb')))
+
+    def remember_archive(self, plan, config):
+        try:
+            if hit := plan.get('memory_hit'):
+                self.store.touch_name_memory(hit['id'], hit['version'])
+            if sample := plan.get('alias_sample'):
+                incoming = plan['incoming']
+                sha = _trusted_sha1(incoming.get('optical_hash'))
+                # Store an opaque deduplication key only. OM owns the file metadata.
+                evidence = (['sha1', sha[1], incoming['size']] if sha else
+                            ['cd2', config['cd2_url'], incoming['id']])
+                if sha or incoming['id']:
+                    self.store.learn_alias(sample, hashlib.sha256(json.dumps(evidence).encode()).hexdigest())
+        except sqlite3.Error:
+            logger.warning('归档成功，片名记忆保存失败', exc_info=True)
 
     def record_om_archive(self, plan, archive):
         if self.om_cache is None or not archive:
@@ -5092,36 +5217,59 @@ class Organizer:
             run.set_stage('checking_receipt' if unknown else 'applying',
                           f'正在核对光鸭原生回收{"回执" if unknown else "目标"}：{path}', basename(path))
         if not unknown:
-            parent = find_exact(await drive.children(dirname(parent_path), refresh=True), basename(parent_path))
-            parent = await confirm_indexed_folder(drive, parent)
+            native = drive._inner if config.get('guangya_native') else None
+            if native:
+                # The parent can be the inbox itself, whose parent is outside
+                # the authorized tree. children() attests it before listing.
+                parent, _ = await native.parent(path)
+            else:
+                parent = find_exact(await drive.children(dirname(parent_path), refresh=True), basename(parent_path))
+                parent = await confirm_indexed_folder(drive, parent)
             if not parent or not parent.directory or not parent.id or parent.read_only:
                 raise Review('无法核实光鸭父目录')
             identity = step['entry']
-            wanted = await self.recycle_page_hints(batch, plan, identity, parent_path, fresh_dirs)
-            try:
-                files = await clear.native_pages.lookup(clear.cloud, owner, parent.id, wanted)
-            except Exception as error:
-                raise Review('光鸭目录读取失败，未提交回收') from error
-            # Native pages only identify name, ID and size. Refresh CD2 after
-            # the potentially long listing so changed hashes cannot pass.
-            entries = await drive.children(parent_path, refresh=True)
+            if native:
+                entries = await drive.children(parent_path, refresh=True)
+            else:
+                wanted = await self.recycle_page_hints(batch, plan, identity, parent_path, fresh_dirs)
+                try:
+                    files = await clear.native_pages.lookup(clear.cloud, owner, parent.id, wanted)
+                except Exception as error:
+                    raise Review('光鸭目录读取失败，未提交回收') from error
+                # Recheck CD2 after potentially long native pagination.
+                entries = await drive.children(parent_path, refresh=True)
             current = find_exact(entries, basename(path))
             if not self.recyclable_candidate(current, identity, plan):
                 raise Review('待回收视频身份已变化，保留原文件')
-            if plan.get('manual_remove') and current.account != identity.get('account', ''):
+            expected_account = identity.get('account', '')
+            if native:
+                if (expected_account != account_key(owner) or current.path != identity['path']
+                        or current.modified != identity['modified'] or same_trusted_sha1(current, identity) is not True):
+                    raise Review('光鸭回收账号或指纹不符，保留原件')
+            if plan.get('manual_remove') and current.account != expected_account:
                 raise Review('回收源账号已变化，保留原文件')
             if plan.get('auto_clip') and (
                     owner != plan.get('clip_owner')
                     or clip_kind(current, root, self.cached_duration) != plan['auto_clip']):
                 raise Review('非影视片段身份或分类改变，未提交回收')
             targets = [current]
+            retained = []
             if not incoming:
                 replacement = find_exact(entries, basename(plan['replacement']))
                 if (not matches(replacement, plan['incoming']) or replacement.id == current.id
                         or same_trusted_sha1(replacement, plan['incoming']) is False):
                     raise Review('新版本在归档目录中无法核实，旧版本需保留')
+                if native:
+                    if (replacement.path != plan['replacement'] or
+                            same_trusted_sha1(replacement, plan['incoming']) is not True):
+                        raise Review('新版本的完整路径或指纹无法核实，旧版本需保留')
+                    retained.append(replacement)
                 # A subtitle shared with another version must remain available to that version.
                 others = [e.name for e in entries if video(e) and e.id != current.id]
+                if native:
+                    # The winning file can still have its temporary landing
+                    # name until this recycle releases the final name.
+                    others.append(basename(plan['destination']))
                 targets.extend(e for e in entries if is_subtitle(e) and not e.read_only
                                and subtitle_suffix_for_video(current.name, e.name)
                                and not any(subtitle_suffix_for_video(name, e.name) for name in others))
@@ -5130,6 +5278,22 @@ class Organizer:
                     or any(self.store.rows('SELECT 1 FROM directory_clear_claims WHERE file_id=?', (fid,))
                            for fid in ids)):
                 raise Review('光鸭回收目标重复或已有提交记录，请核对原回执')
+            if native:
+                if plan.get('wash_rejection'):
+                    folder = plan['wash_basis']['folder']
+                    residents = await drive.children(folder, refresh=True)
+                    self.verify_duplicate(plan, residents, current)
+                    keep = [plan['duplicate_copy']] if plan.get('duplicate_copy') else plan.get('native_residents')
+                    if not keep:
+                        raise Review('缺少可核对的保留版本，保留原件')
+                    for expected in keep:
+                        resident = find_exact(residents, basename(expected['path']))
+                        if (not matches(resident, expected) or resident.path != expected['path']
+                                or resident.modified != expected['modified'] or self.active_deletion(resident.path)
+                                or same_trusted_sha1(resident, expected) is not True):
+                            raise Review('归档保留版本已变化，保留原件')
+                        retained.append(resident)
+                files = await native.verify_recycle(parent, targets, retained)
             items = []
             for entry in targets + ([] if incoming else [replacement]):
                 item = self.native_video(files, entry)
@@ -5146,6 +5310,8 @@ class Organizer:
                 basis = plan['wash_basis']
                 final = await drive.children(basis['folder'], refresh=True)
                 self.verify_duplicate(plan, final, current)
+                if native and any(find_exact(final, kept.name) != kept for kept in retained):
+                    raise Review('归档保留版本指纹已变化，保留候选视频')
                 if batch:
                     for i, (move, other) in enumerate(batch.members[1:], 1):
                         if other['wash_basis']['folder'] == basis['folder']:
@@ -5165,9 +5331,15 @@ class Organizer:
                     or owner != self.store.get('cloud_cache_owner') or self.active_deletion(path)
                     or not self.current_wash_rule(latest, plan) or self.memory_conflict(plan)):
                 raise Review('整理方案、账号或清理状态已变化，未提交回收')
+            expected_plan = json.dumps(plan, ensure_ascii=False) if native else (record['plan'] if batch else None)
             step.update(clear_id=uuid.uuid4().hex, owner=owner)
 
             def stage_recycle():
+                if native:
+                    native.check(path)
+                    if (not latest.get('guangya_native') or latest.get('native_account') != native.account
+                            or any(self.active_deletion(e.path) for e in targets + retained)):
+                        raise Review('原生回收授权或保留版本状态已变化，未提交回收')
                 if guard := plan.get('local_winner'):
                     verify_generation(self.store.db, guard)
                 if batch and batch.manual_rows and not self.store.rows(
@@ -5179,7 +5351,7 @@ class Organizer:
                     message='等待光鸭原生回收回执',retry_at=0,retry_count=0,updated=?
                     WHERE id=? AND state='planned' AND cursor=? AND (? IS NULL OR plan=?)""",
                     (json.dumps(plan, ensure_ascii=False), time.time(), jid, cursor,
-                     record['plan'] if batch else None, record['plan']))
+                     expected_plan, expected_plan))
                 if not moved.rowcount:
                     raise Review('回收步骤已变化，未提交删除')
                 if batch:
@@ -5274,7 +5446,7 @@ class Organizer:
                 await drive.children(parent_path, refresh=True)
             except DriveError:
                 if run:
-                    self.note(run, f'光鸭已回收，CD2 父目录刷新失败：{parent_path}', 'warning')
+                    self.note(run, f'光鸭已回收，父目录刷新失败：{parent_path}', 'warning')
                 if not incoming:
                     raise
         return True
@@ -5312,7 +5484,7 @@ class Organizer:
             guard = gate.enter(recycle=recycle_hint(batch.first)) if gate else self.operation_lock
             async with (nullcontext(owner) if owner else guard) as acquired:
                 ticket = acquired if gate else None
-                fresh_dirs = {}
+                fresh_dirs = NativePlanReads() if prepare and config.get('guangya_native') else {}
                 # Read the archive for a new decision and its first write under the same lock.
                 if prepare is not None:
                     holds = run.archive_holds if run and config['organizer_strategy'] == 'local_index' else None
@@ -5334,6 +5506,38 @@ class Organizer:
                             (jid, record['cursor'], record['plan'], record['retry_count'])):
                         return ApplyResult()
                 plan = json.loads(record['plan'])
+                if config.get('guangya_native'):
+                    native = drive._inner
+                    if not isinstance(native, NativeDrive) or record['scope'] != organizer_scope(config, native.source, profile_id):
+                        raise IncompleteDirectory('原生整理账号或源目录已发生变化')
+                    if not retirement(plan):
+                        if (prepare is None and record['state'] == 'planned' and not record['cursor']
+                                and plan.get('native_archive') and not plan['native_archive'].get('pending')
+                                and (basis := plan.get('wash_basis'))):
+                            folder = await native.locate(basis['folder'])
+                            entries = await native.children(folder.path, refresh=True) if folder else []
+                            if archive_video_key(entries) != basis['videos']:
+                                self.store.execute("""UPDATE organizer_files SET state='waiting',plan='',destination='',
+                                    message='归档版本已变化，重新规划原生入库',updated=?,retry_at=0,retry_count=0
+                                    WHERE id=? AND state='planned' AND cursor=0 AND plan=? AND updated=?""",
+                                    (time.time(), jid, record['plan'], record['updated']))
+                                return ApplyResult()
+                        context = ScanContext(native, drive, native.source, lookup, None, config,
+                                              record['scope'], run or ScanRun(0, profile_id))
+                        result = dict(record)
+                        await execute_archive(self, context, result, plan, fresh_dirs)
+                        if result['state'] == 'done':
+                            self.remember_archive(plan, config)
+                            if lookup and plan.get('tmdb'):
+                                lookup.record_confirmed_evidence(series_directory(record['source'], config['source']),
+                                    jid, record['source'], plan.get('kind') or 'movie', plan['tmdb'], plan['destination'])
+                        return ApplyResult()
+                    if (plan.get('native_archive') or plan.get('native_recovery')
+                            or plan.get('native_retirement') != native.policy['seal']):
+                        raise IncompleteDirectory('原生淘汰计划与当前账号或目录不符，保留原件')
+                    batch = None
+                elif plan.get('native_archive') or plan.get('native_recovery') or plan.get('native_retirement'):
+                    raise IncompleteDirectory('原生归档回执不可交给 CD2 重发')
                 if (prepare is None and any(s['mode'] == 'recycle' for s in plan['steps'])
                         and not self.store.rows("""SELECT 1 FROM organizer_files
                             WHERE id=? AND cursor=? AND state=? AND plan=?
@@ -5432,7 +5636,14 @@ class Organizer:
                         else:
                             raise Review('旧版移动计划未执行，请核对后重新确认回收')
                         return ApplyResult()
-                    if step['mode'] == 'move' and not unknown:
+                    if config.get('guangya_native'):
+                        if (step['retire'] or step['entry'] != plan['incoming']
+                                or step['entry']['id'] != record['file_id']
+                                or not source.startswith((config['source']+'/', config['archive']+'/'))):
+                            raise Review('原生洗版只能移动或改名已核实的新版本')
+                        if unknown:
+                            await native.check_task(step)
+                    elif step['mode'] == 'move' and not unknown:
                         if step['retire']:
                             await self.require_folder(drive, '/' + config['retired'].split('/')[1], False)
                             await self.folder(drive, '/' + config['retired'].split('/')[1], dirname(destination), create=True, run=run)
@@ -5525,11 +5736,16 @@ class Organizer:
                                     ) from None
                                 if run:
                                     self.note(run, f'光鸭 166 目录回退英文名：{old_res_name} → {en_res_name}')
+                    provider = '光鸭原生' if config.get('guangya_native') else 'CD2'
                     if unknown and run:
-                        run.set_stage('checking_receipt', f'正在核对已提交的 CD2 操作：{destination}', basename(source))
+                        run.set_stage('checking_receipt', f'正在核对已提交的 {provider} 操作：{destination}', basename(source))
                     with cd2_read_lane('receipt' if unknown else 'status', borrow_idle=not unknown):
                         checked_receipt = unknown and record['state'] == 'uncertain'
-                        current, target = await self.applying_entries(drive, step, reused_dirs=fresh_dirs if not unknown else None)
+                        if config.get('guangya_native') and not unknown:
+                            change = await native.prepare_replacement(step, fresh_dirs)
+                            current, target = change.entry, None
+                        else:
+                            current, target = await self.applying_entries(drive, step, reused_dirs=fresh_dirs if not unknown else None)
                     if batch and not record['review_action'] and unsubmitted and not cursor and step['mode'] == 'move' and not step['retire']:
                         group = await self.archive_siblings(batch, plan, fresh_dirs)
                         if group:
@@ -5539,7 +5755,7 @@ class Organizer:
                     if not (matches(target, identity) and current is None and
                             (not plan.get('batch_move') or batch_hash_matches(target, identity, plan.get('indexed_move')))):
                         if unknown:
-                            self.update(jid, state='uncertain', message=f'CD2 操作结果待核对：{destination}')
+                            self.update(jid, state='uncertain', message=f'{provider} 操作结果待核对：{destination}')
                             return ApplyResult()
                         if step['retire'] and target is not None:
                             raise Review('淘汰目录已存在同名文件')
@@ -5581,12 +5797,29 @@ class Organizer:
                             return ApplyResult()
                         action = '移动' if step['mode'] == 'move' else '重命名'
                         if run:
-                            run.set_stage('applying', f'等待提交 CD2 {action}：{destination}', basename(source))
+                            run.set_stage('applying', f'等待提交 {provider} {action}：{destination}', basename(source))
 
                         def record_submission():
                             if run:
                                 run.check()
-                                run.set_stage('applying', f'正在提交 CD2 {action}：{destination}', basename(source))
+                                run.set_stage('applying', f'正在提交 {provider} {action}：{destination}', basename(source))
+                            if config.get('guangya_native'):
+                                native.check()
+                                live = self.config(profile_id)
+                                if (not live['enabled'] or not live.get('guangya_native')
+                                        or live.get('native_account') != native.account
+                                        or any(live[k] != config[k] for k in PLAN_SETTINGS)
+                                        or self.memory_conflict(plan) or not self.current_wash_rule(live, plan)
+                                        or self.active_deletion(source) or self.active_deletion(destination)):
+                                    raise Review('原生洗版授权条件已变化，保留原件')
+                                with self.store.db as db:
+                                    changed = db.execute("""UPDATE organizer_files SET state='moving',updated=?,
+                                        message='等待光鸭原生洗版回执' WHERE id=? AND state='planned' AND cursor=? AND plan=?""",
+                                        (time.time(), jid, cursor, json.dumps(plan, ensure_ascii=False)))
+                                    if changed.rowcount != 1:
+                                        raise ScanStopped
+                                    self.suspend_cleanup(step, transaction=db)
+                                return
                             if step['retire'] and plan.get('local_winner'):
                                 verify_generation(self.store.db, plan['local_winner'])
                             if step['retire'] and (self.memory_conflict(plan)
@@ -5603,7 +5836,14 @@ class Organizer:
                                 self.update(jid, state='moving', message=f'等待 CD2 确认：{destination}')
                             self.suspend_cleanup(step)
 
-                        if step['mode'] == 'move':
+                        if config.get('guangya_native'):
+                            await native.replace_step(step, change, record_submission)
+                            if step.get('native_task'):
+                                self.update(jid, plan=json.dumps(plan, ensure_ascii=False))
+                                await native.check_task(step)
+                            drive._invalidate(dirname(source), dirname(destination), source, destination)
+                            accepted = True
+                        elif step['mode'] == 'move':
                             if ticket and not cursor and simple_move(plan, batch.first.entry, dirname(destination)):
                                 async with gate.sending:
                                     def reserve_single():
@@ -5666,7 +5906,7 @@ class Organizer:
                             # Keep the durable moving cursor. A restart must reconcile, never replay.
                             return ApplyResult(awaiting_rename=True)
                         if run:
-                            run.set_stage('checking_receipt', f'正在核对 CD2 操作结果：{destination}', basename(source))
+                            run.set_stage('checking_receipt', f'正在核对 {provider} 操作结果：{destination}', basename(source))
                         with cd2_read_lane('receipt'):
                             current, target, fresh_dirs = await self.applying_entries_fresh(drive, step)
                         if src_dir in fresh_dirs:
@@ -5677,8 +5917,10 @@ class Organizer:
                                 or (plan.get('indexed_move') and same_trusted_sha1(target, identity) is not True)):
                             if not accepted and matches(current, identity) and target is None:
                                 raise Review(f'CD2 拒绝操作，文件仍位于 {source}')
-                            self.update(jid, state='uncertain', message=f'CD2 操作结果待核对：{destination}')
+                            self.update(jid, state='uncertain', message=f'{provider} 操作结果待核对：{destination}')
                             return ApplyResult()
+                    if config.get('guangya_native'):
+                        await native.verify_file(target, identity)
                     cursor += 1
                     self.update(jid, state='planned', cursor=cursor, destination=plan['destination'],
                                 plan=json.dumps(plan, ensure_ascii=False), message=plan['message'])
@@ -5696,19 +5938,7 @@ class Organizer:
                 lookup.record_confirmed_evidence(sfolder, jid, record['source'], plan.get('kind') or 'movie', plan['tmdb'], plan.get('destination', ''))
             if not incoming_retirement:
                 self.record_om_archive(plan, om_archive)
-                try:
-                    if hit := plan.get('memory_hit'):
-                        self.store.touch_name_memory(hit['id'], hit['version'])
-                    if sample := plan.get('alias_sample'):
-                        incoming = plan['incoming']
-                        sha = _trusted_sha1(incoming.get('optical_hash'))
-                        # Store an opaque deduplication key only. OM owns the file metadata.
-                        evidence = (['sha1', sha[1], incoming['size']] if sha else
-                                    ['cd2', config['cd2_url'], incoming['id']])
-                        if sha or incoming['id']:
-                            self.store.learn_alias(sample, hashlib.sha256(json.dumps(evidence).encode()).hexdigest())
-                except sqlite3.Error:
-                    logger.warning('归档成功，片名记忆保存失败', exc_info=True)
+                self.remember_archive(plan, config)
                 if config.get('retired') and plan.get('retired'):
                     for retired_item in plan['retired']:
                         old_path = retired_item.get('source', '')
@@ -5718,7 +5948,7 @@ class Organizer:
                                 archive_entries=fresh_dirs.pop(dirname(old_path), None),
                                 retired_entries=fresh_dirs.pop(config['retired'], None),
                             )
-                subtitles_added = await self.archive_companion_subtitles(
+                subtitles_added = not config.get('guangya_native') and await self.archive_companion_subtitles(
                     drive, record['source'], plan['destination'], plan, run=run, src_entries=latest_src_entries,
                     dest_entries=fresh_dirs.get(dirname(plan['destination'])) if not plan.get('retired') else None,
                     inventory=subtitles,

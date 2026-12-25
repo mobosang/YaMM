@@ -317,8 +317,11 @@ class StartupBackfill:
                 if (not entry or entry.directory or entry.optical_hash != optical
                         or list(entry.fingerprint) != fingerprint or self.current(item) != plan):
                     raise Changed()
-            await verify()
-            link = await self.turn('获取直链', lambda: drive.download_link(item.path))
+                return entry
+            from .guangya_reader import NativeArchiveReader
+            entry = await verify()
+            link = await self.turn('获取直链', lambda: drive.download_entry(entry)
+                                   if isinstance(drive, NativeArchiveReader) else drive.download_link(item.path))
             req = Probe.request(link, size, HEAD+MAX_INDEX)
             host = urlsplit(req['Url']).hostname or ''
             if not any(host == d or host.endswith('.'+d) for d in ('guangyacdn.com', 'guangyapan.com')):

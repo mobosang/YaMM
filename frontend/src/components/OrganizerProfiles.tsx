@@ -135,6 +135,7 @@ function ProfileCard({ profile, activity, disabled, onChange, lastProfile, onDel
           <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><Workflow className="size-3.5" />整理策略</span>
           <div className="flex flex-wrap items-center justify-between gap-1">
             {organizerStrategies[profile.organizer_strategy ?? "pipeline"]}
+            {profile.guangya_native && " · 光鸭原生"}
             {profile.organizer_strategy === "local_index" && (
               <a className="relative font-medium text-xs text-primary hover:underline" href={`${href}/plan`}>查看计划 →</a>
             )}
@@ -230,6 +231,8 @@ function CreateProfile({ profiles, close }: { profiles: OrganizerProfile[]; clos
   const [name, setName] = React.useState("")
   const [source, setSource] = React.useState("")
   const [strategy, setStrategy] = React.useState<OrganizerStrategy>("pipeline")
+  const [native, setNative] = React.useState(false)
+  const builtin = !source || profiles.find(p => p.id === Number(source))?.mode === "builtin"
   const external = profiles.find(p => p.id === Number(source))?.mode === "external"
   const [saving, setSaving] = React.useState(false)
 
@@ -241,7 +244,7 @@ function CreateProfile({ profiles, close }: { profiles: OrganizerProfile[]; clos
       const result = await api<{ id: number }>("/api/organizer/profiles", {
         method: "POST",
         body: JSON.stringify({ name: name.trim(), copy_from: source ? Number(source) : undefined,
-          organizer_strategy: external ? "pipeline" : strategy }),
+          organizer_strategy: external ? "pipeline" : strategy, guangya_native: builtin && native }),
       })
       window.location.hash = `organizer/${result.id}/settings`
     } catch (error) {
@@ -260,6 +263,7 @@ function CreateProfile({ profiles, close }: { profiles: OrganizerProfile[]; clos
         <label className="flex flex-col gap-1.5">初始配置
           <select className="h-9 rounded-md border border-border bg-background px-2" value={source} onChange={e => {
             setSource(e.target.value)
+            setNative(!!profiles.find(p => p.id === Number(e.target.value))?.guangya_native)
             setStrategy(profiles.find(p => p.id === Number(e.target.value))?.organizer_strategy ?? "pipeline")
           }}>
             <option value="">空白方案</option>
@@ -268,6 +272,10 @@ function CreateProfile({ profiles, close }: { profiles: OrganizerProfile[]; clos
         </label>
         {external ? <p className="text-xs text-muted-foreground">外部整理方案由 MoviePilot 调度。</p>
           : <OrganizerStrategyPicker value={strategy} onChange={setStrategy} />}
+        {builtin && <label className="flex items-center gap-2 text-xs">
+          <input type="checkbox" checked={native} onChange={e => setNative(e.target.checked)} />
+          光鸭原生整理（含洗版和回收，核验失败时保留原件）
+        </label>}
         <div className="flex justify-end gap-2">
           <Button type="button" variant="outline" disabled={saving} onClick={close}>取消</Button>
           <Button type="submit" disabled={saving || !name.trim()}>{saving ? "正在创建…" : "创建并配置"}</Button>

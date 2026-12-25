@@ -355,24 +355,145 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(CloudError):
             await self.cloud.delete_cleanup_folder('owned')
 
-    async def test_shared_pacing_serializes_requests_without_network(self):
-        self.cloud._raw = AsyncMock(return_value={'ok': True})
-        with patch('app.cloud.time', SimpleNamespace(monotonic=lambda: 100)), patch('app.cloud.asyncio.sleep', new_callable=AsyncMock) as sleep:
-            await asyncio.gather(self.cloud.raw('url', {}), self.cloud.raw('url', {}))
-        sleep.assert_awaited_once_with(2)
-        self.assertEqual(self.cloud._raw.await_count, 2)
+    async def test_native_delete_checks_owner_after_waiting_for_the_shared_clock(self):
+        self.store.set('cloud_cache_owner', 'old')
+        self.cloud.token = AsyncMock(return_value='token')
+        self.cloud._raw = AsyncMock()
+        with patch('app.cloud.wait_guangya_send', side_effect=lambda _: self.store.set('cloud_cache_owner', 'new')):
+            with self.assertRaisesRegex(CloudError, '账号已切换'):
+                await self.cloud.delete_cleanup_targets(['16'], expected_owner='old')
+        self.cloud._raw.assert_not_awaited()
+
+    async def test_native_quotas_count_starts_per_endpoint_without_a_post_response_gap(self):
+        clock = 100.75
+        sent = []
+
+        async def advance(seconds):
+            nonlocal clock
+            clock += seconds
+
+        async def send(url, payload, token):
+            sent.append(clock)
+
+        self.cloud._raw = send
+        limits = {API+'/file/get_file_list': 5, API+'/get_task_status': 5, DOWNLOAD_API: 2,
+                  **{API+'/file/'+op: 2 for op in ('get_file_detail', 'create_dir', 'move_file', 'rename')}}
+        with patch('app.cloud.time', SimpleNamespace(monotonic=lambda: clock)), \
+                patch('app.cloud.asyncio.sleep', advance), patch('app.cloud.wait_guangya_send') as gate:
+            for url, limit in limits.items():
+                with self.subTest(url=url):
+                    sent.clear()
+                    start = clock
+                    for i in range(limit+1):
+                        await self.cloud.raw(url, {}, probe=i == 1)
+                        clock += .0625
+                    self.assertEqual(sent, [start+.0625*i for i in range(limit)] + [start+1])
+            start = clock
+            for _ in range(5):
+                await self.cloud.raw(API+'/restore_share', {})
+            self.assertEqual(clock, start)
+            self.assertEqual(gate.await_count, sum(limits.values()) + len(limits) + 5)
+
+    async def test_concurrent_native_starts_share_real_clock_with_cd2(self):
+        from app.cd2 import wait_guangya_send
+        from app.cloud import NATIVE_QPS
+        from scripts.benchmark_organizer_local import rolling_peak
+        starts = []
+
+        async def send(url, payload, token):
+            starts.append((url, time.monotonic()))
+
+        async def other():
+            await wait_guangya_send()
+            starts.append(('other', time.monotonic()))
+
+        self.cloud._raw = send
+        for url, limit in NATIVE_QPS.items():
+            await asyncio.gather(*(self.cloud.raw(url, {}, probe=i % 2 == 1) for i in range(limit + 1)),
+                                 other())
+            times = [t for endpoint, t in starts if endpoint == url]
+            self.assertEqual(len(times), limit + 1)
+            self.assertLessEqual(rolling_peak(times), limit)
+        self.assertLessEqual(rolling_peak([t for _, t in starts]), 5)
+
+    async def test_player_can_overtake_page_already_waiting_on_shared_api_clock(self):
+        from app.cd2 import wait_guangya_send
+        starts = []
+
+        async def send(url, label, token):
+            starts.append((label, sum(job.done() for job in others)))
+
+        self.cloud._raw = send
+        await wait_guangya_send()
+        others = [asyncio.create_task(wait_guangya_send()) for _ in range(3)]
+        page = asyncio.create_task(self.cloud.raw(API+'/file/get_file_list', 'page', probe=True))
+        await asyncio.sleep(0)
+        await self.cloud.raw(DOWNLOAD_API, 'play')
+        await asyncio.gather(*others, page)
+        self.assertEqual([label for label, _ in starts], ['play', 'page'])
+        self.assertLess(starts[0][1], len(others))
+
+    async def test_overtaken_probe_rechecks_signing_window_before_sending(self):
+        sent = []
+
+        async def send(url, label, token):
+            sent.append((label, time.monotonic()))
+
+        self.cloud._raw = send
+        await self.cloud.raw(DOWNLOAD_API, 'first')
+        probe = asyncio.create_task(self.cloud.raw(DOWNLOAD_API, 'probe', probe=True))
+        await asyncio.sleep(0)
+        await self.cloud.raw(DOWNLOAD_API, 'play')
+        await probe
+        self.assertEqual([label for label, _ in sent], ['first', 'play', 'probe'])
+        self.assertGreaterEqual(sent[2][1] - sent[0][1], .999)
+
+    async def test_quota_sleep_and_slow_http_do_not_block_other_urls(self):
+        url = API + '/file/get_file_detail'
+        release, started = asyncio.Event(), asyncio.Event()
+        sent = []
+
+        async def send(url, label, token):
+            sent.append(label)
+            if label == 'slow':
+                started.set()
+                await release.wait()
+
+        self.cloud._raw = send
+        with patch('app.cloud.wait_guangya_send'):
+            slow = asyncio.create_task(self.cloud.raw(url, 'slow'))
+            await asyncio.wait_for(started.wait(), 1)
+            self.assertTrue(self.cloud.busy())
+            await asyncio.wait_for(self.cloud.raw(url, 'second'), .5)
+            pending = asyncio.create_task(self.cloud.raw(url, 'third'))
+            await asyncio.sleep(0)
+            await asyncio.wait_for(self.cloud.raw(DOWNLOAD_API, 'play'), .5)
+            await asyncio.wait_for(self.cloud.raw(API+'/file/get_file_list', 'page'), .5)
+            self.assertEqual(sent, ['slow', 'second', 'play', 'page'])
+            pending.cancel()
+            release.set()
+            await asyncio.gather(slow, pending, return_exceptions=True)
+        self.assertFalse(self.cloud.busy())
+
+    async def test_signing_window_shared_by_probe_player_and_prefetch(self):
+        sent = []
+        async def send(url, label, token):
+            sent.append((label, time.monotonic()))
+        self.cloud._raw = send
+        with patch('app.cloud.wait_guangya_send'):
+            await self.cloud.raw(DOWNLOAD_API, 'pre', prefetch=True)
+            async with self.cloud.request_lock:
+                pending = [asyncio.create_task(self.cloud.raw(DOWNLOAD_API, i, probe=i == 0)) for i in range(4)]
+                await asyncio.sleep(0)
+            await asyncio.wait_for(asyncio.gather(*pending), 4)
+        self.assertEqual([label for label, _ in sent], ['pre', 1, 2, 3, 0])
+        for i in range(2, len(sent)):
+            self.assertGreaterEqual(sent[i][1] - sent[i-2][1], .999)
+        self.assertFalse(self.cloud.busy())
 
     async def test_reselect_at_send_time_and_bound_ordinary_wait(self):
         clock = 100.0
         sent = []
-        timer, release = asyncio.Event(), asyncio.Event()
-        yield_loop = asyncio.sleep
-
-        async def advance(delay):
-            nonlocal clock
-            timer.set()
-            await release.wait()
-            clock += delay
 
         async def send(url, label, token):
             nonlocal clock
@@ -380,33 +501,35 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
             clock += .25
 
         self.cloud._raw = send
-        with patch('app.cloud.time', SimpleNamespace(monotonic=lambda: clock)), patch('app.cloud.asyncio.sleep', advance):
+        with patch('app.cloud.time', SimpleNamespace(monotonic=lambda: clock)), patch('app.cloud.wait_guangya_send'):
             await self.cloud.raw('background', 'first')
-            waiting = [asyncio.create_task(self.cloud.raw('background', 'b1'))]
-            await timer.wait()
-            for url, label in [('background', 'b2'), (DOWNLOAD_API, 'p1'), (DOWNLOAD_API, 'p2'),
-                               (DOWNLOAD_API, 'p3'), (API+'/get_task_status', 'r1'), (API+'/get_task_status', 'r2')]:
-                waiting.append(asyncio.create_task(self.cloud.raw(url, label)))
-            await yield_loop(0)
-            release.set()
+            async with self.cloud.request_lock:
+                waiting = [asyncio.create_task(self.cloud.raw('background', 'b1'))]
+                for url, label in [('background', 'b2'), (DOWNLOAD_API, 'p1'), (DOWNLOAD_API, 'p2'),
+                                   (DOWNLOAD_API, 'p3'), (API+'/get_task_status', 'r1'), (API+'/get_task_status', 'r2')]:
+                    waiting.append(asyncio.create_task(self.cloud.raw(url, label)))
+                await asyncio.sleep(0)
             await asyncio.wait_for(asyncio.gather(*waiting), 2)
         self.assertEqual([k for k, _ in sent], ['first','r1','p1','b1','r2','p2','b2','p3'])
-        self.assertEqual([at for _, at in sent], [100 + 2.25*i for i in range(8)])
+        self.assertEqual([at for _, at in sent], [100 + .25*i for i in range(8)])
 
     async def test_cancel_pacing_and_queued_playback_release_the_next_turn(self):
         timed = asyncio.Event()
         yield_loop = asyncio.sleep
         sleeps = []
+        clock = 100
 
         async def delay(seconds):
+            nonlocal clock
             sleeps.append(seconds)
             if len(sleeps) == 1:
                 timed.set()
                 await asyncio.Event().wait()
+            clock += seconds
 
         self.cloud.next_request_at = 160
         self.cloud._raw = AsyncMock(return_value='ok')
-        with patch('app.cloud.time', SimpleNamespace(monotonic=lambda: 100)), patch('app.cloud.asyncio.sleep', delay):
+        with patch('app.cloud.time', SimpleNamespace(monotonic=lambda: clock)), patch('app.cloud.asyncio.sleep', delay):
             first = asyncio.create_task(self.cloud.raw('background', {}))
             await timed.wait()
             signing = asyncio.create_task(self.cloud.raw(DOWNLOAD_API, {}))

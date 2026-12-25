@@ -81,6 +81,19 @@ def link_ttl(url, now, duration=None):
     return max(0, ttl - min(60, max(2, ttl * .1)))
 
 
+def checked_native_link(data):
+    url = data.get('signedURL') or data.get('signedUrl') or data.get('downloadURL') or data.get('downloadUrl')
+    if not isinstance(url, str) or not url or len(url.encode()) > MAX_MESSAGE_BYTES - 100:
+        raise LinkError('光鸭未返回有效直链')
+    reply = framed(wire.DownloadUrlPathInfo(directUrl=url)) + FRAME.pack(0x80, len(TRAILER)) + TRAILER
+    if not without_advisory_agent(reply)[1]:
+        raise LinkError('光鸭直链不符合 HTTPS CDN 规则')
+    ttl = link_ttl(url, time.time(), data.get('urlDuration'))
+    if not ttl:
+        raise LinkError('光鸭签名已到期')
+    return reply, ttl
+
+
 def direct_url(reply):
     data = data_frame(reply)
     return wire.DownloadUrlPathInfo.FromString(data[0]).directUrl if data else ''
@@ -590,15 +603,7 @@ class PlaybackLinks:
         owner, file_id, _ = identity
         options = {'probe': True} if probe else {}
         data = await self.cloud.download_link(file_id, owner, before_send, prefetch, **options)
-        url = data.get('signedURL') or data.get('signedUrl') or data.get('downloadURL') or data.get('downloadUrl')
-        if not isinstance(url, str) or not url or len(url.encode()) > MAX_MESSAGE_BYTES - 100:
-            raise LinkError('光鸭未返回有效直链')
-        reply = framed(wire.DownloadUrlPathInfo(directUrl=url)) + FRAME.pack(0x80, len(TRAILER)) + TRAILER
-        if not without_advisory_agent(reply)[1]:
-            raise LinkError('光鸭直链不符合 HTTPS CDN 规则')
-        ttl = link_ttl(url, time.time(), data.get('urlDuration'))
-        if not ttl:
-            raise LinkError('光鸭签名已到期')
+        reply, ttl = checked_native_link(data)
         return (200, DIRECT_HEADERS, reply), ttl
 
     async def cd2_fetch(self, upstream, body, headers, *, prefetch=False):

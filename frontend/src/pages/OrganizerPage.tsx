@@ -160,6 +160,7 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
   const [form, setForm] = React.useState<any>({
     enabled: false,
     organizer_strategy: "pipeline",
+    guangya_native: false,
     cd2_url: "",
     cd2_token: "",
     source: "",
@@ -255,6 +256,7 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
             name: org.profile.name,
             enabled: Boolean(s.enabled),
             organizer_strategy: s.organizer_strategy ?? "pipeline",
+            guangya_native: !!s.guangya_native,
             cd2_url: s.cd2_url || "",
             cd2_token: "",
             source: s.source || "",
@@ -355,6 +357,7 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
         name: form.name.trim(),
         enabled: Boolean(form.enabled),
         organizer_strategy: form.organizer_strategy,
+        guangya_native: form.guangya_native,
         cd2_url: form.cd2_url,
         source: form.source,
         archive: form.archive,
@@ -367,7 +370,7 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
         minutes: Number(form.minutes),
         full_scan: form.full_scan,
         transfer_trigger: form.transfer_trigger,
-        push_trigger: form.push_trigger,
+        push_trigger: !form.guangya_native && form.push_trigger,
         poll_trigger: form.poll_trigger,
         poll_seconds: Number(form.poll_seconds),
         merge_seconds: Number(form.merge_seconds),
@@ -1059,7 +1062,7 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
         open={cfgSheetOpen || openSettings}
         onOpenChange={changeSettingsSheet}
         title="自动整理方案配置"
-        description="管理 CD2 连接、整理目录和淘汰清理"
+        description="管理整理方式、连接、目录和淘汰清理"
         footer={
           <>
             <Button variant="outline" onClick={() => changeSettingsSheet(false)}>
@@ -1079,12 +1082,26 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
             <OrganizerStrategyPicker value={form.organizer_strategy} locked={isRunning || !!checkpoint || (data.profile?.receipt_count ?? 0) > 0}
               onChange={organizer_strategy => setForm((f: any) => ({ ...f, organizer_strategy }))} />
           )}
+          {data.profile?.mode === "builtin" && (
+            <div className="space-y-1.5 rounded-lg border p-3 text-xs">
+              <div className="flex items-center justify-between gap-3">
+                <span className="font-medium">光鸭原生整理</span>
+                <Switch aria-label="光鸭原生整理" checked={form.guangya_native}
+                  disabled={isRunning || !!checkpoint || (data.profile?.receipt_count ?? 0) > 0}
+                  onCheckedChange={guangya_native => setForm((f: any) => ({ ...f, guangya_native }))} />
+              </div>
+              <p className="leading-relaxed text-muted-foreground">
+                扫描、归档、回执和回收直接使用光鸭。回收前用完整目录和文件详情核对原件，洗版时还要核对保留版本。核验失败时保留原件。
+                {form.guangya_native && "本方案停用 CD2 推送，可用转存触发、轮询或定时补扫。已绑定 CD2 的 STRM 方案首次切换仍需核实原目录。"}
+              </p>
+            </div>
+          )}
           <div className="flex items-center justify-between py-1 text-xs">
             <span className="font-medium">启用自动整理</span>
             <Switch aria-label="启用自动整理" checked={form.enabled} onCheckedChange={(v) => setForm((f: any) => ({ ...f, enabled: v }))} />
           </div>
           <div className="flex flex-col gap-1">
-            <label className="text-xs font-medium">CD2 地址</label>
+            <label className="text-xs font-medium">CD2 地址{form.guangya_native && "（兼容配置，可选）"}</label>
             <Input
               className="font-mono"
               value={form.cd2_url}
@@ -1118,7 +1135,11 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
             />
           </div>
           <OrganizerTriggerSettings form={form} update={patch => setForm((f: any) => ({ ...f, ...patch }))} />
-          <div className="flex flex-col gap-1">
+          {form.guangya_native ? (
+            <p className="text-xs text-muted-foreground">
+              光鸭共享 5 QPS，播放优先。列目录、查任务各限 5 次/秒，详情、建目录、移动、改名、取链各限 2 次/秒。
+            </p>
+          ) : <div className="flex flex-col gap-1">
               <label htmlFor="organizer-cd2-request-qps" className="text-xs font-medium">CD2 请求并发数</label>
               <Input
                 id="organizer-cd2-request-qps"
@@ -1137,7 +1158,7 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
                   已超过光鸭总上限，保存时将按 5 QPS 生效。
                 </p>
               )}
-          </div>
+          </div>}
           <div className="flex flex-col gap-1">
             <label htmlFor="organizer-stable-seconds" className="text-xs font-medium">文件稳定观察期（秒）</label>
             <Input
@@ -1154,7 +1175,9 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
           </div>
           <div className="flex flex-col gap-1">
             <label htmlFor="organizer-retired" className="text-xs font-medium">淘汰目录（非光鸭及历史清理）</label>
-            <p className="text-xs text-muted-foreground">光鸭淘汰视频、关联字幕及整理后残留目录直接进入光鸭原生回收站，不受下方保留天数限制。</p>
+            <p className="text-xs text-muted-foreground">{form.guangya_native
+              ? "已核实的淘汰文件进入光鸭回收站。保留源目录、残留文件和无法核实归属的字幕。"
+              : "光鸭淘汰视频、关联字幕及整理后残留目录直接进入光鸭原生回收站，不受下方保留天数限制。"}</p>
             <Input
               id="organizer-retired"
               className="font-mono"

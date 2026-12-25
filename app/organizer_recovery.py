@@ -111,20 +111,24 @@ class VerifiedView:
         require(isinstance(result, dict), '接口响应异常')
         return result
 
-    async def attest(self, item, root, parent_id=None):
-        """Check exact provider lineage and the deepest visible CD2 ancestor, never a cached stat."""
-        require(item.path.startswith(root.path + '/') and item.id.isdecimal()
+    async def lineage(self, item, root, parent_id=None):
+        """Prove the provider path and all known ancestor IDs, including a configured root."""
+        require((item.path.startswith(root.path + '/') or (item.directory and item.path == root.path
+                and item.id == root.id)) and item.id.isdecimal()
                 and root.path.count('/') >= 2, '对象超出授权根目录')
         data = await self.read('/file/get_file_detail', fileId=item.id)
         info = data.get('fileInfo') or {}
         name = item.path.split('/', 2)[2]
-        ids = (info.get('fullParentIds') or '').strip('/').split('/')
-        actual_parent = str(info.get('parentId'))
+        require(isinstance(info, dict) and isinstance(info.get('fullParentIds', ''), str), '详情格式异常')
+        ancestry = info.get('fullParentIds', '').strip('/')
+        ids = ancestry.split('/') if ancestry else []
+        actual_parent = str(info.get('parentId', ''))
         require(data.get('location') == name and info.get('fileName') == item.name
                 and len(ids) == name.count('/') and all(i.isdecimal() for i in ids)
-                and len(set(ids)) == len(ids) and ids[-1] == actual_parent
+                and len(set(ids)) == len(ids) and item.id not in ids
+                and (ids[-1] == actual_parent if ids else actual_parent in ('', '0'))
                 and (not parent_id or parent_id == actual_parent)
-                and ids[root.path.count('/')-2] == root.id
+                and (item.path == root.path or ids[root.path.count('/')-2] == root.id)
                 and str(info.get('fileId')) == item.id and info.get('resType') == (2 if item.directory else 1)
                 and not info.get('isForbidden'), '路径、父级或对象 ID 不符')
         ancestor = dirname(item.path)
@@ -135,8 +139,15 @@ class VerifiedView:
             ancestor = dirname(ancestor)
         if not item.directory:
             require(item.optical_hash and item.optical_hash[0] == 3
-                    and (info.get('gcid') or '').lower() == item.optical_hash[1]
+                    and isinstance(info.get('gcid'), str) and info['gcid'].lower() == item.optical_hash[1]
+                    and type(info.get('fileSize')) is int
                     and info.get('fileSize') == item.size, '文件指纹或大小变化')
+        return ids, actual_parent
+
+    async def attest(self, item, root, parent_id=None):
+        """The sealed recovery exception still requires a visible CD2 ancestor."""
+        require(item.path.startswith(root.path + '/'), '对象超出授权根目录')
+        ids, actual_parent = await self.lineage(item, root, parent_id)
         # The native list and detail do not count as two independent clouds.
         # A positive but contradictory CD2 answer always vetoes this exception.
         path = item.path if item.directory else dirname(item.path)
@@ -209,14 +220,17 @@ class VerifiedView:
 
 class Attempt:
     """One file, the original organizer row and cursor, no blind mutation retry."""
+    meta_key = 'native_recovery'
+    completed = '光鸭限定补录 · 已核实原生归档回执'
+
     def __init__(self, org, context, view, member, row):
         self.org, self.context, self.view = org, context, view
-        self.run, self.row = context.run, row
+        self.run, self.row = context.run or context.state, row
         self.entry = checkpoint_entry(member['entry'])
         self.parent = Entry(dirname(self.entry.path), member['parent_id'], True, account=self.entry.account)
         self.seal = view.policy['seal']
         self.plan = json.loads(row['plan'] or '{}')
-        self.meta = self.plan.get('native_recovery', {})
+        self.meta = self.plan.get(self.meta_key, {})
         self.cursor = row['cursor']
         e = self.entry
         require((row['id'], row['file_id'], row['source'], row['size'], row['modified']) ==
@@ -329,8 +343,9 @@ class Attempt:
                         '已绑定目标目录消失')
                 prior = self.org.store.db.execute("""SELECT 1 FROM organizer_files WHERE profile_id=?
                     AND state='uncertain' AND json_valid(plan)
-                    AND json_extract(plan,'$.native_recovery.pending.directory')=? LIMIT 1""",
-                    (self.run.profile_id, path)).fetchone()
+                    AND (json_extract(plan,'$.native_recovery.pending.directory')=?
+                         OR json_extract(plan,'$.native_archive.pending.directory')=?) LIMIT 1""",
+                    (self.run.profile_id, path, path)).fetchone()
                 require(not prior, '同一目录已有未知回执')
                 await self.verify_source()
                 items = await view.children(parent.path, refresh=True)
@@ -518,7 +533,7 @@ class Attempt:
         check_special(splitext(self.entry.name)[0])
         self.check()
         om = self.plan.pop('om_archive', None)
-        self.save('done', '光鸭限定补录 · 已核实原生归档回执')
+        self.save('done', self.completed)
         self.org.record_om_archive(self.plan, om)
 
 
@@ -571,8 +586,11 @@ async def recover_granted(org, context):
 
 
 async def handoff_entry(store, drive, profile, source, archive, *, root_id=None):
-    """Only completed, sealed native receipts can supply a positive STRM lookup."""
-    if not os.environ.get('YAMM_RECOVERY_SHA256'):
+    """A positive file proof for STRM only. Never supply proof of absence."""
+    active = store.db.execute("""SELECT settings FROM organizer_profiles
+                WHERE id=? AND json_valid(settings) AND json_extract(settings,'$.guangya_native')=1""",
+                (profile,)).fetchone()
+    if not active and not os.environ.get('YAMM_RECOVERY_SHA256'):
         return None
     rows = store.rows("""SELECT id,plan,scope,file_id FROM organizer_files
         WHERE profile_id=? AND destination=? AND state='done' ORDER BY updated DESC LIMIT 1""", (profile, source))
@@ -580,10 +598,13 @@ async def handoff_entry(store, drive, profile, source, archive, *, root_id=None)
         return None
     row = rows[0]
     plan = json.loads(row['plan'] or '{}')
-    meta = plan.get('native_recovery')
-    if not meta:
-        return None
     try:
+        if active and plan.get('native_archive'):
+            from .organizer_guangya import archive_handoff
+            return await archive_handoff(drive, json.loads(active[0]), row, plan, profile, source, archive, root_id)
+        meta = plan.get('native_recovery')
+        if not meta or not os.environ.get('YAMM_RECOVERY_SHA256'):
+            return None
         policy = grant(store)
         require(meta['seal'] == policy['seal'] and policy['profile'] == profile
                 and policy['archive'] == archive and policy['identity'][0] == row['scope']

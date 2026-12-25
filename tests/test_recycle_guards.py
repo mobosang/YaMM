@@ -96,7 +96,7 @@ class RecycleGuards(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, '回收任务'):
             self.scan.delete(1)
         await clear.step_organizer_empty(self.scan)
-        cloud.task.assert_awaited_once_with('known')
+        cloud.task.assert_awaited_once_with('known', owner='owner')
         self.scan.delete(1)
 
     async def test_profile_removal_cancels_unsubmitted_task_before_run_id_reuse(self):

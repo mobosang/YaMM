@@ -18,7 +18,8 @@ from app.organizer_recovery import grant, handoff_entry, recover_granted
 from app.store import Store
 
 
-class NativeRecoveryTests(unittest.IsolatedAsyncioTestCase):
+class NativeCloudFixture:
+    meta_key = 'native_recovery'
     async def asyncSetUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -105,12 +106,16 @@ class NativeRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.sent.append(op)
             for fid in data.get('fileIds', [data.get('fileId', '16')]):
                 item = self.store.rows('SELECT state,plan FROM organizer_files WHERE file_id=?', (fid,))[0]
+                if json.loads(item['plan']).get('native_retirement'):
+                    self.assertEqual(item['state'], 'moving')
+                    continue
                 self.assertEqual(item['state'], 'uncertain')
-                self.assertEqual(json.loads(item['plan'])['native_recovery']['pending']['op'], op)
+                self.assertEqual(json.loads(item['plan'])[self.meta_key]['pending']['op'], op)
         if op == 'get_file_list':
-            parent = self.entries[data['parentId']]
+            parent = self.entries[data['parentId']] if data['parentId'] else Entry('/光鸭云盘', '', True)
             items = [self.info(e) for e in self.entries.values() if dirname(e.path)==parent.path]
-            result = {'total': len(items), 'list': items} if items else {}
+            start = data['page'] * data['pageSize']
+            result = {'total': len(items), 'list': items[start:start+data['pageSize']]} if items else {}
         elif op == 'get_file_detail':
             e = self.entries[data['fileId']]
             result = dict(location=e.path.split('/', 2)[2], fileInfo=self.info(e))
@@ -149,6 +154,8 @@ class NativeRecoveryTests(unittest.IsolatedAsyncioTestCase):
             raise CloudError('lost', login=True)
         return {'data':result}
 
+
+class NativeRecoveryTests(NativeCloudFixture, unittest.IsolatedAsyncioTestCase):
     async def run_once(self):
         return await recover_granted(self.org, self.context)
 
@@ -289,7 +296,7 @@ class NativeRecoveryTests(unittest.IsolatedAsyncioTestCase):
             sent.append(url)
         cloud._raw = send
         status = API + '/get_task_status'
-        with patch('app.cloud.wait_guangya_send', side_effect=gate), patch('app.cloud.NATIVE_INTERVAL_SECONDS', 0):
+        with patch('app.cloud.wait_guangya_send', side_effect=gate):
             pending = asyncio.create_task(cloud.raw(status, {}, probe=True))
             await asyncio.wait_for(waiting.wait(), 1)
             play = asyncio.create_task(cloud.raw(DOWNLOAD_API, {}))

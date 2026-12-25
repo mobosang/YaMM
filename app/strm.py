@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 from . import strm_io, strm_queue
 from .cd2 import CD2, DirectoryPhase, DriveError, IncompleteDirectory, drive_path, path_segment
 from .guangya_directory import HOLD_SECONDS
+from .guangya_reader import NativeArchiveReader, native_archive
 from .organizer import SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS, subtitle_suffix_for_video
 from .organizer_lookup import LookupError
 from .organizer_rules import Review
@@ -465,7 +466,9 @@ class Strm:
                 and self.store.rows('SELECT 1 FROM strm_items WHERE plan_id=? LIMIT 1', (plan_id,))):
             raise ValueError('已有生成记录，请为其他来源或输出新建方案')
         drive = self.organizer.config(config['profile_id'])
-        if not drive['cd2_url'] or not drive['cd2_token'] or not self.organizer.recognition_config()['tmdb_token']:
+        if not self.organizer.recognition_config()['tmdb_token']:
+            raise ValueError('请先配置共享 TMDB 凭据')
+        if not native_archive(drive, config['source']) and (not drive['cd2_url'] or not drive['cd2_token']):
             raise ValueError('请先配置对应的 CD2 访问和共享 TMDB 凭据')
         for key in SECRET_FIELDS:
             config[key] = config[key].strip() or current.get(key, '')
@@ -613,7 +616,8 @@ class Strm:
                   'effective_mounts': [p.as_posix() for p in self.output_roots if p == self.root or p.is_dir()],
                   'default_nova_series_index': self.nova_index.as_posix() if self.nova_index else '',
                   'stats': stats,
-                  'profiles': [{'id': p['id'], 'name': p['name'], 'archive': p['archive']} for p in profiles],
+                  'profiles': [{'id': p['id'], 'name': p['name'], 'archive': p['archive'],
+                                'guangya_native': bool(p.get('guangya_native'))} for p in profiles],
                   'plans': summary}
         if plan_id is not None:
             config = self.plan(plan_id)
@@ -663,9 +667,47 @@ class Strm:
 
     def drive(self, config, push=False):
         base = self.organizer.config(config['profile_id'])
+        if not push and native_archive(base, config['source']):
+            return NativeArchiveReader(self.organizer.directory_guard, base, config['source'])
+        return self._cd2_drive(config, base, push)
+
+    def _cd2_drive(self, config, base, push=False):
         token = (config['push_token'] if push else '') or base['cd2_token']
         return CD2(base['cd2_url'], token, guangya_mount=self.store.guangya_mount(),
                    directory_guard=self.organizer.directory_guard)
+
+    async def _bind_root(self, plan_id, config, drive, root):
+        """Change provider on an existing plan only with both live root identities."""
+        identity = json.dumps([root.id, root.account])
+        bound = self.store.rows('SELECT source_identity FROM strm_plans WHERE id=?', (plan_id,))[0]['source_identity']
+        if identity == bound:
+            return
+        if bound:
+            from .organizer_guangya import account_key
+            mismatch = DriveError('归档目录身份已变化，无法确认原方案，保留本地文件')
+            old_id, old_account = json.loads(bound)
+            if not root.id or root.id != old_id or not old_account or not root.account:
+                raise mismatch
+            profile = self.organizer.config(config['profile_id'])
+            native = account_key(self.store.get('cloud_cache_owner', ''))
+            if isinstance(drive, NativeArchiveReader) and root.account == native:
+                if old_account.startswith('native-') or not profile['cd2_token'] or not profile['cd2_url']:
+                    raise mismatch
+                prior = self._cd2_drive(config, profile)
+            elif native and old_account == native and not profile.get('guangya_native'):
+                prior = NativeArchiveReader(self.organizer.directory_guard,
+                                            dict(profile, guangya_native=True, native_account=native), root.path)
+            else:
+                raise mismatch
+            async with prior as previous:
+                old = await previous.stat(root.path)
+            if (not old or not old.directory or old.read_only or old.path != root.path
+                    or (old.id, old.account) != (old_id, old_account) or await drive.stat(root.path) != root):
+                raise mismatch
+        with self.store.db as db:
+            if not db.execute('UPDATE strm_plans SET source_identity=? WHERE id=? AND source_identity=?',
+                              (identity, plan_id, bound)).rowcount:
+                raise DriveError('归档目录绑定已变化，保留本地文件')
 
     async def walk(self, drive, entry, dir_cache=None, progress=None):
         async for batch in self.walk_batches(drive, entry, dir_cache, progress, size=1):
@@ -725,7 +767,8 @@ class Strm:
     async def _subtitle_download_target(self, drive, entry):
         if entry.size < 0 or entry.size > MAX_SUBTITLE_BYTES:
             raise ValueError(f'字幕文件超过大小上限（{MAX_SUBTITLE_BYTES // (1024 * 1024)} MB）')
-        link = await drive.download_link(entry.path)
+        link = (await drive.download_entry(entry) if isinstance(drive, NativeArchiveReader)
+                else await drive.download_link(entry.path))
         headers = {}
         url = ''
         direct = getattr(link, 'directUrl', '') or ''
@@ -1201,7 +1244,7 @@ class Strm:
             elif not owned and (path.with_suffix('.nfo').exists() or exports.file(probe_file).exists()):
                 # Missing pointer, but the previous source may still own the shared sidecars.
                 previous = self.previous_owner(plan_id, source, pointer)
-            if previous and await drive.stat(previous['source']):
+            if previous and (isinstance(drive, NativeArchiveReader) or await drive.stat(previous['source'])):
                 raise Review('两个源视频对应同名 STRM，已保留原文件')
             self.current_resource = rel.as_posix()
             if self.scan_progress is not None:
@@ -1301,12 +1344,12 @@ class Strm:
                 pointer_data = assets.pop('pointer')
                 data = assets.get('mediainfo')
             check = await drive.stat(source)
-            if check is None and revision is not None:
+            if check is None and revision is not None and not isinstance(drive, NativeArchiveReader):
                 from .organizer_recovery import handoff_entry
                 check = await handoff_entry(self.store, drive, config['profile_id'], source, config['source'])
             if (not check or check.fingerprint != entry.fingerprint
                     or (entry.optical_hash and check.optical_hash and check.optical_hash != entry.optical_hash)):
-                raise _SourceChanged('CD2 文件在生成期间发生变化')
+                raise _SourceChanged('源文件在生成期间发生变化')
             if ((startup_ranges or analysis) and self.playback_ranges and entry.optical_hash
                     and check.optical_hash == entry.optical_hash and check.size == entry.size):
                 with suppress(sqlite3.Error, OSError):
@@ -1399,6 +1442,10 @@ class Strm:
         missing = [row for row in known if row['source'] not in seen and row['artifacts'] != '{}']
         if not missing:
             return
+        if isinstance(drive, NativeArchiveReader):
+            # Cloud recycle is not permission to unlink a local pointer. In
+            # particular a missing page cannot establish a successful delete.
+            raise IncompleteDirectory(f'原生目录缺少 {len(missing)} 项，保留本地 STRM 待复核 · {scope}')
         check_root = await drive.stat(config['source'])
         if not check_root or check_root.fingerprint[0] != root.fingerprint[0] or check_root.account != root.account:
             raise DriveError('CD2 归档目录已变化，本地文件保留')
@@ -1519,12 +1566,7 @@ class Strm:
                 root = await drive.stat(config['source'])
                 if not root or not root.directory:
                     raise DriveError('CD2 归档目录不可读取，本地文件保留')
-                identity = json.dumps([root.id, root.account])
-                self.store.execute("UPDATE strm_plans SET source_identity=? WHERE id=? AND source_identity=''",
-                                   (identity, plan_id))
-                bound = self.store.rows('SELECT source_identity FROM strm_plans WHERE id=?', (plan_id,))[0]['source_identity']
-                if identity != bound:
-                    raise DriveError('CD2 归档目录身份已变化，本地文件保留')
+                await self._bind_root(plan_id, config, drive, root)
                 dir_cache, siblings, folded = {}, {}, set()
                 scopes = scan_scopes(paths) if paths else [config['source']]
                 parents = Counter(p.rpartition('/')[0] for p in scopes if push and PurePosixPath(p).suffix.lower() in VIDEO_EXTENSIONS)
@@ -1535,7 +1577,8 @@ class Strm:
                     protected = []
                     try:
                         node = await self.scope_node(drive, root, scope, plan_id, dir_cache, siblings, grouped, folded)
-                        if node is None and scope in handoffs and scope not in folded:
+                        if (node is None and scope in handoffs and scope not in folded
+                                and not isinstance(drive, NativeArchiveReader)):
                             from .organizer_recovery import handoff_entry
                             node = await handoff_entry(self.store, drive, config['profile_id'], scope, root.path,
                                                        root_id=root.id)
@@ -1928,6 +1971,8 @@ class Strm:
                 base = self.organizer.config(config['profile_id'])
             except ValueError:
                 continue
+            if native_archive(base, config.get('source', '')):
+                continue
             token = (config.get('push_token') or '').strip() or (base.get('cd2_token') or '').strip()
             cd2_url = (base.get('cd2_url') or '').strip()
             if cd2_url and token and config.get('source'):
@@ -2041,19 +2086,27 @@ class Strm:
                     order = order[pivot:] + order[:pivot]
                 for plan_id in order:
                     config = plans[plan_id]
+                    try:
+                        native = native_archive(self.organizer.config(config['profile_id']), config['source'])
+                    except ValueError:
+                        continue
                     if not go_push:
                         watcher, old = self.watchers.get(plan_id, (None, None))
-                        if watcher and (watcher.done() or config != old or config['mode'] != 'push'):
+                        if watcher and (native or watcher.done() or config != old or config['mode'] != 'push'):
                             watcher.cancel()
                             await asyncio.gather(watcher, return_exceptions=True)
                             self.watchers.pop(plan_id, None)
                             self.connections.pop(plan_id, None)
                             watcher = None
-                        if config['mode'] == 'push' and not watcher:
+                        if not native and config['mode'] == 'push' and not watcher:
                             # A prior await can race deletion or replacement of the plan.
                             if self.plans().get(plan_id) != config:
                                 continue
                             self.watchers[plan_id] = (asyncio.create_task(self.listen(plan_id, config)), config)
+                    if native and config['mode'] == 'push':
+                        self.connections[plan_id] = '光鸭原生 · 监听整理入库'
+                    elif self.connections.get(plan_id) == '光鸭原生 · 监听整理入库':
+                        self.connections.pop(plan_id, None)
                     if self.plan_running is not None and config.get('notify_target') != 'novaemby':
                         continue
                     try:

@@ -153,6 +153,19 @@ test('OrganizerPage reads settings, live.running object, minutes, and exposes sh
   assert.match(src, /logRes\.events/);
 });
 
+test('Native Guangya is opt-in and exposes archive handoff and safe recycle semantics', () => {
+  const src = readSrc('pages/OrganizerPage.tsx');
+  const strm = readSrc('pages/StrmPage.tsx');
+  assert.match(src, /guangya_native: false/);
+  assert.match(src, /guangya_native: form\.guangya_native/);
+  assert.match(src, /push_trigger: !form\.guangya_native && form\.push_trigger/);
+  assert.match(src, /洗版时还要核对保留版本/);
+  assert.match(src, /列目录、查任务各限 5 次/);
+  assert.match(readSrc('components/OrganizerProfiles.tsx'), /guangya_native: builtin && native/);
+  assert.match(strm, /linked\?\.guangya_native/);
+  assert.match(strm, /监听整理入库/);
+});
+
 test('Organizer exposes independent event, entry polling and full-scan controls and shows their status', () => {
   const src = readSrc('pages/OrganizerPage.tsx');
   const form = readSrc('components/OrganizerTriggerSettings.tsx');

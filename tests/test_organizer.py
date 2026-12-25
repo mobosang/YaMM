@@ -1536,7 +1536,7 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
         cloud = await self.pending_native_batch()
         started, finish = asyncio.Event(), asyncio.Event()
 
-        async def failed(task):
+        async def failed(task, *, owner):
             started.set()
             await finish.wait()
             raise TaskFailed('terminal')
@@ -1557,7 +1557,7 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_receipt_worker_checks_owner_claim_and_task(self):
         cloud = await self.pending_native_batch()
-        def changed(task):
+        def changed(task, *, owner):
             self.store.set('cloud_cache_owner', 'changed')
             return True
         cloud.task.side_effect = changed
@@ -1665,7 +1665,7 @@ class OrganizerTests(unittest.IsolatedAsyncioTestCase):
             if 'other' in ids:
                 other_started.set()
             return await submit(ids, **kwargs)
-        async def receipt(task):
+        async def receipt(task, *, owner):
             if not overlap:
                 overlap.append(False)  # claim the first poll before another receipt can start
                 await asyncio.wait_for(other_started.wait(), 2)
@@ -3875,7 +3875,11 @@ tv:
         }
         receipt = {'status': 1}
 
-        async def native_api(url, payload, token):
+        async def native_api(url, payload, token, *, before_send=None, probe=False):
+            if url.endswith(('/file/delete_file', '/get_task_status')):
+                self.assertTrue(probe)
+                self.assertIsNotNone(before_send)
+                before_send()
             if url.endswith('/file/get_file_list'):
                 children = remote[payload['parentId']]
                 return {'data': {'list': [{'fileId': entry.id, 'fileName': entry.name, 'resType': 2}

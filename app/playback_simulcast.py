@@ -16,6 +16,7 @@ import time
 from .cd2 import CD2, cd2_read_lane
 from .cleanup import file_spec
 from .cloud import CloudError, TaskFailed
+from .guangya_reader import NativeArchiveReader, native_archive
 from .playback_ranges import ProbeSource, content_key, startup_enabled
 
 log = logging.getLogger(__name__)
@@ -181,15 +182,20 @@ class Simulcast:
             return
 
     async def _native_source(self, lease):
-        # Do not equate CD2's tagged hash with the provider's GCID. Independently
-        # match the source on CD2, then compare the two native GCIDs.
+        # A native archive can prove the indexed source using the full listing
+        # and file detail. Other plans still require the original CD2 binding.
         row = self._check(lease)
         profile = self.play.service.organizer.config(row['profile_id'])
         path = lease.source.path
         parent = str(PurePosixPath(path).parent)
-        if not profile.get('cd2_token') or not profile.get('cd2_url'):
-            raise Mismatch
-        async with CD2(profile['cd2_url'], profile['cd2_token'], guangya_mount=self.store.guangya_mount()) as cd:
+        if native_archive(profile, path):
+            archive = self.play.service.organizer.directory_guard
+            reader = NativeArchiveReader(archive, profile, profile['archive'])
+        else:
+            if not profile.get('cd2_token') or not profile.get('cd2_url'):
+                raise Mismatch
+            reader = CD2(profile['cd2_url'], profile['cd2_token'], guangya_mount=self.store.guangya_mount())
+        async with reader as cd:
             with cd2_read_lane('prefetch'):
                 src = await cd.stat(path)
                 directory = await cd.stat(parent)

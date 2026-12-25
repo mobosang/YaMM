@@ -276,6 +276,12 @@ class Probe:
                 for pos, data, tag in ranges]
 
     async def resolve_link(self, drive, entry, budget):
+        from .guangya_reader import NativeArchiveReader
+        if isinstance(drive, NativeArchiveReader):
+            try:
+                return self.request(await drive.download_entry(entry), entry.size, budget)
+            except (DriveError, ValueError):
+                raise ProbeLinkFailure('guangya_native_link') from None
         gy = guangya_source(drive, entry.path)
         if gy and self.native_link:
             try:

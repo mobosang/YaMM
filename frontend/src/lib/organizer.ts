@@ -92,6 +92,7 @@ export interface OrganizerProfile {
   enabled: boolean
   mode: string
   organizer_strategy: OrganizerStrategy
+  guangya_native?: boolean
   minutes: number
   full_scan: boolean
   change_count: number

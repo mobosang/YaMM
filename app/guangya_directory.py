@@ -56,7 +56,8 @@ class DirectoryGuard:
 
     async def native_rows(self, drive, key, folder, *, expected=None, confirmed_empty_parent=None):
         if (not self.cloud or not key[0] or not folder or folder.path != key[2] or not folder.directory
-                or not folder.id.isdecimal() or key != self.key(drive, key[2])):
+                or not (folder.id.isdecimal() or (folder.id == '' and folder.path == self.store.guangya_mount()))
+                or key != self.key(drive, key[2])):
             raise IncompleteDirectory('无法绑定光鸭目录身份')
         try:
             rows = await self.cloud.pages(LIST, {'parentId': folder.id}, verify_parent=True,

@@ -5,14 +5,12 @@ Use --large to apply the observed 4 QPS/4 readers/15 s merge/5 s stability setti
 both cases and start the arrival case with 48 videos. Combine with --profile for arrivals only.
 Add --playback to inject four playback requests against already queued organizer requests.
 """
-import asyncio
 import json
 import sys
 import time
 import unittest
 from dataclasses import replace
 
-from app.cloud import NATIVE_INTERVAL_SECONDS
 from app.organizer import confirm_indexed_folder
 from scripts.benchmark_organizer_local import Traffic, rolling_peak
 from tests.test_organizer_directories import ARCHIVE, ROOT, DirectoryFallbackTests, folder, row
@@ -66,7 +64,6 @@ class Replay(DirectoryFallbackTests):
         move = self.drive.move.side_effect
         arrival = replace(self.movie, path=ROOT.path + '/arrival.mkv', id='900')
         arrived = 0
-        last_page = 0
 
         async def listing(path, refresh, *, limit=None):
             entries, count = await list_entries(path, refresh)
@@ -89,20 +86,10 @@ class Replay(DirectoryFallbackTests):
             self.pages[ARCHIVE.id] = [row(entry, ARCHIVE) for entry in self.cd2[ARCHIVE.path]]
             return result
 
-        page = traffic.counted('page', self.call)
-
-        async def native(*args, **kwargs):
-            nonlocal last_page
-            if self.paced:
-                await asyncio.sleep(max(0, last_page + NATIVE_INTERVAL_SECONDS - time.monotonic()))
-            result = await page(*args, **kwargs)
-            last_page = time.monotonic()
-            return result
-
         self.drive.stat.side_effect = traffic.counted('stat', stat)
         self.drive._list_children.side_effect = traffic.counted('children', listing)
         self.drive.move.side_effect = traffic.counted('move', transfer)
-        self.cloud._call_url.side_effect = native
+        self.cloud._call_url.side_effect = traffic.counted('page', self.call)
         start = time.time()
         self.org.start(1)
         for _ in range(2):

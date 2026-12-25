@@ -77,6 +77,10 @@ class DirectoryRechecks:
         if not self.transfer_due:
             return False
         hint = self.reader.branches.get(dirname(path), {}).get(path)
+        hints = self.run.root_hints
+        if (not self.targeted and hint and path in hints.visible
+                and hints.folders and hints.folders.get(path) is hint):
+            return False
         if not self.targeted and not (hint and hint.read_only and hint.id == directory_id):
             if not self.run.resumed or not self.db.execute("""SELECT 1 FROM organizer_index_ready
                     WHERE profile_id=? AND scope=? AND root_id=? AND subtree=? AND parent_id=?
@@ -136,6 +140,14 @@ class DirectoryRechecks:
         if not path.startswith(self.root.path + '/'):
             raise IncompleteDirectory('复查目录不在当前源目录内')
         parent = dirname(path)
+        if (parent == self.root.path and not self.targeted and self.run.continuing
+                and parent not in self.bound and self.reader.restore_root(path)):
+            # A cached child still requires a live identity check in children().
+            # A miss cannot prove absence and must go through full pagination.
+            entry = self.reader.branches[parent][path]
+            self.reader.bind(entry)
+            self.expected[path] = entry.id
+            return entry
         if parent not in self.bound:
             await self.bind(parent, discovery)
             try:

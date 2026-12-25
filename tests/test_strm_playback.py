@@ -151,7 +151,7 @@ class PlaybackProbeTests(StrmTestCase):
             release.set()
             await asyncio.wait_for(asyncio.gather(probe, play), 4)
         self.assertEqual(sent, ['play', 'probe'])
-        self.assertFalse(cloud._probe_turns)
+        self.assertFalse(cloud.busy())
 
     async def test_probe_distinguishes_empty_invalid_and_denied_links(self):
         probe = Probe()

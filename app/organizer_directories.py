@@ -5,6 +5,7 @@ import time
 from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from posixpath import dirname
 
@@ -15,6 +16,30 @@ from .guangya_directory import HOLD_SECONDS
 # Only a new plan can use negative evidence. Receipt polling, recovery and
 # verification immediately before a mutation must always see live responses.
 _planning = ContextVar('organizer_archive_planning', default=None)
+
+
+@dataclass
+class RootHints:
+    """One in-memory source root, for resuming DFS / locating a parent only."""
+    key: tuple = ()
+    until: float = 0
+    folders: dict | None = None
+    visible: frozenset = frozenset()
+
+    def remember(self, key, entries):
+        # Never propagate a positive permission, file, or empty-directory proof.
+        self.folders = {e.path: replace(e, read_only=True) for e in entries if e.directory}
+        self.visible = frozenset(e.path for e in entries if e.directory and not e.read_only)
+        self.key = key
+        self.until = time.monotonic() + 300
+
+    def read(self, key):
+        if self.key == key and self.until > time.monotonic():
+            return self.folders
+
+    def clear(self):
+        self.folders = None
+        self.visible = frozenset()
 
 
 @contextmanager
@@ -71,6 +96,9 @@ class OrganizerDirectories:
         self.binding = guard.key(drive, source.path)[:2]
         self.roots = {e.path: e for e in (source, archive)}
         self.archive = archive.path
+        self.source = source.path
+        self.hints = run.root_hints
+        self.hint_key = (*self.binding, source.path, source.id, source.account)
         self.expected = dict(run.cursor.pending_directory_ids) if run.cursor else {}
         self.recheck_paths = set()
         self.note = note
@@ -123,9 +151,22 @@ class OrganizerDirectories:
             raise
 
     def invalidate(self, *paths):
+        if self.source in paths:
+            self.hints.clear()
         for path in paths:
             self.branches.pop(path, None)
             self.unconfirmed_sources.discard(path)
+
+    def restore_root(self, child=None):
+        self.check(self.source)
+        hints = self.hints.read(self.hint_key)
+        if not hints or (child and child not in hints):
+            return False
+        # Keep the shared set read-only. A fresh stat can rebind an originally
+        # visible folder for this slice only, never the next transfer.
+        self.branches[self.source] = hints.copy()
+        self.counts['root_hint_hits'] += 1
+        return True
 
     def check_source(self, path):
         self.check(path)
@@ -202,6 +243,8 @@ class OrganizerDirectories:
         if not self.under_root(path):
             return await self.drive.children(path, refresh=refresh)
         self.check(path)
+        if path == self.source:
+            self.hints.clear()
         hint = await self.parent_hint(path)
         if hint and hint.read_only:
             direct = await self.drive.stat(path)
@@ -209,6 +252,11 @@ class OrganizerDirectories:
                 return await self._hidden(hint, writing)
             if not agrees(direct, hint) or direct.read_only:
                 raise IncompleteDirectory(f'CD2 目录身份与光鸭不一致 · {path}')
+            if (dirname(path) == self.source and path in self.hints.visible
+                    and self.hints.read(self.hint_key) and self.hints.folders.get(path) is hint
+                    and self.branches.get(self.source, {}).get(path) is hint):
+                hint = direct
+                self.branches[self.source][path] = direct
         try:
             entries, count = await self.drive._list_children(path, refresh)
         except DriveError as error:
@@ -249,6 +297,8 @@ class OrganizerDirectories:
         # Additional folders can guide navigation but require stat before use.
         merged = [supplied.get(e.id, e) for e in native]
         self.branches[path] = {e.path: e for e in merged if e.directory}
+        if path == self.source and not writing:
+            self.hints.remember(self.hint_key, merged)
         self.guard.remember(key, before, len(merged))
         self.counts['supplemented'] += 1
         self.counts['extra'] += len(merged) - count

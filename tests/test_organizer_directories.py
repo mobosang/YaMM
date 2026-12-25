@@ -92,7 +92,7 @@ class DirectoryFallbackTests(unittest.IsolatedAsyncioTestCase):
 
         cloud._raw = send
         from app.cloud import DOWNLOAD_API
-        with patch('app.cloud.wait_guangya_send', side_effect=gate), patch('app.cloud.NATIVE_INTERVAL_SECONDS', 0):
+        with patch('app.cloud.wait_guangya_send', side_effect=gate):
             scan = asyncio.create_task(cloud.pages('/file/get_file_list', {'parentId': ROOT.id},
                                                     verify_parent=True, directory_owner='owner'))
             await asyncio.wait_for(waiting.wait(), 1)
@@ -609,6 +609,60 @@ class DirectoryFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.store.rows('SELECT * FROM organizer_lookup_calls'))
         self.org.om_cache.resolve_for_archive.assert_not_awaited()
         self.drive.move.assert_not_awaited()
+
+    async def test_root_hints_are_navigation_only_and_verified_once_per_visible_child(self):
+        self.local_scan()
+        known = folder(600)
+        self.visible[0] = known
+        self.pages[ROOT.id][0] = row(known, ROOT)
+        self.cd2[known.path] = []
+        await self.reader.children(ROOT.path, refresh=True)
+        later = OrganizerDirectories(self.drive, self.guard, ROOT, ARCHIVE, self.run)
+        self.assertTrue(later.restore_root(known.path))
+        self.assertFalse(later.restore_root(ROOT.path+'/new'))
+        self.drive.stat.reset_mock()
+        self.cloud._call_url.reset_mock()
+        for _ in range(3):
+            self.assertEqual(await later.children(known.path, refresh=True, writing=True), [])
+        self.drive.stat.assert_awaited_once_with(known.path)
+        self.cloud._call_url.assert_not_awaited()
+        changed = OrganizerDirectories(self.drive, self.guard, ROOT, ARCHIVE, self.run)
+        self.assertTrue(changed.restore_root(known.path))
+        self.visible[0] = replace(known, id='999')
+        with self.assertRaises(IncompleteDirectory):
+            await changed.children(known.path, refresh=True, writing=True)
+        self.store.set('cloud_cache_owner', 'another')
+        with self.assertRaises(IncompleteDirectory):
+            changed.restore_root()
+
+    async def test_unsent_hold_waits_for_ordinary_moves_then_backs_off(self):
+        self.full_with_arrival()
+        config = self.org.config()
+        scope = organizer_scope(config, ROOT, 1)
+        entry = replace(self.movie, path=ROOT.path+'/held/old.mkv', id='990')
+        job = self.org.discover(scope, entry)
+        plan = await self.org.plan(None, None, None, config, entry, scope)
+        target = ARCHIVE.path+'/不可见'
+        plan['steps'][0]['destination'] = plan['destination'] = target+'/old.mkv'
+        payload = json.dumps(plan)
+        self.org.update(job['id'], state='planned', plan=payload, destination=plan['destination'],
+                        message='CD2 暂不能确认光鸭目录身份 · '+target)
+        self.store.execute("UPDATE organizer_files SET retry_count=2,retry_at=1 WHERE id=?", (job['id'],))
+        stat = self.drive.stat.side_effect
+        order = []
+
+        async def observe(path):
+            if path == target:
+                order.append(self.drive.move.await_count)
+            return await stat(path)
+
+        self.drive.stat.side_effect = observe
+        await self.execute('manual')
+        self.assertEqual(order, [12])
+        result = self.store.rows('SELECT * FROM organizer_files WHERE id=?', (job['id'],))[0]
+        self.assertEqual((result['state'], result['cursor'], result['retry_count'], result['plan']),
+                         ('planned', 0, 3, payload))
+        self.assertGreater(result['retry_at'], time.time())
 
     async def test_legacy_blocked_plans_are_cooled_once_without_losing_intent(self):
         self.local_scan()

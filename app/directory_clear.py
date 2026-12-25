@@ -197,7 +197,7 @@ class DirectoryClear:
         if part['state'] != 'submitted' or not part['task']:
             return False
         try:
-            if not await self.cloud.task(part['task']):
+            if not await self.cloud.task(part['task'], owner=owner):
                 return False
         except TaskFailed:
             if owner != self.store.get('cloud_cache_owner'):
@@ -360,7 +360,7 @@ class DirectoryClear:
                 self.finish_organizer_empty(organizer, job, item, 'uncertain', '光鸭账号已切换，原生回收回执需核对')
                 return
             try:
-                done = await self.cloud.task(job['task'])
+                done = await self.cloud.task(job['task'], owner=item['owner'])
             except TaskFailed:
                 self.finish_organizer_empty(organizer, job, item, 'blocked', '光鸭原生回收失败，保留原任务回执')
                 return

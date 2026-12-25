@@ -30,10 +30,10 @@ type Preview = { plan: PreviewPlan } & (
 
 const stepLabels = {
   checking_output: "检查本地输出目录",
-  checking_source: "核对 CD2 归档目录",
-  listing: "读取 CD2 目录列表",
+  checking_source: "核对归档目录",
+  listing: "读取目录列表",
   directory_queue: "等待光鸭目录请求名额",
-  directory_response: "等待 CD2 返回目录列表",
+  directory_response: "等待目录列表",
   checking_video: "核对现有 STRM",
   generating: "生成 STRM",
   pruning: "核对失效的本地 STRM",
@@ -167,7 +167,7 @@ function RecentItems({ planId, running, lastRunId, queues }: { planId: number; r
         <div className="rounded-lg border border-border overflow-x-auto">
           <table className="w-full text-xs text-left">
             <thead className="bg-secondary/60 text-muted-foreground">
-              <tr>{["CD2 文件", "生成结果", "OneMedia 读取", "OM 缓存", "通知状态", "更新时间"].map(label =>
+              <tr>{["源文件", "生成结果", "OneMedia 读取", "OM 缓存", "通知状态", "更新时间"].map(label =>
                 <th key={label} className="py-2 px-3 font-medium whitespace-nowrap">{label}</th>)}</tr>
             </thead>
             <tbody>
@@ -199,7 +199,7 @@ function RecentItems({ planId, running, lastRunId, queues }: { planId: number; r
   )
 }
 
-type Profile = { id: number; name: string; archive: string }
+type Profile = { id: number; name: string; archive: string; guangya_native?: boolean }
 type StrmOverview = {
   plans: StrmPlan[]
   profiles: Profile[]
@@ -415,6 +415,9 @@ export function StrmPage({ route }: { route: string }) {
 
   const [savedNotify, setSavedNotify] = React.useState<{ target: string; url: string } | null>(null)
   const [planForm, setPlanForm] = React.useState(() => newPlan())
+  const linked = profiles.find(p => p.id === planForm.profile_id)
+  const native = linked?.guangya_native && linked.archive &&
+    (planForm.source === linked.archive || planForm.source.startsWith(linked.archive + "/"))
 
   // The lightweight live endpoint covers active jobs. Refresh counts and timing at run boundaries.
   const activeRun = progress.data?.run_id
@@ -720,7 +723,7 @@ export function StrmPage({ route }: { route: string }) {
             <div>
               <h1 className="text-xl font-semibold tracking-tight">STRM 生成</h1>
               <p className="mt-0.5 text-[13px] text-muted-foreground">
-                监听或定时检查 CD2 归档目录，在本地生成 STRM、NFO 与 TMDB 图片。
+                监听入库或定时检查归档目录，在本地生成 STRM、NFO 与 TMDB 图片。
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -814,7 +817,7 @@ export function StrmPage({ route }: { route: string }) {
         open={preview !== null}
         onOpenChange={(open) => { if (!open) closePreview() }}
         title={preview ? `路径预览 · ${preview.plan.name || `方案 #${preview.plan.id}`}` : "路径预览"}
-        description="最多展示 20 条路径，仅读取 CD2 目录与文件属性。"
+        description="最多展示 20 条路径，仅读取目录与文件属性。"
         className="w-[min(760px,calc(100vw-16px))]"
         footer={<Button variant="outline" onClick={closePreview}>关闭</Button>}
       >
@@ -904,7 +907,7 @@ export function StrmPage({ route }: { route: string }) {
           setPlanOpen(open)
         }}
         title={editingPlanId ? "编辑 STRM 方案" : "新增 STRM 方案"}
-        description="配置 CD2 归档源目录、写入挂载前缀与本地 STRM 输出目录"
+        description="配置归档源目录、写入挂载前缀与本地 STRM 输出目录"
         footer={
           <>
             <Button variant="outline" disabled={saving} onClick={() => setPlanOpen(false)}>
@@ -947,7 +950,7 @@ export function StrmPage({ route }: { route: string }) {
             </select>
           </div>
           <div className="flex flex-col gap-1">
-            <label htmlFor="strm-source" className="text-xs font-medium">CD2 归档源目录</label>
+            <label htmlFor="strm-source" className="text-xs font-medium">{native ? "光鸭原生" : "CD2"} 归档源目录</label>
             <Input
               id="strm-source"
               className="font-mono"
@@ -988,12 +991,13 @@ export function StrmPage({ route }: { route: string }) {
             >
               <option value="manual">手动触发</option>
               <option value="poll">定时轮询</option>
-              <option value="push">CD2 推送监听</option>
+              <option value="push">{native ? "监听整理入库" : "CD2 推送监听"}</option>
             </select>
           </div>
           {planForm.mode === "push" && (
             <p className="text-xs text-muted-foreground">
-              保存后自动处理新入库和 CD2 推送的变更。已有文件可点击「扫描」生成。请确保 CD2 令牌有推送消息权限。
+              {native ? "整理成功后直接生成 STRM。网盘手工变更需点击「扫描」或启用定时补扫。"
+                : "保存后自动处理新入库和 CD2 推送的变更。已有文件可点击「扫描」生成。请确保 CD2 令牌有推送消息权限。"}
             </p>
           )}
           {planForm.mode === "push" && (

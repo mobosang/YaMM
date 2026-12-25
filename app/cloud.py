@@ -10,11 +10,37 @@ from .cd2 import DriveError, wait_guangya_send
 from .proxy import validate_http_environment, ProxyConfigError
 
 ACCOUNT = 'https://account.guangyapan.com/v1'
-NATIVE_INTERVAL_SECONDS = 2
 API = 'https://api.guangyapan.com/userres/v1'
 DOWNLOAD_API = 'https://api.guangyapan.com/nd.bizuserres.s/v1/get_res_download_url'
 COPY_API = 'https://api.guangyapan.com/nd.bizuserres.s/v1/file/copy_file'
 CLIENT_ID = 'aMe-8VSlkrbQXpUR'
+
+# Apply the OpenAPI v1.3 §10 budgets to the corresponding native operations.
+# All URLs, including those without a published equivalent, share the CD2 clock.
+NATIVE_QPS = {
+    API + '/file/get_file_list': 5,
+    API + '/get_task_status': 5,
+    API + '/file/get_file_detail': 2,
+    API + '/file/create_dir': 2,
+    API + '/file/move_file': 2,
+    API + '/file/rename': 2,
+    DOWNLOAD_API: 2,
+}
+
+
+class _NativeTurn:
+    def __init__(self, starts, *, probe, playback, receipt):
+        self.starts = starts
+        self.probe = probe
+        self.playback = playback
+        self.receipt = receipt
+        self.ready = asyncio.Event()
+
+    def delay(self, now):
+        # Rolling one-second window of actual starts, independent of HTTP latency.
+        if self.starts and len(self.starts) == self.starts.maxlen:
+            return max(0, self.starts[0] + 1 - now)
+        return 0
 
 
 class OperationLock(asyncio.Lock):
@@ -71,9 +97,10 @@ class Cloud:
         self.request_lock = asyncio.Lock()
         self._receipts = deque()
         self._native_starts = deque(maxlen=5)
+        self._starts_by_url = {url: deque(maxlen=limit) for url, limit in NATIVE_QPS.items()}
+        self._inflight = set()
         self._playback = deque()
         self._ordinary = deque()
-        self._probe_turns = set()
         self._priority_streak = 0
         self._last_receipt = False
         self.operation_lock = OperationLock()
@@ -87,32 +114,35 @@ class Cloud:
         if self.login_expired:
             self.login_error = '光鸭授权已失效，请重新扫码'
 
-    def _next_queue(self):
-        # A background get_task_status also yields at admission. Re-electing
-        # that same receipt here would bounce its turn back from the player.
-        if self._playback and any(q and q[0] in self._probe_turns for q in (self._ordinary, self._receipts)):
-            return self._playback
-        # Never starve ordinary requests. Alternate task confirmations and
-        # playback when both are waiting, preserving FIFO within each queue.
-        if self._ordinary and self._priority_streak >= 2:
-            return self._ordinary
-        if self._receipts and (not self._playback or not self._last_receipt):
-            return self._receipts
-        return self._playback or self._ordinary
+    def _next_turn(self):
+        now = time.monotonic()
+
+        def ready(queue):
+            return next((turn for turn in queue if not turn.delay(now)), None)
+
+        # A full detail window must not stall a page, a receipt or a player.
+        play, receipt, ordinary = map(ready, (self._playback, self._receipts, self._ordinary))
+        if play and any(turn and turn.probe for turn in (ordinary, receipt)):
+            return play
+        if ordinary and self._priority_streak >= 2:
+            return ordinary
+        if receipt and (not play or not self._last_receipt):
+            return receipt
+        return play or ordinary
 
     def busy(self):
-        return bool(self._next_queue() or self.request_lock.locked() or self.lock.locked()
+        return bool(self._ordinary or self._receipts or self._playback or self._inflight
+                    or self.request_lock.locked() or self.lock.locked()
                     or self.next_request_at > time.monotonic())
 
     def detail_blocker(self):
-        # Normal two-second pacing is enforced inside raw(), after admission.
-        if self._playback:
+        if self._playback or any(t.playback for t in self._inflight):
             return 'native_playback'
-        if self._receipts:
+        if self._receipts or any(t.receipt for t in self._inflight):
             return 'native_receipt'
         if self.lock.locked():
             return 'auth_refresh'
-        if self.next_request_at > time.monotonic() + NATIVE_INTERVAL_SECONDS:
+        if self.next_request_at > time.monotonic():
             return 'native_backoff'
         return None
 
@@ -121,8 +151,6 @@ class Cloud:
         return sum(t > cutoff for t in self._native_starts)
 
     async def raw(self, url, payload, token='', *, before_send=None, prefetch=False, probe=False):
-        # One waiter owns the timer. Re-elect at the send slot so a background
-        # task waiting out the two seconds cannot reserve the next request.
         if prefetch and self.busy():
             raise CloudError('光鸭忙，已跳过预取')
         queue = self._ordinary
@@ -130,62 +158,76 @@ class Cloud:
             queue = self._playback
         elif url == API + '/get_task_status':
             queue = self._receipts
-        turn = asyncio.Event()
-        if not self._next_queue():
-            turn.set()
+        turn = _NativeTurn(self._starts_by_url.get(url), probe=probe, playback=queue is self._playback,
+                           receipt=queue is self._receipts)
         queue.append(turn)
-        if probe:
-            self._probe_turns.add(turn)
         try:
             while True:
-                await turn.wait()
+                delay = turn.delay(time.monotonic())
+                if delay:
+                    await asyncio.sleep(delay)
+                    continue
+                if self._next_turn() is not turn:
+                    turn.ready.clear()
+                    await turn.ready.wait()
+                    continue
                 async with self.request_lock:
+                    # Only server backoff affects all endpoints.
                     delay = self.next_request_at - time.monotonic()
                     if delay > 0:
                         await asyncio.sleep(delay)
-                    selected = self._next_queue()[0]
-                    if selected is not turn:
-                        turn.clear()
-                        selected.set()
                         continue
-                    try:
-                        if prefetch:
-                            async with asyncio.timeout(.45):
-                                await wait_guangya_send('prefetch')
-                            if self._playback or self._receipts:
-                                raise CloudError('已有播放或回执等待，已跳过预取')
-                        elif probe:
-                            # Wait once on the real serial clock, not a 1/2/4 s
-                            # polling timer. Yield if playback arrived during admission.
-                            await wait_guangya_send('api')
-                            if self._playback:
-                                turn.clear()
-                                self._playback[0].set()
-                                continue
-                        elif url == DOWNLOAD_API:
-                            await wait_guangya_send('playback')
-                        else:
-                            await wait_guangya_send()
-                    except TimeoutError:
-                        raise CloudError('光鸭忙，已跳过预取') from None
-                    except DriveError:
-                        raise CloudError('等待光鸭全局请求名额超时', retryable=True) from None
-                    if before_send is not None:
-                        before_send()
-                    self._priority_streak = self._priority_streak + 1 if queue is not self._ordinary and self._ordinary else 0
-                    if queue is not self._ordinary:
-                        self._last_receipt = queue is self._receipts
-                    try:
-                        return await self._raw(url, payload, token)
-                    finally:
-                        self.next_request_at = max(self.next_request_at, time.monotonic() + NATIVE_INTERVAL_SECONDS)
+                    selected = self._next_turn()
+                    if selected is not turn:
+                        if selected:
+                            selected.ready.set()
+                        continue
+                # Release admission before queueing. A later player must be able
+                # to enter the shared playback lane ahead of queued API traffic.
+                try:
+                    if prefetch:
+                        async with asyncio.timeout(.45):
+                            await wait_guangya_send('prefetch')
+                        if self._playback or self._receipts:
+                            raise CloudError('已有播放或回执等待，已跳过预取')
+                    elif turn.playback:
+                        await wait_guangya_send('playback')
+                    else:
+                        await wait_guangya_send('api')
+                except TimeoutError:
+                    raise CloudError('光鸭忙，已跳过预取') from None
+                except DriveError:
+                    raise CloudError('等待光鸭全局请求名额超时', retryable=True) from None
+                # Another turn may have used the last URL slot or received a
+                # 429. Recheck and charge the actual start without yielding.
+                now = time.monotonic()
+                if self.next_request_at > now or turn.delay(now):
+                    continue
+                if probe and (selected := self._next_turn()) is not turn:
+                    if selected:
+                        selected.ready.set()
+                    continue
+                if before_send is not None:
+                    before_send()
+                if turn.starts is not None:
+                    turn.starts.append(time.monotonic())
+                self._priority_streak = self._priority_streak + 1 if queue is not self._ordinary and self._ordinary else 0
+                if queue is not self._ordinary:
+                    self._last_receipt = queue is self._receipts
+                self._inflight.add(turn)
+                break
         finally:
-            # Cancellation can happen before the wake-up, during pacing, or in
-            # flight. Only the current timer owner passes on the next turn.
             queue.remove(turn)
-            self._probe_turns.discard(turn)
-            if turn.is_set() and (waiting := self._next_queue()):
-                waiting[0].set()
+            # Queued peers may now need their own window timer, even when
+            # no endpoint is ready. Also hand off on cancellation or veto.
+            for pending in (self._playback, self._receipts, self._ordinary):
+                for waiting in pending:
+                    waiting.ready.set()
+        # Do not hold the admission lock across a slow HTTP response.
+        try:
+            return await self._raw(url, payload, token)
+        finally:
+            self._inflight.discard(turn)
 
     async def _raw(self, url, payload, token=''):
         if self.proxy_error:
@@ -576,9 +618,16 @@ class Cloud:
         # Deliberately do not use call(): no automatic retry of this destructive request,
         # including after HTTP 401. A second delete can permanently erase recycled files.
         token = await self.token()
-        if expected_owner is not None and expected_owner != self.store.get('cloud_cache_owner'):
-            raise CloudError('光鸭账号已切换，未提交删除')
-        data = check(await self.raw(API + '/file/delete_file', {'fileIds': ids}, token)).get('data')
+
+        def verify_owner():
+            if expected_owner != self.store.get('cloud_cache_owner'):
+                raise CloudError('光鸭账号已切换，未提交删除')
+
+        options = {}
+        if expected_owner is not None:
+            verify_owner()
+            options = dict(before_send=verify_owner, probe=True)
+        data = check(await self.raw(API + '/file/delete_file', {'fileIds': ids}, token, **options)).get('data')
         if not isinstance(data, dict) or not data.get('taskId'):
             raise CloudError('删除提交结果不明，请手动核对')
         return str(data['taskId'])

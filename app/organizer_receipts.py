@@ -102,4 +102,4 @@ class ReceiptPoller:
                 with cd2_read_lane('receipt'):
                     await drive.children(dirname(row['source']), refresh=True)
         except DriveError:
-            logging.warning('光鸭回收已确认，CD2 父目录刷新失败，记录 %s', row['id'])
+            logging.warning('光鸭回收已确认，父目录刷新失败，记录 %s', row['id'])

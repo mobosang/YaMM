@@ -16,7 +16,7 @@ import httpx
 from app import cd2_pb2 as wire
 from app.cd2 import CD2, Entry, CD2RequestRate, DriveError, GuangyaRequestQueue, _GuangyaSendClock, cd2_request_rate, _read_context
 from app.cd2_link_cache import CD2LinkCache
-from app.cloud import Cloud, DOWNLOAD_API
+from app.cloud import API, Cloud, DOWNLOAD_API
 from app.dataplane_client import GoDataplaneClient, _pick_loopback_port, find_dataplane_binary
 from app.playback_ranges import PlaybackRanges
 from app.nova_cd2_service import FRAME, NovaCD2CompatService, NovaCD2CompatSettings, RPC
@@ -304,7 +304,8 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
     async def test_detail_admission_during_scan_still_yields_to_foreground(self):
         queue = GuangyaRequestQueue()
         queue.pending['directory'].append(object())
-        self.cloud.next_request_at = time.monotonic() + 1.9
+        # Detail requests don't consume or block the signing budget.
+        self.cloud._starts_by_url[API + '/file/get_file_detail'].extend([time.monotonic()] * 2)
         with patch('app.playback.guangya_request_queue', return_value=queue), \
                 patch('app.playback.wait_guangya_send', new_callable=AsyncMock) as gate:
             self.assertTrue(await self.links.startup_slot('idle'))

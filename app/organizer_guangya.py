@@ -1,0 +1,360 @@
+"""Opt-in Guangya reads and archive writes. Recycle uses the shared claim journal."""
+import hashlib
+import json
+import time
+from collections import Counter
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
+from posixpath import basename, dirname
+
+import httpx
+
+from .cd2 import Entry, IncompleteDirectory
+from .cloud import CloudError
+from .organizer_discovery import checkpoint_entry
+from .organizer_recovery import Attempt, RECOVERY_ERRORS, VerifiedView, named, require, validate_steps
+from .organizer_rules import Review
+
+
+def account_key(owner):
+    return 'native-' + hashlib.sha256(owner.encode()).hexdigest() if owner else ''
+
+
+def retirement(plan):
+    return (plan.get('manual_remove') or plan.get('wash_rejection') or plan.get('retired')
+            or any(s['retire'] or s['mode'] == 'recycle' for s in plan['steps']))
+
+
+@dataclass(frozen=True)
+class Replacement:
+    entry: Entry
+    operation: str
+    payload: dict
+
+
+class NativeDrive(VerifiedView):
+    """One scan's read view. Cached paths are navigation hints, never write receipts."""
+    address = 'guangya-native'
+
+    def __init__(self, guard, config, run=None):
+        self.drive = self
+        self.guard, self.cloud = guard, guard.cloud
+        self.owner = guard.store.get('cloud_cache_owner', '')
+        self.binding = self.owner, self.address
+        self.mount = guard.store.guangya_mount()
+        self.account = config.get('native_account')
+        self.cache = {}
+        self.branches = {}
+        self.move_receipts = {}
+        self.counts = Counter()
+        self.expected = dict(run.cursor.pending_directory_ids) if run and run.cursor else {}
+        self.recheck_paths = set()
+        self.check()
+
+    def check(self, path=None):
+        if (not self.cloud or not self.owner or account_key(self.owner) != self.account
+                or self.guard.store.get('cloud_cache_owner') != self.owner
+                or self.guard.store.guangya_mount() != self.mount):
+            raise IncompleteDirectory('光鸭原生整理账号或挂载已变化，请核对方案')
+
+    @classmethod
+    async def open(cls, guard, config, run=None, *, archive_only=False):
+        self = cls(guard, config, run)
+        top = Entry(self.mount, '', True, account=self.account)
+        roots = {}
+        for key in (('archive',) if archive_only else ('source', 'archive')):
+            path = config[key]
+            require(path.startswith(top.path + '/'), '目录超出光鸭挂载')
+            folder = top
+            for part in path[len(top.path)+1:].split('/'):
+                if folder.path not in roots:
+                    roots[folder.path] = await self.listing(folder)
+                folder = named(roots[folder.path], part)
+                require(folder and folder.directory, '找不到配置的光鸭目录')
+            self.cache.update(roots)
+            await self.attest(folder, folder)
+            setattr(self, key, folder)
+        if archive_only:
+            self.source = None
+            return self
+        require(self.source.id != self.archive.id, '源和归档目录相同')
+        binding = [self.account, self.source.path, self.source.id, self.archive.path, self.archive.id]
+        self.policy = {'seal': hashlib.sha256(json.dumps(binding).encode()).hexdigest()}
+        return self
+
+    async def read(self, endpoint, **args):
+        try:
+            result = await super().read(endpoint, **args)
+        except (CloudError, httpx.HTTPError) as exc:
+            raise IncompleteDirectory('光鸭原生详情或任务状态暂不可用') from exc
+        self.check()
+        return result
+
+    async def attest(self, item, root, parent_id=None):
+        _, parent = await self.lineage(item, root, parent_id)
+        return parent
+
+    async def file_detail(self, entry, parent, root):
+        await self.attest(entry, root, parent.id)
+
+    async def listing(self, folder, *, verified=False):
+        entries = await super().listing(folder, verified=verified)
+        self.check()
+        return [replace(e, read_only=False) for e in entries]
+
+    def bind(self, entry):
+        if entry.path in self.expected and self.expected[entry.path] != entry.id:
+            raise IncompleteDirectory(f'光鸭断点目录 ID 已变化 · {entry.path}')
+
+    def restore_root(self, child=None):
+        return False
+
+    def check_source(self, path):
+        self.check()
+
+    def archive_probe(self, path):
+        self.check()
+        return nullcontext()
+
+    def invalidate(self, *paths):
+        for path in paths:
+            self.cache.pop(path, None)
+            self.branches.pop(path, None)
+
+    async def source_folder(self, path):
+        if path == self.source.path:
+            return self.source
+        require(path.startswith(self.source.path + '/'), '源目录越界')
+        parent = dirname(path)
+        if path not in self.branches.get(parent, {}):
+            await self.children(parent, refresh=True)
+        folder = self.branches[parent].get(path)
+        require(folder, '源目录不存在或已变化')
+        self.bind(folder)
+        return folder
+
+    async def children(self, path, refresh=False, *, writing=False):
+        self.check()
+        if path == self.mount:
+            return await self.listing(Entry(path, '', True, account=self.account))
+        if self.source and (path == self.source.path or path.startswith(self.source.path + '/')):
+            folder = await self.source_folder(path)
+            await self.attest(folder, self.source)
+            entries = await self.listing(folder, verified=True)
+            self.branches[path] = {e.path: e for e in entries if e.directory}
+            return entries
+        if not refresh and path in self.cache:
+            return self.cache[path]
+        folder = await self.locate(path)
+        require(folder, '归档目录不可见')
+        await self.attest(folder, self.archive)
+        entries = await self.listing(folder, verified=True)
+        self.cache[path] = entries
+        return entries
+
+    async def stat(self, path):
+        self.check()
+        for folder in (self.source, self.archive):
+            if path == folder.path:
+                return folder
+        return named(await self.children(dirname(path), refresh=True), basename(path))
+
+    async def bind_plan(self, plan):
+        if retirement(plan):
+            plan['native_retirement'] = self.policy['seal']
+            return
+        entry = checkpoint_entry(plan['incoming'])
+        validate_steps(entry, plan, self.archive.path)
+        require(entry.account == self.account and entry.modified and entry.size > 0
+                and entry.optical_hash and entry.optical_hash[0] == 3, '文件身份或指纹不完整')
+        parent = await self.source_folder(dirname(entry.path))
+        plan['native_archive'] = dict(seal=self.policy['seal'], parent_id=parent.id)
+        plan['settings']['guangya_native'] = True
+
+    async def parent(self, path):
+        directory = dirname(path)
+        if self.source and path.startswith(self.source.path + '/'):
+            return await self.source_folder(directory), self.source
+        require(path.startswith(self.archive.path + '/'), '文件不在整理范围内')
+        folder = await self.locate(directory)
+        require(folder, '无法确认归档目录')
+        return folder, self.archive
+
+    async def verify_file(self, item, identity=None):
+        """Require the exact listing revision, file ID, native GCID and full lineage."""
+        expected = checkpoint_entry(identity) if identity else item
+        if (not item or item.directory or item.account != self.account or item.read_only
+                or not item.modified or item.size <= 0 or not item.optical_hash
+                or item.optical_hash[0] != 3 or item.fingerprint != expected.fingerprint
+                or expected.account != self.account or item.optical_hash != expected.optical_hash):
+            raise IncompleteDirectory('光鸭文件身份或指纹已变化，保留原件')
+        folder, root = await self.parent(item.path)
+        await self.file_detail(item, folder, root)
+        return folder
+
+    async def verify_recycle(self, parent, targets, retained):
+        """Verify both sides independently of the planner before claiming the exact IDs."""
+        for entry in retained:
+            if not entry or not entry.path.startswith(self.archive.path + '/'):
+                raise IncompleteDirectory('无法确认归档保留版本，保留原件')
+            await self.verify_file(entry)
+        retained_ids = {e.id for e in retained}
+        for entry in targets:
+            if entry.id in retained_ids or dirname(entry.path) != parent.path:
+                raise IncompleteDirectory('回收与保留对象冲突，保留原件')
+            folder = await self.verify_file(entry)
+            if folder.id != parent.id:
+                raise IncompleteDirectory('光鸭回收目录已变化，保留原件')
+        # A detail call is not a second directory listing. Re-read the actual
+        # parent, with a reliable total, after checking all companion files.
+        final = await self.listing(parent)
+        for item in targets + retained:
+            if dirname(item.path) == parent.path and named(final, item.name) != item:
+                raise IncompleteDirectory('回收前目录成员已变化，保留原件')
+        return [dict(name=e.name, id=e.id, kind=1, size=e.size) for e in targets + retained]
+
+    async def prepare_replacement(self, step, reads):
+        """Verify a single move or rename. Never reuse these proofs for recycle."""
+        source, dest = step['source'], step['destination']
+        expected = replace(checkpoint_entry(step['entry']), path=source)
+        require(expected.account == self.account and expected.modified and expected.size > 0
+                and not expected.read_only and not expected.directory, '新版本缺少可核实身份')
+        origin, source_root = await self.parent(source)
+        target, root = await self.parent(dest)
+        proof = reads.take(expected, origin.id, target.id) if isinstance(reads, NativePlanReads) else None
+        if proof:
+            entries, destinations = proof
+            entry = self.listed_file(entries, expected)
+        else:
+            entry, entries = await self.file(expected, origin, source_root)
+            if target == origin:
+                destinations = entries
+            else:
+                await self.attest(target, root)
+                destinations = await self.listing(target, verified=True)
+        require(entry == expected and not named(destinations, basename(dest)), '新版本已变化或目标名称已占用')
+        if step['mode'] == 'move':
+            require(root == self.archive and basename(dest) == entry.name, '洗版移动路径不符')
+            return Replacement(entry, 'move_file', dict(fileIds=[entry.id], parentId=target.id))
+        require(step['mode'] == 'rename' and origin == target, '洗版改名路径不符')
+        return Replacement(entry, 'rename', dict(fileId=entry.id, newName=basename(dest)))
+
+    async def replace_step(self, step, change, before_send):
+        """Submit once. The caller journals the intent before sending."""
+        try:
+            result = await self.cloud.recovery_write(change.operation, change.payload, self.owner, before_send)
+        except (CloudError, httpx.HTTPError) as exc:
+            raise IncompleteDirectory('光鸭洗版提交未确认，保留原操作') from exc
+        finally:
+            self.invalidate(dirname(step['source']), dirname(step['destination']))
+        if change.operation == 'move_file':
+            task = result.get('taskId') if isinstance(result, dict) else None
+            require(task and type(task) in (int, str), '未收到移动任务号，等待核对落点')
+            step['native_task'] = str(task)
+
+    async def check_task(self, step):
+        task = step.get('native_task')
+        if task:
+            receipt = await self.read('/get_task_status', taskId=task)
+            detail = receipt.get('detail', {})
+            require(receipt.get('status') == 2 and isinstance(detail, dict) and detail.get('code', 0) in (0, '0', None),
+                    '光鸭移动回执未确认，等待复查')
+
+
+class NativePlanReads(dict):
+    """Only the current prepare/apply pair under WriteGate can share these listings."""
+    proof = None
+
+    def take(self, expected, origin, target):
+        if self.proof:
+            entry, parent_id, folder_id, source, destinations, finished = self.proof
+            self.proof = None
+            if (entry == expected and parent_id == origin and folder_id == target
+                    and time.monotonic() - finished < 1):
+                return source, destinations
+        return None
+
+    async def target(self, drive, entry, folder):
+        # Read in the same order as Attempt.move. Plan the exact version from
+        # the last target page, so there is no second pagination before send.
+        view = drive._inner
+        parent = await view.source_folder(dirname(entry.path))
+        _, source = await view.file(entry, parent, view.source)
+        target = await drive.children(folder.path, refresh=True)
+        self[folder.path] = target
+        self.proof = entry, parent.id, folder.id, source, target, time.monotonic()
+        return target
+
+
+class NativeAttempt(Attempt):
+    meta_key = 'native_archive'
+    completed = '光鸭原生整理 · 已核实归档回执'
+    reads = None
+
+    async def move(self, folder, following, fresh_dirs):
+        if self.reads is not None and (proof := self.reads.take(self.entry, self.parent.id, folder.id)):
+            from .organizer import archive_video_key
+            source, target = proof
+            self.check_move(source, target, archive_video_key(target))
+            await self.submit('move_file', dict(fileIds=[self.entry.id], parentId=folder.id))
+            return
+        # No sharing after a directory creation, slow planning, cancellation
+        # or restart. These paths always reacquire both sides.
+        await super().move(folder, following, fresh_dirs)
+
+    async def prepare(self, fresh_dirs):
+        require(self.meta and self.plan['settings'].get('guangya_native') is True
+                and not self.plan.get('native_recovery'), '缺少原生整理授权')
+        validate_steps(self.entry, self.plan, self.view.archive.path)
+        self.check()
+
+    def check(self):
+        super().check()
+        config = self.org.config(self.run.profile_id)
+        require(config.get('native_account') == self.view.account and config.get('guangya_native')
+                and self.org.current_wash_rule(config, self.plan), '原生整理配置已变化')
+
+
+async def archive_handoff(drive, config, row, plan, profile, source, archive, root_id):
+    """Bridge a completed native video into the existing, CD2-bound STRM scope."""
+    from .organizer import organizer_scope
+    meta = plan['native_archive']
+    original = checkpoint_entry(plan['incoming'])
+    require(config['archive'] == archive and source == plan['destination'] and not meta.get('pending')
+            and original.id == row['file_id'] and not plan.get('native_recovery'), '归档回执不符')
+    validate_steps(original, plan, archive)
+    root = await drive.stat(archive)
+    require(root and root.directory and root.account and root.path == archive
+            and (root_id is None or root.id == root_id), 'STRM 归档范围已变化')
+    view = await NativeDrive.open(drive.directory_guard, config)
+    require(meta['seal'] == view.policy['seal'] and root.id == view.archive.id
+            and original.account == view.account and organizer_scope(config, view.source, profile) == row['scope'],
+            '归档账号或目录已变化')
+    folder = Entry(dirname(source), meta['dest_id'], True, account=view.account)
+    verified, _ = await view.file(replace(original, path=source), folder, view.archive)
+    return replace(verified, account=root.account)
+
+
+async def execute_archive(org, context, row, plan, reads):
+    """Only this entry point may submit normal moves. Persist ambiguity across restarts."""
+    view = context.read_drive
+    try:
+        meta = plan['native_archive']
+        member = dict(jid=row['id'], entry=plan['incoming'], parent_id=meta['parent_id'])
+        attempt = NativeAttempt(org, context, view, member, row)
+        if isinstance(reads, NativePlanReads):
+            attempt.reads = reads
+        await attempt.execute()
+    except (RECOVERY_ERRORS + (TypeError, KeyError)) as exc:
+        # Never turn a submitted operation into a fresh attempt, even on a lost HTTP reply.
+        message = str(exc) if isinstance(exc, (IncompleteDirectory, Review)) else '请求或回执异常'
+        message = '光鸭原生整理 · ' + message.removeprefix('光鸭限定补录 · ')
+        with org.store.db as db:
+            changed = db.execute("""UPDATE organizer_files SET message=?,updated=?
+                WHERE id=? AND state=? AND cursor=? AND plan=? AND updated=?""",
+                (message, time.time(), row['id'], row['state'], row['cursor'], row['plan'], row['updated']))
+            if changed.rowcount:
+                org.defer_recheck(row, row['state'], time.time())
+    finally:
+        context.write_drive._invalidate(dirname(row['source']), dirname(plan['destination']),
+                                        row['source'], plan['destination'])

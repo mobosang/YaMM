@@ -9,6 +9,7 @@ from pathlib import PurePosixPath
 
 from .cd2 import DirectoryTooLarge, DriveError, cd2_read_lane
 from .organizer_recovery import handoff_entry
+from .guangya_reader import NativeArchiveReader
 from .organizer_rules import Review
 from .playback_ranges import ProbeSource
 from .strm import PROBE_RETRY_DELAYS
@@ -111,7 +112,9 @@ async def verified_entry(strm, drive, item, listing):
     path = item['source']
     entry = (listing and listing.get(path)) or await drive.stat(path)
     root_id, account = json.loads(item['source_identity'])
-    if entry is None and (not listing or path not in listing):
+    if isinstance(drive, NativeArchiveReader) and (drive.root.id != root_id or drive.root.account != account):
+        return None
+    if entry is None and not isinstance(drive, NativeArchiveReader) and (not listing or path not in listing):
         # Both before OneMedia and after reading, require a new live receipt.
         # A conflicting CD2 entry or ambiguous listing must not be overridden.
         config = item['settings']
