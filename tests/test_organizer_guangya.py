@@ -8,6 +8,7 @@ from posixpath import basename, dirname
 from unittest.mock import AsyncMock, Mock, patch
 
 from app.cd2 import DriveError, IncompleteDirectory
+from app.cloud import TaskFailed
 from app.strm import Strm, StrmSettings
 from app.strm_metadata import ProbeLinkFailure
 from app.directory_clear import DirectoryClear
@@ -587,6 +588,19 @@ class NativeArchiveTests(NativeCloudFixture, unittest.IsolatedAsyncioTestCase):
                    if c.args[0].endswith('get_file_detail')]
         self.assertIn('17', details)
         self.assertIn('16', details)
+
+    async def test_delayed_recycle_receipt_does_not_reopen_native_roots(self):
+        self.duplicate()
+        self.cloud.task.return_value = False
+        row = await self.scan()
+        self.assertEqual(row['state'], 'uncertain')
+        self.cloud.raw.reset_mock()
+        self.store.execute("UPDATE directory_clear_parts SET next_at=0")
+        self.cloud.task.return_value = True
+        self.assertTrue(await self.org.receipts.step())
+        self.assertEqual(self.store.rows('SELECT state FROM organizer_files'), [dict(state='retired')])
+        self.cloud.raw.assert_not_awaited()
+        self.cloud.delete_cleanup_targets.assert_awaited_once()
         self.org.drive.assert_not_called()
 
     async def test_conflicting_resident_detail_preserves_both_versions(self):
@@ -699,6 +713,280 @@ class NativeArchiveTests(NativeCloudFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sent, ['move_file', 'rename'])
         self.cloud.delete_cleanup_targets.assert_awaited_once()
         self.org.drive.assert_not_called()
+
+    async def test_native_index_batches_new_episodes_across_a_resident(self):
+        self.upgrade()
+        self.same_season()
+        self.entries['30'] = replace(self.original, id='30', path=self.dest.replace('E01', 'E02'),
+                                     optical_hash=(3, 'e'*40))
+
+        async def recycle(ids, **options):
+            self.assertEqual(ids, ['30'])
+            self.assertEqual(self.entries['17'].path, self.season.path+'/02.mkv')
+            self.entries.pop('30')
+            return 'receipt'
+        self.cloud.delete_cleanup_targets.side_effect = recycle
+        await self.scan()
+        self.assertEqual(self.moves, [['16', '18', '19', '20'], ['17']])
+        self.assertEqual(len(self.store.rows("SELECT id FROM organizer_files WHERE state='done'")), 5)
+        self.cloud.delete_cleanup_targets.assert_awaited_once()
+        details = [c.args[1]['fileId'] for c in self.cloud.raw.await_args_list
+                   if c.args[0].endswith('get_file_detail')]
+        # Pre-move, landing, retained copy at recycle, pre-rename and final receipt.
+        self.assertEqual(details.count('17'), 5)
+        self.assertEqual(details.count('30'), 1)
+
+    async def test_late_resident_overrules_the_cached_season_hint(self):
+        self.upgrade()
+        self.same_season()
+        inserted = False
+
+        async def late(url, data, token, **kwargs):
+            nonlocal inserted
+            result = await self.response(url, data, token, **kwargs)
+            if not inserted and url.endswith('/get_file_detail') and data['fileId'] == '17':
+                inserted = True
+                self.entries['60'] = replace(self.original, id='60', path=self.dest.replace('E01', 'E02'),
+                                             optical_hash=(3, 'e'*40))
+            return result
+
+        async def recycle(ids, **options):
+            self.assertEqual(ids, ['60'])
+            self.assertEqual(self.entries['17'].path, self.season.path+'/02.mkv')
+            self.entries.pop('60')
+            return 'receipt'
+        self.cloud.raw.side_effect = late
+        self.cloud.delete_cleanup_targets.side_effect = recycle
+        await self.scan()
+        self.assertEqual(self.moves, [['16'], ['17'], ['18', '19', '20']])
+        self.assertEqual(len(self.store.rows("SELECT id FROM organizer_files WHERE state='done'")), 5)
+        self.cloud.delete_cleanup_targets.assert_awaited_once()
+
+    async def test_many_pending_upgrades_poll_old_ids_and_do_not_replay_writes(self):
+        self.upgrade()
+        self.same_season()
+        for i in range(1, 14):
+            fid, old = str(i+15), str(i+100)
+            self.entries[fid] = replace(self.original, id=fid, path=f'{self.parent.path}/{i:02}.mkv',
+                                        optical_hash=(3, f'{i:040x}'))
+            self.entries[old] = replace(self.original, id=old, path=self.dest.replace('E01', f'E{i:02}'),
+                                        optical_hash=(3, f'{i+100:040x}'))
+
+        async def recycle(ids, **options):
+            old, = ids
+            self.assertTrue(101 <= int(old) <= 113)
+            self.entries.pop(old)
+            return 'receipt-' + old
+        self.cloud.delete_cleanup_targets.side_effect = recycle
+        self.cloud.task.return_value = False
+        await self.scan()
+        self.assertEqual(len(self.store.rows("SELECT id FROM organizer_files WHERE state='uncertain' AND cursor=1")), 13)
+        self.assertEqual(self.cloud.task.await_count, 13)
+        self.assertFalse(await self.org.receipts.step())
+        self.store.execute("UPDATE directory_clear_parts SET next_at=0")
+        self.cloud.task.return_value = True
+        for _ in range(13):
+            self.assertTrue(await self.org.receipts.step())
+        self.assertFalse(await self.org.receipts.step())
+        self.assertEqual(len(self.store.rows("SELECT id FROM organizer_files WHERE state='planned' AND cursor=2")), 13)
+        self.assertFalse(self.renamed)
+        await self.scan()
+        self.assertEqual(len(self.store.rows("SELECT id FROM organizer_files WHERE state='done'")), 13)
+        self.assertEqual((len(self.moves), self.cloud.delete_cleanup_targets.await_count, len(self.renamed)), (13, 13, 13))
+        self.assertEqual(self.cloud.task.await_count, 26)
+
+    async def pending_upgrade(self, *, last=False):
+        self.upgrade()
+        if last:
+            self.entries['17'] = replace(self.entries['17'], path=self.season.path + '/旧版 - S01E01.mkv')
+            async def recycle(ids, **kwargs):
+                self.assertEqual(ids, ['17'])
+                self.assertEqual(self.entries['16'].path, self.dest)
+                self.entries.pop('17')
+                return 'receipt'
+            self.cloud.delete_cleanup_targets.side_effect = recycle
+
+        async def busy(task, *, owner):
+            self.assertFalse(self.org.operation_lock.locked())
+            self.assertEqual((task, owner), ('receipt', 'owner'))
+            return False
+        self.cloud.task.side_effect = busy
+        row = await self.scan()
+        self.assertEqual((row['state'], row['cursor']), ('uncertain', 2 if last else 1), row['message'])
+        self.assertEqual(row['retry_count'], 1)
+        self.assertFalse(await self.org.receipts.step())
+        self.store.execute("UPDATE directory_clear_parts SET next_at=0")
+        self.cloud.task.side_effect = None
+        return row
+
+    async def test_upgrade_receipt_resumes_only_in_writer_after_restart(self):
+        row = await self.pending_upgrade()
+        self.assertEqual(json.loads(row['plan'])['native_empty_parent'], self.parent.id)
+        self.assertTrue(await self.org.receipts.step())
+        self.assertFalse(await self.org.receipts.step())
+        confirmed = self.store.rows("SELECT * FROM organizer_files WHERE id=?", (row['id'],))[0]
+        self.assertEqual((confirmed['state'], confirmed['cursor'], confirmed['retry_at']), ('planned', 2, 0))
+        self.assertEqual(confirmed['plan'], row['plan'])
+        self.assertEqual(self.sent, ['move_file'])
+        self.assertEqual((await self.scan())['state'], 'done')
+        self.assertEqual(self.sent, ['move_file', 'rename'])
+        self.cloud.delete_cleanup_targets.assert_awaited_once()
+        self.assertEqual(self.cloud.task.await_count, 2)
+        self.assertTrue(self.store.rows("""SELECT id FROM directory_clears WHERE state='organizer_empty'
+                                      AND json_extract(items,'$[0].id')=?""", (self.parent.id,)))
+
+    async def test_upgrade_delayed_receipt_with_changed_task_id_stays_unresolved(self):
+        await self.pending_upgrade()
+        async def change(task, *, owner):
+            self.store.execute("UPDATE directory_clear_parts SET task='another'")
+            return True
+        self.cloud.task.side_effect = change
+        self.assertFalse(await self.org.receipts.step())
+        self.assertEqual(self.store.rows('SELECT state,cursor FROM organizer_files'),
+                         [dict(state='uncertain', cursor=1)])
+        self.assertFalse(self.renamed)
+        self.cloud.delete_cleanup_targets.assert_awaited_once()
+
+    async def test_changed_wash_plan_while_polling_cannot_advance_the_cursor(self):
+        await self.pending_upgrade()
+        async def change(task, *, owner):
+            self.store.execute("UPDATE organizer_files SET updated=updated+1")
+            return True
+        self.cloud.task.side_effect = change
+        self.assertFalse(await self.org.receipts.step())
+        self.assertEqual(self.store.rows('SELECT state,cursor FROM organizer_files'),
+                         [dict(state='uncertain', cursor=1)])
+        self.assertFalse(self.renamed)
+        self.cloud.delete_cleanup_targets.assert_awaited_once()
+
+    async def test_upgrade_crash_after_task_saved_before_uncertain(self):
+        await self.pending_upgrade()
+        self.store.execute("""UPDATE organizer_files SET state='moving',retry_count=0,retry_at=0""")
+        self.assertTrue(await self.org.receipts.step())
+        self.assertEqual(self.store.rows('SELECT state,cursor FROM organizer_files'),
+                         [dict(state='planned', cursor=2)])
+        self.assertEqual(self.sent, ['move_file'])
+        self.assertEqual((await self.scan())['state'], 'done')
+        self.assertEqual(self.sent, ['move_file', 'rename'])
+        self.cloud.delete_cleanup_targets.assert_awaited_once()
+
+    async def test_upgrade_recovery_polls_outside_lock_and_resumes_same_run(self):
+        await self.pending_upgrade()
+        self.store.execute("UPDATE organizer_files SET retry_at=0")
+        async def confirmed(task, *, owner):
+            self.assertFalse(self.org.operation_lock.locked())
+            self.assertEqual((task, owner), ('receipt', 'owner'))
+            return True
+        self.cloud.task.side_effect = confirmed
+        self.assertEqual((await self.scan())['state'], 'done')
+        self.assertEqual(self.cloud.task.await_count, 2)
+        self.assertEqual(self.sent, ['move_file', 'rename'])
+        self.cloud.delete_cleanup_targets.assert_awaited_once()
+
+    async def test_two_old_versions_each_require_a_fresh_winner_before_recycle(self):
+        self.upgrade()
+        self.entries['32'] = replace(self.original, id='32', path=self.season.path+'/旧版本 - S01E01.mkv',
+                                     optical_hash=(3, 'c'*40))
+
+        async def recycle(ids, **options):
+            old, = ids
+            self.assertIn(old, ('17', '32'))
+            self.entries.pop(old)
+            return 'receipt-' + old
+
+        async def changed(task, *, owner):
+            self.assertFalse(self.org.operation_lock.locked())
+            self.entries['16'] = replace(self.entries['16'], optical_hash=(3, 'f'*40))
+            return True
+        self.cloud.delete_cleanup_targets.side_effect = recycle
+        self.cloud.task.side_effect = changed
+        row = await self.scan()
+        self.assertEqual([s['mode'] for s in json.loads(row['plan'])['steps']],
+                         ['move', 'recycle', 'recycle', 'rename'])
+        self.assertEqual((row['state'], row['cursor']), ('review', 2))
+        self.assertEqual(len({'17', '32'}.intersection(self.entries)), 1)
+        self.assertFalse(self.renamed)
+        self.cloud.delete_cleanup_targets.assert_awaited_once()
+
+    async def test_upgrade_detached_profile_never_releases_followup_write(self):
+        await self.pending_upgrade()
+        self.store.execute("""UPDATE organizer_profiles SET settings=json_set(settings,'$.enabled',0) WHERE id=1""")
+        self.assertTrue(await self.org.receipts.step())
+        self.assertEqual(self.store.rows('SELECT state,cursor FROM organizer_files'),
+                         [dict(state='review', cursor=2)])
+        self.assertEqual(self.sent, ['move_file'])
+        self.cloud.delete_cleanup_targets.assert_awaited_once()
+
+    async def test_upgrade_claim_including_winner_is_not_accepted(self):
+        await self.pending_upgrade()
+        self.store.execute("""UPDATE directory_clear_parts SET ids='["17","16"]'""")
+        self.assertFalse(await self.org.receipts.step())
+        self.assertEqual(self.cloud.task.await_count, 1)
+        self.assertEqual(self.store.rows('SELECT state,cursor FROM organizer_files'),
+                         [dict(state='uncertain', cursor=1)])
+        self.assertFalse(self.renamed)
+
+    async def test_upgrade_detail_revision_changed_after_receipt_prevents_rename(self):
+        await self.pending_upgrade()
+        self.assertTrue(await self.org.receipts.step())
+        async def stale(url, data, token, **kwargs):
+            result = await self.response(url, data, token, **kwargs)
+            if url.endswith('get_file_detail') and data['fileId'] == '16':
+                result['data']['fileInfo']['ctime'] += 5
+            return result
+        self.cloud.raw.side_effect = stale
+        self.assertNotEqual((await self.scan())['state'], 'done')
+        self.assertFalse(self.renamed)
+        self.cloud.delete_cleanup_targets.assert_awaited_once()
+
+    async def test_upgrade_delayed_final_recycle_cannot_publish_changed_winner(self):
+        await self.pending_upgrade(last=True)
+        self.assertTrue(await self.org.receipts.step())
+        self.entries['16'] = replace(self.entries['16'], optical_hash=(3, 'd'*40))
+        with patch('app.organizer.strm_queue.handoff') as handoff:
+            row = await self.scan()
+            self.assertEqual(row['state'], 'review')
+            handoff.assert_not_called()
+        self.cloud.delete_cleanup_targets.assert_awaited_once()
+
+    async def test_upgrade_recycle_failure_never_releases_rename(self):
+        await self.pending_upgrade()
+        self.cloud.task.side_effect = TaskFailed('rejected')
+        self.assertTrue(await self.org.receipts.step())
+        row = await self.scan()
+        self.assertEqual((row['state'], row['cursor']), ('review', 1))
+        self.assertEqual(self.sent, ['move_file'])
+        self.cloud.delete_cleanup_targets.assert_awaited_once()
+
+    async def test_upgrade_poll_requires_old_file_claim_owner_and_unchanged_plan(self):
+        row = await self.pending_upgrade()
+        self.store.set('cloud_cache_owner', 'other')
+        self.assertFalse(await self.org.receipts.step())
+        self.store.set('cloud_cache_owner', 'owner')
+        self.store.execute("UPDATE directory_clear_claims SET file_id='16'")
+        self.assertFalse(await self.org.receipts.step())
+        self.store.execute("UPDATE directory_clear_claims SET file_id='17'")
+        async def change(task, *, owner):
+            self.store.execute("UPDATE organizer_files SET plan=json_set(plan,'$.receipt_hold',1) WHERE id=?",
+                               (row['id'],))
+            return True
+        self.cloud.task.side_effect = change
+        self.assertFalse(await self.org.receipts.step())
+        self.assertFalse(await self.org.receipts.step())
+        self.assertEqual(self.store.rows('SELECT state,cursor FROM organizer_files'),
+                         [dict(state='uncertain', cursor=1)])
+        self.assertEqual(self.cloud.task.await_count, 2)
+        self.assertFalse(self.renamed)
+
+    async def test_upgrade_late_name_conflict_prevents_rename(self):
+        await self.pending_upgrade()
+        self.assertTrue(await self.org.receipts.step())
+        self.entries['18'] = replace(self.original, id='18', path=self.dest, optical_hash=(3, 'e'*40))
+        row = await self.scan()
+        self.assertNotEqual(row['state'], 'done')
+        self.assertEqual(self.entries['18'].path, self.dest)
+        self.assertFalse(self.renamed)
+        self.cloud.delete_cleanup_targets.assert_awaited_once()
 
     async def test_upgrade_unknown_task_cannot_release_old_version(self):
         self.upgrade()

@@ -12,9 +12,9 @@ import httpx
 
 from .cd2 import Entry, IncompleteDirectory
 from .cloud import CloudError
-from .organizer_discovery import checkpoint_entry
+from .organizer_discovery import checkpoint_entry, video
 from .organizer_moves import batch_prefix, simple_move
-from .organizer_recovery import Attempt, MOVE_LIMIT, RECOVERY_ERRORS, VerifiedView, named, require, validate_steps
+from .organizer_recovery import Attempt, MOVE_LIMIT, RECOVERY_ERRORS, VerifiedView, name_key, named, require, validate_steps
 from .organizer_rules import Review
 
 
@@ -60,7 +60,7 @@ class NativeDrive(VerifiedView):
         self.cache = {}
         self.branches = {}
         self.source_receipt = None
-        self.last_wash_folder = None
+        self.season_hint = None
         self.root_hints = run.root_hints if run else None
         self.index_counts = run.index_counts if run else Counter()
         self.move_receipts = {}
@@ -230,12 +230,8 @@ class NativeDrive(VerifiedView):
 
     async def bind_plan(self, plan):
         if retirement(plan):
-            # Repeated replacement decisions do not use ordinary move batches.
-            # This hint may only suppress speculative reads, never prove identity.
-            self.last_wash_folder = plan.get('wash_basis', {}).get('folder')
             plan['native_retirement'] = self.policy['seal']
             return
-        self.last_wash_folder = None
         entry = checkpoint_entry(plan['incoming'])
         validate_steps(entry, plan, self.archive.path)
         require(entry.account == self.account and entry.modified and entry.size > 0
@@ -282,6 +278,24 @@ class NativeDrive(VerifiedView):
         # compare against the confirmed landing, even after a restart.
         plan['native_landing'] = dict(path=item.path, modified=item.modified)
 
+    async def replacement_entries(self, step):
+        """Read both sides of a wash write. The landed file detail below
+        must prove the destination parent and every ancestor before advancing.
+        An unverified empty response is never a successful landing.
+        """
+        source, dest = step['source'], step['destination']
+        folder, _ = await self.parent(dest)
+        origin = dirname(source)
+        fresh = {}
+        departure = None
+        if origin != folder.path:
+            parent = await self.source_folder(origin, verify=True)
+            fresh[origin] = await self.listing(parent, verified=True)
+            require(not any(e.id == step['entry']['id'] for e in fresh[origin]), '源目录仍包含被移动的文件 ID')
+            departure = SourceReceipt(parent, tuple(fresh[origin]), time.monotonic())
+        fresh[folder.path] = await self.listing(folder)
+        return named(fresh[origin], basename(source)), named(fresh[folder.path], basename(dest)), fresh, departure
+
     async def verify_recycle(self, parent, targets, retained, *, companions=None):
         """Verify both sides independently of the planner before claiming the exact IDs."""
         for entry in retained:
@@ -321,7 +335,10 @@ class NativeDrive(VerifiedView):
             entries, destinations = proof
             entry = self.listed_file(entries, expected)
         else:
-            entry, entries = await self.file(expected, origin, source_root)
+            modified = await self.file_detail(expected, origin, source_root)
+            require(not modified or modified == expected.modified, '洗版文件详情的时间已变化，保留原件')
+            entries = await self.listing(origin)
+            entry = self.listed_file(entries, expected)
             if target == origin:
                 destinations = entries
             else:
@@ -369,21 +386,44 @@ class NativePlanReads(dict):
         self.siblings = []
         self.proof = self.target_checked_at = None
 
-    async def preflight(self, view, entry, parent, source):
+    async def preflight(self, view, entry, parent, source, occupied=()):
         batch = self.batch
         self.siblings.clear()
         if (not batch or not self.ticket or not batch.queue or batch.first.entry != entry
                 or not batch.first.identified or batch.first.identified.duplicate_paths
                 or batch.first.identified.local_winner):
             return
+        leader = batch.first.identified
+        if (leader.clues.kind != 'tv' or not leader.final_name
+                or set(leader.clues.episodes).intersection(occupied)):
+            return
         seen = {entry.optical_hash}
-        for move in islice(batch_prefix(batch), 1, MOVE_LIMIT):
+        names = {name_key(entry.name), name_key(leader.final_name)}
+        for move in islice(batch_prefix(batch), 1, None):
             candidate = move.entry
             if (move.record['state'] != 'waiting' or move.record['plan'] or move.record.get('depends_on_id')
                     or move.identified.duplicate_paths or move.identified.local_winner
                     or not candidate.optical_hash or candidate.optical_hash in seen
                     or candidate.read_only or candidate.account != view.account):
                 break
+            # Only skip a known resident slot within a single indexed TV
+            # generation. The skipped job keeps its position and all its
+            # names, IDs and fingerprints remain barriers for later siblings.
+            item = move.identified
+            if not item.final_name:
+                break
+            try:
+                member_names = {name_key(candidate.name), name_key(item.final_name)}
+            except (Review, ValueError, IncompleteDirectory):
+                break
+            if names & member_names:
+                break
+            names.update(member_names)
+            seen.add(candidate.optical_hash)
+            if set(item.clues.episodes).intersection(occupied):
+                if not move.write_generation or len(item.clues.episodes) != 1:
+                    break
+                continue
             try:
                 if named(source, candidate.name) != candidate:
                     break
@@ -394,7 +434,8 @@ class NativePlanReads(dict):
                 # The unverified suffix stays in the queue for its own checks.
                 break
             self.siblings.append(move)
-            seen.add(candidate.optical_hash)
+            if len(self.siblings) == MOVE_LIMIT - 1:
+                break
 
     def take(self, expected, origin, target):
         if self.proof:
@@ -411,13 +452,30 @@ class NativePlanReads(dict):
         view = drive._inner
         parent = await view.source_folder(dirname(entry.path))
         started = time.monotonic()
+        self.proof = None
+        self.siblings.clear()
+        occupied = ()
+        hint = bool(self.batch and self.batch.context.config['wash']
+                    and self.batch.first.write_generation and self.batch.first.identified
+                    and self.batch.first.identified.clues.kind == 'tv')
+        if hint:
+            from .organizer import resident_episodes
+            def slots(entries):
+                return {ep for e in entries if video(e) for ep in resident_episodes(e.name, folder.name)}
+
+            # One season of episode numbers, no authorization or file data.
+            # A stale hit can only cost a batch slot. The decision and every
+            # peer plan below always use the last, freshly attested listing.
+            if view.season_hint and view.season_hint[:2] == (folder.id, folder.path):
+                occupied = view.season_hint[2]
+            elif self.batch.queue and self.batch.queue.upcoming():
+                occupied = slots(await drive.children(folder.path))
         source = await view.source_inventory(entry, parent)
-        if folder.path != view.last_wash_folder:
-            await self.preflight(view, entry, parent, source)
-        else:
-            self.siblings.clear()
+        await self.preflight(view, entry, parent, source, occupied)
         self.target_checked_at = time.monotonic()
         target = await drive.children(folder.path, refresh=True)
+        if hint:
+            view.season_hint = (folder.id, folder.path, slots(target))
         self[folder.path] = target
         if time.monotonic() - started < 10:
             self.proof = entry, parent.id, folder.id, source, target, time.monotonic()

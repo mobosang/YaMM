@@ -241,6 +241,13 @@ class MoveQueue(asyncio.Queue):
         self.season_key = season_key
         super().__init__(size)
         self.changed = asyncio.Event()
+        self.wash_ready = deque()
+
+    def resume_wash(self, jid, cursor, updated):
+        # This is only a wake-up hint. The durable plan survives pauses and
+        # the writer checks the exact revision again under the operation lock.
+        self.wash_ready.append((jid, cursor, updated))
+        self.changed.set()
 
     def put_nowait(self, item):
         super().put_nowait(item)
@@ -294,6 +301,7 @@ class ApplyResult:
     may_be_empty: bool = False
     batch: MoveBatchContext | ArchiveBatch | NativeBatch | None = None
     awaiting_rename: bool = False
+    pending_wash: bool = False
 
 
 RUN_PHASE_LABELS = {
@@ -3397,6 +3405,24 @@ class Organizer:
             for path in missing:
                 state.stability_due.pop(path, None)
 
+        async def stable_batch(remaining):
+            # Siblings from the same listing acquire slightly different
+            # stability deadlines. Coalesce a single short wave outside the
+            # write gate, without checking any member before its own deadline.
+            now = time.time()
+            ready = list(islice((p for p, due in remaining.items() if due <= now), RECHECK_BATCH_SIZE))
+            if native_scan and local_writeback and ready and len(ready) < RECHECK_BATCH_SIZE:
+                folder = dirname(ready[0])
+                later = list(islice((due for p, due in remaining.items()
+                                     if now < due <= now + .075 and dirname(p) == folder),
+                                    RECHECK_BATCH_SIZE - len(ready)))
+                if later:
+                    await state.wait_interruptible(asyncio.sleep(max(later) - now))
+                    now = time.time()
+                    ready = list(islice((p for p in remaining if p not in moving_paths
+                                         and state.stability_due.get(p, float('inf')) <= now), RECHECK_BATCH_SIZE))
+            return ready
+
         async def check_files():
             carry = []
             # Never keep the run open just to wait for AI. Short runs hand the
@@ -3477,7 +3503,7 @@ class Organizer:
                         if not remaining and not moving_paths and recovery_done.is_set():
                             break
                         now = time.time()
-                        ready_paths = list(islice((path for path, due in remaining.items() if due <= now), RECHECK_BATCH_SIZE))
+                        ready_paths = await stable_batch(remaining)
                         if ready_paths:
                             checked_paths.update(ready_paths)
                             await recheck_paths(ready_paths)
@@ -3602,6 +3628,23 @@ class Organizer:
                         return
                     # Give the oldest runnable directory every fourth dispatch.
                     move = moves.available(active, prefer_archive=dispatches % MAX_INFLIGHT != MAX_INFLIGHT - 1)
+                    if not urgent and moves.wash_ready and (not normal_turn or move is None):
+                        if active:
+                            await state.wait_interruptible(moves.changed.wait())
+                            continue
+                        jid, cursor, updated = moves.wash_ready.popleft()
+                        rows = self.store.rows("""SELECT * FROM organizer_files WHERE id=? AND profile_id=?
+                            AND scope=? AND state='planned' AND cursor=? AND updated=?""",
+                            (jid, profile_id, scope, cursor, updated))
+                        if rows and local_recovery_plan(rows[0]['plan'], cursor, 'planned', rows[0]['review_action']):
+                            progress.moving_file = basename(rows[0]['source'])
+                            try:
+                                await self.apply_queued(context, rows[0])
+                                self.log_result(run, jid)
+                            finally:
+                                progress.moving_file = ''
+                            normal_turn = True
+                        continue
                     if urgent or (removals and (not normal_turn or move is None)):
                         if active:
                             await state.wait_interruptible(moves.changed.wait())
@@ -3620,8 +3663,8 @@ class Organizer:
                                 recovered(row for row, _, _ in prefix)
                                 continue
                         with cd2_read_lane('status', borrow_idle=True):
-                            outcome = await self.apply(drive, record, config, run, lookup=lookup,
-                                                       recovery_receipts=recovery_receipts, batch=group)
+                            outcome = await self.apply_queued(context, record, recovery_receipts=recovery_receipts,
+                                                              batch=group)
                         completed = [record]
                         if outcome.batch:
                             for member, _ in outcome.batch.members[1:]:
@@ -3819,7 +3862,7 @@ class Organizer:
                     self.defer_recheck(row, 'planned', time.time())
                 run.index_counts['idle_plan_blocked'] += 1
                 return
-        outcome = await self.apply(context.write_drive, row, context.config, run, lookup=context.lookup)
+        outcome = await self.apply_queued(context, row)
         self.log_result(run, row['id'])
         self.note_touched_folder(run, context.config, row['source'], outcome.may_be_empty)
 
@@ -4002,7 +4045,7 @@ class Organizer:
             with cd2_read_lane('status', borrow_idle=True):
                 batch = MoveBatchContext(context, queue, move) if queue is not None and record['review_action'] in ('', 'reprocess') else None
                 try:
-                    outcome = await self.apply(drive, record, config, run, lookup=lookup, prepare=prepare, batch=batch)
+                    outcome = await self.apply_queued(context, record, prepare=prepare, batch=batch)
                 except StaleArchiveHint:
                     state.check()
                     identified = await state.wait_interruptible(self._identify_media(
@@ -4012,7 +4055,7 @@ class Organizer:
                     if batch:
                         batch.first = replace(move, identified=identified)
                         queue.keys.update(resource_keys(batch.first))
-                    outcome = await self.apply(drive, record, config, run, lookup=lookup, prepare=prepare, batch=batch)
+                    outcome = await self.apply_queued(context, record, prepare=prepare, batch=batch)
                 if outcome.batch is not None:
                     return outcome.batch
             self.note_touched_folder(state, config, entry.path, outcome.may_be_empty)
@@ -5309,7 +5352,24 @@ class Organizer:
             ctx.state.processed += 1
             self.log_result(ctx.run, move.record['id'])
 
-    async def recycle_video(self, drive, record, config, plan, cursor, run, unknown, batch=None, fresh_dirs=None, recovery_receipts=None):
+    async def confirm_retained_version(self, drive, plan, config):
+        """A delayed final recycle receipt is not proof the winner still exists."""
+        path = plan['destination']
+        if not path.startswith(config['archive'] + '/') or path != plan.get('replacement'):
+            raise Review('洗版保留版本路径不符，暂停归档')
+        winner = find_exact(await drive.children(dirname(path), refresh=True), basename(path))
+        if (not matches(winner, plan['incoming']) or winner.read_only
+                or same_trusted_sha1(winner, plan['incoming']) is False):
+            raise Review('回收回执已确认，归档保留版本已变化，暂停归档')
+        if config.get('guangya_native'):
+            landing = plan.get('native_landing')
+            if (not landing or landing != dict(path=path, modified=winner.modified)
+                    or same_trusted_sha1(winner, plan['incoming']) is not True):
+                raise Review('回收回执已确认，光鸭保留版本指纹或时间不符')
+            await drive._inner.verify_file(winner)
+
+    async def recycle_video(self, drive, record, config, plan, cursor, run, unknown, batch=None, fresh_dirs=None,
+                            recovery_receipts=None, *, defer_poll=False):
         """The caller holds the shared cloud write lock across verification and submission."""
         clear = self.directory_clear
         step = plan['steps'][cursor]
@@ -5538,6 +5598,14 @@ class Organizer:
                     plan=CASE WHEN cursor=0 THEN '' ELSE plan END, retry_at=0,retry_count=0,updated=?
                     WHERE id=? AND state IN ('moving','uncertain') AND cursor=?""", (time.time(), jid, record['cursor']))
             return False
+        if defer_poll and native and self.store.rows(
+                """SELECT 1 FROM directory_clear_parts WHERE clear_id=? AND part=0
+                   AND state IN ('submitted','done','blocked') AND task<>''""", (step['clear_id'],)):
+            native.invalidate(parent_path, path)
+            drive._invalidate(parent_path, path)
+            if not unknown:
+                self.update(jid, state='uncertain', message='已提交旧版回收，等待光鸭回执')
+            return ApplyResult(pending_wash=True)
         # A recovered batch may span multiple rows. Poll its task once per
         # scan, including a still-pending result. Never reuse across accounts.
         shared = recovery_receipts if unknown and (plan.get('wash_rejection') or plan.get('manual_remove')) and owner == step['owner'] else None
@@ -5596,9 +5664,22 @@ class Organizer:
                     raise
         return True
 
+    async def apply_queued(self, context, record, **options):
+        # A live writer can resume a confirmed wash, including after a restart
+        # or when the plan has more than one old version to retire.
+        run = context.run
+        if run and run is self.active_run and run.progress.queues and context.config.get('guangya_native'):
+            options['defer_wash'] = True
+        outcome = await self.apply(context.write_drive, record, context.config, run,
+                                   lookup=context.lookup, **options)
+        if outcome.pending_wash:
+            # The directory remains reserved, but the write gate is free.
+            await self.receipts.step(submitted=record['id'])
+        return outcome
+
     async def apply(self, drive, record, config, run=None, lookup=None, refreshed_parents=None, *,
                     prepare=None, batch=None, recovery_receipts=None, defer_rename=False, owner=None,
-                    subtitles=None) -> ApplyResult:
+                    subtitles=None, defer_wash=False) -> ApplyResult:
         jid = record['id']
         checked_receipt = False
         profile_id = record['profile_id']
@@ -5733,6 +5814,9 @@ class Organizer:
                 reserved_retire_names = set()
                 latest_src_entries = None
                 src_dir = dirname(record['source'])
+                if (prepare is None and not incoming_retirement and cursor == len(plan['steps'])
+                        and cursor and plan['steps'][-1]['mode'] == 'recycle'):
+                    await self.confirm_retained_version(drive, plan, config)
                 while cursor < len(plan['steps']):
                     step = plan['steps'][cursor]
                     if run:
@@ -5764,15 +5848,20 @@ class Organizer:
                         started = time.monotonic()
                         try:
                             result = await self.recycle_video(drive, record, config, plan, cursor, run, unknown,
-                                                              grouped, fresh_dirs, recovery_receipts)
+                                                              grouped, fresh_dirs, recovery_receipts,
+                                                              defer_poll=defer_wash and not incoming_retirement and cursor > 0)
                         finally:
                             if grouped:
                                 grouped.context.state.progress.recycle_submit_seconds += time.monotonic() - started
                         if isinstance(result, MoveBatchContext):
                             return ApplyResult(batch=result)
+                        if isinstance(result, ApplyResult):
+                            return result
                         if not result:
                             return ApplyResult()
                         fresh_dirs.clear()
+                        if unknown and not incoming_retirement and cursor + 1 == len(plan['steps']):
+                            await self.confirm_retained_version(drive, plan, config)
                         if incoming_retirement:
                             latest_src_entries = None
                             if refreshed_parents is not None:
@@ -5887,6 +5976,7 @@ class Organizer:
                                     ) from None
                                 if run:
                                     self.note(run, f'光鸭 166 目录回退英文名：{old_res_name} → {en_res_name}')
+                    departure = None
                     provider = '光鸭原生' if config.get('guangya_native') else 'CD2'
                     if unknown and run:
                         run.set_stage('checking_receipt', f'正在核对已提交的 {provider} 操作：{destination}', basename(source))
@@ -5895,6 +5985,8 @@ class Organizer:
                         if config.get('guangya_native') and not unknown:
                             change = await native.prepare_replacement(step, fresh_dirs, plan.get('native_landing'))
                             current, target = change.entry, None
+                        elif config.get('guangya_native'):
+                            current, target, fresh_dirs, departure = await native.replacement_entries(step)
                         else:
                             current, target = await self.applying_entries(drive, step, reused_dirs=fresh_dirs if not unknown else None)
                     if batch and not record['review_action'] and unsubmitted and not cursor and step['mode'] == 'move' and not step['retire']:
@@ -6059,7 +6151,10 @@ class Organizer:
                         if run:
                             run.set_stage('checking_receipt', f'正在核对 {provider} 操作结果：{destination}', basename(source))
                         with cd2_read_lane('receipt'):
-                            current, target, fresh_dirs = await self.applying_entries_fresh(drive, step)
+                            if config.get('guangya_native'):
+                                current, target, fresh_dirs, departure = await native.replacement_entries(step)
+                            else:
+                                current, target, fresh_dirs = await self.applying_entries_fresh(drive, step)
                         if src_dir in fresh_dirs:
                             latest_src_entries = fresh_dirs[src_dir]
                             if refreshed_parents is not None:
@@ -6072,6 +6167,12 @@ class Organizer:
                             return ApplyResult()
                     if config.get('guangya_native'):
                         await native.verify_replacement_landing(target, step, plan)
+                        if departure and departure.parent.path == src_dir:
+                            native.source_receipt = departure
+                            if not departure.entries and src_dir != native.source.path:
+                                # A delayed recycle may finish in another run. Keep only
+                                # the candidate ID. The cleanup worker must recheck emptiness.
+                                plan['native_empty_parent'] = departure.parent.id
                     cursor += 1
                     self.update(jid, state='planned', cursor=cursor, destination=plan['destination'],
                                 plan=json.dumps(plan, ensure_ascii=False), message=plan['message'])
@@ -6108,8 +6209,9 @@ class Organizer:
                     # STRM may already have consumed the video while CD2 moved its subtitles.
                     with self.store.db as db:
                         strm_queue.handoff(db, profile_id, plan['destination'])
-            if config.get('guangya_native') and latest_src_entries is not None and not latest_src_entries:
-                self.queue_native_empty(run, record['scope'], native, native.branches.get(dirname(src_dir), {}).get(src_dir))
+            if config.get('guangya_native') and plan.get('native_empty_parent'):
+                folder = Entry(src_dir, plan['native_empty_parent'], True, account=native.account)
+                self.queue_native_empty(run, record['scope'], native, folder)
             # A completed move with an empty receipt or only companion subtitles may leave an empty folder.
             return ApplyResult(may_be_empty=latest_src_entries is None or
                                all(is_subtitle(item) for item in latest_src_entries))
