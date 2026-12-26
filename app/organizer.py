@@ -86,8 +86,8 @@ RECOGNITION_KEYS = (
     'long_anime_ep_threshold', 'enable_en_fallback', 'ai_restore_prompt', 'ai_disambig_prompt',
 )
 PLAN_SETTINGS = ('cd2_url', 'source', 'archive', 'retired', 'wash', 'mode')
-# Older strict_title_reply plans did not verify provider errors, role and explicit null scores.
-TITLE_REPLY_VERSION = 2
+# Earlier evidence did not verify completion at all levels of the provider reply.
+TITLE_REPLY_VERSION = 3
 WASH_EXCLUDED = '候选文件命中评分规则的排除条件'
 WASH_NO_SLOT = '候选文件未命中洗版版本槽位'
 WASH_SCORE = '未达到 MediaTidy 洗版条件'

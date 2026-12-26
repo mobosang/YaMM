@@ -232,35 +232,41 @@ class NativeArchiveTests(NativeCloudFixture, unittest.IsolatedAsyncioTestCase):
         self.org.save(dict(recycle_unidentified=True))
         self.org.save_recognition({'tmdb_token': 'test', 'ai_providers': [
             {'url': 'https://ai.invalid/v1/chat/completions', 'model': 'mock'}]})
+        def answer(*, choice=None, message=None, fields=None, **envelope):
+            content = json.dumps({'title': '', 'media_type': 'movie', **(fields or {})})
+            msg = {'role': 'assistant', 'content': content, **(message or {})}
+            return {'choices': [{'finish_reason': 'stop', 'message': msg, **(choice or {})}], **envelope}
+
+        error = {'error': {'message': 'provider failed'}}
+        samples = {
+            'ChoiceError': answer(choice=error),
+            'MessageError': answer(message=error),
+            'UserRole': answer(message={'role': 'user'}),
+            'NullConfidence': answer(fields={'confidence': None}),
+            'NullFinish': answer(choice={'finish_reason': None}),
+            'Failed': answer(status='failed'),
+            'Truncated': answer(status='incomplete', incomplete_details={'reason': 'max_output_tokens'}),
+        }
         replies = {}
-        for index, name in enumerate(('ChoiceError', 'MessageError', 'UserRole', 'NullConfidence')):
+        for index, (name, response) in enumerate(samples.items()):
             fid = str(16 + index)
             filename = name + '.2024.1080p.mkv'
             self.entries[fid] = replace(self.original, id=fid, path=self.parent.path + '/' + filename,
-                                        optical_hash=(3, 'abcd'[index] * 40))
-            data = {'title': '', 'media_type': 'movie'}
-            if name == 'NullConfidence':
-                data['confidence'] = None
-            msg = {'role': 'user' if name == 'UserRole' else 'assistant', 'content': json.dumps(data)}
-            choice = {'finish_reason': 'stop', 'message': msg}
-            if name == 'ChoiceError':
-                choice['error'] = {'message': 'provider failed'}
-            if name == 'MessageError':
-                msg['error'] = {'message': 'provider failed'}
-            replies[filename] = choice
+                                        optical_hash=(3, f'{index+1:040x}'))
+            replies[filename] = response
 
         def respond(request):
             if request.method != 'POST':
                 return httpx.Response(200, json={'results': []})
             payload = json.loads(json.loads(request.content)['messages'][-1]['content'])
-            return httpx.Response(200, json={'choices': [replies.pop(payload['filename'])]})
+            return httpx.Response(200, json=replies.pop(payload['filename']))
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
             self.org.http = client
             await self.scan()
         self.assertFalse(replies)
         rows = self.store.rows('SELECT file_id,state,plan FROM organizer_files')
-        self.assertEqual(len(rows), 4)
+        self.assertEqual(len(rows), len(samples))
         for row in rows:
             self.assertEqual((row['state'], row['plan']), ('review', ''))
             self.assertIn(row['file_id'], self.entries)
@@ -308,6 +314,9 @@ class NativeArchiveTests(NativeCloudFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_unsubmitted_plan_with_old_json_only_proof_keeps_source(self):
         await self.assert_legacy_recycle_blocked(strict_title_reply=True)
+
+    async def test_unsubmitted_plan_without_completion_check_keeps_source(self):
+        await self.assert_legacy_recycle_blocked(title_reply_version=2)
 
     def delayed_auto_recycle(self, change, *, lost=False):
         self.unidentified(FinalTitleMiss('没有片名'))

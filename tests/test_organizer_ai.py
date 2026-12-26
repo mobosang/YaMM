@@ -122,8 +122,6 @@ class OrganizerAIReplay(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(isinstance(caught.exception, FinalTitleMiss), final)
 
     async def test_title_miss_requires_a_valid_assistant_reply(self):
-        sample = fixtures.Entry(SOURCE + '/UnknownFilm.2024.1080p.mkv', '42', size=3000000)
-        config = self.scan.config()
         error = {'message': 'provider failed'}
         for title in ('', '另一部未知电影'):
             for choice, message, fields, final in (
@@ -146,17 +144,50 @@ class OrganizerAIReplay(unittest.IsolatedAsyncioTestCase):
                 msg = {'role': 'assistant', 'content': content, **message}
                 result = {'finish_reason': 'stop', 'message': msg, **choice}
 
-                def respond(request):
-                    if request.method != 'POST':
-                        return httpx.Response(200, json={'results': []})
-                    return httpx.Response(200, json={'choices': [result]})
-
                 with self.subTest(title=title, choice=choice, message=message, fields=fields):
-                    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-                        lookup = TMDB(client, config, self.scan.rules(config))
-                        with self.assertRaises(Review) as caught:
-                            await lookup.recognize(sample)
-                        self.assertEqual(isinstance(caught.exception, FinalTitleMiss), final)
+                    await self.assert_title_miss({'choices': [result]}, final)
+
+    async def assert_title_miss(self, envelope, final):
+        sample = fixtures.Entry(SOURCE + '/UnknownFilm.2024.1080p.mkv', '42', size=3000000)
+        config = self.scan.config()
+
+        def respond(request):
+            if request.method != 'POST':
+                return httpx.Response(200, json={'results': []})
+            return httpx.Response(200, json=envelope)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            lookup = TMDB(client, config, self.scan.rules(config))
+            with self.assertRaises(Review) as caught:
+                await lookup.recognize(sample)
+            self.assertEqual(isinstance(caught.exception, FinalTitleMiss), final)
+
+    async def test_title_miss_requires_consistent_completion_at_every_level(self):
+        for title in ('', '另一部未知电影'):
+            content = json.dumps({'title': title, 'media_type': 'movie'})
+            for level in ('envelope', 'choice', 'message'):
+                for markers, final in (
+                    ({}, True),
+                    ({'status': 'completed', 'finish_reason': 'stop'}, True),
+                    ({'finish_reason': None}, False),
+                    ({'finish_reason': 'content_filter'}, False),
+                    ({'status': 'failed'}, False),
+                    ({'status': 'incomplete'}, False),
+                    ({'status': 'cancelled'}, False),
+                    ({'status': 'canceled'}, False),
+                    ({'status': 'in_progress'}, False),
+                    ({'status': None}, False),
+                    ({'status': 'completed', 'incomplete_details': {'reason': 'max_output_tokens'}}, False),
+                    ({'incomplete_details': {}}, False),
+                    ({'incomplete_details': None}, False),
+                ):
+                    msg = {'role': 'assistant', 'content': content}
+                    choice = {'message': msg}
+                    envelope = {'choices': [choice]}
+                    parts = {'envelope': envelope, 'choice': choice, 'message': msg}
+                    parts[level].update(markers)
+                    with self.subTest(title=title, level=level, markers=markers):
+                        await self.assert_title_miss(envelope, final)
 
     async def test_provider_error_followed_by_empty_fallback_keeps_file(self):
         sample = fixtures.Entry(SOURCE + '/UnknownFilm.2024.1080p.mkv', '42', size=3000000)
@@ -169,17 +200,21 @@ class OrganizerAIReplay(unittest.IsolatedAsyncioTestCase):
             response = reply({'title': '', 'media_type': 'movie'})
             if request.url.host == 'primary.invalid':
                 body = response.json()
-                body['choices'][0]['error'] = {'message': 'provider failed'}
+                body['choices'][0].update(failure)
                 return httpx.Response(200, json=body)
             return response
 
         config = self.scan.config()
-        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-            lookup = TMDB(client, config, self.scan.rules(config))
-            with self.assertRaises(Review) as caught:
-                await lookup.recognize(sample)
-            self.assertNotIsInstance(caught.exception, FinalTitleMiss)
-            self.assertEqual(hosts, ['primary.invalid', 'backup.invalid'])
+        for failure in ({'error': {'message': 'provider failed'}}, {'status': 'incomplete'},
+                        {'finish_reason': None}, {'incomplete_details': {'reason': 'max_output_tokens'}}):
+            with self.subTest(failure=failure):
+                hosts.clear()
+                async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+                    lookup = TMDB(client, config, self.scan.rules(config))
+                    with self.assertRaises(Review) as caught:
+                        await lookup.recognize(sample)
+                    self.assertNotIsInstance(caught.exception, FinalTitleMiss)
+                    self.assertEqual(hosts, ['primary.invalid', 'backup.invalid'])
 
     async def test_fallback_title_miss_after_rate_limit_does_not_authorize_recycling(self):
         sample = fixtures.Entry(SOURCE + '/AnUnknownMovie.2024.1080p.mkv', '42', size=3000000)
@@ -536,3 +571,22 @@ class AIBackoffTests(unittest.IsolatedAsyncioTestCase):
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
             lookup = TMDB(http, {'ai_providers': PROVIDERS}, Rules([RULES], '', ''))
             self.assertEqual((await lookup.ai('movie.mkv', '', '')).title, '备用结果')
+
+    async def test_unfinished_primary_cannot_cache_a_series_abstention(self):
+        hosts = []
+
+        def handler(request):
+            hosts.append(request.url.host)
+            if request.url.host == 'primary.invalid':
+                body = reply({'media_type': 'tv', 'title': ''}).json()
+                body['status'] = 'incomplete'
+                return httpx.Response(200, json=body)
+            return reply({'media_type': 'tv', 'title': '备用结果'})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            lookup = TMDB(http, {'ai_providers': PROVIDERS}, Rules([RULES], '', ''))
+            for name in ('WMSC.2025.EP01.mkv', 'WMSC.2025.EP02.mkv'):
+                clues = await lookup.ai(name, '', '', context={'relative_path': 'bundle/' + name})
+                self.assertEqual(clues.title, '备用结果')
+            self.assertFalse(lookup.ai_abstentions)
+            self.assertEqual(hosts, ['primary.invalid', 'backup.invalid'] * 2)

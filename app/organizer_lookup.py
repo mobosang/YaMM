@@ -110,11 +110,19 @@ def _parse_ai_json(answer):
     return data
 
 
-def _clean_title_reply(document, msg, choice, parsed):
+def _completed_ai_part(part):
+    # Legacy services may omit completion markers. Explicit null, unknown
+    # or contradictory markers cannot establish that the reply finished.
+    return (part.get('error') is None
+            and part.get('finish_reason', 'stop') == 'stop'
+            and part.get('status', 'completed') == 'completed'
+            and part.get('incomplete_details') is None)
+
+
+def _clean_title_reply(document, msg, parsed):
     # Only the unwrapped restoration schema can support removal. Extra fields
     # or actions may convey contradictory evidence.
     return (msg['content'].strip(' \r\n\t').startswith('{')
-            and choice.get('finish_reason') in (None, 'stop')
             and not any(msg.get(key) for key in ('refusal', 'tool_calls', 'function_call'))
             and document.keys() <= {'title', 'en_title', 'year', 'media_type', 'season', 'episodes',
                                     'confidence', 'candidates'}
@@ -1471,8 +1479,8 @@ class TMDB:
                     msg = choice['message']
                     # A failed provider can still return HTTP 200 with plausible
                     # content. Reject it before parsing or caching an abstention.
-                    if (any(part.get('error') is not None for part in (envelope, choice, msg))
-                            or msg.get('role', 'assistant') != 'assistant'):
+                    parts = (envelope, choice, msg)
+                    if msg.get('role', 'assistant') != 'assistant' or not all(map(_completed_ai_part, parts)):
                         raise ValueError
                     answer = msg['content'].strip(' \r\n\t')
                     reasoning = (msg.get('reasoning_content') or msg.get('reasoning') or '').strip()
@@ -1494,8 +1502,10 @@ class TMDB:
                 if evidence is not None:
                     # A fallback may identify a movie, but a miss after a provider
                     # failure, refusal or incomplete reply cannot authorize removal.
+                    # Even an empty incomplete_details marker vetoes recycling.
                     evidence.complete = (not unavailable and not last_error
-                                         and _clean_title_reply(document, msg, choice, parsed))
+                                         and all('incomplete_details' not in part for part in parts)
+                                         and _clean_title_reply(document, msg, parsed))
                 return parsed
         if unavailable:
             # Persist the longest deadline so a restart cannot bypass Retry-After.
