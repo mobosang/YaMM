@@ -694,15 +694,20 @@ class Cloud:
         # including after HTTP 401. A second delete can permanently erase recycled files.
         token = await self.token()
 
-        def verify_owner():
+        def check_owner():
             if expected_owner != self.store.get('cloud_cache_owner'):
                 raise CloudError('光鸭账号已切换，未提交删除')
+
+        def verify_owner():
+            check_owner()
             if before_send:
                 before_send()
 
         options = {}
         if expected_owner is not None:
-            verify_owner()
+            # The caller may commit a deletion intent in before_send. Run
+            # that callback only once, after all rate and playback waits.
+            check_owner()
             options = dict(before_send=verify_owner, probe=True)
         data = check(await self.raw(API + '/file/delete_file', {'fileIds': ids}, token, **options)).get('data')
         if not isinstance(data, dict) or not data.get('taskId'):

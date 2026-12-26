@@ -88,18 +88,43 @@ ARCHIVE_DETAIL_FIELDS = (
 ARCHIVE_DETAIL_PARTS = ('keywords', 'credits')
 
 
+def _unique_fields(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError('AI 响应含重复字段')
+    return data
+
+
+def _invalid_constant(value):
+    raise ValueError('AI 响应含非 JSON 数值')
+
+
 def _parse_ai_json(answer):
-    cleaned = re.sub(r'^\x60{3}(?:json)?\s*|\s*\x60{3}$', '', answer.strip())
-    try:
-        data = json.loads(cleaned)
-    except ValueError:
-        start = cleaned.find('{')
-        if start < 0:
-            raise
-        data, _ = json.JSONDecoder().raw_decode(cleaned, start)
+    # A single balanced code block can still identify a title. Never extract a
+    # partial object from prose, a truncated reply, or several conflicting objects.
+    block = re.fullmatch(r'\x60{3}(?:json)?\s*(.*?)\s*\x60{3}', answer, re.S)
+    data = json.loads(block[1] if block else answer, object_pairs_hook=_unique_fields,
+                      parse_constant=_invalid_constant)
     if not isinstance(data, dict):
         raise ValueError
     return data
+
+
+def _clean_title_reply(document, msg, choice, parsed):
+    # Only the unwrapped restoration schema can support removal. Extra fields
+    # or actions may convey contradictory evidence.
+    return (msg['content'].strip(' \r\n\t').startswith('{')
+            and choice.get('finish_reason') in (None, 'stop')
+            and not any(msg.get(key) for key in ('refusal', 'tool_calls', 'function_call'))
+            and document.keys() <= {'title', 'en_title', 'year', 'media_type', 'season', 'episodes',
+                                    'confidence', 'candidates'}
+            and document.get('candidates', []) == []
+            and isinstance(document.get('title'), str)
+            and isinstance(document.get('en_title', ''), str)
+            and (parsed is not None or not document.get('en_title'))
+            and isinstance(document.get('episodes', []), list)
+            and (document['media_type'] != 'movie' or
+                 (document.get('season') is None and not document.get('episodes'))))
 
 
 def _truncate_detail(value, limit=MAX_CALL_DETAIL_CHARS):
@@ -1427,19 +1452,23 @@ class TMDB:
                     continue
                 self.ai_backoff.healthy(key)
                 try:
-                    choice = response.json()['choices'][0]
+                    envelope = response.json(object_pairs_hook=_unique_fields, parse_constant=_invalid_constant)
+                    choices = envelope['choices']
+                    if not isinstance(choices, list) or len(choices) != 1 or envelope.get('error'):
+                        raise ValueError
+                    choice = choices[0]
                     if choice.get('finish_reason') == 'length':
                         result.response_detail = 'AI 输出达到长度上限，未采用截断结果'
                         raise ValueError
                     msg = choice['message']
-                    answer = msg['content'].strip()
+                    answer = msg['content'].strip(' \r\n\t')
                     reasoning = (msg.get('reasoning_content') or msg.get('reasoning') or '').strip()
                     result.response_detail = _truncate_detail(
                         {'content': answer, 'reasoning': reasoning} if reasoning else answer
                     )
                     document = _parse_ai_json(answer)
                     parsed = parse(document)
-                except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+                except (AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError):
                     result.state = 'invalid_response'
                     if not result.response_detail:
                         result.response_detail = _truncate_detail(response.text)
@@ -1453,12 +1482,7 @@ class TMDB:
                     # A fallback may identify a movie, but a miss after a provider
                     # failure, refusal or incomplete reply cannot authorize removal.
                     evidence.complete = (not unavailable and not last_error
-                                         and choice.get('finish_reason') in (None, 'stop')
-                                         and not msg.get('refusal') and 'error' not in document
-                                         and document.get('candidates') in (None, [])
-                                         and isinstance(document.get('title'), str)
-                                         and isinstance(document.get('en_title', ''), str)
-                                         and (parsed is not None or not document.get('en_title')))
+                                         and _clean_title_reply(document, msg, choice, parsed))
                 return parsed
         if unavailable:
             # Persist the longest deadline so a restart cannot bypass Retry-After.

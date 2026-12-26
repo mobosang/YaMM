@@ -5,6 +5,7 @@ import json
 import os
 import time
 import unicodedata
+from contextlib import nullcontext
 from dataclasses import replace
 from posixpath import basename, dirname, splitext
 
@@ -21,7 +22,12 @@ from .organizer_rules import Review, SEASON_EPISODE, check_special
 
 
 MOVE_LIMIT = 4
+MOVE_PROOF_SECONDS = 10
 RECOVERY_ERRORS = (Review, DriveError, LookupError, CloudError, httpx.HTTPError, ValueError)
+
+
+class ExpiredMove(IncompleteDirectory):
+    """The final send callback rejected the move before any intent or RPC."""
 
 
 def require(condition, message):
@@ -115,6 +121,12 @@ class VerifiedView:
         require(isinstance(result, dict), '接口响应异常')
         return result
 
+    def check_ancestor(self, path, fid):
+        parent = dirname(path)
+        if parent in self.cache:
+            known = named(self.cache[parent], basename(path))
+            require(known and known.id == fid and known.directory, '分页与详情的祖先目录冲突')
+
     async def lineage(self, item, root, parent_id=None):
         """Prove the provider path and all known ancestor IDs, including a configured root."""
         require((item.path.startswith(root.path + '/') or (item.directory and item.path == root.path
@@ -138,9 +150,7 @@ class VerifiedView:
                 and not info.get('isForbidden'), '路径、父级或对象 ID 不符')
         ancestor = dirname(item.path)
         for fid in reversed(ids):
-            if dirname(ancestor) in self.cache:
-                known = named(self.cache[dirname(ancestor)], basename(ancestor))
-                require(known and known.id == fid and known.directory, '分页与详情的祖先目录冲突')
+            self.check_ancestor(ancestor, fid)
             ancestor = dirname(ancestor)
         if not item.directory:
             require(item.optical_hash and item.optical_hash[0] == 3
@@ -299,7 +309,7 @@ class Attempt:
         for row, changes in updates:
             row.update(changes)
 
-    async def submit(self, op, payload, *, batch=None, directory=None):
+    async def submit(self, op, payload, *, batch=None, directory=None, move_deadline=None):
         # Unlike a read, no 401 refresh/replay after the intent is recorded.
         group = batch or (self,)
         require(op in ('move_file', 'rename', 'create_dir') and not any(a.meta.get('pending') for a in group),
@@ -311,6 +321,10 @@ class Attempt:
             for attempt in group:
                 attempt.check()
                 check_special(splitext(attempt.entry.name)[0])
+            if op == 'move_file':
+                require(move_deadline is not None, '缺少移动核验时限')
+                if time.monotonic() >= move_deadline:
+                    raise ExpiredMove('移动核验过期，未提交移动')
             require(time.monotonic() - started < 15, '等待时间过长，需重新核实两端')
             for attempt in group:
                 attempt.meta['pending'] = {'op': op, 'directory': directory}
@@ -489,8 +503,6 @@ class Attempt:
         await self.view.file_detail(self.entry, self.parent, self.view.source)
 
     async def move(self, folder, following, fresh_dirs):
-        from .organizer import archive_video_key
-        view = self.view
         group = [self]
         try:
             async for other in self.siblings(folder, following, fresh_dirs):
@@ -498,11 +510,18 @@ class Attempt:
         except RECOVERY_ERRORS:
             # A failed lookahead still gets its own turn and its own result.
             pass
+        deadline = await self.verify_move_group(folder, group, allow_prefix=True)
+        await self.send_move_group(folder, group, deadline)
+
+    async def verify_move_group(self, folder, group, *, allow_prefix=False):
+        from .organizer import archive_video_key
+        view = self.view
+        deadline = time.monotonic() + MOVE_PROOF_SECONDS
         for index, attempt in enumerate(group):
             try:
                 await attempt.verify_move_source()
             except IncompleteDirectory:
-                if not index:
+                if not index or not allow_prefix:
                     raise
                 del group[index:]
                 break
@@ -510,16 +529,33 @@ class Attempt:
         # cache. Each member has its own detail, CD2 proof and durable intent.
         source = await view.listing(self.parent)
         target = await view.children(folder.path, refresh=True)
+        located = await view.locate(folder.path)
+        require(located and located.id == folder.id, '移动前归档目录 ID 已变化')
         basis = archive_video_key(target)
         for index, attempt in enumerate(group):
             try:
                 attempt.check_move(source, target, basis)
             except IncompleteDirectory:
-                if not index:
+                if not index or not allow_prefix:
                     raise
                 del group[index:]
                 break
-        await self.submit('move_file', dict(fileIds=[a.entry.id for a in group], parentId=folder.id), batch=group)
+        return deadline
+
+    async def send_move_group(self, folder, group, deadline, *, sending=None):
+        payload = dict(fileIds=[a.entry.id for a in group], parentId=folder.id)
+        for attempt in range(2):
+            try:
+                async with (sending if sending is not None else nullcontext()):
+                    await self.submit('move_file', payload, batch=group, move_deadline=deadline)
+                return
+            except ExpiredMove:
+                # A pre-send veto is the only retryable case. Release the send
+                # slot while rechecking all original members and both listings.
+                if attempt or any(member.meta.get('pending') for member in group):
+                    raise
+                self.run.index_counts['ordinary_batch_recheck'] += 1
+                deadline = await self.verify_move_group(folder, group)
 
     async def start(self, following=()):
         fresh_dirs = {}

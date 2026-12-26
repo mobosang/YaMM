@@ -18,7 +18,8 @@ from .cloud import CloudError
 from .organizer_discovery import SharedReads, checkpoint_entry, video
 from .organizer_metrics import detail_work
 from .organizer_moves import batch_prefix, simple_move
-from .organizer_recovery import Attempt, MOVE_LIMIT, RECOVERY_ERRORS, VerifiedView, name_key, named, require, validate_steps
+from .organizer_recovery import (Attempt, MOVE_LIMIT, MOVE_PROOF_SECONDS, RECOVERY_ERRORS, VerifiedView,
+                                 name_key, named, require, validate_steps)
 from .organizer_rules import Review
 
 
@@ -39,6 +40,7 @@ class Replacement:
     entry: Entry
     operation: str
     payload: dict
+    deadline: float
 
 
 @dataclass(frozen=True)
@@ -171,6 +173,16 @@ class NativeDrive(VerifiedView):
             raise IncompleteDirectory('光鸭原生详情或任务状态暂不可用') from exc
         self.check()
         return result
+
+    def check_ancestor(self, path, fid):
+        super().check_ancestor(path, fid)
+        # A progressive source listing may be partial. Every positive ID,
+        # including a checkpoint binding, must still agree with the detail.
+        known = self.branches.get(dirname(path), {}).get(path)
+        if known is not None:
+            require(known.directory and known.path == path and known.id == fid
+                    and known.account == self.account, '源目录清单与详情的祖先身份冲突')
+        require(self.expected.get(path, fid) == fid, '断点与详情的祖先目录 ID 冲突')
 
     async def attest(self, item, root, parent_id=None):
         _, parent, _ = await self.lineage(item, root, parent_id)
@@ -541,6 +553,7 @@ class NativeDrive(VerifiedView):
         origin, source_root = await self.parent(source)
         target, root = await self.parent(dest)
         proof = reads.take(expected, origin.id, target.id) if isinstance(reads, NativePlanReads) else None
+        deadline = proof.deadline if proof else time.monotonic() + MOVE_PROOF_SECONDS
         if proof:
             entry = self.listed_file(proof.source, expected)
             destinations = proof.target
@@ -557,14 +570,18 @@ class NativeDrive(VerifiedView):
         require(entry == expected and not named(destinations, basename(dest)), '新版本已变化或目标名称已占用')
         if step['mode'] == 'move':
             require(root == self.archive and basename(dest) == entry.name, '洗版移动路径不符')
-            return Replacement(entry, 'move_file', dict(fileIds=[entry.id], parentId=target.id))
+            return Replacement(entry, 'move_file', dict(fileIds=[entry.id], parentId=target.id), deadline)
         require(step['mode'] == 'rename' and origin == target, '洗版改名路径不符')
-        return Replacement(entry, 'rename', dict(fileId=entry.id, newName=basename(dest)))
+        return Replacement(entry, 'rename', dict(fileId=entry.id, newName=basename(dest)), deadline)
 
     async def replace_step(self, step, change, before_send):
         """Submit once. The caller journals the intent before sending."""
+        def reserve():
+            require(time.monotonic() < change.deadline, '洗版核验已过期，需重新核实两端')
+            before_send()
+
         try:
-            result = await self.cloud.recovery_write(change.operation, change.payload, self.owner, before_send)
+            result = await self.cloud.recovery_write(change.operation, change.payload, self.owner, reserve)
         except (CloudError, httpx.HTTPError) as exc:
             raise IncompleteDirectory('光鸭洗版提交未确认，保留原操作') from exc
         finally:
@@ -597,6 +614,7 @@ class MoveProof:
     target: Sequence[Entry]
     revision: str
     finished: float
+    deadline: float
 
     def matches(self, entry, origin, target):
         return self.entry == entry and self.parent_id == origin and self.folder_id == target
@@ -683,7 +701,8 @@ class NativePlanReads(dict):
 
     def take(self, expected, origin, target):
         proof, self.proof = self.proof, None
-        if proof and proof.matches(expected, origin, target) and time.monotonic() - proof.finished < 1:
+        now = time.monotonic()
+        if proof and proof.matches(expected, origin, target) and now - proof.finished < 1 and now < proof.deadline:
             return proof
 
     async def ordinary_proof(self, entry, origin, folder):
@@ -724,17 +743,18 @@ class NativePlanReads(dict):
                 occupied = view.remember_season(folder, await drive.children(folder.path))
         # Reading a scheduling hint for a large season grants no write authority.
         # Only the following source proof and fresh target listing age together.
-        started = time.monotonic()
+        deadline = time.monotonic() + MOVE_PROOF_SECONDS
+        prior_receipt = view.source_receipt
         source, revision = await view.source_inventory(entry, parent)
+        if prior_receipt and source is prior_receipt.entries:
+            deadline = min(deadline, prior_receipt.received + MOVE_PROOF_SECONDS)
         await self.preflight(view, entry, parent, source, occupied)
         target = await drive.children(folder.path, refresh=True)
         if hint:
             view.remember_season(folder, target, compare=True)
         self[folder.path] = target
-        if time.monotonic() - started < 10:
-            self.proof = MoveProof(entry, parent.id, folder.id, source, target, revision, time.monotonic())
-        else:
-            self.proof = None
+        finished = time.monotonic()
+        self.proof = MoveProof(entry, parent.id, folder.id, source, target, revision, finished, deadline)
         return target
 
 
@@ -862,9 +882,9 @@ class NativeAttempt(Attempt):
         self.source_verified = bool(revision)
         self.view.index_counts['landing_source_rechecked'] += 1
 
-    async def submit(self, op, payload, *, batch=None, directory=None):
+    async def submit(self, op, payload, *, batch=None, directory=None, move_deadline=None):
         try:
-            await super().submit(op, payload, batch=batch, directory=directory)
+            await super().submit(op, payload, batch=batch, directory=directory, move_deadline=move_deadline)
         finally:
             # A failed CAS does not count as a send. A lost reply still does.
             if op == 'move_file' and self.row['state'] == 'uncertain':
@@ -947,9 +967,7 @@ class NativeAttempt(Attempt):
                     # preflight() accepts siblings only with a positive, identical revision.
                     peer.source_verified = True
                 ticket = self.reads.ticket
-                async with (ticket.gate.sending if ticket else nullcontext()):
-                    await self.submit('move_file', dict(fileIds=[a.entry.id for a in group], parentId=folder.id),
-                                      batch=group)
+                await self.send_move_group(folder, group, proof.deadline, sending=ticket.gate.sending if ticket else None)
                 if can_share:
                     ticket.start_landing(self.entry.path, self.plan['destination'])
                 return

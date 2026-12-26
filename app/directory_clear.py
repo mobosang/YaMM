@@ -6,8 +6,10 @@ import uuid
 from collections import Counter
 from posixpath import basename, dirname
 
+import httpx
+
 from .cd2 import Entry, cd2_read_lane
-from .cloud import TaskFailed
+from .cloud import CloudError, TaskFailed
 from .cleanup import file_spec
 from .organizer_metrics import detail_work
 from .organizer_native import NativePages
@@ -648,7 +650,7 @@ class DirectoryClear:
         await self.submit_part(job, part['part'], ids)
         return True
 
-    async def submit_part(self, job, part, ids, *, organizer_owner=None, stage=None, before_send=None):
+    def _reserve_part(self, job, part, ids, organizer_owner, stage):
         token = job['id']
         # Persist before the destructive call. Suspend overlapping automatic cleanup.
         with self.store.db:
@@ -677,14 +679,43 @@ class DirectoryClear:
             self.store.db.executemany('INSERT OR REPLACE INTO cleanup_claims VALUES (?,-1)',[(fid,) for fid in ids])
             if organizer_owner is None:
                 self.store.db.execute("UPDATE directory_clears SET state='running' WHERE id=?",(token,))
+        return True
+
+    async def submit_part(self, job, part, ids, *, organizer_owner=None, stage=None, before_send=None,
+                          reserve_on_send=False):
+        token = job['id']
+        reserved = False
+
+        def reserve():
+            nonlocal reserved
+            if reserved:
+                raise ValueError('回收意图已提交，不能重复删除')
+            reserved = self._reserve_part(job, part, ids, organizer_owner, stage)
+
+        if reserve_on_send:
+            if not organizer_owner or not stage or before_send:
+                raise ValueError('缺少发送前回收授权检查')
+            before_send = reserve
+        else:
+            reserve()
+            if not reserved:
+                return False
         try:
             kwargs = {'expected_owner': organizer_owner} if organizer_owner is not None else {}
             if before_send:
                 kwargs['before_send'] = before_send
             task = await self.cloud.delete_cleanup_targets(ids, **kwargs)
-        except Exception:
+        except Exception as error:
+            # A veto before the transaction committed leaves no claim and no
+            # unknown receipt. A lost reply after commit must never be retried.
+            if not reserved:
+                if isinstance(error, (CloudError, OSError, httpx.HTTPError)):
+                    raise ValueError('光鸭回收授权核验未完成，未提交删除') from error
+                raise
             self.stop(token,'uncertain','删除结果不明，请核对回收站；不会重发')
             return False
+        if not reserved:
+            raise ValueError('回收发送前未登记删除意图，请核对')
         wait = 2 if organizer_owner is not None else 60
         self.store.execute("UPDATE directory_clear_parts SET state='submitted',task=?,next_at=? WHERE clear_id=? AND part=?",(task,time.time()+wait,token,part))
         return True

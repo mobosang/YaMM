@@ -4057,7 +4057,7 @@ class Organizer:
 
     def unidentified_plan(self, entry, config, reason):
         message = '最终识别失败，转入光鸭原生回收站 · ' + str(reason).removesuffix('，待确认')
-        return self.source_recycle_plan(entry, config, message, auto_unidentified=True)
+        return self.source_recycle_plan(entry, config, message, auto_unidentified=True, strict_title_reply=True)
 
     def defer_directory(self, record, directory, error, *, isolated=False):
         now = time.time()
@@ -5581,6 +5581,7 @@ class Organizer:
                                 or same_trusted_sha1(resident, expected) is not True):
                             raise Review('归档保留版本已变化，保留原件')
                         retained.append(resident)
+                verification_started = time.monotonic()
                 files, last_members = await native.verify_recycle(
                     parent, targets, retained, companions=entries if not incoming and len(targets) > 1 else None)
             items = []
@@ -5623,11 +5624,35 @@ class Organizer:
             expected_plan = json.dumps(plan, ensure_ascii=False) if native else (record['plan'] if batch else None)
             step.update(clear_id=uuid.uuid4().hex, owner=owner)
 
-            def stage_recycle():
-                if plan.get('auto_unidentified') and (
-                        not native or not incoming or len(items) != 1
-                        or not self.can_recycle_unidentified(self.config(record['profile_id']), current, record)):
+            def verify_auto_recycle():
+                if not native or not incoming or not run or len(items) != 1 or batch:
+                    raise Review('识别失败自动回收缺少独立源件授权，保留原件')
+                if plan.get('strict_title_reply') is not True:
+                    raise Review('旧计划缺少完整的片名识别证据，保留原件')
+                run.check()
+                native.check(path)
+                live = self.config(record['profile_id'])
+                if (not live['enabled'] or any(live[k] != config[k] for k in PLAN_SETTINGS)
+                        or owner != self.store.get('cloud_cache_owner') or self.active_deletion(path)
+                        or record['scope'] != organizer_scope(live, native.source, record['profile_id'])
+                        or plan.get('native_retirement') != native.policy['seal']
+                        or not self.can_recycle_unidentified(live, current, record)):
                     raise Review('识别失败自动回收授权或源件状态已变化，保留原件')
+                if not self.store.rows("""SELECT 1 FROM organizer_files f
+                        JOIN organizer_runs r ON r.profile_id=f.profile_id
+                        WHERE r.id=? AND r.state='running' AND f.id=? AND f.profile_id=? AND f.scope=?
+                          AND f.state='planned' AND f.cursor=0 AND f.plan=? AND f.updated=?
+                          AND f.source=? AND f.file_id=? AND f.size=? AND f.modified=?
+                          AND f.review_action='' AND f.depends_on_id IS NULL""",
+                        (run.id, jid, record['profile_id'], record['scope'], expected_plan, record['updated'],
+                         path, *current.fingerprint)):
+                    raise Review('整理任务或回收计划已变化，保留原件')
+                if time.monotonic() - verification_started >= 10:
+                    raise Review('识别失败自动回收核验已过期，保留原件')
+
+            def stage_recycle():
+                if plan.get('auto_unidentified'):
+                    verify_auto_recycle()
                 if native:
                     native.check(path)
                     if (not latest.get('guangya_native') or latest.get('native_account') != native.account
@@ -5680,8 +5705,13 @@ class Organizer:
                                   items, run.id if run else None)
 
             try:
+                auto = bool(plan.get('auto_unidentified'))
+                if auto:
+                    # Reject already revoked plans before queuing. The final
+                    # check and claims run together inside the send callback.
+                    verify_auto_recycle()
                 await clear.submit_part({'id': step['clear_id']}, 0, [item['id'] for item in items],
-                                        organizer_owner=owner, stage=stage_recycle)
+                                        organizer_owner=owner, stage=stage_recycle, reserve_on_send=auto)
             except ValueError as error:
                 raise Review(str(error)) from error
             if batch:
@@ -6336,7 +6366,13 @@ class Organizer:
             return ApplyResult(may_be_empty=latest_src_entries is None or
                                all(is_subtitle(item) for item in latest_src_entries))
         except Review as error:
-            if (record.get('review_action') == 'remove' or saved_object(record.get('plan')).get('auto_unidentified')) and self.store.rows(
+            if record['state'] == 'planned' and not record['cursor'] and saved_object(record.get('plan')).get('auto_unidentified'):
+                # Never turn a newer decision or an already sent request into
+                # an unsubmitted review when a queued auto-recycle is vetoed.
+                self.store.execute("""UPDATE organizer_files SET state='review',plan='',destination='',message=?,updated=?
+                    WHERE id=? AND state='planned' AND cursor=0 AND plan=? AND updated=?""",
+                                   (str(error), time.time(), jid, record['plan'], record['updated']))
+            elif record.get('review_action') == 'remove' and self.store.rows(
                 "SELECT 1 FROM organizer_files WHERE id=? AND state='planned' AND cursor=0", (jid,)
             ):
                 self.update(jid, state='review', plan='', destination='', message=str(error))

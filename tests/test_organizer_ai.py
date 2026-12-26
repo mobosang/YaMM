@@ -89,6 +89,38 @@ class OrganizerAIReplay(unittest.IsolatedAsyncioTestCase):
                         await lookup.recognize(sample)
                     self.assertEqual(isinstance(caught.exception, FinalTitleMiss), final, str(caught.exception))
 
+    async def test_only_one_complete_json_object_can_authorize_recycling(self):
+        sample = fixtures.Entry(SOURCE + '/UnknownFilm.2024.1080p.mkv', '42', size=3000000)
+        config = self.scan.config()
+        empty = '{"title":"","media_type":"movie"}'
+        title = '{"title":"Alien","media_type":"movie"}'
+        for answer, final in (
+            (' \n' + empty + '\t', True),
+            (empty + ' ' + title, False),
+            (title + ' ' + empty, False),
+            ('解释 ' + empty, False),
+            (empty + ' 后面还有片名', False),
+            (empty + ' {', False),
+            ('```json\n' + empty + '\n```', False),
+            ('{"title":"Alien","title":"","media_type":"movie"}', False),
+            ('{"title":"","media_type":"movie","other":NaN}', False),
+            ('{"title":"","media_type":"movie","alternative":"Alien"}', False),
+            ('{"title":"","media_type":"movie","episodes":[1]}', False),
+            ([empty, title], False),
+        ):
+            def respond(request):
+                if request.method != 'POST':
+                    return httpx.Response(200, json={'results': []})
+                answers = answer if isinstance(answer, list) else [answer]
+                return httpx.Response(200, json={'choices': [{'message': {'content': a}} for a in answers]})
+
+            with self.subTest(answer=answer):
+                async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+                    lookup = TMDB(client, config, self.scan.rules(config))
+                    with self.assertRaises(Review) as caught:
+                        await lookup.recognize(sample)
+                    self.assertEqual(isinstance(caught.exception, FinalTitleMiss), final)
+
     async def test_fallback_title_miss_after_rate_limit_does_not_authorize_recycling(self):
         sample = fixtures.Entry(SOURCE + '/AnUnknownMovie.2024.1080p.mkv', '42', size=3000000)
         for title in ('', '另一部未知电影'):

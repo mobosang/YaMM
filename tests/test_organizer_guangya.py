@@ -183,11 +183,11 @@ class NativeArchiveTests(NativeCloudFixture, unittest.IsolatedAsyncioTestCase):
         self.org.identify_candidate.side_effect = error
 
     async def test_only_final_title_miss_recycles_verified_source(self):
-        self.unidentified(FinalTitleMiss('没有片名'))
+        sent = self.delayed_auto_recycle(lambda _: None)
         row = await self.scan()
         self.assertEqual(row['state'], 'retired', row['message'])
         self.assertTrue(json.loads(row['plan'])['auto_unidentified'])
-        self.cloud.delete_cleanup_targets.assert_awaited_once_with(['16'], expected_owner='owner')
+        self.assertEqual(sent, [['16']])
         self.assertIn('16', [c.args[1]['fileId'] for c in self.cloud.raw.await_args_list
                              if c.args[0].endswith('get_file_detail')])
 
@@ -241,6 +241,114 @@ class NativeArchiveTests(NativeCloudFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.scan())['state'], 'review')
         self.cloud.delete_cleanup_targets.assert_not_called()
         self.assertIn('16', self.entries)
+
+    async def test_legacy_unsubmitted_auto_recycle_needs_new_title_evidence(self):
+        self.unidentified(FinalTitleMiss('没有片名'))
+        make_plan = self.org.unidentified_plan
+
+        def legacy(*args):
+            plan = make_plan(*args)
+            plan.pop('strict_title_reply', None)
+            return plan
+
+        self.org.unidentified_plan = legacy
+        row = await self.scan()
+        self.assertEqual((row['state'], row['plan']), ('review', ''))
+        self.cloud.delete_cleanup_targets.assert_not_awaited()
+
+    def delayed_auto_recycle(self, change, *, lost=False):
+        self.unidentified(FinalTitleMiss('没有片名'))
+        # Exercise the real token check and final raw() callback separately.
+        del self.cloud.delete_cleanup_targets
+        sent = []
+
+        async def delayed(url, data, *args, **opts):
+            if not url.endswith('/delete_file'):
+                return await self.response(url, data, *args, **opts)
+            self.assertFalse(self.store.rows('SELECT * FROM directory_clear_claims'))
+            self.assertEqual(self.store.rows('SELECT state FROM organizer_files'), [dict(state='planned')])
+            with patch('app.organizer.time', wraps=time) as clock:
+                change(clock)
+                opts['before_send']()
+            sent.append(data['fileIds'])
+            row, = self.store.rows('SELECT state,plan FROM organizer_files')
+            self.assertEqual(row['state'], 'moving')
+            token = json.loads(row['plan'])['steps'][0]['clear_id']
+            self.assertEqual(self.store.rows('SELECT clear_id FROM directory_clear_claims WHERE file_id=?',
+                                             ('16',)), [dict(clear_id=token)])
+            if lost:
+                raise TimeoutError('lost after submission')
+            return {'data': {'taskId': 'receipt'}}
+
+        self.cloud.raw.side_effect = delayed
+        return sent
+
+    async def rejected_auto_recycle(self, change):
+        sent = self.delayed_auto_recycle(change)
+        row = await self.scan()
+        self.assertTrue(any(c.args[0].endswith('/delete_file') for c in self.cloud.raw.await_args_list))
+        self.assertFalse(sent)
+        self.assertEqual((row['state'], row['plan']), ('review', ''), row['message'])
+        for table in ('directory_clears', 'directory_clear_parts', 'directory_clear_claims', 'cleanup_claims'):
+            self.assertFalse(self.store.rows(f'SELECT * FROM {table}'), table)
+        self.cloud.task.assert_not_awaited()
+
+    async def test_auto_recycle_disabled_while_waiting_to_send(self):
+        await self.rejected_auto_recycle(lambda _: self.store.execute(
+            """UPDATE organizer_profiles SET settings=json_remove(settings,'$.recycle_unidentified') WHERE id=1"""))
+
+    async def test_auto_recycle_rejects_changed_scope_while_waiting_to_send(self):
+        await self.rejected_auto_recycle(lambda _: self.store.execute(
+            """UPDATE organizer_profiles SET settings=json_set(settings,'$.archive','/光鸭云盘/其他') WHERE id=1"""))
+
+    async def test_auto_recycle_rejects_expired_proof_while_waiting_to_send(self):
+        def expire(clock):
+            clock.monotonic.return_value = time.monotonic() + 11
+        await self.rejected_auto_recycle(expire)
+
+    async def test_auto_recycle_rejects_account_change_during_wait(self):
+        await self.rejected_auto_recycle(lambda _: self.store.set('cloud_cache_owner', 'other'))
+
+    async def test_auto_recycle_cannot_replace_newer_task_during_wait(self):
+        sent = self.delayed_auto_recycle(lambda _: self.store.execute(
+            """UPDATE organizer_files SET state='review', message='新任务', plan='', updated=updated+1"""))
+        row = await self.scan()
+        self.assertFalse(sent)
+        self.assertEqual((row['state'], row['message']), ('review', '新任务'))
+        self.assertFalse(self.store.rows('SELECT * FROM directory_clear_claims'))
+
+    async def test_auto_recycle_lost_response_stays_claimed_and_is_not_resent(self):
+        sent = self.delayed_auto_recycle(lambda _: None, lost=True)
+        first = await self.scan()
+        self.assertEqual(first['state'], 'uncertain')
+        self.assertEqual((await self.scan())['state'], 'uncertain')
+        self.assertEqual(sent, [['16']])
+        self.assertTrue(self.store.rows('SELECT 1 FROM directory_clear_claims'))
+
+    async def test_conflicting_middle_ancestor_blocks_native_write(self):
+        season = replace(self.parent, id='30', path=self.parent.path+'/Season 01')
+        self.entries['30'] = season
+        self.entries['16'] = replace(self.original, path=season.path+'/01.mkv')
+        self.parent = season
+        self.entries['15'] = self.season
+
+        def info(entry):
+            data = NativeCloudFixture.info(self, entry)
+            if entry.id == '16' and dirname(entry.path) == season.path:
+                data['fullParentIds'] = '11/999/30/'
+            return data
+        self.info = info
+        row = await self.scan()
+        self.assertNotEqual(row['state'], 'done')
+        self.assertFalse(self.sent)
+        self.assertEqual(dirname(self.entries['16'].path), season.path)
+
+    async def test_checkpoint_ancestor_conflict_is_not_hidden_by_matching_listing(self):
+        view = await NativeDrive.open(self.org.directory_guard, self.org.config())
+        await view.children(self.source.path)
+        view.expected[self.parent.path] = '999'
+        with self.assertRaises(IncompleteDirectory):
+            await view.file_detail(self.original, self.parent, view.source)
 
     def same_season(self):
         self.entries['15'] = self.season
@@ -666,6 +774,65 @@ quality:
         for row in self.store.rows('SELECT state,plan FROM organizer_files'):
             self.assertEqual(row['state'], 'done')
             self.assertEqual(json.loads(row['plan'])['incoming']['modified'], self.original.modified)
+
+    def delay_first_move(self, *, conflict=False, always=False, delay_seconds=11):
+        self.same_season()
+        del self.entries['20']
+        blocked = []
+
+        async def delay(url, data, *args, **opts):
+            if url.endswith('/move_file') and (always or not blocked):
+                blocked.append(list(data['fileIds']))
+                if conflict:
+                    self.entries['31'] = replace(self.original, id='31', path=self.dest, optical_hash=(3, 'c'*40))
+                with patch('app.organizer_recovery.time', wraps=time) as clock:
+                    clock.monotonic.return_value = time.monotonic() + delay_seconds
+                    return await self.response(url, data, *args, **opts)
+            return await self.response(url, data, *args, **opts)
+
+        self.cloud.raw.side_effect = delay
+        return blocked
+
+    async def test_batch_wait_expiry_renews_both_sides_before_first_send(self):
+        blocked = self.delay_first_move()
+        row = await self.scan()
+        self.assertEqual(blocked, [['16', '17', '18', '19']])
+        self.assertEqual(self.moves, blocked)
+        self.assertEqual(self.video_details(), blocked[0]*2)
+        calls = self.cloud.raw.await_args_list
+        attempts = [i for i, c in enumerate(calls) if c.args[0].endswith('/move_file')]
+        self.assertEqual(len(attempts), 2)
+        between = calls[attempts[0]+1:attempts[1]]
+        self.assertEqual([c.args[1]['parentId'] for c in between if c.args[0].endswith('/get_file_list')],
+                         ['13', '15'])
+        self.assertEqual(row['state'], 'done')
+
+    async def test_batch_wait_expiry_detects_new_conflict_before_move(self):
+        self.delay_first_move(conflict=True)
+        row = await self.scan()
+        self.assertNotEqual(row['state'], 'done')
+        self.assertEqual(self.entries['31'].path, self.dest)
+        self.assertNotIn('16', [fid for group in self.moves for fid in group])
+
+    async def test_batch_wait_counts_age_before_claiming_send_slot(self):
+        self.delay_first_move(delay_seconds=3)
+        take = NativePlanReads.take
+
+        def near_expiry(reads, *args):
+            proof = take(reads, *args)
+            return replace(proof, deadline=time.monotonic()+2)
+
+        with patch.object(NativePlanReads, 'take', near_expiry):
+            await self.scan()
+        self.assertEqual(self.moves, [['16', '17', '18', '19']])
+        self.assertEqual(self.video_details(), self.moves[0]*2)
+
+    async def test_repeated_move_expiry_does_not_commit_an_intent_or_spin(self):
+        blocked = self.delay_first_move(always=True)
+        await self.scan()
+        self.assertFalse(self.sent)
+        self.assertLessEqual(len(blocked), 8)
+        self.assertFalse(self.store.rows("SELECT 1 FROM organizer_files WHERE state IN ('moving','uncertain')"))
 
     async def test_expired_plan_rechecks_both_sides_then_uses_current_source_revision(self):
         self.entries['15'] = self.season
@@ -1486,6 +1653,24 @@ quality:
         self.assertEqual((folder.id, landed.id), ('15', '16'))
         self.cloud.delete_cleanup_targets.assert_awaited_once()
         self.org.drive.assert_not_called()
+
+    async def test_expired_upgrade_never_moves_or_recycles_its_resident(self):
+        self.upgrade()
+
+        async def delay(url, data, *args, **opts):
+            if url.endswith('/move_file'):
+                with patch('app.organizer_guangya.time', wraps=time) as clock:
+                    clock.monotonic.return_value = time.monotonic() + 11
+                    return await self.response(url, data, *args, **opts)
+            return await self.response(url, data, *args, **opts)
+
+        self.cloud.raw.side_effect = delay
+        row = await self.scan()
+        self.assertTrue(any(c.args[0].endswith('/move_file') for c in self.cloud.raw.await_args_list))
+        self.assertNotIn(row['state'], ('done', 'uncertain', 'moving'))
+        self.assertEqual(self.entries['17'].path, self.dest)
+        self.assertFalse(self.sent)
+        self.cloud.delete_cleanup_targets.assert_not_awaited()
 
     async def test_native_index_batches_new_episodes_across_a_resident(self):
         self.upgrade()
