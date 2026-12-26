@@ -86,6 +86,8 @@ RECOGNITION_KEYS = (
     'long_anime_ep_threshold', 'enable_en_fallback', 'ai_restore_prompt', 'ai_disambig_prompt',
 )
 PLAN_SETTINGS = ('cd2_url', 'source', 'archive', 'retired', 'wash', 'mode')
+# Older strict_title_reply plans did not verify provider errors, role and explicit null scores.
+TITLE_REPLY_VERSION = 2
 WASH_EXCLUDED = '候选文件命中评分规则的排除条件'
 WASH_NO_SLOT = '候选文件未命中洗版版本槽位'
 WASH_SCORE = '未达到 MediaTidy 洗版条件'
@@ -4057,7 +4059,8 @@ class Organizer:
 
     def unidentified_plan(self, entry, config, reason):
         message = '最终识别失败，转入光鸭原生回收站 · ' + str(reason).removesuffix('，待确认')
-        return self.source_recycle_plan(entry, config, message, auto_unidentified=True, strict_title_reply=True)
+        return self.source_recycle_plan(entry, config, message, auto_unidentified=True,
+                                        title_reply_version=TITLE_REPLY_VERSION)
 
     def defer_directory(self, record, directory, error, *, isolated=False):
         now = time.time()
@@ -5627,7 +5630,7 @@ class Organizer:
             def verify_auto_recycle():
                 if not native or not incoming or not run or len(items) != 1 or batch:
                     raise Review('识别失败自动回收缺少独立源件授权，保留原件')
-                if plan.get('strict_title_reply') is not True:
+                if plan.get('title_reply_version') != TITLE_REPLY_VERSION:
                     raise Review('旧计划缺少完整的片名识别证据，保留原件')
                 run.check()
                 native.check(path)

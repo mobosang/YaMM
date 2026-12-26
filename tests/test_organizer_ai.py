@@ -121,6 +121,66 @@ class OrganizerAIReplay(unittest.IsolatedAsyncioTestCase):
                         await lookup.recognize(sample)
                     self.assertEqual(isinstance(caught.exception, FinalTitleMiss), final)
 
+    async def test_title_miss_requires_a_valid_assistant_reply(self):
+        sample = fixtures.Entry(SOURCE + '/UnknownFilm.2024.1080p.mkv', '42', size=3000000)
+        config = self.scan.config()
+        error = {'message': 'provider failed'}
+        for title in ('', '另一部未知电影'):
+            for choice, message, fields, final in (
+                ({'error': error}, {}, {}, False),
+                ({}, {'error': error}, {}, False),
+                ({}, {'role': 'user'}, {}, False),
+                ({}, {'role': None}, {}, False),
+                ({}, {}, {'confidence': None}, False),
+                ({}, {}, {'confidence': True}, False),
+                ({}, {}, {'confidence': '0.5'}, False),
+                ({}, {}, {'confidence': -0.1}, False),
+                ({}, {}, {'confidence': 1.1}, False),
+                # A low-confidence guess goes through ambiguous-title review.
+                ({}, {}, {'confidence': 0}, not title),
+                ({}, {}, {'confidence': 0.5}, not title),
+                ({}, {}, {'confidence': 0.95}, True),
+                ({}, {}, {'confidence': 1}, True),
+            ):
+                content = json.dumps({'title': title, 'media_type': 'movie', **fields})
+                msg = {'role': 'assistant', 'content': content, **message}
+                result = {'finish_reason': 'stop', 'message': msg, **choice}
+
+                def respond(request):
+                    if request.method != 'POST':
+                        return httpx.Response(200, json={'results': []})
+                    return httpx.Response(200, json={'choices': [result]})
+
+                with self.subTest(title=title, choice=choice, message=message, fields=fields):
+                    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+                        lookup = TMDB(client, config, self.scan.rules(config))
+                        with self.assertRaises(Review) as caught:
+                            await lookup.recognize(sample)
+                        self.assertEqual(isinstance(caught.exception, FinalTitleMiss), final)
+
+    async def test_provider_error_followed_by_empty_fallback_keeps_file(self):
+        sample = fixtures.Entry(SOURCE + '/UnknownFilm.2024.1080p.mkv', '42', size=3000000)
+        hosts = []
+
+        def respond(request):
+            if request.method != 'POST':
+                return httpx.Response(200, json={'results': []})
+            hosts.append(request.url.host)
+            response = reply({'title': '', 'media_type': 'movie'})
+            if request.url.host == 'primary.invalid':
+                body = response.json()
+                body['choices'][0]['error'] = {'message': 'provider failed'}
+                return httpx.Response(200, json=body)
+            return response
+
+        config = self.scan.config()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            lookup = TMDB(client, config, self.scan.rules(config))
+            with self.assertRaises(Review) as caught:
+                await lookup.recognize(sample)
+            self.assertNotIsInstance(caught.exception, FinalTitleMiss)
+            self.assertEqual(hosts, ['primary.invalid', 'backup.invalid'])
+
     async def test_fallback_title_miss_after_rate_limit_does_not_authorize_recycling(self):
         sample = fixtures.Entry(SOURCE + '/AnUnknownMovie.2024.1080p.mkv', '42', size=3000000)
         for title in ('', '另一部未知电影'):

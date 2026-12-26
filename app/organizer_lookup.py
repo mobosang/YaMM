@@ -196,17 +196,27 @@ class FinalTitleMiss(UnconfirmedTitle):
     """The final title lookup completed without a candidate."""
 
 
+def _title_confidence(data):
+    # Older providers omit the field. An explicit null is not a numeric score.
+    if 'confidence' not in data:
+        return None
+    value = data['confidence']
+    if type(value) not in (int, float) or not 0 <= value <= 1:
+        raise ValueError
+    return value
+
+
 def restored_titles(data):
     """Old providers return just title. Only uncertainty opens a multi-title search."""
     titles = {}
-    confidence = data.get('confidence')
+    confidence = _title_confidence(data)
     candidates = data.get('candidates') or []
     if not isinstance(candidates, list):
         raise ValueError
     for item in [data.get('title') or '', *candidates]:
         if isinstance(item, dict):
             if confidence is None and not titles:
-                confidence = item.get('confidence')
+                confidence = _title_confidence(item)
             item = item.get('title')
         if not isinstance(item, str) or len(item) > 255:
             raise ValueError
@@ -215,8 +225,6 @@ def restored_titles(data):
             titles.setdefault(key, item.strip())
         if len(titles) == 3:
             break
-    if confidence is not None and (type(confidence) not in (int, float) or not 0 <= confidence <= 1):
-        raise ValueError
     uncertain = (confidence < TITLE_CONFIDENCE if confidence is not None else len(titles) > 1) or data.get('uncertain') is True
     if not titles:
         return '', (), True
@@ -1454,13 +1462,18 @@ class TMDB:
                 try:
                     envelope = response.json(object_pairs_hook=_unique_fields, parse_constant=_invalid_constant)
                     choices = envelope['choices']
-                    if not isinstance(choices, list) or len(choices) != 1 or envelope.get('error'):
+                    if not isinstance(choices, list) or len(choices) != 1:
                         raise ValueError
                     choice = choices[0]
                     if choice.get('finish_reason') == 'length':
                         result.response_detail = 'AI 输出达到长度上限，未采用截断结果'
                         raise ValueError
                     msg = choice['message']
+                    # A failed provider can still return HTTP 200 with plausible
+                    # content. Reject it before parsing or caching an abstention.
+                    if (any(part.get('error') is not None for part in (envelope, choice, msg))
+                            or msg.get('role', 'assistant') != 'assistant'):
+                        raise ValueError
                     answer = msg['content'].strip(' \r\n\t')
                     reasoning = (msg.get('reasoning_content') or msg.get('reasoning') or '').strip()
                     result.response_detail = _truncate_detail(

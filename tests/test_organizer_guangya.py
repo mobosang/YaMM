@@ -9,6 +9,8 @@ from posixpath import basename, dirname
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
+
 from app.cd2 import DriveError, IncompleteDirectory
 from app.cloud import Cloud, TaskFailed
 from app.strm import Strm, StrmSettings
@@ -223,6 +225,48 @@ class NativeArchiveTests(NativeCloudFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.scan())['state'], 'review')
         self.cloud.delete_cleanup_targets.assert_not_called()
 
+    async def test_invalid_ai_replies_never_queue_native_deletions(self):
+        self.duplicate()
+        self.entries.pop('17')
+        del self.org.identify_candidate  # Exercise recognition through the real organizer.
+        self.org.save(dict(recycle_unidentified=True))
+        self.org.save_recognition({'tmdb_token': 'test', 'ai_providers': [
+            {'url': 'https://ai.invalid/v1/chat/completions', 'model': 'mock'}]})
+        replies = {}
+        for index, name in enumerate(('ChoiceError', 'MessageError', 'UserRole', 'NullConfidence')):
+            fid = str(16 + index)
+            filename = name + '.2024.1080p.mkv'
+            self.entries[fid] = replace(self.original, id=fid, path=self.parent.path + '/' + filename,
+                                        optical_hash=(3, 'abcd'[index] * 40))
+            data = {'title': '', 'media_type': 'movie'}
+            if name == 'NullConfidence':
+                data['confidence'] = None
+            msg = {'role': 'user' if name == 'UserRole' else 'assistant', 'content': json.dumps(data)}
+            choice = {'finish_reason': 'stop', 'message': msg}
+            if name == 'ChoiceError':
+                choice['error'] = {'message': 'provider failed'}
+            if name == 'MessageError':
+                msg['error'] = {'message': 'provider failed'}
+            replies[filename] = choice
+
+        def respond(request):
+            if request.method != 'POST':
+                return httpx.Response(200, json={'results': []})
+            payload = json.loads(json.loads(request.content)['messages'][-1]['content'])
+            return httpx.Response(200, json={'choices': [replies.pop(payload['filename'])]})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            self.org.http = client
+            await self.scan()
+        self.assertFalse(replies)
+        rows = self.store.rows('SELECT file_id,state,plan FROM organizer_files')
+        self.assertEqual(len(rows), 4)
+        for row in rows:
+            self.assertEqual((row['state'], row['plan']), ('review', ''))
+            self.assertIn(row['file_id'], self.entries)
+        self.assertFalse(self.store.rows('SELECT * FROM directory_clear_claims'))
+        self.cloud.delete_cleanup_targets.assert_not_awaited()
+
     async def test_no_title_detail_mismatch_preserves_source(self):
         self.unidentified(FinalTitleMiss('没有片名'))
         self.inject = 'detail'
@@ -242,19 +286,28 @@ class NativeArchiveTests(NativeCloudFixture, unittest.IsolatedAsyncioTestCase):
         self.cloud.delete_cleanup_targets.assert_not_called()
         self.assertIn('16', self.entries)
 
-    async def test_legacy_unsubmitted_auto_recycle_needs_new_title_evidence(self):
+    async def assert_legacy_recycle_blocked(self, **evidence):
         self.unidentified(FinalTitleMiss('没有片名'))
         make_plan = self.org.unidentified_plan
 
         def legacy(*args):
             plan = make_plan(*args)
             plan.pop('strict_title_reply', None)
+            plan.pop('title_reply_version', None)
+            plan.update(evidence)
             return plan
 
         self.org.unidentified_plan = legacy
         row = await self.scan()
         self.assertEqual((row['state'], row['plan']), ('review', ''))
         self.cloud.delete_cleanup_targets.assert_not_awaited()
+        self.assertIn('16', self.entries)
+
+    async def test_legacy_unsubmitted_auto_recycle_needs_new_title_evidence(self):
+        await self.assert_legacy_recycle_blocked()
+
+    async def test_unsubmitted_plan_with_old_json_only_proof_keeps_source(self):
+        await self.assert_legacy_recycle_blocked(strict_title_reply=True)
 
     def delayed_auto_recycle(self, change, *, lost=False):
         self.unidentified(FinalTitleMiss('没有片名'))
