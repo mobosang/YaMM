@@ -17,6 +17,7 @@ from .cd2 import CD2, cd2_read_lane
 from .cleanup import file_spec
 from .cloud import CloudError, TaskFailed
 from .guangya_reader import NativeArchiveReader, native_archive
+from .organizer_metrics import detail_work
 from .playback_ranges import ProbeSource, content_key, startup_enabled
 
 log = logging.getLogger(__name__)
@@ -181,6 +182,7 @@ class Simulcast:
         except (Mismatch, TimeoutError):
             return
 
+    @detail_work('playback')
     async def _native_source(self, lease):
         # A native archive can prove the indexed source using the full listing
         # and file detail. Other plans still require the original CD2 binding.

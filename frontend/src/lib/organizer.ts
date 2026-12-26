@@ -54,6 +54,17 @@ export interface OrganizerLive {
       local_receipt_batches?: number
       local_first_receipt?: number
       source_reuse?: number
+      landing_restamped?: number
+      landing_fallback?: number
+      landing_fallback_listing?: number
+      landing_fallback_time?: number
+      landing_fallback_identity?: number
+      landing_fallback_expired?: number
+      ordinary_tv_once?: number
+      ordinary_tv_twice?: number
+      ordinary_tv_three_plus?: number
+      ordinary_tv_unobserved?: number
+      ordinary_tv_details?: number
       transfer_yields?: number
       transfer_resumed?: number
       transfer_shared?: number
@@ -82,8 +93,11 @@ export interface OrganizerLive {
       native_rates?: Record<string, {
         qps: number; limit: number | null; target: number | null
         calls: number; peak: number; endpoint_ms: number; backoff_ms: number; retry_in: number
+        sources?: Record<string, number>
+        source_totals?: Record<string, number>
       }>
       awaiting_recycle?: number
+      detail_sources?: Record<string, number>
       recycle_batches?: number
       recycle_files?: number
       throughput?: {

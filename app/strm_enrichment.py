@@ -8,6 +8,7 @@ from contextlib import suppress
 from pathlib import PurePosixPath
 
 from .cd2 import DirectoryTooLarge, DriveError, cd2_read_lane
+from .organizer_metrics import detail_work
 from .organizer_recovery import handoff_entry
 from .guangya_reader import NativeArchiveReader
 from .organizer_rules import Review
@@ -233,6 +234,7 @@ async def process_batch(strm, drive, batch, profile):
         batch, before = rest, after
 
 
+@detail_work('probe')
 async def enrich_one(strm):
     """Take one bounded batch. Nothing is dequeued until the individual commit."""
     if foreground_busy(strm) or not (batch := next_batch(strm)):

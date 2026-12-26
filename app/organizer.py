@@ -44,7 +44,7 @@ from .organizer_local.planner import VirtualArchive, recognition_order, split_pa
 from .organizer_local.rechecks import retry_delay
 from .organizer_local.scheduler import LocalScheduler, verify_generation
 from .organizer_local.transfers import PendingRecognition, TransferPending, TransferSlice, TransferTurns, resume_slice, save_slice
-from .organizer_metrics import measuring, measuring_details
+from .organizer_metrics import detail_work, measuring, measuring_details
 from .organizer_receipts import ReceiptPoller
 from .organizer_progress import RunFiles
 from .organizer_moves import (
@@ -388,6 +388,8 @@ class ScanProgress:
                 'waiting_check': checks.qsize(), 'check_capacity': checks.maxsize,
                 'awaiting_recycle': self.awaiting_recycle,
                 'throughput': self.throughput(),
+                'detail_sources': {k.removeprefix('detail_'): v for k, v in self.metrics.items()
+                                   if k.startswith('detail_')},
                 'recycle_batches': self.recycle_batches, 'recycle_files': self.recycle_files,
                 'receipt_seconds': round(self.receipt_seconds, 1),
                 'recycle_submit_seconds': round(self.recycle_submit_seconds, 1),
@@ -2762,6 +2764,7 @@ class Organizer:
                     break
         return result
 
+    @detail_work('verify')
     async def verify_entry(self, context: ScanContext, entry, refreshed, *, fresh=False, replay=False):
         drive, source, config = context.read_drive, context.source, context.config
         scope, state, run = context.scope, context.state, context.run
@@ -5437,6 +5440,7 @@ class Organizer:
             ctx.state.processed += 1
             self.log_result(ctx.run, move.record['id'])
 
+    @detail_work('retained')
     async def confirm_retained_version(self, drive, plan, config):
         """A delayed final recycle receipt is not proof the winner still exists."""
         path = plan['destination']
@@ -5453,6 +5457,7 @@ class Organizer:
                 raise Review('回收回执已确认，光鸭保留版本指纹或时间不符')
             await drive._inner.verify_file(winner)
 
+    @detail_work('recycle')
     async def recycle_video(self, drive, record, config, plan, cursor, run, unknown, batch=None, fresh_dirs=None,
                             recovery_receipts=None, *, defer_poll=False):
         """The caller holds the shared cloud write lock across verification and submission."""

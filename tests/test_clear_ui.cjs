@@ -170,6 +170,10 @@ test('Organizer shows independent native rates, peaks and wait time', () => {
   const src = readSrc('pages/OrganizerPage.tsx');
   assert.doesNotMatch(src, /光鸭共享 5 QPS|与 CD2 共享总额度/);
   assert.match(src, /!progress\.failed && pipeline\?\.native_rates/);
+  assert.match(src, /<DetailSources pipeline=\{pipeline\}/);
+  for (const field of ['source_totals', 'sources', 'detail_sources', 'ordinary_tv_details', 'landing_restamped']) {
+    assert.ok(src.includes(field));
+  }
   for (const metric of ['qps', 'limit', 'target', 'peak', 'calls', 'endpoint_ms', 'retry_in']) {
     assert.ok(src.includes('rate.' + metric));
   }

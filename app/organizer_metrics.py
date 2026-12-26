@@ -1,9 +1,11 @@
 """Count request starts within an organizer task, excluding unrelated playback traffic."""
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 
 _active = ContextVar('organizer_requests', default=None)
 _details = ContextVar('organizer_file_details', default=None)
+_work = ContextVar('guangya_detail_work', default=None)
+_subject = ContextVar('guangya_detail_subject', default='other')
 
 
 @contextmanager
@@ -31,7 +33,30 @@ def measuring_details(counts):
         _details.reset(token)
 
 
+@asynccontextmanager
+async def detail_work(name):
+    """Carry a fixed operation label through nested calls, including owner/401 checks."""
+    token = _work.set(name)
+    try:
+        yield
+    finally:
+        _work.reset(token)
+
+
+@contextmanager
+def detail_subject(default, directory):
+    # Never put a filename, file ID, plan or account into the exported counters.
+    token = _subject.set((_work.get() or default) + ('_dir' if directory else '_file'))
+    try:
+        yield
+    finally:
+        _subject.reset(token)
+
+
 def detail_started(file_id):
     counts = _details.get()
     if counts is not None and file_id:
         counts[str(file_id)] += 1
+    source = _subject.get()
+    sent('detail_' + source)
+    return source

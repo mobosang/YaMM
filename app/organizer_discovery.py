@@ -6,6 +6,7 @@ from inspect import isawaitable
 from posixpath import dirname, splitext
 
 from .cd2 import DirectoryTooLarge, DriveError, Entry, IncompleteDirectory, cd2_read_lane
+from .organizer_metrics import detail_work
 
 VIDEO_EXTENSIONS = {'.mkv', '.mp4', '.m4v', '.avi', '.mov', '.webm', '.ts', '.m2ts', '.wmv', '.iso'}
 
@@ -92,6 +93,7 @@ class DirectoryReads:
         self.native = native
         self.pending = {}
 
+    @detail_work('discovery')
     async def children(self, path, refresh=False, *, on_partial=None):
         # Native discovery always lists the live source, even without refresh.
         # CD2 retains separate cache and force-refresh semantics.

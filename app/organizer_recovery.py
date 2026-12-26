@@ -16,6 +16,7 @@ from .cloud import CloudError
 from .organizer_directories import agrees, native_entry, native_modified
 from .organizer_discovery import checkpoint_entry, video
 from .organizer_lookup import LookupError
+from .organizer_metrics import detail_subject
 from .organizer_rules import Review, SEASON_EPISODE, check_special
 
 
@@ -86,6 +87,9 @@ def validate_steps(entry, plan, archive):
 
 class VerifiedView:
     """Listings guide planning only. Mutations require fresh bilateral proofs."""
+    def detail_origin(self, root):
+        return 'recovery'
+
     def __init__(self, drive, guard, policy):
         self.drive, self.guard, self.policy = drive, guard, policy
         self.owner = policy['owner']
@@ -116,7 +120,8 @@ class VerifiedView:
         require((item.path.startswith(root.path + '/') or (item.directory and item.path == root.path
                 and item.id == root.id)) and item.id.isdecimal()
                 and root.path.count('/') >= 2, '对象超出授权根目录')
-        data = await self.read('/file/get_file_detail', fileId=item.id)
+        with detail_subject(self.detail_origin(root), item.directory):
+            data = await self.read('/file/get_file_detail', fileId=item.id)
         info = data.get('fileInfo') or {}
         name = item.path.split('/', 2)[2]
         require(isinstance(info, dict) and isinstance(info.get('fullParentIds', ''), str), '详情格式异常')
@@ -310,6 +315,9 @@ class Attempt:
             for attempt in group:
                 attempt.meta['pending'] = {'op': op, 'directory': directory}
             self.save('uncertain', '光鸭原生归档回执待核对，不重复提交', batch=group, reserve=op != 'create_dir')
+            if op == 'move_file':
+                # Only this live submission has a send time. Never restore it from a journal.
+                self.move_started = time.time()
 
         data = await cloud.recovery_write(op, payload, self.view.owner, reserve)
         self.view.check()

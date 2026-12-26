@@ -5,7 +5,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 from fastapi.testclient import TestClient
@@ -423,6 +423,35 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.cloud._raw.await_count, 8)
             clock += 60
             self.assertFalse(any(v['calls'] or v['peak'] for v in self.cloud.native_rates().values()))
+            rate = self.cloud.native_rates()['get_file_detail']
+            self.assertEqual(rate['sources'], {})
+            self.assertEqual(rate['source_totals'], {'other': 1})
+
+    async def test_detail_sources_isolated_per_task_and_count_only_admitted_starts(self):
+        from collections import Counter
+        from app.organizer_metrics import detail_subject, detail_work, measuring
+        url = API + '/file/get_file_detail'
+        self.cloud._raw = AsyncMock(return_value={})
+        metrics = Counter()
+
+        async def call(name, directory, *, reject=False):
+            async with detail_work(name):
+                with detail_subject('strm', directory):
+                    await asyncio.sleep(0)
+                    veto = Mock(side_effect=ValueError('owner changed')) if reject else None
+                    await self.cloud.raw(url, {'fileId': 'private-id'}, before_send=veto)
+
+        with patch('app.cloud._NativeTurn.delay', return_value=0):
+            with measuring(metrics):
+                await asyncio.gather(call('probe', True), call('retained', False))
+                with self.assertRaises(ValueError):
+                    await call('recycle', False, reject=True)
+            with detail_subject('strm', False):
+                await self.cloud.raw(url, {'fileId': 'private-id'})
+        self.assertEqual(metrics, {'detail_probe_dir': 1, 'detail_retained_file': 1})
+        rate = self.cloud.native_rates()['get_file_detail']
+        self.assertEqual(rate['sources'], {'probe_dir': 1, 'retained_file': 1, 'strm_file': 1})
+        self.assertEqual(rate['calls'], sum(rate['sources'].values()))
 
     async def test_concurrent_native_starts_have_independent_budgets(self):
         from app.cd2 import wait_guangya_send

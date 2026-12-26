@@ -5,10 +5,12 @@ import json
 import sys
 import time
 import unittest
+from unittest.mock import patch
 from collections import Counter, defaultdict
 from dataclasses import replace
 
 from app.cloud import Cloud, DOWNLOAD_API, NATIVE_QPS
+from app.organizer_schedule import DirectoryPrefix
 from scripts.benchmark_organizer_local import rolling_peak
 from tests.test_organizer_guangya import NativeArchiveTests
 
@@ -23,7 +25,10 @@ class Series(NativeArchiveTests):
             self.entries.pop('17')
         if self.options.wash or interval:
             self.org.save(dict(wash=True, stable_seconds=5, scan_concurrency=4))
-        self.entries['15'] = self.season
+        if self.options.cold_season:
+            self.assertFalse(interval, 'a new season cannot have existing residents')
+        else:
+            self.entries['15'] = self.season
         self.entries.pop('16')
         expected, residents, removed = {}, {}, []
         for i in range(1, episodes + 1):
@@ -65,7 +70,29 @@ class Series(NativeArchiveTests):
         starts, times, listings = defaultdict(list), [], Counter()
         playback = interrupted_run = None
         detail_ids, endpoint_wait, backoff = Counter(), Counter(), Counter()
+        if self.options.staged_queue:
+            # A deterministic producer: at the initial lookup only two episodes
+            # are ready. The next two become visible during the second detail.
+            upcoming = DirectoryPrefix.upcoming
+
+            def staged(prefix, *, recycle=False):
+                members = upcoming(prefix, recycle=recycle)
+                if recycle or not members or detail_ids[members[0].entry.id]:
+                    return members
+                return members[:1]
+
+            self.enterContext(patch.object(DirectoryPrefix, 'upcoming', staged))
         first_move = None
+        moved_at = {}
+        original_info = self.info
+
+        def info(entry):
+            data = original_info(entry)
+            if entry.id in moved_at:
+                data['ctime'] = moved_at[entry.id]
+            return data
+
+        self.info = info
 
         async def simulate(url, data, token):
             nonlocal playback, first_move, interrupted_run
@@ -100,6 +127,8 @@ class Series(NativeArchiveTests):
             elif playback:
                 self.assertTrue(playback.done(), 'background request passed a queued player')
             response = await self.response(url, data, token, probe=True, before_send=lambda: None)
+            if self.options.move_ctime and url.endswith('/move_file'):
+                moved_at.update(dict.fromkeys(data['fileIds'], int(time.time())))
             if delayed and url.endswith('/rename'):
                 # A confirmed transfer into the SAME directory as the full scan.
                 self.entries.update(delayed)
@@ -158,6 +187,8 @@ class Series(NativeArchiveTests):
         ordinary = [group for group in self.moves if not set(group).intersection(residents.values())]
         ordinary_details = [detail_ids[fid] for batch in ordinary for fid in batch]
         result = dict(episodes=episodes, padding=padding, wash=bool(self.options.wash or interval),
+                      move_ctime=self.options.move_ctime, cold_season=self.options.cold_season,
+                      staged_queue=self.options.staged_queue,
                       upgrades=len(removed), ordinary_batches=len(ordinary),
                       ordinary_fill=round(100*(episodes-len(removed))/(4*len(ordinary)), 1) if ordinary else None,
                       batches=len(self.moves), fill=round(100*episodes/(4*len(self.moves)), 1),
@@ -167,6 +198,7 @@ class Series(NativeArchiveTests):
                       season_pages=listings[self.season.id],
                       detail_source=detail_ids[self.parent.id], detail_target=detail_ids[self.season.id],
                       ordinary_detail_histogram=dict(Counter(ordinary_details)),
+                      ordinary_detail_mean=round(sum(ordinary_details)/len(ordinary_details), 3) if ordinary else None,
                       detail_upgrade=sum(detail_ids[k] for k in residents.values()),
                       detail_old=sum(detail_ids[k] for k in residents),
                       detail_video=sum(detail_ids[k] for k in expected))
@@ -189,6 +221,11 @@ class Series(NativeArchiveTests):
                     self.assertEqual(files['total'], episodes)
         if self.options.paced:
             self.assertIsNotNone(playback)
+            rate = self.cloud.native_rates()['get_file_detail']
+            if 'source_totals' in rate:
+                result['detail_sources'] = rate['source_totals']
+                self.assertEqual(sum(rate['source_totals'].values()), sum(detail_ids.values()))
+                self.assertEqual(sum(rate['sources'].values()), rate['calls'])
             peaks = {}
             for url, seq in starts.items():
                 if seq:
@@ -212,6 +249,9 @@ class Series(NativeArchiveTests):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--paced', action='store_true')
+    parser.add_argument('--move-ctime', action='store_true', help='stamp each moved file at move time, unchanged on rename')
+    parser.add_argument('--cold-season', action='store_true', help='create a missing Season 01 before the first batch')
+    parser.add_argument('--staged-queue', action='store_true', help='make the next siblings ready during preflight')
     parser.add_argument('--wash', action='store_true', help='enable wash and wait five seconds for stability')
     parser.add_argument('--upgrade-every', type=int, choices=range(1, 101), metavar='N',
                         help='replace an existing 1080p resident every N episodes, with native receipts')

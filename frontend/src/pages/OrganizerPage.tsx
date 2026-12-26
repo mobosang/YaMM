@@ -106,6 +106,69 @@ const nativeOperations = [
   ["get_share_page_files_list", "分享列表"], ["token", "令牌"], ["code", "设备授权"],
 ] as const
 
+const detailLabels: Record<string, string> = {
+  discovery: "扫描目录", verify: "入队核对",
+  roots: "根目录绑定", source: "整理源端", archive: "归档目标", landing: "批量回执",
+  fallback: "单件复查", resume: "续跑核对", wash: "洗版", retained: "保留版本",
+  recycle: "回收", empty: "清理空目录", strm: "STRM 同步", probe: "OneMedia 补齐",
+  playback: "同播取链", startup: "起播补缓存", recovery: "限定补录", handoff: "STRM 交接",
+}
+
+type LiveRun = NonNullable<OrganizerLive["running"]>
+
+function DetailSources({ pipeline, index }: {
+  pipeline: NonNullable<LiveRun["pipeline"]>
+  index: LiveRun["directory_index"]
+}) {
+  const rate = pipeline.native_rates?.get_file_detail
+  if (!rate?.source_totals) return null
+  const run = pipeline.detail_sources ?? {}
+  const total = rate.source_totals
+  const minute = rate.sources ?? {}
+  const keys = [...new Set([...Object.keys(total), ...Object.keys(run)])]
+  const episodes = (index?.ordinary_tv_once ?? 0) + (index?.ordinary_tv_twice ?? 0) + (index?.ordinary_tv_three_plus ?? 0)
+  const sum = (values: Record<string, number>) => Object.values(values).reduce((a, b) => a + b, 0)
+  return (
+    <details className="border-t border-border/60 pt-1.5">
+      <summary className="cursor-pointer">
+        查详情来源 · 近 60 秒 {rate.calls} 次
+        {episodes > 0 && ` · 普通入库 ${((index?.ordinary_tv_details ?? 0) / episodes).toFixed(2)} 次/集`}
+      </summary>
+      <table className="mt-2 w-full text-right [&_td]:py-0.5 [&_th]:font-medium">
+        <thead className="text-muted-foreground"><tr>
+          <th className="text-left">用途</th><th>近 60 秒</th><th>本轮整理</th><th>服务启动后</th>
+        </tr></thead>
+        <tbody>{keys.map(key => {
+          const [name, kind] = key.split("_")
+          return (
+            <tr key={key} className="border-t border-border/50">
+              <td className="text-left">{detailLabels[name] ?? "其他"}{kind === "dir" ? " · 目录" : kind === "file" ? " · 文件" : ""}</td>
+              <td>{minute[key] ?? 0}</td><td>{run[key] ?? 0}</td><td>{total[key] ?? 0}</td>
+            </tr>
+          )
+        })}</tbody>
+        <tfoot><tr className="border-t border-border">
+          <th className="text-left">合计</th><td>{sum(minute)}</td><td>{sum(run)}</td><td>{sum(total)}</td>
+        </tr></tfoot>
+      </table>
+      <p className="mt-1.5 text-muted-foreground">按实际发出次数统计，含重试。近 60 秒和服务累计包含其他任务。</p>
+      {!!(episodes || index?.ordinary_tv_unobserved) && (
+        <p className="mt-1">本轮普通剧集按已完成的 {episodes} 集统计，仅计视频文件详情。一次 {index?.ordinary_tv_once ?? 0} 集，二次 {index?.ordinary_tv_twice ?? 0} 集，三次及以上 {index?.ordinary_tv_three_plus ?? 0} 集。
+          {!!index?.ordinary_tv_unobserved && `未计入 ${index.ordinary_tv_unobserved} 集无采样记录。`}
+        </p>
+      )}
+      {!!(index?.landing_restamped || index?.landing_fallback) && (
+        <p className="mt-1">移动时间变化已核实 {index?.landing_restamped ?? 0} 次 · 回退复查 {index?.landing_fallback ?? 0} 次
+          {!!index?.landing_fallback_time && ` · 时间异常 ${index.landing_fallback_time}`}
+          {!!index?.landing_fallback_listing && ` · 清单异常 ${index.landing_fallback_listing}`}
+          {!!index?.landing_fallback_identity && ` · 身份冲突 ${index.landing_fallback_identity}`}
+          {!!index?.landing_fallback_expired && ` · 回执过期 ${index.landing_fallback_expired}`}
+        </p>
+      )}
+    </details>
+  )
+}
+
 function ResourceProgress({ steps }: { steps?: SyncStep[] }) {
   return steps?.map((step, index) => (
     <div key={index} className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground">
@@ -771,6 +834,7 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
                   </table>
                 </div>
                 <p className="text-muted-foreground">速率单位为 QPS。限速等待累计各请求的等待时间，不含服务端退避。</p>
+                <DetailSources pipeline={pipeline} index={liveRunning?.directory_index} />
               </section>
             )}
             {index && (

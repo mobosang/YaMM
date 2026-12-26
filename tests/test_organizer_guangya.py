@@ -18,6 +18,7 @@ from app.organizer_guangya import NativeDrive, SourceReceipt
 from app.organizer_lookup import FinalTitleMiss, NoTitleMatch, UnconfirmedTitle
 from app.organizer_recovery import handoff_entry
 from app.organizer_rules import Clues, filename_quality
+from app.organizer_schedule import DirectoryPrefix
 from tests.test_organizer_recovery import NativeCloudFixture
 from tests.test_organizer import RULES
 
@@ -271,11 +272,13 @@ class NativeArchiveTests(NativeCloudFixture, unittest.IsolatedAsyncioTestCase):
     async def test_live_detail_counts_only_completed_episode_request_starts(self):
         self.same_season()
         counts = None
+        run = None
         damaged = False
 
         async def send(url, data, token):
-            nonlocal counts, damaged
-            counts = self.org.active_run.index_counts
+            nonlocal counts, damaged, run
+            run = self.org.active_run
+            counts = run.index_counts
             result = await self.response(url, data, token, probe=True, before_send=lambda: None)
             if not damaged and data.get('parentId') == '15' and len(self.renamed) == 4:
                 next(e for e in result['data']['list'] if e['fileId'] == '17').pop('gcid')
@@ -291,7 +294,63 @@ class NativeArchiveTests(NativeCloudFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(counts['ordinary_tv_twice'], 1)
         self.assertEqual(counts['ordinary_tv_details'], 6)
         self.assertEqual(counts['ordinary_tv_unobserved'], 0)
-        self.assertGreater(self.cloud.native_rates()['get_file_detail']['calls'], 6)
+        rate = self.cloud.native_rates()['get_file_detail']
+        self.assertGreater(rate['calls'], 6)
+        self.assertEqual(rate['calls'], sum(rate['sources'].values()))
+        self.assertEqual(rate['sources'], rate['source_totals'])
+        self.assertEqual(rate['sources']['source_file'], 5)
+        self.assertEqual(rate['sources']['fallback_file'], 1)
+        self.assertEqual(rate['sources']['landing_dir'], 6)
+        self.assertEqual(counts['landing_fallback_identity'], 1)
+        self.assertNotIn('detail_sources', run.progress.throughput())
+        totals = {key.removeprefix('detail_'): value for key, value in run.progress.metrics.items()
+                  if key.startswith('detail_')}
+        self.assertEqual(totals, rate['sources'])
+        restored = ScanRun(run.id, run.profile_id)
+        restored.restore(run.checkpoint())
+        self.assertEqual(restored.progress.metrics['detail_source_file'], 5)
+
+    async def test_created_season_replans_all_four_after_new_folder_is_confirmed(self):
+        self.same_season()
+        del self.entries['15'], self.entries['20']
+        await self.scan()
+        self.assertEqual(self.moves, [['16', '17', '18', '19']])
+        self.assertEqual(self.sent, ['create_dir', 'move_file'] + ['rename'] * 4)
+        self.assertEqual(self.polls, ['1'])
+        self.assertEqual(self.video_details(), ['16', '16', '17', '18', '19'])
+        self.assertFalse(self.store.rows("SELECT id FROM organizer_files WHERE state<>'done'"))
+
+    async def test_newly_ready_siblings_join_before_target_proof_without_rechecking_earlier_files(self):
+        self.same_season()
+        upcoming = DirectoryPrefix.upcoming
+
+        def staggered(prefix, *, recycle=False):
+            queued = upcoming(prefix, recycle=recycle)
+            return queued if '17' in self.video_details() else queued[:1]
+
+        with patch.object(DirectoryPrefix, 'upcoming', staggered):
+            await self.scan()
+        self.assertEqual(self.moves, [['16', '17', '18', '19'], ['20']])
+        self.assertEqual(self.video_details(), ['16', '17', '18', '19', '20'])
+        self.assertEqual(self.polls, ['1', '2'])
+
+    async def test_created_season_occupied_before_first_move_is_not_overwritten(self):
+        self.same_season()
+        del self.entries['15']
+        self.cloud.delete_cleanup_targets = AsyncMock(side_effect=AssertionError('cannot delete an occupied slot'))
+
+        async def occupied(url, data, *args, **kwargs):
+            result = await self.response(url, data, *args, **kwargs)
+            if url.endswith('/create_dir'):
+                self.entries['31'] = replace(self.original, id='31', path=self.dest, optical_hash=(3, 'c'*40))
+            return result
+
+        self.cloud.raw.side_effect = occupied
+        row = await self.scan()
+        self.assertNotEqual(row['state'], 'done')
+        self.assertEqual(self.entries['31'].path, self.dest)
+        self.assertEqual(dirname(self.entries['16'].path), self.parent.path)
+        self.cloud.delete_cleanup_targets.assert_not_awaited()
 
     async def test_single_move_without_rename_uses_one_file_detail_and_one_landing(self):
         self.entries['15'] = self.season
@@ -402,7 +461,77 @@ class NativeArchiveTests(NativeCloudFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual((row['state'], row['cursor']), ('done', 2))
         self.assertEqual(self.sent, ['move_file', 'rename'])
 
-    async def test_new_move_ctime_requires_one_detail_and_rejoins_rename_group(self):
+    def restamp_moves(self):
+        changed = {}
+
+        def info(entry):
+            data = NativeCloudFixture.info(self, entry)
+            if entry.id in changed:
+                data['ctime'] = changed[entry.id]
+            return data
+
+        async def send(url, data, *args, **opts):
+            result = await self.response(url, data, *args, **opts)
+            if url.endswith('/move_file'):
+                changed.update(dict.fromkeys(data['fileIds'], int(time.time())))
+            return result
+
+        self.info = info
+        self.cloud.raw.side_effect = send
+        return changed
+
+    async def test_completed_move_restamp_uses_one_detail_and_preserves_original_for_each_member(self):
+        self.same_season()
+        self.restamp_moves()
+        await self.scan()
+        self.assertEqual(self.video_details(), ['16', '17', '18', '19', '20'])
+        self.assertEqual(self.renamed, self.video_details())
+        for row in self.store.rows('SELECT state,plan FROM organizer_files'):
+            self.assertEqual(row['state'], 'done')
+            self.assertEqual(json.loads(row['plan'])['incoming']['modified'], self.original.modified)
+
+    async def test_failed_task_cannot_confirm_a_recent_restamp(self):
+        self.same_season()
+        self.restamp_moves()
+        self.inject = 'task'
+        row = await self.scan()
+        self.assertEqual((row['state'], row['cursor']), ('uncertain', 0))
+        self.assertFalse(self.renamed)
+
+    async def test_recent_stamp_without_original_detail_revision_requires_individual_landing(self):
+        self.same_season()
+        self.restamp_moves()
+        send = self.cloud.raw.side_effect
+
+        async def no_time(url, data, *args, **opts):
+            result = await send(url, data, *args, **opts)
+            if not self.moves and url.endswith('/get_file_detail') and data['fileId'] == '16':
+                result['data']['fileInfo'].pop('ctime')
+            return result
+
+        self.cloud.raw.side_effect = no_time
+        await self.scan()
+        self.assertCountEqual(self.video_details(), ['16', '16', '17', '18', '19', '20'])
+        self.assertEqual(self.renamed, ['16', '17', '18', '19', '20'])
+
+    async def test_restamped_member_with_changed_hash_cannot_bypass_landing_checks(self):
+        self.same_season()
+        self.restamp_moves()
+        send = self.cloud.raw.side_effect
+
+        async def change_hash(url, data, *args, **opts):
+            result = await send(url, data, *args, **opts)
+            if url.endswith('/move_file') and '17' in data['fileIds']:
+                self.entries['17'] = replace(self.entries['17'], optical_hash=(3, 'b'*40))
+            return result
+
+        self.cloud.raw.side_effect = change_hash
+        await self.scan()
+        self.assertEqual(self.renamed, ['16', '18', '19', '20'])
+        row, = self.store.rows("SELECT state,cursor FROM organizer_files WHERE file_id='17'")
+        self.assertEqual((row['state'], row['cursor']), ('uncertain', 0))
+
+    async def test_out_of_window_move_ctime_requires_one_detail_and_rejoins_rename_group(self):
         self.same_season()
 
         def info(entry):
@@ -1432,7 +1561,9 @@ class NativeArchiveTests(NativeCloudFixture, unittest.IsolatedAsyncioTestCase):
                                       (replace(parent, account='other'), 20, False)]:
                 view.source_receipt = SourceReceipt(stored, tuple(entries), at)
                 self.cloud.raw.reset_mock()
-                self.assertEqual(list(await view.source_inventory(entry, parent)), entries)
+                inventory, modified = await view.source_inventory(entry, parent)
+                self.assertEqual(list(inventory), entries)
+                self.assertEqual(modified, entry.modified)
                 self.assertIsNone(view.source_receipt)
                 self.assertEqual(self.cloud.raw.await_count, 1 if reuse else 2)
             self.assertEqual(run.index_counts['source_reuse'], 1)

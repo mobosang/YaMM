@@ -3,7 +3,7 @@ import asyncio
 import json
 import logging
 import time
-from collections import deque
+from collections import Counter, deque
 import httpx
 from .organizer_metrics import detail_started, sent
 from .proxy import validate_http_environment, ProxyConfigError
@@ -116,6 +116,8 @@ class Cloud:
         self._starts_by_url = {url: deque(maxlen=limit) for url, limit in NATIVE_QPS.items()}
         # One minute of admitted starts. Never retain paths, arguments or tokens.
         self._native_samples = {url: deque() for url in NATIVE_QPS}
+        self._detail_starts = deque()
+        self._detail_totals = Counter()
         self._inflight = set()
         self._playback = deque()
         self._ordinary = deque()
@@ -207,6 +209,11 @@ class Cloud:
                 endpoint_ms=round(sum(s[2] for s in samples) * 1000),
                 backoff_ms=round(sum(s[3] for s in samples) * 1000),
                 retry_in=max(0, round(max(self.next_request_at, self._retry_at.get(url, 0)) - now)))
+        while self._detail_starts and self._detail_starts[0][0] <= now - 60:
+            self._detail_starts.popleft()
+        rates['get_file_detail'].update(
+            sources=dict(Counter(key for _, key in self._detail_starts)),
+            source_totals=dict(self._detail_totals))
         return rates
 
     async def raw(self, url, payload, token='', *, before_send=None, prefetch=False, probe=False):
@@ -259,8 +266,12 @@ class Cloud:
                 if turn.starts is not None:
                     turn.starts.append(started)
                 self._record_start(url, started, endpoint_wait, backoff_wait)
-                if url == API + '/file/get_file_detail' and isinstance(payload, dict):
-                    detail_started(payload.get('fileId'))
+                if url == API + '/file/get_file_detail':
+                    key = detail_started(payload.get('fileId') if isinstance(payload, dict) else None)
+                    while self._detail_starts and self._detail_starts[0][0] <= started - 60:
+                        self._detail_starts.popleft()
+                    self._detail_starts.append((started, key))
+                    self._detail_totals[key] += 1
                 self._priority_streak = self._priority_streak + 1 if queue is not self._ordinary and self._ordinary else 0
                 if queue is not self._ordinary:
                     self._last_receipt = queue is self._receipts

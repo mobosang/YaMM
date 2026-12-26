@@ -9,6 +9,7 @@ from posixpath import basename, dirname
 from .cd2 import Entry, cd2_read_lane
 from .cloud import TaskFailed
 from .cleanup import file_spec
+from .organizer_metrics import detail_work
 from .organizer_native import NativePages
 
 
@@ -393,6 +394,7 @@ class DirectoryClear:
             if not await self.submit_part(job, job['part'], [folder_id], organizer_owner=item['owner']):
                 self.finish_organizer_empty(organizer, job, item, 'uncertain', '原生回收提交结果不明，请核对回收站')
 
+    @detail_work('empty')
     async def _native_empty(self, organizer, config, job, item):
         """A confirmed departure queues a candidate, never permission to recycle."""
         from .organizer import organizer_scope
@@ -454,6 +456,7 @@ class DirectoryClear:
                 self.finish_organizer_empty(organizer, job, item, 'uncertain', '回收未确认，不重复提交')
 
     @staticmethod
+    @detail_work('empty')
     async def native_empty_page(view, folder):
         await view.attest(folder, view.source)
         return await DirectoryClear._native_empty_page(view, folder)

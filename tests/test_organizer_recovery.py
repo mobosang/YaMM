@@ -104,7 +104,13 @@ class NativeCloudFixture:
         before_send()
         if write:
             self.sent.append(op)
-            for fid in data.get('fileIds', [data.get('fileId', '16')]):
+            if op == 'create_dir':
+                intent, = self.store.rows("""SELECT file_id FROM organizer_files WHERE state='uncertain'
+                    AND json_valid(plan) AND json_extract(plan,?)='create_dir'""", ('$.' + self.meta_key + '.pending.op',))
+                members = [intent['file_id']]
+            else:
+                members = data['fileIds'] if op == 'move_file' else [data['fileId']]
+            for fid in members:
                 item = self.store.rows('SELECT state,plan FROM organizer_files WHERE file_id=?', (fid,))[0]
                 if json.loads(item['plan']).get('native_retirement'):
                     self.assertEqual(item['state'], 'moving')

@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from .cd2 import DriveError, cd2_read_lane, guangya_request_queue, wait_guangya_send
+from .organizer_metrics import detail_work
 from .playback_ranges import ByteSpan, ETAG, HEAD, content_key, startup_enabled
 from .startup_candidates import (Candidate, PRIORITIES, WINDOWS, candidates, collect_history,
                                  ranked, recent_links, window_start)
@@ -300,6 +301,7 @@ class StartupBackfill:
             await asyncio.gather(request, return_exceptions=True)
             self.next_request = time.monotonic() + REQUEST_GAP
 
+    @detail_work('startup')
     async def fill(self, item):
         plan = self.current(item)
         fingerprint = json.loads(item.fingerprint)
