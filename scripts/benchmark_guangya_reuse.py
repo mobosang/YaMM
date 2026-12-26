@@ -1,5 +1,6 @@
 """Offline parent rechecks and native archive -> STRM -> OneMedia handoff."""
 import argparse
+import asyncio
 import json
 import sys
 import time
@@ -9,15 +10,20 @@ from contextlib import contextmanager
 from dataclasses import replace
 from unittest.mock import patch
 
+import httpx
+
+from app.cd2 import Entry
 from app.cloud import Cloud, DOWNLOAD_API, NATIVE_QPS
 from app.organizer import CachedDrive, ScanContext, ScanRun, organizer_scope
 from app.organizer_guangya import NativeDrive
 from app.organizer_metrics import detail_work
+from app.organizer_lookup import TMDB
+from app.organizer_rules import Rules
 from app.strm import StrmSettings
 from app.strm_enrichment import enrich_one
 from app.strm_metadata import ProbeResult
 from scripts.benchmark_organizer_local import rolling_peak
-from tests.test_organizer_guangya import NativeArchiveTests
+from tests.test_organizer_guangya import NativeArchiveTests, RULES
 
 
 class Reuse(NativeArchiveTests):
@@ -57,6 +63,55 @@ class Reuse(NativeArchiveTests):
                     self.assertEqual(checked, entry)
         self.results['verify_16']['reused'] = view.index_counts['verify_parent_reuse']
 
+        # Discovery overlaps three checks per parent. Each caller independently
+        # admits the member it was given, even if the first caller is delayed.
+        with self.measure('overlap_16'):
+            for parent in sorted({f.path.rsplit('/', 1)[0] for f in files}):
+                siblings = [replace(f, account=view.account) for f in files if f.path.startswith(parent+'/')]
+                view.invalidate(parent)
+                found, *checked = await asyncio.gather(
+                    view.children(parent, discovery=True), *(view.admit(f, 0) for f in siblings[1:]))
+                self.assertCountEqual(found, siblings)
+                self.assertEqual(checked, siblings[1:])
+        self.results['overlap_16']['joined'] = view.index_counts['verify_parent_joined']
+
+    async def series(self):
+        """Eight separate batches with matching release labels, two workers per turn."""
+        run = ScanRun(1, 1)
+        root = self.source.path
+        cfg = dict(source=root, tmdb_token='test', ai_url='https://ai.invalid/v1/chat/completions',
+                   ai_model='test', ai_token='')
+        show = dict(id=242, name='样本剧', original_name='样本剧', first_air_date='2024-01-01')
+
+        async def handle(request):
+            await asyncio.sleep(0)
+            path = request.url.path
+            if path == '/v1/chat/completions':
+                self.counts['ai'] += 1
+                answer = dict(title=show['name'], en_title='', year=2024, media_type='tv', season=1, episodes=[])
+                return httpx.Response(200, json={'choices': [{'message': {'content': json.dumps(answer)}}]})
+            self.counts['tmdb'] += 1
+            if path == '/3/tv/242/season/1':
+                return httpx.Response(200, json={'episodes': [{'episode_number': n} for n in range(1, 17)]})
+            if path == '/3/tv/242':
+                return httpx.Response(200, json=show)
+            hits = [show] if path == '/3/search/tv' and request.url.params.get('query') == show['name'] else []
+            return httpx.Response(200, json={'results': hits})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            with self.measure('identity_16'):
+                for first in range(1, 17, 2):
+                    lookup = TMDB(client, cfg, Rules([RULES], '', ''), run_id=run.id)
+                    if hasattr(run, 'series_identities'):
+                        lookup.series_identities = run.series_identities.bind((1, root, 1), run.index_counts)
+                    ids = (first, first+1)
+                    files = [Entry(f'{root}/包{i}/同剧/隐名剧.2024.S01E{i:02}.1080p.mkv', str(i), size=100)
+                             for i in ids]
+                    results = await asyncio.gather(*(lookup.recognize(file) for file in files))
+                    self.assertEqual([(c.tmdb, c.season, c.episodes) for c, _ in results],
+                                     [(242, 1, (i,)) for i in ids])
+        self.results['identity_16'].update(counters=dict(run.index_counts), episodes=16)
+
     async def consumers(self):
         # Prepare a completed five-episode native archive, including the real
         # durable push handoff. Exclude this setup from both downstream times.
@@ -92,6 +147,7 @@ class Reuse(NativeArchiveTests):
         rows = self.store.rows('SELECT probe_status FROM strm_items WHERE plan_id=?', (pid,))
         self.assertEqual([r['probe_status'] for r in rows], ['ready']*5)
         self.assertEqual(self.counts['get_res_download_url'], 5)
+        self.results['handoff_totals'] = dict(getattr(self.org.directory_guard.archive_hints, 'totals', {}))
 
     def install(self):
         async def simulate(url, data, token):
@@ -116,6 +172,9 @@ class Reuse(NativeArchiveTests):
             self.install()
             await self.parents()
             self.assertFalse(self.sent)
+        elif self.options.scenario == 'series':
+            await self.series()
+            self.assertFalse(self.sent)
         else:
             await self.consumers()
         self.org.drive.assert_not_called()
@@ -129,7 +188,7 @@ class Reuse(NativeArchiveTests):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('scenario', choices=('parents', 'consumers'))
+    parser.add_argument('scenario', choices=('parents', 'consumers', 'series'))
     parser.add_argument('--paced', action='store_true')
     Reuse.options = parser.parse_args()
     sys.exit(not unittest.TextTestRunner().run(Reuse()).wasSuccessful())

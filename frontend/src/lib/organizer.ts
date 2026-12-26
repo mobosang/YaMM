@@ -54,6 +54,19 @@ export interface OrganizerLive {
       local_receipt_batches?: number
       local_first_receipt?: number
       source_reuse?: number
+      verify_parent_new?: number
+      verify_parent_expired?: number
+      verify_parent_invalidated?: number
+      verify_parent_stability?: number
+      verify_parent_revision?: number
+      verify_parent_identity?: number
+      verify_parent_joined?: number
+      verify_parent_reuse?: number
+      inventory_departures?: number
+      inventory_season_hits?: number
+      inventory_season_drift?: number
+      series_identity_reuse?: number
+      series_identity_wait?: number
       landing_restamped?: number
       landing_fallback?: number
       landing_fallback_listing?: number
@@ -98,6 +111,7 @@ export interface OrganizerLive {
       }>
       awaiting_recycle?: number
       detail_sources?: Record<string, number>
+      archive_reuse_totals?: Record<string, number>
       recycle_batches?: number
       recycle_files?: number
       throughput?: {

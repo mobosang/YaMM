@@ -309,6 +309,111 @@ class NativeArchiveTests(NativeCloudFixture, unittest.IsolatedAsyncioTestCase):
         await view.children(path, discovery=True)
         self.assertNotIn(path, view.admissions)
 
+    async def test_one_parent_read_survives_cancelled_caller_and_unrelated_write(self):
+        self.same_season()
+        view = await NativeDrive.open(self.org.directory_guard, self.org.config())
+        await view.children(self.source.path)
+        files = [replace(self.entries[str(i)], account=view.account) for i in range(16, 21)]
+        started, proceed = asyncio.Event(), asyncio.Event()
+        listing = view.listing
+
+        async def delayed(*args, **kwargs):
+            started.set()
+            await proceed.wait()
+            return await listing(*args, **kwargs)
+
+        self.cloud.raw.reset_mock()
+        with patch.object(view, 'listing', side_effect=delayed):
+            first = asyncio.create_task(view.admit(files[0], 0))
+            await started.wait()
+            followers = [asyncio.create_task(view.admit(e, 0)) for e in files[1:]]
+            await asyncio.sleep(0)
+            view.invalidate(self.season.path)
+            first.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await first
+            proceed.set()
+            self.assertEqual(await asyncio.gather(*followers), files[1:])
+        self.assertEqual(self.cloud.raw.await_count, 2)
+        self.assertEqual(view.index_counts['verify_parent_joined'], 4)
+        self.assertFalse(view.admission_reads.pending)
+        self.assertFalse(view.observations)
+
+    async def test_discovery_can_supply_positive_only_after_stability(self):
+        view = await NativeDrive.open(self.org.directory_guard, self.org.config())
+        await view.children(self.source.path)
+        entry = replace(self.original, account=view.account)
+        path = self.parent.path
+        self.cloud.raw.reset_mock()
+        _, positive, later = await asyncio.gather(view.children(path, discovery=True),
+            view.admit(entry, 0), view.admit(entry, time.time() + 1))
+        self.assertEqual((positive, later), (entry, entry))
+        self.assertEqual(self.cloud.raw.await_count, 4)
+        self.assertEqual(view.index_counts['verify_parent_joined'], 1)
+        self.assertEqual(view.index_counts['verify_parent_stability'], 1)
+
+    async def test_inflight_invalidated_parent_cannot_repopulate_or_hide_new_entry(self):
+        view = await NativeDrive.open(self.org.directory_guard, self.org.config())
+        await view.children(self.source.path)
+        old = replace(self.original, account=view.account)
+        started, release = asyncio.Event(), asyncio.Event()
+        listing = view.listing
+
+        async def delayed(*args, **kwargs):
+            result = await listing(*args, **kwargs)
+            if not started.is_set():
+                started.set()
+                await release.wait()
+            return result
+
+        with patch.object(view, 'listing', side_effect=delayed):
+            early = asyncio.create_task(view.admit(old, 0))
+            await started.wait()
+            view.invalidate(self.parent.path)
+            current = self.entries['16'] = replace(old, size=300)
+            self.assertEqual(await view.admit(current, 0), current)
+            release.set()
+            with self.assertRaises(IncompleteDirectory):
+                await early
+        self.assertEqual(view.admissions[self.parent.path].members[old.path], current)
+        self.assertEqual(view.index_counts['verify_parent_invalidated'], 1)
+        self.assertFalse(view.admission_reads.pending)
+
+    async def test_departure_inventory_only_supplies_surviving_positives(self):
+        view = await NativeDrive.open(self.org.directory_guard, self.org.config())
+        await view.children(self.source.path)
+        parent = await view.source_folder(self.parent.path)
+        old = replace(self.original, account=view.account)
+        journal = replace(parent, modified='')
+        view.confirmed_departure(SourceReceipt(journal, (old,), time.monotonic(), time.time()))
+        self.cloud.raw.reset_mock()
+        self.assertEqual(await view.admit(old, 0), old)
+        self.cloud.raw.assert_not_awaited()
+        # The parent ctime is identical even after a new arrival or a rename.
+        new = self.entries['17'] = replace(old, id='17', path=parent.path+'/02.mkv')
+        self.assertEqual(await view.admit(new, 0), new)
+        self.assertEqual(self.cloud.raw.await_count, 2)
+        self.entries['16'] = replace(old, path=parent.path+'/moved.mkv')
+        view.invalidate(parent.path)
+        self.assertIsNone(await view.admit(old, 0))
+        self.assertEqual(self.cloud.raw.await_count, 4)
+        self.entries['17'] = replace(new, size=301)
+        # Even a cached positive cannot authorize a write.
+        with self.assertRaises(IncompleteDirectory):
+            await view.source_inventory(new, parent)
+
+    async def test_concurrent_failure_does_not_cache_a_partial_directory(self):
+        view = await NativeDrive.open(self.org.directory_guard, self.org.config())
+        await view.children(self.source.path)
+        entry = replace(self.original, account=view.account)
+        with patch.object(view, 'listing', side_effect=IncompleteDirectory('分页不完整')) as listing:
+            failed = await asyncio.gather(*(view.admit(entry, 0) for _ in range(3)), return_exceptions=True)
+            self.assertTrue(all(isinstance(exc, IncompleteDirectory) for exc in failed))
+            listing.assert_awaited_once()
+        self.assertFalse(view.admission_reads.pending)
+        self.assertNotIn(self.parent.path, view.admissions)
+        self.assertEqual(await view.admit(entry, 0), entry)
+
     async def test_two_resolution_slots_batch_by_edition_without_overwriting(self):
         self.entries['15'] = self.season
         self.org.save(dict(wash=True))
@@ -1115,6 +1220,8 @@ quality:
             self.cloud.raw.reset_mock()
             entry = await reader.stat(self.dest)
             self.assertEqual(entry.id, '16')
+            self.assertEqual(hints.totals['handoff'], 1)
+            self.assertEqual(hints.totals['strm_file_hit'], 1)
             self.assertNotEqual(entry.modified, self.original.modified)
             self.assertEqual([(call.args[0].rsplit('/', 1)[-1], call.args[1].get('fileId') or
                                call.args[1].get('parentId')) for call in self.cloud.raw.await_args_list],
@@ -1127,6 +1234,9 @@ quality:
             self.assertEqual(await reader.stat(self.dest), entry)
             with patch('app.guangya_directory.time.monotonic', return_value=time.monotonic()+301):
                 self.assertIsNone(hints.lookup(root, self.dest))
+            self.assertEqual(hints.totals['strm_invalid'], 1)
+            self.assertEqual(hints.totals['strm_expired'], 1)
+            self.assertEqual(hints.totals['strm_fallback'], 1)
 
     async def test_handoff_never_issues_link_if_fresh_parent_disagrees(self):
         service, pid = self.export_plan()
@@ -1157,6 +1267,7 @@ quality:
             self.cloud.raw.reset_mock()
             self.assertEqual((await reader.stat(self.dest)).id, '16')
             self.assertIn('15', [call.args[1].get('fileId') for call in self.cloud.raw.await_args_list])
+            self.assertEqual(reader.guard.archive_hints.totals['strm_missing_time'], 1)
 
     async def test_native_push_handoff_and_probe_without_any_cd2_login(self):
         service, pid = self.export_plan()
@@ -1397,6 +1508,24 @@ quality:
         # Pre-move, landing, retained copy at recycle, pre-rename and final receipt.
         self.assertEqual(details.count('17'), 5)
         self.assertEqual(details.count('30'), 1)
+
+    async def test_season_delta_with_unchanged_directory_time_and_several_versions(self):
+        view = await NativeDrive.open(self.org.directory_guard, self.org.config())
+        folder = replace(self.season, account=view.account)
+        first = replace(self.original, account=view.account, path=self.dest)
+        other = replace(first, id='88', path=self.dest.replace('.mkv', ' - 4K.mkv'))
+        second = replace(first, id='89', path=self.dest.replace('E01', 'E02'))
+        with patch('app.organizer.resident_episodes', return_value=(1,)) as parse:
+            self.assertEqual(view.remember_season(folder, [first, other]), {1: 2})
+            self.assertEqual(view.remember_season(folder, [other], compare=True), {1: 1})
+            self.assertEqual(parse.call_count, 2)
+        renamed = replace(other, path=other.path.replace('E01', 'E03'))
+        self.assertEqual(view.remember_season(folder, [renamed, second], compare=True), {2: 1, 3: 1})
+        self.assertEqual(view.remember_season(folder, [replace(second, size=301)], compare=True), {2: 1})
+        self.assertEqual(view.index_counts['inventory_season_drift'], 3)
+        new_folder = replace(folder, id='102')
+        self.assertFalse(view.remember_season(new_folder, [], compare=True))
+        self.assertEqual(view.seasons[folder.path].folder_id, '102')
 
     async def test_late_resident_overrules_the_cached_season_hint(self):
         self.upgrade()

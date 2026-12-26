@@ -342,6 +342,20 @@ class AutoExportTests(StrmTestCase):
         self.assertTrue(self.sidecar.with_name('other-mediainfo.json').exists())
         self.reader.assert_awaited_once()
 
+    async def test_failed_probe_cannot_poison_another_id_with_the_same_hash(self):
+        self.drive.records[OLD] = replace(self.entry, id='456', path=OLD)
+        self.reader.side_effect = [TimeoutError(), self.media]
+        await self.push(VIDEO, OLD)
+        self.assertTrue(await enrich_one(self.strm))
+        self.assertTrue(await enrich_one(self.strm))
+        rows = self.store.rows('SELECT source,probe_status FROM strm_items ORDER BY source')
+        self.assertCountEqual([r['probe_status'] for r in rows], ['retry', 'ready'])
+        self.assertEqual(self.reader.await_count, 2)
+        self.store.execute("UPDATE strm_items SET probe_due=1 WHERE probe_status='retry'")
+        self.assertTrue(await enrich_one(self.strm))
+        self.assertEqual(self.reader.await_count, 2)
+        self.assertEqual(self.store.rows("SELECT count(*) AS n FROM strm_items WHERE probe_status='ready'")[0]['n'], 2)
+
     async def test_post_check_is_next_precheck_on_the_same_connection(self):
         paths = [f'{PARENT}/release-{i}.mkv' for i in range(8)]
         for i, path in enumerate(paths, 1):

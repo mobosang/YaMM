@@ -9,8 +9,10 @@ from unittest.mock import patch
 from collections import Counter, defaultdict
 from dataclasses import replace
 
+from app import organizer
 from app.cloud import Cloud, DOWNLOAD_API, NATIVE_QPS
 from app.organizer_guangya import NativePlanReads
+from app.organizer_metrics import detail_work
 from app.organizer_rules import filename_quality
 from app.organizer_schedule import DirectoryPrefix
 from scripts.benchmark_organizer_local import rolling_peak
@@ -98,6 +100,26 @@ quality:
                            final_name=expected[entry.id].rsplit('/', 1)[1])
 
         self.org.identify_candidate.side_effect = identify
+        rechecks = 0
+        if self.options.recheck_next:
+            # Controlled pressure test: one queued source verification after
+            # each confirmed batch. The same input and schedule on both builds.
+            execute = organizer.execute_archive
+
+            async def archive_then_verify(org, context, *args):
+                nonlocal rechecks
+                result = await execute(org, context, *args)
+                next_entry = next((self.entries[fid] for fid in expected if fid in self.entries
+                                   and self.entries[fid].path.startswith(self.parent.path + '/')), None)
+                if next_entry:
+                    view = context.read_drive
+                    entry = replace(next_entry, account=view.account)
+                    async with detail_work('verify'):
+                        self.assertEqual(await view.admit(entry, 0), entry)
+                    rechecks += 1
+                return result
+
+            self.enterContext(patch.object(organizer, 'execute_archive', archive_then_verify))
         starts, times, listings = defaultdict(list), [], Counter()
         playback = interrupted_run = None
         detail_ids, endpoint_wait, backoff = Counter(), Counter(), Counter()
@@ -260,12 +282,17 @@ quality:
         stats = self.store.rows('SELECT local_progress FROM organizer_trigger_state')[0]
         index = json.loads(stats['local_progress'])['index']
         result['checks'] = {k: v for k, v in index.items()
-                            if k.startswith(('landing_', 'ordinary_batch_', 'verify_parent_', 'native_edition_'))}
+                            if k.startswith(('landing_', 'ordinary_batch_', 'verify_parent_', 'native_edition_',
+                                             'inventory_', 'series_identity_'))}
+        if self.options.recheck_next:
+            self.assertGreater(rechecks, 0)
+            result['post_batch_rechecks'] = rechecks
         if self.options.paced:
             self.assertIsNotNone(playback)
             rate = self.cloud.native_rates()['get_file_detail']
             if 'source_totals' in rate:
                 result['detail_sources'] = rate['source_totals']
+                result['directory_details'] = sum(n for k, n in rate['source_totals'].items() if k.endswith('_dir'))
                 self.assertEqual(sum(rate['source_totals'].values()), sum(detail_ids.values()))
                 self.assertEqual(sum(rate['sources'].values()), rate['calls'])
             peaks = {}
@@ -291,6 +318,7 @@ quality:
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--paced', action='store_true')
+    parser.add_argument('--recheck-next', action='store_true', help='verify one remaining sibling after each batch')
     parser.add_argument('--versions', action='store_true', help='interleave two versions of every episode')
     parser.add_argument('--expired-proof', action='store_true', help='exercise the fresh dual recheck path')
     parser.add_argument('--move-ctime', action='store_true', help='stamp each moved file at move time, unchanged on rename')

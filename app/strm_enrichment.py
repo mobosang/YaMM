@@ -158,6 +158,7 @@ async def read_target(strm, drive, item, profile, listing):
     if not target.ensure_manifest():
         return reschedule(strm, item, {'state': 'unavailable'})
     if target.needs_probe and (failure := await target.probe_media(drive, entry, [])):
+        record_native(drive, 'extract_error')
         result = target.probe.metadata
         if not result or result.get('state') == 'ok':
             result = {'state': failure, 'bytes': result.get('bytes')}
@@ -174,6 +175,9 @@ async def publish(strm, drive, target, profile, listing):
     if not live(strm, item, profile):
         return reschedule(strm, item)
     outcome = target.commit()
+    record_native(drive, 'publish_' + outcome)
+    if outcome == 'completed' and not target.probe.metadata:
+        record_native(drive, 'media_reuse')
     if outcome == 'stale':
         return reschedule(strm, item)
     if outcome == 'unowned':
@@ -195,6 +199,11 @@ def failed(strm, item, exc):
 WORK_ERRORS = (DriveError, TimeoutError, sqlite3.Error, OSError, Review, ValueError, KeyError, TypeError)
 
 
+def record_native(drive, event):
+    if isinstance(drive, NativeArchiveReader):
+        drive.guard.archive_hints.event(event)
+
+
 async def process_batch(strm, drive, batch, profile):
     before = await snapshot(drive, batch)
     while batch:
@@ -209,6 +218,7 @@ async def process_batch(strm, drive, batch, profile):
                     if target:
                         ready.append(target)
             except WORK_ERRORS as exc:
+                record_native(drive, 'read_error')
                 failed(strm, item, exc)
         if not ready:
             return
@@ -218,6 +228,7 @@ async def process_batch(strm, drive, batch, profile):
         try:
             after = None if before is None else await snapshot(drive, [t.item for t in ready] + rest)
         except WORK_ERRORS as exc:
+            record_native(drive, 'receipt_error')
             # Only these readers have used a probe attempt. The rest of
             # the lookahead still belongs to the durable queue.
             for target in ready:
@@ -228,6 +239,7 @@ async def process_batch(strm, drive, batch, profile):
             try:
                 await publish(strm, drive, target, profile, after)
             except WORK_ERRORS as exc:
+                record_native(drive, 'publish_error')
                 failed(strm, target.item, exc)
         if time.monotonic() - checked > 1:
             return

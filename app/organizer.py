@@ -53,7 +53,7 @@ from .organizer_moves import (
 )
 from .organizer_ai import AI_REASONS, AI_REVIEW_SQL, RETRY_SECONDS, AIUnavailable, queue_due_reviews
 from .organizer_lookup import (DEFAULT_AI_DISAMBIG_PROMPT, DEFAULT_AI_RESTORE_PROMPT, FinalTitleMiss,
-                               LookupError, TMDB, TMDBRequestPool, TMDBUnavailable)
+                               LookupError, SeriesIdentities, TMDB, TMDBRequestPool, TMDBUnavailable)
 from .organizer_retirement import next_retirement_cleanup, retirement_status
 from .organizer_triggers import OrganizerTriggers, TriggerSettings, TRIGGER_LABELS, automatic
 from . import strm_queue
@@ -452,6 +452,7 @@ class ScanRun:
     index_counts: Counter = field(default_factory=Counter)
     archive_holds: dict = field(default_factory=dict, repr=False)
     root_hints: RootHints = field(default_factory=RootHints, repr=False)
+    series_identities: SeriesIdentities = field(default_factory=SeriesIdentities, repr=False)
     turns: TransferTurns | None = field(default=None, repr=False)
     transfer_slice: TransferSlice | None = field(default=None, repr=False)
     files: RunFiles = field(default_factory=RunFiles, repr=False)
@@ -2209,6 +2210,7 @@ class Organizer:
             cloud = self.directory_clear.cloud
             running['pipeline']['native_qps'] = cloud.native_qps()
             running['pipeline']['native_rates'] = cloud.native_rates()
+            running['pipeline']['archive_reuse_totals'] = dict(self.directory_guard.archive_hints.totals)
         queued_rows = self.store.rows(
             "SELECT id, profile_id, started, message FROM organizer_runs WHERE state='queued' ORDER BY id"
         )
@@ -2591,7 +2593,8 @@ class Organizer:
                         scan_identity=run.scan_identity, resume_config=run.resume_config,
                         recovery_ids=run.recovery_ids, continuing=True,
                         progress=run.progress, results=run.results, recent=run.recent, files=run.files,
-                        index_counts=run.index_counts, archive_holds=run.archive_holds, root_hints=run.root_hints)
+                        index_counts=run.index_counts, archive_holds=run.archive_holds, root_hints=run.root_hints,
+                        series_identities=run.series_identities)
         resumed = resume_slice(child, run.transfer_resume)
         if resumed and run.transfer_recognition:
             child.recognition = run.transfer_recognition
@@ -2687,6 +2690,9 @@ class Organizer:
                 if run.scan_identity is not None and run.scan_identity != scan_identity:
                     raise CheckpointChanged('源目录或归档目录身份已变化，请使用全新整理')
                 run.scan_identity = scan_identity
+                if lookup:
+                    lookup.series_identities = run.series_identities.bind(
+                        (profile_id, *scan_identity, self.recognition_version(), rules), run.index_counts)
                 if isinstance(read_drive, NativeDrive):
                     drive.directories = read_drive
                 elif (isinstance(read_drive, CD2) and self.directory_guard.cloud
@@ -3275,8 +3281,8 @@ class Organizer:
             except ScanStopped:
                 pass
 
-        # Serialize one parent's check and publication. Native admission can
-        # then use an exact sibling even if other parents completed meanwhile.
+        # Native siblings join only the parent RPC. Keep history changes for
+        # the same source serialized. CD2 still owns a mutable parent snapshot.
         verification_locks = WeakValueDictionary()
 
         async def identify_or_pause(entry, refresh):
@@ -3313,8 +3319,7 @@ class Organizer:
                     check.action = '等待上次移动回执'
                     await state.wait_interruptible(recovering[entry.path].wait())
                 check.action = '正在核对文件状态'
-                # Source verification mutates the shared parent snapshot and history.
-                lock_key = dirname(entry.path).casefold()
+                lock_key = (entry.path if native_scan else dirname(entry.path)).casefold()
                 async with verification_locks.setdefault(lock_key, asyncio.Lock()):
                     state.check()
                     checked = await state.wait_interruptible(
@@ -6277,7 +6282,7 @@ class Organizer:
                         if not step['retire'] and target.path == plan['destination']:
                             verified_handoff = parent, target
                         if departure and departure.parent.path == src_dir:
-                            native.source_receipt = departure
+                            native.confirmed_departure(departure)
                             if not departure.entries and src_dir != native.source.path:
                                 # A delayed recycle may finish in another run. Keep only
                                 # the candidate ID. The cleanup worker must recheck emptiness.
@@ -6295,7 +6300,11 @@ class Organizer:
                 if not incoming_retirement:
                     strm_queue.handoff(db, profile_id, plan['destination'])
             if verified_handoff and not incoming_retirement:
-                native.guard.archive_hints.remember(native.archive, *verified_handoff)
+                native.guard.archive_hints.remember(native.archive, *verified_handoff, handoff=True)
+                folder, landed = verified_handoff
+                if plan.get('kind') == 'tv' and landed in fresh_dirs.get(folder.path, ()):
+                    native.remember_season(folder, fresh_dirs[folder.path])
+                    native.index_counts['inventory_season_updates'] += 1
             if not incoming_retirement and lookup is not None and plan.get('tmdb'):
                 sfolder = series_directory(record['source'], config['source'])
                 lookup.record_confirmed_evidence(sfolder, jid, record['source'], plan.get('kind') or 'movie', plan['tmdb'], plan.get('destination', ''))

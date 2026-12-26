@@ -26,7 +26,7 @@ from app.om_cache import OMCache
 from app.om_remote import OMRemote
 from app.organizer import Organizer, ScanProgress, ScanRun, ScanStopped, organizer_scope
 from app.organizer_discovery import ScanCursor
-from app.organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, TMDB, TMDBRequestPool, TMDBUnavailable
+from app.organizer_lookup import AI_TIMEOUT_REVIEW, LookupError, SeriesIdentities, TMDB, TMDBRequestPool, TMDBUnavailable
 from app.organizer_nonmedia import clip_kind
 from app.organizer_rules import Review, Rules, filename_quality, name_key, parse_name
 from app.store import Store
@@ -3059,6 +3059,80 @@ tv:
             self.assertEqual((c1.tmdb, c1.episodes, m1['title']), (95001, (1,), '庆余年'))
             self.assertEqual((c2.tmdb, c2.episodes, m2['title']), (95001, (2,), '庆余年'))
             self.assertEqual(tv_searches_after_ep1, tv_searches_after_ep2)
+
+    async def test_verified_release_survives_turns_and_keeps_episode_proofs_local(self):
+        counts = ScanRun(1, 1).index_counts
+        identities = SeriesIdentities().bind(('profile', 'root', 1), counts)
+        root = '/光鸭云盘/待整理'
+
+        def item(n, *, year=2024, season=1, tag=''):
+            name = f'样本剧.{year}.S{season:02}E{n:02}.1080p{tag}.mkv'
+            return Entry(f'{root}/批次{n}/样本剧/{name}', str(n), size=100)
+
+        async def match(*args, **kwargs):
+            await asyncio.sleep(0)
+            return 'tv', 241
+
+        identify = AsyncMock(side_effect=match)
+        async def season(path, *args, **kwargs):
+            number = int(path.rsplit('/', 1)[1])
+            return {'season_number': number, 'episodes': [{'episode_number': n} for n in (1, 2, 3, 4, 6)]}
+
+        def turn():
+            lookup = TMDB(None, {'source': root}, Rules([RULES], '', ''), run_id=1)
+            lookup.series_identities = identities
+            lookup.match = identify
+            lookup.detail = AsyncMock(return_value={'id': 241, 'name': '样本剧', 'first_air_date': '2024-01-01'})
+            lookup.request = AsyncMock(side_effect=season)
+            return lookup
+
+        a, b = await asyncio.gather(turn().recognize(item(1)), turn().recognize(item(2)))
+        self.assertEqual((a[0].episodes, b[0].episodes), ((1,), (2,)))
+        identify.assert_awaited_once()
+        self.assertEqual(counts['series_identity_wait'], 1)
+        # The third original episode maps to a different season via MP.
+        lookup = turn()
+        c, _ = await lookup.recognize(item(3))
+        self.assertEqual((c.season, c.episodes), (2, (1,)))
+        self.assertEqual(lookup.request.await_args.args[0], '/tv/241/season/2')
+        identify.assert_awaited_once()
+        self.assertEqual(counts['series_identity_reuse'], 2)
+        identities.bind(('profile', 'new-root', 1), counts)
+        self.assertFalse(identities.titles)
+        await turn().recognize(item(1))
+        with self.assertRaisesRegex(Review, '季集在 TMDB'):
+            await turn().recognize(item(5))
+        self.assertEqual(identify.await_count, 2)
+        # A remake, a missing year or an explicit ID cannot borrow the show.
+        await turn().recognize(item(6, year=1999))
+        await turn().recognize(item(6, year=''))
+        await turn().recognize(item(6, tag=' [tmdbid-241]'))
+        self.assertEqual(identify.await_count, 5)
+        self.assertFalse(identities.locks)
+
+    async def test_series_release_does_not_spread_failure_or_mixed_identity(self):
+        root = '/光鸭云盘/待整理'
+        shared = SeriesIdentities()
+        lookup = TMDB(None, {'source': root}, Rules([RULES], '', ''), run_id=2)
+        lookup.series_identities = shared
+        lookup.match = AsyncMock(side_effect=[TMDBUnavailable('timeout'), ('tv', 242), ('tv', 243), ('tv', 242)])
+        lookup.detail = AsyncMock(return_value={'name': '样本剧', 'first_air_date': '2024-01-01'})
+        lookup.request = AsyncMock(return_value={'episodes': [{'episode_number': 1}]})
+
+        def item(n):
+            return Entry(f'{root}/批次{n}/样本剧/样本剧.2024.S01E01.mkv', str(n), size=110)
+
+        with self.assertRaises(TMDBUnavailable):
+            await lookup.recognize(item(1))
+        self.assertFalse(shared.titles)
+        self.assertFalse(shared.locks)
+        await lookup.recognize(item(2))
+        with patch.object(lookup, '_sibling_status', return_value=(None, True)):
+            c, _ = await lookup.recognize(item(3))
+            self.assertEqual(c.tmdb, 243)
+        self.assertEqual((await lookup.recognize(item(4)))[0].tmdb, 242)
+        self.assertEqual(lookup.match.await_count, 4)
+        self.assertEqual(shared.counts['series_identity_reuse'], 0)
 
     async def test_series_cache_does_not_reuse_different_release_year(self):
         def handler(request):

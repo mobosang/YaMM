@@ -123,6 +123,7 @@ function DetailSources({ pipeline, index }: {
   const rate = pipeline.native_rates?.get_file_detail
   if (!rate?.source_totals) return null
   const run = pipeline.detail_sources ?? {}
+  const handoff = pipeline.archive_reuse_totals
   const total = rate.source_totals
   const minute = rate.sources ?? {}
   const keys = [...new Set([...Object.keys(total), ...Object.keys(run)])]
@@ -152,6 +153,22 @@ function DetailSources({ pipeline, index }: {
         </tr></tfoot>
       </table>
       <p className="mt-1.5 text-muted-foreground">按实际发出次数统计，含重试。近 60 秒和服务累计包含其他任务。</p>
+      {index && (
+        <div className="mt-1 space-y-1">
+          <p>本轮源目录核验 · 复用 {index.verify_parent_reuse ?? 0} 次 · 并发合并 {index.verify_parent_joined ?? 0} 次 · 写后更新 {index.inventory_departures ?? 0} 次</p>
+          <p>重新读取 · 无快照 {index.verify_parent_new ?? 0} · 过期 {index.verify_parent_expired ?? 0} · 写后失效 {index.verify_parent_invalidated ?? 0} · 稳定期 {index.verify_parent_stability ?? 0} · 身份或版本变化 {(index.verify_parent_revision ?? 0) + (index.verify_parent_identity ?? 0)}</p>
+          <p>季目录预排批命中 {index.inventory_season_hits ?? 0} 次 · 实查有变化 {index.inventory_season_drift ?? 0} 次 · 跨批复用剧名 {index.series_identity_reuse ?? 0} 次 · 同剧等待 {index.series_identity_wait ?? 0} 次</p>
+        </div>
+      )}
+      {handoff && Object.keys(handoff).length > 0 && (
+        <div className="mt-1 space-y-1">
+          <p>服务启动后 · 归档身份交接 {handoff.handoff ?? 0} 次 · 身份不全 {handoff.handoff_incomplete ?? 0} 次</p>
+          {(["strm", "probe"] as const).map(key => (
+            <p key={key}>{key === "strm" ? "STRM" : "OneMedia"} · 文件命中 {handoff[key + "_file_hit"] ?? 0} · 目录命中 {handoff[key + "_directory_hit"] ?? 0} · 过期 {handoff[key + "_expired"] ?? 0} · 校验异常 {(handoff[key + "_invalid"] ?? 0) + (handoff[key + "_changed"] ?? 0)} · 回退查找 {handoff[key + "_fallback"] ?? 0}</p>
+          ))}
+          <p>媒体信息复用 {handoff.probe_media_reuse ?? 0} · 提取失败 {handoff.probe_extract_error ?? 0} · 写回异常 {handoff.probe_publish_error ?? 0} · 文件归属冲突 {handoff.probe_publish_unowned ?? 0}</p>
+        </div>
+      )}
       {!!(episodes || index?.ordinary_tv_unobserved) && (
         <p className="mt-1">本轮普通剧集按已完成的 {episodes} 集统计，仅计视频文件详情。一次 {index?.ordinary_tv_once ?? 0} 集，二次 {index?.ordinary_tv_twice ?? 0} 集，三次及以上 {index?.ordinary_tv_three_plus ?? 0} 集。
           {!!index?.ordinary_tv_unobserved && `未计入 ${index.ordinary_tv_unobserved} 集无采样记录。`}

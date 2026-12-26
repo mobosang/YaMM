@@ -1,7 +1,7 @@
 """Check suspicious CD2 snapshots and require independent evidence for STRM removal."""
 import json
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from posixpath import basename, dirname
 
 import httpx
@@ -10,6 +10,7 @@ from .cd2 import DriveError, IncompleteDirectory, path_segment
 from .cleanup import file_spec
 from .cloud import CloudError
 from .organizer_native import LIST, PAGE
+from .organizer_metrics import archive_reader
 
 BASELINE_MIN = 32
 HOLD_SECONDS = 900
@@ -20,14 +21,22 @@ class ArchiveHints:
 
     def __init__(self):
         self.items = OrderedDict()
+        self.totals = Counter()
 
-    def remember(self, root, folder, entry):
+    def event(self, reason):
+        self.totals[archive_reader() + '_' + reason] += 1
+
+    def remember(self, root, folder, entry, *, handoff=False):
         if (not folder.directory or folder.path != dirname(entry.path) or not folder.id
                 or not root.id or not root.account or root.account != folder.account
                 or entry.account != root.account or not entry.path.startswith(root.path + '/')
                 or not entry.id or entry.read_only or entry.directory or not entry.modified
                 or not entry.optical_hash or entry.optical_hash[0] != 3 or entry.size <= 0):
+            if handoff:
+                self.totals['handoff_incomplete'] += 1
             return
+        if handoff:
+            self.totals['handoff'] += 1
         now = time.monotonic()
         for node in (folder, entry):
             key = (root.account, root.path, root.id, node.path)
@@ -41,6 +50,7 @@ class ArchiveHints:
         hit = self.items.get(key)
         if hit and time.monotonic() - hit[0] < 300:
             return hit[1:]
+        self.event('expired' if hit else 'miss')
         self.items.pop(key, None)
 
     def forget(self, root, path):

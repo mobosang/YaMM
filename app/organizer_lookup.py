@@ -1,5 +1,5 @@
 import asyncio
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from copy import deepcopy
 from contextlib import contextmanager
 import json
@@ -251,6 +251,55 @@ class TMDBRequestPool:
         self.limited_until = max(self.limited_until, monotonic() + max(1, delay))
 
 
+@dataclass(frozen=True)
+class SeriesRelease:
+    show: str
+    prefix: str
+    suffix: str
+    title: str
+    year: int
+    season: int
+
+
+class SeriesIdentities:
+    """Live run only. A verified show ID never carries an episode assignment."""
+
+    def __init__(self):
+        self.scope = None
+        self.counts = Counter()
+        self.titles = OrderedDict()
+        self.locks = WeakValueDictionary()
+
+    def bind(self, scope, counts):
+        if self.scope != scope:
+            self.titles.clear()
+            self.scope = scope
+        self.counts = counts
+        return self
+
+    @staticmethod
+    def key(file, folder):
+        # Only a named, explicitly numbered release can cross directories.
+        # Keep the release spelling, year, season, edition and show label.
+        stem = splitext(file.name)[0]
+        if not SEASON_EPISODE.search(stem) or TMDB_TAG.search(file.path) or needs_edition_review(stem):
+            return None
+        clues = parse_name(stem)
+        signature = release_title_key(file.path, clues, '')
+        if signature and clues.year:
+            _, prefix, suffix, title, year, season, _ = signature
+            return SeriesRelease(basename(folder), prefix, suffix, title, year, season)
+
+    def remember(self, key, fid):
+        if key in self.titles and self.titles[key] != fid:
+            self.counts['series_identity_conflict'] += 1
+            fid = None
+        self.titles[key] = fid
+        self.titles.move_to_end(key)
+        if len(self.titles) > 1024:
+            self.titles.popitem(last=False)
+
+
 class TMDB:
     ORGANIZER_RETRY_DELAYS = (10, 30)
 
@@ -261,6 +310,7 @@ class TMDB:
         self.pool = pool if pool is not None else TMDBRequestPool()
         self.cache = {}
         self.series_cache = {}
+        self.series_identities = None
         self.release_sources = {}
         self.mixed_series_folders = set()
         self.ai_folder_cache = {}
@@ -902,9 +952,16 @@ class TMDB:
         if folder == root or folder.count('/') < 3:
             return await self._recognize(file, folder, cached_resource, archive_cache)
         async with self.folder_locks.setdefault(release_family(folder), asyncio.Lock()):
+            shared = self.series_identities
+            if shared and (key := shared.key(file, folder)):
+                lock = shared.locks.setdefault(key, asyncio.Lock())
+                if lock.locked():
+                    shared.counts['series_identity_wait'] += 1
+                async with lock:
+                    return await self._recognize(file, folder, cached_resource, archive_cache, key)
             return await self._recognize(file, folder, cached_resource, archive_cache)
 
-    async def _recognize(self, file, series_folder, cached_resource, archive_cache):
+    async def _recognize(self, file, series_folder, cached_resource, archive_cache, batch_release=None):
         source = file.path
         parent_dir = dirname(source)
         parent = basename(parent_dir)
@@ -1035,6 +1092,20 @@ class TMDB:
         sequence = None
         if can_cache_series and not edition and not memory_hit and cached_resource is None:
             sequence = self.sequence_match(listing, file, series_folder, clues)
+        shared_key = None
+        shared_fid = None
+        if (batch_release and release and not clues.uncertain and not pack and not numbered
+                and not explicit_id and cached_resource is None and not sequence
+                and (clues.title, year_hint, clues.season) == (
+                    batch_release.title, batch_release.year, batch_release.season)):
+            shared_key = batch_release, resource
+            shared = self.series_identities
+            candidate = shared.titles.get(shared_key)
+            sibling, mixed = self._sibling_status(series_folder, source)
+            if mixed or (candidate and sibling and sibling['tmdb'] != candidate):
+                shared.remember(shared_key, None)
+            elif candidate and not memory_hit and not cached_series:
+                shared_fid = candidate
         if cached_clues is not None:
             clues = cached_clues
             kind, fid = clues.kind, clues.tmdb
@@ -1045,6 +1116,9 @@ class TMDB:
             fid, season, episode = sequence
             kind, reused_folder = 'tv', True
             clues = replace(clues, season=season, episodes=(episode,))
+        elif shared_fid:
+            kind, fid, reused_folder = 'tv', shared_fid, True
+            shared.counts['series_identity_reuse'] += 1
         elif cached_series and raw_title_key and raw_title_key in cached_series['names']:
             reused_folder = True
             kind, fid = 'tv', cached_series['tmdb']
@@ -1257,6 +1331,21 @@ class TMDB:
                     self.release_sources[release] = None
         if edition:
             raise Review(f'已核实《{title}》(TMDB {fid})，花絮、回放或分段资源待确认，未参与洗版')
+        if shared_key:
+            # Do not teach other batches a remapped, manual, conflicting or
+            # incomplete identity. A waiter always verifies its own season.
+            resolved_alias = memory_key(suggested.title) if used_ai else alias
+            if (mixed or (sibling and sibling['tmdb'] != fid)
+                    or memory_hit or reused_evidence or series_folder in self.mixed_series_folders
+                    or kind != 'tv' or matched_fid != fid or year != year_hint
+                    or clues.season != batch_release.season
+                    or (used_ai and (suggested.uncertain or suggested.kind != 'tv'
+                                     or suggested.year not in (None, year_hint)
+                                     or suggested.season not in (None, clues.season)))):
+                shared.remember(shared_key, None)
+            elif (not reused_folder and decoded is None and resolved_alias
+                  and resolved_alias in (memory_key(title), memory_key(detail.get(original_key) or ''))):
+                shared.remember(shared_key, fid)
         if (release_key and used_ai and kind == suggested.kind == 'tv' and not suggested.uncertain
                 and suggested.season in (None, clues.season) and series_folder not in self.mixed_series_folders):
             # Learn only after this episode, the TMDB result and manual vetoes have passed.

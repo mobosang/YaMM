@@ -81,33 +81,20 @@ class _Listing:
     readers: int = 0
 
 
-EARLY_FOLDERS = 10
+class SharedReads:
+    """Join overlapping reads only. The last reader owns cancellation and cleanup."""
 
-
-class DirectoryReads:
-    """Share only overlapping reads of the same directory in one scan."""
-
-    def __init__(self, drive, *, progressive=False, native=False):
-        self.drive = drive
-        self.progressive = progressive
-        self.native = native
+    def __init__(self):
         self.pending = {}
 
-    @detail_work('discovery')
-    async def children(self, path, refresh=False, *, on_partial=None):
-        # Native discovery always lists the live source, even without refresh.
-        # CD2 retains separate cache and force-refresh semantics.
-        key = (path, self.native or refresh)
+    async def read(self, key, fetch):
         listing = self.pending.get(key)
-        if listing is None or listing.task.done():
-            options = {'on_partial': on_partial} if on_partial else {}
-            if self.native:
-                options['discovery'] = True
-            listing = _Listing(asyncio.create_task(self.drive.children(path, refresh=refresh, **options)))
-            self.pending[key] = listing
+        joined = bool(listing and not listing.task.done())
+        if not joined:
+            listing = self.pending[key] = _Listing(asyncio.create_task(fetch()))
         listing.readers += 1
         try:
-            return await asyncio.shield(listing.task)
+            return await asyncio.shield(listing.task), joined
         finally:
             listing.readers -= 1
             if not listing.readers:
@@ -117,8 +104,30 @@ class DirectoryReads:
                     listing.task.cancel()
                     await asyncio.gather(listing.task, return_exceptions=True)
                 elif not listing.task.cancelled():
-                    # A waiter can be cancelled just as the shared read fails.
                     listing.task.exception()
+
+
+EARLY_FOLDERS = 10
+
+
+class DirectoryReads(SharedReads):
+    """Share only overlapping reads of the same directory in one scan."""
+
+    def __init__(self, drive, *, progressive=False, native=False):
+        self.drive = drive
+        self.progressive = progressive
+        self.native = native
+        super().__init__()
+
+    @detail_work('discovery')
+    async def children(self, path, refresh=False, *, on_partial=None):
+        options = {'on_partial': on_partial} if on_partial else {}
+        # NativeDrive owns the single flight for both discovery and admission.
+        # A second flight here would outlive the writer's invalidation.
+        if self.native:
+            return await self.drive.children(path, refresh=refresh, discovery=True, **options)
+        result, _ = await self.read((path, refresh), lambda: self.drive.children(path, refresh=refresh, **options))
+        return result
 
 
 def _missing_listing(error):

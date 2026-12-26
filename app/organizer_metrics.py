@@ -60,3 +60,7 @@ def detail_started(file_id):
     source = _subject.get()
     sent('detail_' + source)
     return source
+
+
+def archive_reader():
+    return 'probe' if _work.get() == 'probe' else 'strm'

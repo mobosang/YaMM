@@ -1,4 +1,5 @@
 """Opt-in Guangya reads and archive writes. Recycle uses the shared claim journal."""
+import asyncio
 import hashlib
 import json
 import time
@@ -14,7 +15,7 @@ import httpx
 
 from .cd2 import Entry, IncompleteDirectory
 from .cloud import CloudError
-from .organizer_discovery import checkpoint_entry, video
+from .organizer_discovery import SharedReads, checkpoint_entry, video
 from .organizer_metrics import detail_work
 from .organizer_moves import batch_prefix, simple_move
 from .organizer_recovery import Attempt, MOVE_LIMIT, RECOVERY_ERRORS, VerifiedView, name_key, named, require, validate_steps
@@ -46,6 +47,7 @@ class SourceReceipt:
     parent: Entry
     entries: tuple[Entry, ...]
     received: float
+    observed: float = 0
 
     def usable(self, parent):
         return (self.parent.path == parent.path and self.parent.id == parent.id
@@ -58,6 +60,34 @@ class Admission:
     observed: float
     completed: float
     members: dict[str, Entry]
+
+
+class SeasonInventory:
+    """Incremental episode counts for scheduling, never a directory proof."""
+
+    def __init__(self, folder):
+        self.folder_id = folder.id
+        self.name = folder.name
+        self.members = {}
+        self.slots = Counter()
+
+    def reconcile(self, entries):
+        from .organizer import resident_episodes
+
+        # A replacement with the same filename or a rename of the same ID
+        # changes the Entry. Keep the slot while any version still occupies it.
+        actual = {e for e in entries if video(e)}
+        added = actual - self.members.keys()
+        removed = self.members.keys() - actual
+        for item in removed:
+            self.slots.subtract(self.members.pop(item))
+        for item in added:
+            episodes = resident_episodes(item.name, self.name)
+            self.members[item] = episodes
+            self.slots.update(episodes)
+        if removed:
+            self.slots = +self.slots
+        return bool(added or removed)
 
 
 class NativeDrive(VerifiedView):
@@ -77,10 +107,12 @@ class NativeDrive(VerifiedView):
         # Only for the ordered check window. Neither writers nor receipt
         # checks consult these snapshots. A transfer turn gets a new view.
         self.admissions = OrderedDict()
-        self.admission_epoch = 0
+        self.admission_reads = SharedReads()
+        self.observations = {}
+        self.changed_parents = OrderedDict()
         self.source_receipt = None
         self.opened_source = None
-        self.season_hint = None
+        self.seasons = OrderedDict()
         self.root_hints = run.root_hints if run else None
         self.index_counts = run.index_counts if run else Counter()
         self.move_receipts = {}
@@ -194,9 +226,13 @@ class NativeDrive(VerifiedView):
         return nullcontext()
 
     def invalidate(self, *paths):
-        self.admission_epoch += 1
         for path in paths:
-            self.admissions.pop(path, None)
+            if self.admissions.pop(path, None) or path in self.observations:
+                self.changed_parents[path] = None
+                if len(self.changed_parents) > 64:
+                    self.changed_parents.popitem(last=False)
+            self.observations.pop(path, None)
+            self.admission_reads.pending.pop(path, None)
             if self.source and path == self.source.path:
                 self.opened_source = None
             if self.source_receipt and self.source_receipt.parent.path == path:
@@ -204,12 +240,11 @@ class NativeDrive(VerifiedView):
             self.cache.pop(path, None)
             self.branches.pop(path, None)
 
-    def remember_admission(self, folder, entries, epoch, observed):
-        if epoch != self.admission_epoch:
-            return
+    def remember_admission(self, folder, entries, observed, completed):
         videos = {e.path: e for e in entries if video(e) and e.id and e.modified and e.optical_hash}
         if videos:
-            self.admissions[folder.path] = Admission(folder, observed, time.monotonic(), videos)
+            self.changed_parents.pop(folder.path, None)
+            self.admissions[folder.path] = Admission(folder, observed, completed, videos)
             self.admissions.move_to_end(folder.path)
             # Keep at least the last complete parent, even when a single
             # large folder exceeds the normal multi-parent memory budget.
@@ -217,28 +252,89 @@ class NativeDrive(VerifiedView):
             while len(self.admissions) > 1 and (len(self.admissions) > 16 or total > 32768):
                 total -= len(self.admissions.popitem(last=False)[1].members)
 
+    def confirmed_departure(self, receipt):
+        self.source_receipt = receipt
+        # Keep the original observation time, including time spent renaming.
+        # Only remaining positive members can enter the identification queue.
+        # Journal parents carry path/ID/account only. Bind to the actual
+        # discovery entry, never synthesize a directory timestamp or version.
+        parent = self.known_source_parent(receipt.parent.path)
+        if (receipt.observed and parent and not parent.read_only and receipt.usable(parent)
+                and parent.account == self.account):
+            self.remember_admission(parent, receipt.entries, receipt.observed, receipt.received)
+            self.index_counts['inventory_departures'] += 1
+
+    def known_source_parent(self, path):
+        return self.source if path == self.source.path else self.branches.get(dirname(path), {}).get(path)
+
+    def remember_season(self, folder, entries, *, compare=False):
+        # Scheduling only. A wash may have several intermediate mutations.
+        # The next fresh list always wins, even if the folder timestamp is unchanged.
+        stock = self.seasons.get(folder.path)
+        known = stock is not None and stock.folder_id == folder.id
+        if not known:
+            stock = SeasonInventory(folder)
+        try:
+            changed = stock.reconcile(entries)
+        except Review:
+            # A naming conflict is handled by the real planner. In particular,
+            # a scheduling hint must never fail an already committed write.
+            self.seasons.pop(folder.path, None)
+            self.index_counts['inventory_unusable'] += 1
+            return ()
+        if compare and known and changed:
+            self.index_counts['inventory_season_drift'] += 1
+        self.seasons[folder.path] = stock
+        self.seasons.move_to_end(folder.path)
+        total = sum(len(s.members) for s in self.seasons.values())
+        while len(self.seasons) > 16 or total > 32768:
+            total -= len(self.seasons.popitem(last=False)[1].members)
+        return stock.slots
+
+    def admission_miss(self, entry, stable_after):
+        path = dirname(entry.path)
+        parent = self.known_source_parent(path)
+        cached = self.admissions.get(path)
+        if not cached:
+            return 'invalidated' if path in self.changed_parents else 'new'
+        if not parent or cached.parent != parent:
+            return 'identity'
+        self.bind(parent)
+        if time.monotonic() - cached.completed >= 10:
+            return 'expired'
+        if cached.observed < stable_after:
+            return 'stability'
+        if cached.members.get(entry.path) != entry or entry.account != self.account or entry.read_only:
+            return 'revision'
+        self.admissions.move_to_end(path)
+
     async def admit(self, entry, stable_after):
-        """Reuse an exact positive member across interleaved parent checks."""
+        """Share an in-flight parent read, never another member's decision."""
         self.check()
         path = dirname(entry.path)
-        parent = self.source if path == self.source.path else self.branches.get(dirname(path), {}).get(path)
-        cached = self.admissions.get(path)
-        if cached and parent:
-            self.bind(parent)
-            if (cached.parent == parent and cached.observed >= stable_after
-                    and time.monotonic() - cached.completed < 10 and cached.members.get(entry.path) == entry
-                    and entry.account == self.account and not entry.read_only):
-                self.admissions.move_to_end(path)
-                self.index_counts['verify_parent_reuse'] += 1
+        reason = self.admission_miss(entry, stable_after)
+        if not reason:
+            self.index_counts['verify_parent_reuse'] += 1
+            return entry
+
+        async def fetch():
+            self.index_counts['verify_parent_' + reason] += 1
+            return await self.children(path, refresh=True, admission=True)
+
+        while True:
+            entries, joined = await self.admission_reads.read(path, fetch)
+            self.check()
+            if not joined:
+                current = named(entries, entry.name)
+                return current if current and video(current) else None
+            # A follower may have a later stability deadline, a different
+            # revision, or arrive during a write. No shared negative evidence.
+            reason = self.admission_miss(entry, stable_after)
+            if not reason:
+                self.index_counts['verify_parent_joined'] += 1
                 return entry
 
-        # Absence, a different revision, or a stability deadline newer than
-        # the snapshot always requires a new complete listing.
-        entries = await self.children(path, refresh=True, admission=True)
-        current = named(entries, entry.name)
-        return current if current and video(current) else None
-
-    async def source_folder(self, path, *, verify=False):
+    async def source_folder(self, path, *, verify=False, navigating=False):
         if path == self.source.path:
             if verify:
                 await self.attest(self.source, self.source)
@@ -246,8 +342,8 @@ class NativeDrive(VerifiedView):
         require(path.startswith(self.source.path + '/'), '源目录越界')
         parent = dirname(path)
         if path not in self.branches.get(parent, {}):
-            await self.children(parent, refresh=True)
-        siblings = self.branches[parent]
+            await self.children(parent, refresh=True, discovery=navigating)
+        siblings = self.branches.get(parent, {})
         folder = siblings.get(path)
         require(folder, '源目录不存在或已变化')
         self.bind(folder)
@@ -259,12 +355,23 @@ class NativeDrive(VerifiedView):
         return folder
 
     async def children(self, path, refresh=False, *, writing=False, on_partial=None, discovery=False, admission=False):
+        if discovery and not writing:
+            entries, joined = await self.admission_reads.read(
+                path, lambda: self._children(path, refresh, on_partial=on_partial, discovery=True))
+            self.check()
+            if joined:
+                self.index_counts['discovery_parent_joined'] += 1
+            return entries
+        return await self._children(path, refresh, writing=writing, on_partial=on_partial, admission=admission)
+
+    async def _children(self, path, refresh, *, writing=False, on_partial=None, discovery=False, admission=False):
         self.check()
         if path == self.mount:
             return await self.listing(Entry(path, '', True, account=self.account))
         if self.source and (path == self.source.path or path.startswith(self.source.path + '/')):
             self.admissions.pop(path, None)
-            epoch, observed = self.admission_epoch, time.time()
+            stamp, observed = object(), time.time()
+            self.observations[path] = stamp
             # Consume the root detail from open() once for navigation. A
             # forced writer, an empty-directory check and a receipt always
             # take independent evidence. Never carry the proof across turns.
@@ -275,9 +382,11 @@ class NativeDrive(VerifiedView):
                          and time.monotonic() - checked < 10)
                 if reuse:
                     self.index_counts['discovery_detail_reuse'] += 1
-            folder = await self.source_folder(path, verify=not reuse)
+
             def hint(page):
                 self.check()
+                if self.observations.get(path) is not stamp:
+                    return False
                 # Only expose positively identified folders for descent. Each
                 # child's detail must still attest the full path and root ID.
                 candidates = on_partial(page)
@@ -287,9 +396,21 @@ class NativeDrive(VerifiedView):
                     self.expected[e.path] = e.id
                 return bool(candidates)
 
-            entries = await self.listing(folder, verified=True, on_partial=hint if on_partial else None)
+            try:
+                folder = await self.source_folder(path, verify=not reuse, navigating=discovery or admission)
+                entries = await self.listing(folder, verified=True, on_partial=hint if on_partial else None)
+                if self.known_source_parent(path) != folder:
+                    raise IncompleteDirectory('核验期间光鸭父目录身份已变化')
+                if self.observations.get(path) is not stamp:
+                    self.index_counts['inventory_superseded'] += 1
+                    if admission or writing:
+                        raise IncompleteDirectory('源目录核验期间已变化，需重新核对')
+                    return entries
+            finally:
+                if self.observations.get(path) is stamp:
+                    del self.observations[path]
             if not writing and (discovery or admission):
-                self.remember_admission(folder, entries, epoch, observed)
+                self.remember_admission(folder, entries, observed, time.monotonic())
             self.branches[path] = {e.path: e for e in entries if e.directory}
             if self.root_hints and path == self.source.path:
                 self.root_hints.remember((self.address, self.policy['seal']), entries)
@@ -374,10 +495,11 @@ class NativeDrive(VerifiedView):
         fresh = {}
         departure = None
         if origin != folder.path:
+            observed = time.time()
             parent = await self.source_folder(origin, verify=True)
             fresh[origin] = await self.listing(parent, verified=True)
             require(not any(e.id == step['entry']['id'] for e in fresh[origin]), '源目录仍包含被移动的文件 ID')
-            departure = SourceReceipt(parent, tuple(fresh[origin]), time.monotonic())
+            departure = SourceReceipt(parent, tuple(fresh[origin]), time.monotonic(), observed)
         fresh[folder.path] = await self.listing(folder)
         return named(fresh[origin], basename(source)), named(fresh[folder.path], basename(dest)), fresh, departure
 
@@ -592,17 +714,14 @@ class NativePlanReads(dict):
                     and self.batch.first.write_generation and self.batch.first.identified
                     and self.batch.first.identified.clues.kind == 'tv')
         if hint:
-            from .organizer import resident_episodes
-            def slots(entries):
-                return {ep for e in entries if video(e) for ep in resident_episodes(e.name, folder.name)}
-
-            # One season of episode numbers, no authorization or file data.
-            # A stale hit can only cost a batch slot. The decision and every
-            # peer plan below always use the last, freshly attested listing.
-            if view.season_hint and view.season_hint[:2] == (folder.id, folder.path):
-                occupied = view.season_hint[2]
+            # Scheduling only. The decision and every peer plan below
+            # always use the last, freshly attested listing.
+            prior = view.seasons.get(folder.path)
+            if prior and prior.folder_id == folder.id:
+                occupied = prior.slots
+                view.index_counts['inventory_season_hits'] += 1
             elif self.batch.queue and self.batch.queue.upcoming():
-                occupied = slots(await drive.children(folder.path))
+                occupied = view.remember_season(folder, await drive.children(folder.path))
         # Reading a scheduling hint for a large season grants no write authority.
         # Only the following source proof and fresh target listing age together.
         started = time.monotonic()
@@ -610,7 +729,7 @@ class NativePlanReads(dict):
         await self.preflight(view, entry, parent, source, occupied)
         target = await drive.children(folder.path, refresh=True)
         if hint:
-            view.season_hint = (folder.id, folder.path, slots(target))
+            view.remember_season(folder, target, compare=True)
         self[folder.path] = target
         if time.monotonic() - started < 10:
             self.proof = MoveProof(entry, parent.id, folder.id, source, target, revision, time.monotonic())
@@ -674,14 +793,24 @@ class LandingReceipt:
         source = first.departure
         if source and source.usable(first.parent):
             view.index_counts['source_reuse'] += 1
+            checked = time.monotonic()
+            await view.attest(folder, view.archive)
         else:
+            observed = time.time()
             await view.attest(first.parent, view.source)
-            entries = await view.listing(first.parent, verified=True)
-            source = SourceReceipt(first.parent, tuple(entries), time.monotonic())
-        checked = time.monotonic()
-        # Attest the exact destination and its ancestor IDs again after each
-        # mutation. A non-empty positive landing always needs all pages.
-        await view.attest(folder, view.archive)
+            # Source pagination and the independent target detail use separate
+            # clocks. Always join both before listing the destination. Age the
+            # target from the start of the overlap, not the end of pagination.
+            checked = time.monotonic()
+            target = asyncio.create_task(view.attest(folder, view.archive))
+            try:
+                entries = await view.listing(first.parent, verified=True)
+                await target
+            finally:
+                if not target.done():
+                    target.cancel()
+                await asyncio.gather(target, return_exceptions=True)
+            source = SourceReceipt(first.parent, tuple(entries), time.monotonic(), observed)
         entries = await view.listing(folder)
         return cls(source, folder, tuple(entries), checked)
 
@@ -723,7 +852,7 @@ class NativeAttempt(Attempt):
         # Publish only the final, committed identity. No source/checkpoint
         # paths, intermediate names or write permissions cross this boundary.
         folder = Entry(dirname(landed.path), self.meta['dest_id'], True, account=self.view.account)
-        self.view.guard.archive_hints.remember(self.view.archive, folder, landed)
+        self.view.guard.archive_hints.remember(self.view.archive, folder, landed, handoff=True)
 
     async def verify_move_source(self):
         # Slow planning and cold folders reacquire both sides in Attempt.move.
@@ -752,8 +881,9 @@ class NativeAttempt(Attempt):
                     and not named(self.departure.entries, self.entry.name), '源端回执未收敛')
             self.view.index_counts['source_reuse'] += 1
             return self.departure.entries
+        observed = time.time()
         source = await super().verify_departure()
-        self.departure = SourceReceipt(self.parent, tuple(source), time.monotonic())
+        self.departure = SourceReceipt(self.parent, tuple(source), time.monotonic(), observed)
         return source
 
     async def batch_members(self, folder, source, target, basis):
@@ -951,6 +1081,7 @@ async def _settle_batch(group, folder):
             except ARCHIVE_ERRORS as exc:
                 _defer(attempt.org, attempt.row, exc)
         group = renames
+    return receipt
 
 
 async def execute_archive(org, context, row, plan, reads):
@@ -958,6 +1089,7 @@ async def execute_archive(org, context, row, plan, reads):
     view = context.read_drive
     first = None
     peers = []
+    final_listing = None
     try:
         meta = plan['native_archive']
         member = dict(jid=row['id'], entry=plan['incoming'], parent_id=meta['parent_id'])
@@ -969,7 +1101,7 @@ async def execute_archive(org, context, row, plan, reads):
             folder = await first.start()
             peers = first.peers
             if fresh and simple_move(first.plan, first.entry, folder.path):
-                await _settle_batch([first, *(p for _, p in peers)], folder)
+                final_listing = await _settle_batch([first, *(p for _, p in peers)], folder)
             else:
                 await first.finish(folder)
     except ARCHIVE_ERRORS as exc:
@@ -988,7 +1120,11 @@ async def execute_archive(org, context, row, plan, reads):
     attempts = [first, *(peer for _, peer in peers)]
     receipt = max((a.departure for a in attempts if a and a.row['state'] == 'done' and a.departure),
                   key=lambda r: r.received, default=None)
-    if receipt:
-        view.source_receipt = receipt
+    if all(record['state'] == 'done' for record, _ in results):
+        if receipt:
+            view.confirmed_departure(receipt)
+        if final_listing and context.config['wash'] and first.episode_slot():
+            view.remember_season(folder, final_listing.entries)
+            view.index_counts['inventory_season_updates'] += 1
     batch = NativeBatch((reads.batch.first, *(m for m, _ in peers))) if peers else None
     return receipt, results, batch

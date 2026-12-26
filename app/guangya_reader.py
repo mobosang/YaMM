@@ -46,17 +46,20 @@ class NativeArchiveReader:
 
     async def children(self, path, refresh=False, *, limit=None):
         self.check(path)
-        hint = self.guard.archive_hints.lookup(self.view.archive, path)
+        hints = self.guard.archive_hints
+        hint = hints.lookup(self.view.archive, path)
         if hint and hint[1].directory:
             # Skip walking from the mount. Prove this folder is still at the
             # exact path below the bound root before reading all its pages.
             folder = hint[1]
             try:
                 await self.view.attest(folder, self.root)
+                entries = await self.view.listing(folder, verified=True)
             except IncompleteDirectory:
-                self.guard.archive_hints.forget(self.view.archive, path)
+                hints.forget(self.view.archive, path)
+                hints.event('invalid')
                 raise
-            entries = await self.view.listing(folder, verified=True)
+            hints.event('directory_hit')
         else:
             entries = await self.view.children(path, refresh=True)
         if limit is not None and len(entries) > limit:
@@ -80,15 +83,20 @@ class NativeArchiveReader:
                 if modified == expected.modified:
                     current = named(await self.view.listing(folder), expected.name)
                     if current == expected:
+                        hints.event('file_hit')
                         return current
             except IncompleteDirectory:
                 hints.forget(self.view.archive, path)
+                hints.event('invalid')
                 raise
             hints.forget(self.view.archive, path)
             if modified:
+                hints.event('changed')
                 raise IncompleteDirectory('光鸭归档交接后文件已变化，等待重新核对')
+            hints.event('missing_time')
             # Missing detail ctime cannot validate a hint. Fall through to
             # normal resolution with a live folder proof and file identity.
+        hints.event('fallback')
         entry = named(await self.children(dirname(path)), basename(path))
         if entry:
             if entry.directory:
