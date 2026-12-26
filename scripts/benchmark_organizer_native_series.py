@@ -10,6 +10,8 @@ from collections import Counter, defaultdict
 from dataclasses import replace
 
 from app.cloud import Cloud, DOWNLOAD_API, NATIVE_QPS
+from app.organizer_guangya import NativePlanReads
+from app.organizer_rules import filename_quality
 from app.organizer_schedule import DirectoryPrefix
 from scripts.benchmark_organizer_local import rolling_peak
 from tests.test_organizer_guangya import NativeArchiveTests
@@ -31,11 +33,36 @@ class Series(NativeArchiveTests):
             self.entries['15'] = self.season
         self.entries.pop('16')
         expected, residents, removed = {}, {}, []
+        versions = self.options.versions
+        if versions:
+            self.assertFalse(interval, 'test multiple slots separately from replacements')
+            self.org.save(dict(wash=True, stable_seconds=5))
+            self.org.import_rules("""
+quality:
+  - id: balanced
+    version: {enabled: true, dimensions: [resolution], max_versions: 2}
+""")
+        if self.options.expired_proof:
+            # Expire each initial planning result, never the new proof
+            # acquired inside the same submission turn.
+            target = NativePlanReads.target
+
+            async def expire(reads, *args, **kwargs):
+                result = await target(reads, *args, **kwargs)
+                if reads.proof and not getattr(reads, 'expired', False):
+                    reads.proof = replace(reads.proof, finished=time.monotonic()-2)
+                    reads.expired = True
+                return result
+
+            self.enterContext(patch.object(NativePlanReads, 'target', expire))
         for i in range(1, episodes + 1):
             fid = str(i+1000)
-            self.entries[fid] = replace(self.original, id=fid, path=f'{self.parent.path}/S01E{i:02}.mkv',
+            ep = (i+1)//2 if versions else i
+            suffix = (' - 1080p' if i % 2 else ' - 2160p') if versions else ''
+            name = f'S01E{ep:02}{suffix}.mkv'
+            self.entries[fid] = replace(self.original, id=fid, path=f'{self.parent.path}/{name}',
                                         optical_hash=(3, f'{i:040x}'))
-            expected[fid] = f'{self.season.path}/目标剧 - S01E{i:02}.mkv'
+            expected[fid] = f'{self.season.path}/目标剧 - {name}'
             if interval and i % interval == 0:
                 old = str(i+3000)
                 residents[old] = fid
@@ -64,7 +91,11 @@ class Series(NativeArchiveTests):
             if first_identified is None:
                 first_identified = time.monotonic() - start
             ep = int(entry.id) - 1000
-            return replace(base, clues=replace(base.clues, episodes=(ep,)), final_name=expected[entry.id].rsplit('/', 1)[1])
+            if versions:
+                ep = (ep + 1)//2
+            return replace(base, clues=replace(base.clues, episodes=(ep,)),
+                           facts=filename_quality(entry.name, rules) if versions else base.facts,
+                           final_name=expected[entry.id].rsplit('/', 1)[1])
 
         self.org.identify_candidate.side_effect = identify
         starts, times, listings = defaultdict(list), [], Counter()
@@ -178,6 +209,12 @@ class Series(NativeArchiveTests):
         self.assertEqual({fid: self.entries[fid].path for fid in expected}, expected)
         self.assertCountEqual([fid for group in self.moves for fid in group], list(expected))
         self.assertCountEqual(removed, list(residents))
+        if versions:
+            order = [fid for batch in self.moves for fid in batch]
+            for i in range(1, episodes, 2):
+                self.assertLess(order.index(str(i+1000)), order.index(str(i+1001)))
+            for group in self.moves:
+                self.assertEqual(len(group), len({(int(fid)+1)//2 for fid in group}))
         self.assertTrue(all(1 <= len(group) <= 4 for group in self.moves))
         self.assertTrue(all(len(group) == 1 or not set(group).intersection(residents.values())
                             for group in self.moves))
@@ -186,7 +223,8 @@ class Series(NativeArchiveTests):
         requests = len(times) - len(starts[DOWNLOAD_API])
         ordinary = [group for group in self.moves if not set(group).intersection(residents.values())]
         ordinary_details = [detail_ids[fid] for batch in ordinary for fid in batch]
-        result = dict(episodes=episodes, padding=padding, wash=bool(self.options.wash or interval),
+        result = dict(episodes=episodes, padding=padding, wash=bool(self.options.wash or interval or versions),
+                      versions=versions, expired_proof=self.options.expired_proof,
                       move_ctime=self.options.move_ctime, cold_season=self.options.cold_season,
                       staged_queue=self.options.staged_queue,
                       upgrades=len(removed), ordinary_batches=len(ordinary),
@@ -219,6 +257,10 @@ class Series(NativeArchiveTests):
                 self.assertEqual(files['total'], sum(files[k] for k in ('done', 'retired', 'pending', 'review', 'skipped')))
                 if not followups:
                     self.assertEqual(files['total'], episodes)
+        stats = self.store.rows('SELECT local_progress FROM organizer_trigger_state')[0]
+        index = json.loads(stats['local_progress'])['index']
+        result['checks'] = {k: v for k, v in index.items()
+                            if k.startswith(('landing_', 'ordinary_batch_', 'verify_parent_', 'native_edition_'))}
         if self.options.paced:
             self.assertIsNotNone(playback)
             rate = self.cloud.native_rates()['get_file_detail']
@@ -249,6 +291,8 @@ class Series(NativeArchiveTests):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--paced', action='store_true')
+    parser.add_argument('--versions', action='store_true', help='interleave two versions of every episode')
+    parser.add_argument('--expired-proof', action='store_true', help='exercise the fresh dual recheck path')
     parser.add_argument('--move-ctime', action='store_true', help='stamp each moved file at move time, unchanged on rename')
     parser.add_argument('--cold-season', action='store_true', help='create a missing Season 01 before the first batch')
     parser.add_argument('--staged-queue', action='store_true', help='make the next siblings ready during preflight')

@@ -148,11 +148,12 @@ class VirtualArchive:
     def write_order(self, moves, *, lookahead=False):
         """Prioritize independent TV landings within the same complete source listing.
 
-        A repeated episode, hash, landing name or ambiguous hint ends the window.
-        Preserve the original order of duplicate hints, including stale ones.
+        Hashes, landing names and ambiguous hints remain ordering barriers.
+        Native versions of one episode keep their original relative order.
         """
         ordered, groups, hints, used = [], {}, [], set()
         slots = defaultdict(set)
+        editions = defaultdict(int)
         generation = None
 
         def flush(*, defer=False):
@@ -166,6 +167,7 @@ class VirtualArchive:
                 hints.clear()
             groups.clear()
             slots.clear()
+            editions.clear()
             used.clear()
 
         for move in moves:
@@ -194,14 +196,24 @@ class VirtualArchive:
                 tmdb = None
                 keys.update(('path', path.casefold()) for path in move.identified.duplicate_paths)
             owners = slots[slot]
-            if used & keys or (owners and (not landing or None in owners or tmdb in owners)):
+            # A01 B01 A02 B02 -> A01 A02 B01 B02. Only move an independent
+            # episode forward, never a competing version of the same slot.
+            # All candidates still re-plan against the current target.
+            sibling = (landing and tmdb in owners and self.config.get('guangya_native')
+                       and editions[folder, tmdb, slot] and not move.record.get('depends_on_id'))
+            if used & keys or (owners and (not landing or None in owners or (tmdb in owners and not sibling))):
                 flush()
                 ordered.append(move)
                 continue
             owners.add(tmdb)
             used.update(keys)
             if landing:
-                groups.setdefault((folder, tmdb, season), []).append(replace(move, write_generation=current))
+                edition = editions[folder, tmdb, slot]
+                editions[folder, tmdb, slot] += 1
+                if edition:
+                    self.counts['native_edition_grouped'] += 1
+                groups.setdefault((folder, tmdb, season, edition), []).append(
+                    replace(move, write_generation=current, edition=edition))
             else:
                 hints.append(move)
         # Only a mixed tail can yield to the next already queued microbatch.

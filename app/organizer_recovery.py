@@ -485,6 +485,9 @@ class Attempt:
         require(not named(target, self.entry.name) and not named(target, basename(self.plan['destination'])),
                 '目标名称已存在')
 
+    async def verify_move_source(self):
+        await self.view.file_detail(self.entry, self.parent, self.view.source)
+
     async def move(self, folder, following, fresh_dirs):
         from .organizer import archive_video_key
         view = self.view
@@ -497,7 +500,7 @@ class Attempt:
             pass
         for index, attempt in enumerate(group):
             try:
-                await view.file_detail(attempt.entry, self.parent, view.source)
+                await attempt.verify_move_source()
             except IncompleteDirectory:
                 if not index:
                     raise

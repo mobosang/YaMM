@@ -209,6 +209,28 @@ class MixedOrderTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([m.entry for m in ordered], [hint.entry, new.entry])
             self.assertFalse(waiting)
 
+    async def test_only_native_independent_editions_can_group_across_a_repeated_episode(self):
+        first, later, second = self.new
+        later = replace(later, identified=replace(later.identified, clues=first.identified.clues))
+
+        def order(middle):
+            moves, pending = self.archive.write_order([first, middle, second])
+            self.assertFalse(pending)
+            return [move.entry.id for move in moves]
+
+        unchanged = [m.entry.id for m in (first, later, second)]
+        self.assertEqual(order(later), unchanged)
+        self.archive.config['guangya_native'] = True
+        self.assertEqual(order(later), [first.entry.id, second.entry.id, later.entry.id])
+        for conflict in (
+            replace(later, entry=replace(later.entry, optical_hash=first.entry.optical_hash, size=first.entry.size)),
+            replace(later, identified=replace(later.identified, final_name=first.identified.final_name)),
+            replace(later, record={**later.record, 'depends_on_id': 9}),
+        ):
+            self.assertEqual(order(conflict), unchanged)
+        self.archive.index.generation = lambda e: 2 if e is later.entry else 1
+        self.assertEqual(order(later), unchanged)
+
     async def test_one_lookahead_only_and_no_speculative_recycle_plan(self):
         submitted = []
 

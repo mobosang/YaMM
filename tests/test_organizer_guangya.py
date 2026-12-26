@@ -6,6 +6,7 @@ import time
 import unittest
 from dataclasses import replace
 from posixpath import basename, dirname
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from app.cd2 import DriveError, IncompleteDirectory
@@ -14,7 +15,7 @@ from app.strm import Strm, StrmSettings
 from app.strm_metadata import ProbeLinkFailure
 from app.directory_clear import DirectoryClear
 from app.organizer import IdentifiedCandidate, ScanRun, checkpoint_settings
-from app.organizer_guangya import NativeDrive, SourceReceipt
+from app.organizer_guangya import NativeDrive, NativePlanReads, SourceReceipt, revision_issue
 from app.organizer_lookup import FinalTitleMiss, NoTitleMatch, UnconfirmedTitle
 from app.organizer_recovery import handoff_entry
 from app.organizer_rules import Clues, filename_quality
@@ -265,6 +266,77 @@ class NativeArchiveTests(NativeCloudFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(op == 'get_file_list' and data['parentId'] == '15' for op, data in reads), 6)
         self.assertEqual(self.video_details(), ['16', '17', '18', '19', '20'])
 
+    async def test_admission_reuses_interleaved_positive_siblings_only(self):
+        view = await NativeDrive.open(self.org.directory_guard, self.org.config())
+        other = self.entries['30'] = replace(self.parent, id='30', path=self.source.path+'/另一部')
+        self.entries['31'] = replace(self.original, id='31', path=other.path+'/01.mkv')
+        await view.children(self.source.path)
+        a, = await view.children(self.parent.path, discovery=True)
+        b, = await view.children(other.path, discovery=True)
+        self.cloud.raw.reset_mock()
+        for item in (a, b, a):
+            self.assertEqual(await view.admit(item, 0), item)
+        self.cloud.raw.assert_not_awaited()
+        self.assertEqual(view.index_counts['verify_parent_reuse'], 3)
+        # An observation before stabilization cannot prove that a member is still present.
+        self.entries['16'] = replace(self.original, size=300)
+        self.assertEqual((await view.admit(a, time.time()+1)).size, 300)
+        new = replace(b, path=other.path+'/02.mkv', id='32')
+        self.entries['32'] = new
+        self.assertEqual(await view.admit(new, 0), new)
+        view.invalidate(other.path)
+        del self.entries['31']
+        self.assertIsNone(await view.admit(b, 0))
+        self.store.set('cloud_cache_owner', 'another')
+        with self.assertRaises(IncompleteDirectory):
+            await view.admit(new, 0)
+
+    async def test_admission_rejects_expired_snapshot_and_late_refresh_after_write(self):
+        view = await NativeDrive.open(self.org.directory_guard, self.org.config())
+        await view.children(self.source.path)
+        a, = await view.children(self.parent.path, discovery=True)
+        path = self.parent.path
+        view.admissions[path] = replace(view.admissions[path], completed=time.monotonic()-11)
+        self.entries['16'] = replace(self.original, size=300)
+        self.assertEqual((await view.admit(a, 0)).size, 300)
+
+        async def concurrent(url, data, *args, **kwargs):
+            result = await self.response(url, data, *args, **kwargs)
+            if url.endswith('/get_file_list') and data['parentId'] == '13':
+                view.invalidate(path)
+            return result
+        self.cloud.raw.side_effect = concurrent
+        await view.children(path, discovery=True)
+        self.assertNotIn(path, view.admissions)
+
+    async def test_two_resolution_slots_batch_by_edition_without_overwriting(self):
+        self.entries['15'] = self.season
+        self.org.save(dict(wash=True))
+        self.org.import_rules("""
+quality:
+  - id: balanced
+    version: {enabled: true, dimensions: [resolution], max_versions: 2}
+""")
+        for index in range(8):
+            fid = str(16 + index)
+            resolution = ('1080p', '2160p')[index % 2]
+            name = f'S01E{index//2+1:02} - {resolution}.mkv'
+            self.entries[fid] = replace(self.original, id=fid, path=f'{self.parent.path}/{name}',
+                                        optical_hash=(3, f'{index+1:040x}'))
+        base = self.org.identify_candidate.return_value
+
+        async def identify(lookup, rules, config, entry, **kwargs):
+            episode = (int(entry.id)-16)//2+1
+            return replace(base, clues=replace(base.clues, episodes=(episode,)),
+                           facts=filename_quality(entry.name, rules), final_name='目标剧 - '+entry.name)
+
+        self.org.identify_candidate.side_effect = identify
+        await self.scan()
+        self.assertEqual(self.moves, [['16', '18', '20', '22'], ['17', '19', '21', '23']])
+        self.assertEqual(len(set(e.path for e in self.entries.values() if dirname(e.path) == self.season.path)), 8)
+        self.assertEqual(self.sent.count('rename'), 8)
+        self.assertFalse(self.store.rows("SELECT id FROM organizer_files WHERE state<>'done'"))
+
     def video_details(self):
         return [c.args[1]['fileId'] for c in self.cloud.raw.await_args_list
                 if c.args[0].endswith('/get_file_detail') and c.args[1]['fileId'] in ('16', '17', '18', '19', '20')]
@@ -490,6 +562,78 @@ class NativeArchiveTests(NativeCloudFixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(row['state'], 'done')
             self.assertEqual(json.loads(row['plan'])['incoming']['modified'], self.original.modified)
 
+    async def test_expired_plan_rechecks_both_sides_then_uses_current_source_revision(self):
+        self.entries['15'] = self.season
+        self.restamp_moves()
+        with patch('app.organizer_guangya.NativePlanReads.take', return_value=None):
+            self.assertEqual((await self.scan())['state'], 'done')
+        self.assertEqual(self.video_details(), ['16', '16'])
+        reads = [c.args[1]['parentId'] for c in self.cloud.raw.await_args_list
+                 if c.args[0].endswith('/get_file_list')]
+        self.assertGreaterEqual(reads.count('15'), 4)
+        self.assertGreaterEqual(reads.count('13'), 3)
+        self.assertFalse(any('时间戳回退' in call.args[1] for call in self.org.note.call_args_list))
+
+    async def test_expired_batch_rechecks_each_member_once_without_splitting(self):
+        self.same_season()
+        del self.entries['20']
+        self.restamp_moves()
+        take = NativePlanReads.take
+
+        def expire_once(reads, *args):
+            if len(self.video_details()) == 4:
+                reads.proof = replace(reads.proof, finished=time.monotonic()-2)
+            return take(reads, *args)
+
+        with patch.object(NativePlanReads, 'take', expire_once):
+            await self.scan()
+        self.assertEqual(self.moves, [['16', '17', '18', '19']])
+        self.assertEqual(self.video_details(), self.moves[0]*2)
+        self.assertEqual(self.renamed, self.moves[0])
+        self.assertFalse(self.store.rows("SELECT id FROM organizer_files WHERE state<>'done'"))
+
+    async def test_expired_batch_must_recheck_new_target_conflict(self):
+        self.same_season()
+        self.cloud.delete_cleanup_targets = AsyncMock()
+        take = NativePlanReads.take
+
+        def occupy_target(reads, *args):
+            if '31' not in self.entries:
+                self.entries['31'] = replace(self.original, id='31', path=self.dest, optical_hash=(3, 'c'*40))
+                reads.proof = replace(reads.proof, finished=time.monotonic()-2)
+            return take(reads, *args)
+
+        with patch.object(NativePlanReads, 'take', occupy_target):
+            self.assertNotEqual((await self.scan())['state'], 'done')
+        self.assertEqual(self.entries['31'].path, self.dest)
+        self.assertEqual(dirname(self.entries['16'].path), self.parent.path)
+        self.assertNotIn('16', [fid for batch in self.moves for fid in batch])
+        self.cloud.delete_cleanup_targets.assert_not_awaited()
+
+    async def test_changed_source_time_during_repeat_check_cannot_move(self):
+        self.entries['15'] = self.season
+        async def changed(url, data, *args, **kwargs):
+            result = await self.response(url, data, *args, **kwargs)
+            if url.endswith('/get_file_detail') and data['fileId'] == '16' and len(self.video_details()) > 1:
+                result['data']['fileInfo']['ctime'] += 1
+            return result
+        self.cloud.raw.side_effect = changed
+        with patch('app.organizer_guangya.NativePlanReads.take', return_value=None):
+            self.assertNotEqual((await self.scan())['state'], 'done')
+        self.assertEqual(self.video_details(), ['16', '16'])
+        self.assertEqual(self.sent, [])
+
+    def test_restamp_reason_does_not_relax_clock_or_task_boundaries(self):
+        attempt = SimpleNamespace(entry=self.original, cursor=0, plan={'steps': [{'mode': 'move'}]},
+                                  source_verified=True, move_window=(1704067203.8, 1704067205.2))
+        for sec, reason in [(0, 'backwards'), (2, 'early'), (3, None), (5, None), (6, 'late')]:
+            self.assertEqual(revision_issue(attempt, f'2024-01-01T00:00:{sec:02}Z'), reason)
+        self.assertEqual(revision_issue(attempt, 'bad'), 'invalid')
+        attempt.move_window = (1704067202, 1704067217)
+        self.assertEqual(revision_issue(attempt, '2024-01-01T00:00:03Z'), 'window')
+        attempt.move_window = None
+        self.assertEqual(revision_issue(attempt, '2024-01-01T00:00:03Z'), 'unconfirmed')
+
     async def test_failed_task_cannot_confirm_a_recent_restamp(self):
         self.same_season()
         self.restamp_moves()
@@ -512,6 +656,7 @@ class NativeArchiveTests(NativeCloudFixture, unittest.IsolatedAsyncioTestCase):
         self.cloud.raw.side_effect = no_time
         await self.scan()
         self.assertCountEqual(self.video_details(), ['16', '16', '17', '18', '19', '20'])
+        self.assertTrue(any('时间戳回退 · source' in call.args[1] for call in self.org.note.call_args_list))
         self.assertEqual(self.renamed, ['16', '17', '18', '19', '20'])
 
     async def test_restamped_member_with_changed_hash_cannot_bypass_landing_checks(self):
@@ -544,6 +689,7 @@ class NativeArchiveTests(NativeCloudFixture, unittest.IsolatedAsyncioTestCase):
         await self.scan()
         self.assertFalse(self.store.rows("SELECT id FROM organizer_files WHERE state<>'done'"))
         self.assertCountEqual(self.video_details(), ['16', '17', '17', '18', '19', '20'])
+        self.assertTrue(any('时间戳回退 · early' in call.args[1] for call in self.org.note.call_args_list))
         row, = self.store.rows("SELECT plan FROM organizer_files WHERE file_id='17'")
         self.assertEqual(json.loads(row['plan'])['incoming']['modified'], self.original.modified)
         self.assertEqual(self.renamed, ['16', '17', '18', '19', '20'])
@@ -956,6 +1102,62 @@ class NativeArchiveTests(NativeCloudFixture, unittest.IsolatedAsyncioTestCase):
                                         output='export', mode='push'))
         return service, pid
 
+    async def test_handoff_uses_leaf_and_parent_without_skipping_either_live_proof(self):
+        service, pid = self.export_plan()
+        self.entries['15'] = self.season
+        self.restamp_moves()
+        self.assertEqual((await self.scan())['state'], 'done')
+        async with service.drive(service.plan(pid)) as reader:
+            root = reader.root
+            hints = self.org.directory_guard.archive_hints
+            self.assertIsNone(hints.lookup(replace(root, id='other'), self.dest))
+            self.assertIsNone(hints.lookup(replace(root, account='other'), self.dest))
+            self.cloud.raw.reset_mock()
+            entry = await reader.stat(self.dest)
+            self.assertEqual(entry.id, '16')
+            self.assertNotEqual(entry.modified, self.original.modified)
+            self.assertEqual([(call.args[0].rsplit('/', 1)[-1], call.args[1].get('fileId') or
+                               call.args[1].get('parentId')) for call in self.cloud.raw.await_args_list],
+                             [('get_file_detail', '16'), ('get_file_list', '15')])
+            self.inject = 'lineage'
+            with self.assertRaises(IncompleteDirectory):
+                await reader.stat(self.dest)
+            self.assertIsNone(hints.lookup(root, self.dest))
+            self.inject = None
+            self.assertEqual(await reader.stat(self.dest), entry)
+            with patch('app.guangya_directory.time.monotonic', return_value=time.monotonic()+301):
+                self.assertIsNone(hints.lookup(root, self.dest))
+
+    async def test_handoff_never_issues_link_if_fresh_parent_disagrees(self):
+        service, pid = self.export_plan()
+        await self.scan()
+        async with service.drive(service.plan(pid)) as reader:
+            entry = await reader.stat(self.dest)
+            self.cloud.download_link = AsyncMock()
+            async def swapped(url, data, *args, **kwargs):
+                result = await self.response(url, data, *args, **kwargs)
+                if url.endswith('get_file_list') and data['parentId'] == '15':
+                    result['data']['list'][0]['fileId'] = '999'
+                return result
+            self.cloud.raw.side_effect = swapped
+            with self.assertRaises(IncompleteDirectory):
+                await reader.download_entry(entry)
+            self.cloud.download_link.assert_not_awaited()
+
+    async def test_handoff_missing_detail_time_uses_full_parent_proof(self):
+        service, pid = self.export_plan()
+        await self.scan()
+        async with service.drive(service.plan(pid)) as reader:
+            async def missing_time(url, data, *args, **kwargs):
+                result = await self.response(url, data, *args, **kwargs)
+                if url.endswith('get_file_detail') and data['fileId'] == '16':
+                    result['data']['fileInfo'].pop('ctime')
+                return result
+            self.cloud.raw.side_effect = missing_time
+            self.cloud.raw.reset_mock()
+            self.assertEqual((await reader.stat(self.dest)).id, '16')
+            self.assertIn('15', [call.args[1].get('fileId') for call in self.cloud.raw.await_args_list])
+
     async def test_native_push_handoff_and_probe_without_any_cd2_login(self):
         service, pid = self.export_plan()
         config = service.plan(pid)
@@ -1166,6 +1368,11 @@ class NativeArchiveTests(NativeCloudFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.entries['16'].path, self.dest)
         self.assertIn('18', self.entries)
         self.assertEqual(self.sent, ['move_file', 'rename'])
+        view = await NativeDrive.open(self.org.directory_guard, self.org.config(), archive_only=True)
+        hints = self.org.directory_guard.archive_hints
+        self.assertIsNone(hints.lookup(view.archive, self.season.path+'/01.mkv'))
+        folder, landed = hints.lookup(view.archive, self.dest)
+        self.assertEqual((folder.id, landed.id), ('15', '16'))
         self.cloud.delete_cleanup_targets.assert_awaited_once()
         self.org.drive.assert_not_called()
 

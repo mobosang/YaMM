@@ -1563,7 +1563,9 @@ class Strm:
             async with self.drive(config) as drive:
                 progress.drive = drive
                 progress.set_stage('checking_source', directory=config['source'])
-                root = await drive.stat(config['source'])
+                # Opening the native reader has just attested this exact root.
+                # Migration and pruning below still take their own live proofs.
+                root = drive.root if isinstance(drive, NativeArchiveReader) else await drive.stat(config['source'])
                 if not root or not root.directory:
                     raise DriveError('CD2 归档目录不可读取，本地文件保留')
                 await self._bind_root(plan_id, config, drive, root)

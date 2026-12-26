@@ -221,6 +221,7 @@ class ReadyMove:
     write_generation: int | None = None
     mixed_pack: bool = False
     title_miss: str = ''
+    edition: int = 0
 
 
 class StaleArchiveHint(Exception):
@@ -2814,8 +2815,14 @@ class Organizer:
         try:
             if directories and not fresh:
                 directories.check_source(dirname(entry.path))
-            current = entry if fresh else await self.source_snapshot(
-                directories or drive, source, entry, refreshed, check_root=replay or bool(settle_wait))
+            if fresh:
+                current = entry
+            elif isinstance(directories, NativeDrive):
+                with cd2_read_lane('status'):
+                    current = await directories.admit(entry, record['created'] + settle_wait if settle_wait else 0)
+            else:
+                current = await self.source_snapshot(
+                    directories or drive, source, entry, refreshed, check_root=replay or bool(settle_wait))
             if current and current.read_only:
                 raise IncompleteDirectory('光鸭原生条目尚未通过 CD2 写入身份核对')
         except IncompleteDirectory as error:
@@ -3268,8 +3275,8 @@ class Organizer:
             except ScanStopped:
                 pass
 
-        # Retain only live parent locks. source_snapshot publishes the last
-        # completed listing and consumes it synchronously after the await.
+        # Serialize one parent's check and publication. Native admission can
+        # then use an exact sibling even if other parents completed meanwhile.
         verification_locks = WeakValueDictionary()
 
         async def identify_or_pause(entry, refresh):
@@ -5912,6 +5919,7 @@ class Organizer:
                         return ApplyResult()
                 reserved_retire_names = set()
                 latest_src_entries = None
+                verified_handoff = None
                 src_dir = dirname(record['source'])
                 if (prepare is None and not incoming_retirement and cursor == len(plan['steps'])
                         and cursor and plan['steps'][-1]['mode'] == 'recycle'):
@@ -6265,7 +6273,9 @@ class Organizer:
                             self.update(jid, state='uncertain', message=f'{provider} 操作结果待核对：{destination}')
                             return ApplyResult()
                     if config.get('guangya_native'):
-                        await native.verify_replacement_landing(target, step, plan)
+                        parent = await native.verify_replacement_landing(target, step, plan)
+                        if not step['retire'] and target.path == plan['destination']:
+                            verified_handoff = parent, target
                         if departure and departure.parent.path == src_dir:
                             native.source_receipt = departure
                             if not departure.entries and src_dir != native.source.path:
@@ -6284,6 +6294,8 @@ class Organizer:
                                               json.dumps(plan, ensure_ascii=False), plan['message'], time.time(), jid))
                 if not incoming_retirement:
                     strm_queue.handoff(db, profile_id, plan['destination'])
+            if verified_handoff and not incoming_retirement:
+                native.guard.archive_hints.remember(native.archive, *verified_handoff)
             if not incoming_retirement and lookup is not None and plan.get('tmdb'):
                 sfolder = series_directory(record['source'], config['source'])
                 lookup.record_confirmed_evidence(sfolder, jid, record['source'], plan.get('kind') or 'movie', plan['tmdb'], plan.get('destination', ''))

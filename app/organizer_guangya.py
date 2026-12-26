@@ -2,7 +2,7 @@
 import hashlib
 import json
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
@@ -52,6 +52,14 @@ class SourceReceipt:
                 and self.parent.account == parent.account and time.monotonic() - self.received < 10)
 
 
+@dataclass(frozen=True)
+class Admission:
+    parent: Entry
+    observed: float
+    completed: float
+    members: dict[str, Entry]
+
+
 class NativeDrive(VerifiedView):
     """One scan's read view. Cached paths are navigation hints, never write receipts."""
     address = 'guangya-native'
@@ -66,6 +74,10 @@ class NativeDrive(VerifiedView):
         self.account = config.get('native_account')
         self.cache = {}
         self.branches = {}
+        # Only for the ordered check window. Neither writers nor receipt
+        # checks consult these snapshots. A transfer turn gets a new view.
+        self.admissions = OrderedDict()
+        self.admission_epoch = 0
         self.source_receipt = None
         self.opened_source = None
         self.season_hint = None
@@ -182,13 +194,49 @@ class NativeDrive(VerifiedView):
         return nullcontext()
 
     def invalidate(self, *paths):
+        self.admission_epoch += 1
         for path in paths:
+            self.admissions.pop(path, None)
             if self.source and path == self.source.path:
                 self.opened_source = None
             if self.source_receipt and self.source_receipt.parent.path == path:
                 self.source_receipt = None
             self.cache.pop(path, None)
             self.branches.pop(path, None)
+
+    def remember_admission(self, folder, entries, epoch, observed):
+        if epoch != self.admission_epoch:
+            return
+        videos = {e.path: e for e in entries if video(e) and e.id and e.modified and e.optical_hash}
+        if videos:
+            self.admissions[folder.path] = Admission(folder, observed, time.monotonic(), videos)
+            self.admissions.move_to_end(folder.path)
+            # Keep at least the last complete parent, even when a single
+            # large folder exceeds the normal multi-parent memory budget.
+            total = sum(len(snapshot.members) for snapshot in self.admissions.values())
+            while len(self.admissions) > 1 and (len(self.admissions) > 16 or total > 32768):
+                total -= len(self.admissions.popitem(last=False)[1].members)
+
+    async def admit(self, entry, stable_after):
+        """Reuse an exact positive member across interleaved parent checks."""
+        self.check()
+        path = dirname(entry.path)
+        parent = self.source if path == self.source.path else self.branches.get(dirname(path), {}).get(path)
+        cached = self.admissions.get(path)
+        if cached and parent:
+            self.bind(parent)
+            if (cached.parent == parent and cached.observed >= stable_after
+                    and time.monotonic() - cached.completed < 10 and cached.members.get(entry.path) == entry
+                    and entry.account == self.account and not entry.read_only):
+                self.admissions.move_to_end(path)
+                self.index_counts['verify_parent_reuse'] += 1
+                return entry
+
+        # Absence, a different revision, or a stability deadline newer than
+        # the snapshot always requires a new complete listing.
+        entries = await self.children(path, refresh=True, admission=True)
+        current = named(entries, entry.name)
+        return current if current and video(current) else None
 
     async def source_folder(self, path, *, verify=False):
         if path == self.source.path:
@@ -210,11 +258,13 @@ class NativeDrive(VerifiedView):
             siblings[path] = folder
         return folder
 
-    async def children(self, path, refresh=False, *, writing=False, on_partial=None, discovery=False):
+    async def children(self, path, refresh=False, *, writing=False, on_partial=None, discovery=False, admission=False):
         self.check()
         if path == self.mount:
             return await self.listing(Entry(path, '', True, account=self.account))
         if self.source and (path == self.source.path or path.startswith(self.source.path + '/')):
+            self.admissions.pop(path, None)
+            epoch, observed = self.admission_epoch, time.time()
             # Consume the root detail from open() once for navigation. A
             # forced writer, an empty-directory check and a receipt always
             # take independent evidence. Never carry the proof across turns.
@@ -238,6 +288,8 @@ class NativeDrive(VerifiedView):
                 return bool(candidates)
 
             entries = await self.listing(folder, verified=True, on_partial=hint if on_partial else None)
+            if not writing and (discovery or admission):
+                self.remember_admission(folder, entries, epoch, observed)
             self.branches[path] = {e.path: e for e in entries if e.directory}
             if self.root_hints and path == self.source.path:
                 self.root_hints.remember((self.address, self.policy['seal']), entries)
@@ -304,10 +356,11 @@ class NativeDrive(VerifiedView):
         changed_time = item.modified != expected.modified
         if changed_time:
             require(step['mode'] == 'rename' or step.get('native_task'), '移动时间变化且缺少任务号')
-        await self.verify_file(item, require_time=changed_time)
+        folder = await self.verify_file(item, require_time=changed_time)
         # Preserve the immutable discovery revision. The next rename must
         # compare against the confirmed landing, even after a restart.
         plan['native_landing'] = dict(path=item.path, modified=item.modified)
+        return folder
 
     @detail_work('wash')
     async def replacement_entries(self, step):
@@ -423,6 +476,9 @@ class MoveProof:
     revision: str
     finished: float
 
+    def matches(self, entry, origin, target):
+        return self.entry == entry and self.parent_id == origin and self.folder_id == target
+
 
 def ready_siblings(batch):
     """Extend an unchanged reserved prefix while its per-file details are in flight."""
@@ -455,14 +511,16 @@ class NativePlanReads(dict):
                 or batch.first.identified.local_winner):
             return
         leader = batch.first.identified
+        edition = batch.first.edition
         if (leader.clues.kind != 'tv' or not leader.final_name
-                or set(leader.clues.episodes).intersection(occupied)):
+                or (not edition and set(leader.clues.episodes).intersection(occupied))):
             return
         seen = {entry.optical_hash}
         names = {name_key(entry.name), name_key(leader.final_name)}
         for move in ready_siblings(batch):
             candidate = move.entry
-            if (move.record['state'] != 'waiting' or move.record['plan'] or move.record.get('depends_on_id')
+            if (move.edition != edition or move.record['state'] != 'waiting'
+                    or move.record['plan'] or move.record.get('depends_on_id')
                     or move.identified.duplicate_paths or move.identified.local_winner
                     or not candidate.optical_hash or candidate.optical_hash in seen
                     or candidate.read_only or candidate.account != view.account):
@@ -481,7 +539,10 @@ class NativePlanReads(dict):
                 break
             names.update(member_names)
             seen.add(candidate.optical_hash)
-            if set(item.clues.episodes).intersection(occupied):
+            # A later edition can enter a different permitted slot. This is
+            # only a lookahead; batch_members still requires a fresh simple
+            # plan for every peer and never batches replacements or retirements.
+            if not edition and set(item.clues.episodes).intersection(occupied):
                 if not move.write_generation or len(item.clues.episodes) != 1:
                     break
                 continue
@@ -500,9 +561,24 @@ class NativePlanReads(dict):
 
     def take(self, expected, origin, target):
         proof, self.proof = self.proof, None
-        if (proof and proof.entry == expected and proof.parent_id == origin and proof.folder_id == target
-                and time.monotonic() - proof.finished < 1):
+        if proof and proof.matches(expected, origin, target) and time.monotonic() - proof.finished < 1:
             return proof
+
+    async def ordinary_proof(self, entry, origin, folder):
+        previous = self.proof
+        proof = self.take(entry, origin, folder.id)
+        if (proof or not previous or not previous.matches(entry, origin, folder.id)
+                or not self.siblings or not self.batch or not self.ticket):
+            return proof
+        # A previously filled batch waited too long between plan and submit.
+        # Recheck both sides once for the whole prefix. Do not renew a
+        # replacement, an unbound job or any receipt from a previous run.
+        drive = self.batch.context.write_drive
+        view = drive._inner
+        view.source_receipt = None
+        view.index_counts['ordinary_batch_recheck'] += 1
+        await self.target(drive, entry, folder)
+        return self.take(entry, origin, folder.id)
 
     async def target(self, drive, entry, folder):
         # Read in the same order as Attempt.move. Plan the exact version from
@@ -550,21 +626,37 @@ class ExpiredLanding(IncompleteDirectory):
 class ChangedRevision(IncompleteDirectory):
     """A landing timestamp cannot be explained by this confirmed move."""
 
+    def __init__(self, reason, modified):
+        super().__init__('落点时间变化，需核实详情')
+        self.reason = reason
+        self.modified = modified
 
-def move_revision(attempt, modified):
-    """Accept a provider restamp only inside the live, successful move's time window."""
-    if not attempt.move_window or not modified or not attempt.entry.modified:
-        return False
+
+def revision_issue(attempt, modified):
+    """Only an observed, forward restamp inside this confirmed move is valid."""
+    if not modified or not attempt.entry.modified:
+        return 'missing'
+    if attempt.cursor or attempt.plan['steps'][attempt.cursor]['mode'] != 'move':
+        return 'rename'
+    if not attempt.source_verified:
+        return 'source'
+    if not attempt.move_window:
+        return 'unconfirmed'
     started, confirmed = attempt.move_window
     try:
         revision = datetime.fromisoformat(modified).timestamp()
         original = datetime.fromisoformat(attempt.entry.modified).timestamp()
     except (ValueError, TypeError, OSError, OverflowError):
-        return False
-    # Native ctime is UTC in whole seconds. A clock jump, an older version
-    # or a timestamp outside the request window needs independent detail.
-    return (0 <= confirmed - started < 15 and original < revision
-            and int(started) <= revision <= int(confirmed))
+        return 'invalid'
+    if not 0 <= confirmed - started < 15:
+        return 'window'
+    if revision <= original:
+        return 'backwards'
+    if revision < int(started):
+        return 'early'
+    if revision > int(confirmed):
+        return 'late'
+    return None
 
 
 @dataclass(frozen=True)
@@ -608,8 +700,8 @@ class LandingReceipt:
         if step['mode'] == 'move' and len(attempt.plan['steps']) == 2:
             require(not named(self.entries, basename(attempt.plan['destination'])), '目标名称已存在')
         if not landed.modified or landed.modified != (attempt.landing_modified or entry.modified):
-            if step['mode'] != 'move' or attempt.cursor or not move_revision(attempt, landed.modified):
-                raise ChangedRevision('落点时间变化，需核实详情')
+            if issue := revision_issue(attempt, landed.modified):
+                raise ChangedRevision(issue, landed.modified)
             attempt.view.index_counts['landing_restamped'] += 1
         return landed
 
@@ -625,6 +717,21 @@ class NativeAttempt(Attempt):
     landing_modified = None
     rename_receipt = None
     peers = ()
+
+    def complete(self, landed):
+        super().complete(landed)
+        # Publish only the final, committed identity. No source/checkpoint
+        # paths, intermediate names or write permissions cross this boundary.
+        folder = Entry(dirname(landed.path), self.meta['dest_id'], True, account=self.view.account)
+        self.view.guard.archive_hints.remember(self.view.archive, folder, landed)
+
+    async def verify_move_source(self):
+        # Slow planning and cold folders reacquire both sides in Attempt.move.
+        # This is a new source proof, not a continuation of the expired one.
+        revision = await self.view.file_detail(self.entry, self.parent, self.view.source)
+        require(not revision or revision == self.entry.modified, '源文件详情的时间已变化，需重新核对')
+        self.source_verified = bool(revision)
+        self.view.index_counts['landing_source_rechecked'] += 1
 
     async def submit(self, op, payload, *, batch=None, directory=None):
         try:
@@ -694,7 +801,7 @@ class NativeAttempt(Attempt):
             target = await self.reads.target(drive, self.entry, folder)
             require(not target, '新归档目录已有成员，需重新规划')
             self.view.index_counts['new_folder_preflights'] += 1
-        if self.reads is not None and (proof := self.reads.take(self.entry, self.parent.id, folder.id)):
+        if self.reads is not None and (proof := await self.reads.ordinary_proof(self.entry, self.parent.id, folder)):
             from .organizer import archive_video_key
             source, target = proof.source, proof.target
             basis = archive_video_key(target)
@@ -778,6 +885,13 @@ async def _settle_member(attempt, folder, receipt):
         except IncompleteDirectory as exc:
             reason = ('expired' if isinstance(exc, ExpiredLanding) else
                       'time' if isinstance(exc, ChangedRevision) else 'identity')
+            if isinstance(exc, ChangedRevision):
+                attempt.view.index_counts['landing_time_' + exc.reason] += 1
+                if attempt.context.run:
+                    window = ('%.3f～%.3f' % attempt.move_window if attempt.move_window else '未取得')
+                    attempt.org.note(attempt.run, f'归档 #{attempt.row["id"]} 时间戳回退 · {exc.reason} · '
+                                     f'源时间 {attempt.entry.modified} · 落点 {exc.modified or "缺失"} · '
+                                     f'移动窗口（Unix 秒）{window}')
             receipt = None
     if receipt is None:
         # Re-read both sides for this member only. A confirmed change in
@@ -822,7 +936,7 @@ async def _settle_batch(group, folder):
     if fresh and first.move_started and first.view.move_receipts.get(key):
         confirmed = time.time()
         for attempt in group:
-            if attempt.source_verified and attempt.meta['pending'] == pending:
+            if attempt.meta['pending'] == pending:
                 attempt.move_window = first.move_started, confirmed
     while group:
         try:

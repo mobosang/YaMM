@@ -46,7 +46,19 @@ class NativeArchiveReader:
 
     async def children(self, path, refresh=False, *, limit=None):
         self.check(path)
-        entries = await self.view.children(path, refresh=True)
+        hint = self.guard.archive_hints.lookup(self.view.archive, path)
+        if hint and hint[1].directory:
+            # Skip walking from the mount. Prove this folder is still at the
+            # exact path below the bound root before reading all its pages.
+            folder = hint[1]
+            try:
+                await self.view.attest(folder, self.root)
+            except IncompleteDirectory:
+                self.guard.archive_hints.forget(self.view.archive, path)
+                raise
+            entries = await self.view.listing(folder, verified=True)
+        else:
+            entries = await self.view.children(path, refresh=True)
         if limit is not None and len(entries) > limit:
             raise DirectoryTooLarge('光鸭目录超出核对上限')
         return entries
@@ -56,12 +68,34 @@ class NativeArchiveReader:
         if path == self.source:
             await self.view.attest(self.root, self.view.archive)
             return self.root
+        hints = self.guard.archive_hints
+        hint = hints.lookup(self.view.archive, path)
+        if hint and not hint[1].directory:
+            folder, expected = hint
+            # One live leaf detail proves the entire lineage, including the
+            # root and direct parent IDs. A positive fresh listing is still
+            # required, even for a probe that just read this same file.
+            try:
+                modified = await self.view.file_detail(expected, folder, self.root)
+                if modified == expected.modified:
+                    current = named(await self.view.listing(folder), expected.name)
+                    if current == expected:
+                        return current
+            except IncompleteDirectory:
+                hints.forget(self.view.archive, path)
+                raise
+            hints.forget(self.view.archive, path)
+            if modified:
+                raise IncompleteDirectory('光鸭归档交接后文件已变化，等待重新核对')
+            # Missing detail ctime cannot validate a hint. Fall through to
+            # normal resolution with a live folder proof and file identity.
         entry = named(await self.children(dirname(path)), basename(path))
         if entry:
             if entry.directory:
                 await self.view.attest(entry, self.root)
             else:
-                await self.view.verify_file(entry)
+                folder = await self.view.verify_file(entry)
+                hints.remember(self.view.archive, folder, entry)
         return entry
 
     async def download_entry(self, expected):
