@@ -16,6 +16,17 @@ export interface OrganizerLive {
     phase_label: string
     elapsed: number
     scanned: number
+    file_progress?: {
+      total: number
+      done: number
+      retired: number
+      skipped: number
+      pending: number
+      review: number
+      receipts: number
+      frozen: number
+      partial: boolean
+    }
     counts: { done: number; retired: number; review: number; unstable?: number }
     current_file: string
     current_action: string
@@ -44,6 +55,10 @@ export interface OrganizerLive {
       local_first_receipt?: number
       source_reuse?: number
       transfer_yields?: number
+      transfer_resumed?: number
+      transfer_shared?: number
+      transfer_recognition_reuse?: number
+      discovery_detail_reuse?: number
     }
     history_seconds?: number
     history_skipped?: number

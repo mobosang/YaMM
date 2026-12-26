@@ -5,7 +5,7 @@ import logging
 import time
 from collections import deque
 import httpx
-from .organizer_metrics import sent
+from .organizer_metrics import detail_started, sent
 from .proxy import validate_http_environment, ProxyConfigError
 
 ACCOUNT = 'https://account.guangyapan.com/v1'
@@ -259,6 +259,8 @@ class Cloud:
                 if turn.starts is not None:
                     turn.starts.append(started)
                 self._record_start(url, started, endpoint_wait, backoff_wait)
+                if url == API + '/file/get_file_detail' and isinstance(payload, dict):
+                    detail_started(payload.get('fileId'))
                 self._priority_streak = self._priority_streak + 1 if queue is not self._ordinary and self._ordinary else 0
                 if queue is not self._ordinary:
                     self._last_receipt = queue is self._receipts

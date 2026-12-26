@@ -2,17 +2,18 @@
 import asyncio
 import json
 import os
+import time
 import unittest
 from dataclasses import replace
 from posixpath import basename, dirname
 from unittest.mock import AsyncMock, Mock, patch
 
 from app.cd2 import DriveError, IncompleteDirectory
-from app.cloud import TaskFailed
+from app.cloud import Cloud, TaskFailed
 from app.strm import Strm, StrmSettings
 from app.strm_metadata import ProbeLinkFailure
 from app.directory_clear import DirectoryClear
-from app.organizer import IdentifiedCandidate, ScanRun
+from app.organizer import IdentifiedCandidate, ScanRun, checkpoint_settings
 from app.organizer_guangya import NativeDrive, SourceReceipt
 from app.organizer_lookup import FinalTitleMiss, NoTitleMatch, UnconfirmedTitle
 from app.organizer_recovery import handoff_entry
@@ -64,6 +65,31 @@ class NativeArchiveTests(NativeCloudFixture, unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('pending', json.loads(row['plan'])['native_archive'])
         self.assertFalse(self.org.config()['push_trigger'])
         self.org.drive.assert_not_called()
+
+    async def test_legacy_progress_recovers_task_ids_without_counting_frozen_receipts(self):
+        self.org.start(1)
+        record = self.org.ready_run()
+        run = ScanRun(record['id'], 1, scanned=21723, resume_config=checkpoint_settings(self.org.config()))
+        for i, status in enumerate(('done', 'uncertain', 'uncertain'), 1):
+            item = self.org.discover('legacy', replace(self.original, id=str(i), path=f'/source/{i}.mkv'))
+            self.org.update(item['id'], state=status, plan=json.dumps(dict(receipt_hold=i == 2)))
+            run.results[item['id']] = status
+        run.pending_entries[self.original.path] = self.original
+        payload = json.loads(run.checkpoint())
+        del payload['files'], payload['transfer_resume']
+        with self.store.db:
+            self.org.save_checkpoint(run, False, time.time())
+            self.store.db.execute('UPDATE organizer_scan_checkpoints SET payload=? WHERE run_id=?',
+                                  (json.dumps(payload), run.id))
+        with patch.object(self.org, 'scan', new_callable=AsyncMock) as scan:
+            await self.org.execute_run(record)
+        status = scan.await_args.kwargs['run'].status({})
+        self.assertEqual(status['file_progress'], dict(total=3, done=1, pending=1, skipped=0, retired=0,
+                                                        review=1, receipts=1, frozen=1, partial=True))
+        self.assertEqual(status['counts']['review'], 1)
+        message = self.store.rows('SELECT message FROM organizer_runs WHERE id=?', (run.id,))[0]['message']
+        self.assertIn('待处理 2 个', message)
+        self.assertIn('历史冻结回执 1 条', message)
 
     async def test_first_root_page_descends_and_starts_recognition_before_page_two(self):
         for i in range(105):
@@ -232,6 +258,306 @@ class NativeArchiveTests(NativeCloudFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.moves, [['16', '17', '18', '19'], ['20']])
         self.assertEqual(self.polls, ['1', '2'])
         self.assertEqual(len(self.store.rows("SELECT id FROM organizer_files WHERE state='done'")), 5)
+        # Per batch: one target listing before send, one after the move and one
+        # after all renames. Each source keeps its own pre-send detail.
+        reads = [(c.args[0].split('/')[-1], c.args[1]) for c in self.cloud.raw.await_args_list]
+        self.assertEqual(sum(op == 'get_file_list' and data['parentId'] == '15' for op, data in reads), 6)
+        self.assertEqual(self.video_details(), ['16', '17', '18', '19', '20'])
+
+    def video_details(self):
+        return [c.args[1]['fileId'] for c in self.cloud.raw.await_args_list
+                if c.args[0].endswith('/get_file_detail') and c.args[1]['fileId'] in ('16', '17', '18', '19', '20')]
+
+    async def test_live_detail_counts_only_completed_episode_request_starts(self):
+        self.same_season()
+        counts = None
+        damaged = False
+
+        async def send(url, data, token):
+            nonlocal counts, damaged
+            counts = self.org.active_run.index_counts
+            result = await self.response(url, data, token, probe=True, before_send=lambda: None)
+            if not damaged and data.get('parentId') == '15' and len(self.renamed) == 4:
+                next(e for e in result['data']['list'] if e['fileId'] == '17').pop('gcid')
+                damaged = True
+            return result
+
+        self.cloud.raw = Cloud.raw.__get__(self.cloud)
+        self.cloud._raw = send
+        with patch('app.cloud._NativeTurn.delay', return_value=0):
+            await self.scan()
+        self.assertTrue(damaged)
+        self.assertEqual(counts['ordinary_tv_once'], 4)
+        self.assertEqual(counts['ordinary_tv_twice'], 1)
+        self.assertEqual(counts['ordinary_tv_details'], 6)
+        self.assertEqual(counts['ordinary_tv_unobserved'], 0)
+        self.assertGreater(self.cloud.native_rates()['get_file_detail']['calls'], 6)
+
+    async def test_single_move_without_rename_uses_one_file_detail_and_one_landing(self):
+        self.entries['15'] = self.season
+        self.org.identify_candidate.return_value = replace(
+            self.org.identify_candidate.return_value, final_name='01.mkv')
+        row = await self.scan()
+        self.assertEqual((row['state'], row['cursor']), ('done', 1))
+        self.assertEqual(self.sent, ['move_file'])
+        self.assertEqual(self.video_details(), ['16'])
+        self.assertEqual(sum(c.args[0].endswith('get_file_list') and c.args[1]['parentId'] == '15'
+                             for c in self.cloud.raw.await_args_list), 2)
+
+    async def test_only_ambiguous_final_name_falls_back_to_detail(self):
+        self.same_season()
+        damaged = False
+
+        async def hide_hash(url, data, *args, **opts):
+            nonlocal damaged
+            result = await self.response(url, data, *args, **opts)
+            if not damaged and data.get('parentId') == '15' and len(self.renamed) == 4:
+                next(e for e in result['data']['list'] if e['fileId'] == '17').pop('gcid')
+                damaged = True
+            return result
+
+        self.cloud.raw.side_effect = hide_hash
+        await self.scan()
+        self.assertTrue(damaged)
+        self.assertCountEqual(self.video_details(), ['16', '17', '17', '18', '19', '20'])
+        self.assertEqual(self.renamed, ['16', '17', '18', '19', '20'])
+        self.assertFalse(self.store.rows("SELECT id FROM organizer_files WHERE state<>'done'"))
+
+    async def test_changed_move_member_keeps_intent_and_cannot_rename_or_handoff(self):
+        self.same_season()
+
+        async def substitute(url, data, *args, **opts):
+            result = await self.response(url, data, *args, **opts)
+            if url.endswith('/move_file') and '17' in data['fileIds']:
+                self.entries['17'] = replace(self.entries['17'], optical_hash=(3, 'e'*40))
+            return result
+
+        self.cloud.raw.side_effect = substitute
+        with patch('app.strm_queue.handoff') as handoff:
+            await self.scan()
+        self.assertEqual(self.renamed, ['16', '18', '19', '20'])
+        self.assertEqual(self.video_details().count('17'), 2)
+        self.assertEqual(handoff.call_count, 4)
+        self.assertFalse(any('S01E02' in c.args[2] for c in handoff.call_args_list))
+        row, = self.store.rows("SELECT * FROM organizer_files WHERE state<>'done'")
+        self.assertEqual((row['file_id'], row['state'], row['cursor']), ('17', 'uncertain', 0))
+        self.assertEqual(json.loads(row['plan'])['native_archive']['pending']['task'], '1')
+
+    async def test_truncated_final_listing_requires_new_detail_for_each_rename(self):
+        self.same_season()
+        truncated = False
+
+        async def truncate(url, data, *args, **opts):
+            nonlocal truncated
+            result = await self.response(url, data, *args, **opts)
+            if not truncated and data.get('parentId') == '15' and len(self.renamed) == 4:
+                # All our files are present, but the directory is incomplete.
+                result['data']['total'] += 1
+                truncated = True
+            return result
+
+        self.cloud.raw.side_effect = truncate
+        await self.scan()
+        self.assertTrue(truncated)
+        self.assertCountEqual(self.video_details(), ['16', '17', '18', '19'] * 2 + ['20'])
+        self.assertEqual(self.renamed, ['16', '17', '18', '19', '20'])
+        self.assertEqual(self.polls, ['1', '2'])
+
+    async def test_lost_rename_only_holds_that_member_across_restart(self):
+        self.same_season()
+
+        async def lose_one(url, data, *args, **opts):
+            self.inject = 'rename' if data.get('fileId') == '17' else None
+            return await self.response(url, data, *args, **opts)
+
+        self.cloud.raw.side_effect = lose_one
+        await self.scan()
+        row, = self.store.rows("SELECT * FROM organizer_files WHERE state<>'done'")
+        self.assertEqual((row['file_id'], row['state'], row['cursor']), ('17', 'uncertain', 1))
+        self.assertEqual(json.loads(row['plan'])['native_archive']['pending']['op'], 'rename')
+        self.store.execute('UPDATE organizer_files SET retry_at=0')
+        await self.scan()
+        self.assertFalse(self.store.rows("SELECT id FROM organizer_files WHERE state<>'done'"))
+        self.assertEqual(self.video_details().count('17'), 2)
+        self.assertEqual(self.renamed, ['16', '17', '18', '19', '20'])
+        self.assertEqual(self.polls, ['1', '2'])
+
+    async def test_rename_wait_expiry_revalidates_before_first_send(self):
+        self.entries['15'] = self.season
+        expired = False
+
+        async def delay(url, data, *args, **opts):
+            nonlocal expired
+            if not expired and url.endswith('/rename'):
+                expired = True
+                with patch('app.organizer_guangya.time') as clock:
+                    clock.monotonic.return_value = time.monotonic() + 12
+                    return await self.response(url, data, *args, **opts)
+            return await self.response(url, data, *args, **opts)
+
+        self.cloud.raw.side_effect = delay
+        row = await self.scan()
+        self.assertTrue(expired)
+        self.assertEqual(self.video_details(), ['16', '16', '16'])
+        self.assertEqual((row['state'], row['cursor']), ('done', 2))
+        self.assertEqual(self.sent, ['move_file', 'rename'])
+
+    async def test_new_move_ctime_requires_one_detail_and_rejoins_rename_group(self):
+        self.same_season()
+
+        def info(entry):
+            data = NativeCloudFixture.info(self, entry)
+            if entry.id == '17' and dirname(entry.path) == self.season.path:
+                data['ctime'] += 20
+            return data
+
+        self.info = info
+        await self.scan()
+        self.assertFalse(self.store.rows("SELECT id FROM organizer_files WHERE state<>'done'"))
+        self.assertCountEqual(self.video_details(), ['16', '17', '17', '18', '19', '20'])
+        row, = self.store.rows("SELECT plan FROM organizer_files WHERE file_id='17'")
+        self.assertEqual(json.loads(row['plan'])['incoming']['modified'], self.original.modified)
+        self.assertEqual(self.renamed, ['16', '17', '18', '19', '20'])
+
+    async def test_unconfirmed_revision_on_final_listing_is_not_published(self):
+        self.same_season()
+
+        async def change(url, data, *args, **opts):
+            result = await self.response(url, data, *args, **opts)
+            if url.endswith('get_file_list') and data['parentId'] == '15' and '16' in self.renamed:
+                next(e for e in result['data']['list'] if e['fileId'] == '16')['ctime'] += 10
+            return result
+
+        self.cloud.raw.side_effect = change
+        row = await self.scan()
+        self.assertEqual((row['state'], row['cursor']), ('uncertain', 1))
+        self.assertIn('时间', row['message'])
+        self.assertEqual(self.video_details().count('16'), 2)
+        self.assertEqual(len(self.store.rows("SELECT id FROM organizer_files WHERE state='done'")), 4)
+
+    async def test_moved_directory_outside_archive_prevents_all_renames(self):
+        self.same_season()
+        self.entries.pop('20')
+
+        async def detach(url, data, *args, **opts):
+            result = await self.response(url, data, *args, **opts)
+            if url.endswith('get_file_detail') and self.moves and data['fileId'] not in ('11', '13'):
+                result['data']['fileInfo']['fullParentIds'] = '98/99/15/'
+            return result
+
+        self.cloud.raw.side_effect = detach
+        await self.scan()
+        self.assertFalse(self.renamed)
+        self.assertEqual(self.moves, [['16', '17', '18', '19']])
+        self.assertCountEqual(self.video_details(), ['16', '17', '18', '19'] * 2)
+        self.assertEqual(len(self.store.rows("SELECT id FROM organizer_files WHERE state='uncertain'")), 4)
+
+    async def test_failed_batch_task_cannot_be_proved_by_visible_files(self):
+        self.same_season()
+        self.inject = 'task'
+        await self.scan()
+        self.assertEqual(self.polls, ['1', '2'])
+        self.assertFalse(self.renamed)
+        rows = self.store.rows("SELECT * FROM organizer_files WHERE state='uncertain'")
+        self.assertEqual(len(rows), 5)
+        self.assertTrue(all(row['retry_at'] > 0 and row['cursor'] == 0 for row in rows))
+        self.assertTrue(all(json.loads(row['plan'])['native_archive']['pending']['task'] for row in rows))
+
+    async def test_transfer_into_active_season_only_identifies_new_revisions(self):
+        self.same_season()
+        self.org.save(dict(transfer_trigger=True, merge_seconds=0))
+        for i in range(6, 13):
+            self.entries[str(i + 15)] = replace(self.original, id=str(i + 15), path=f'{self.parent.path}/{i:02}.mkv',
+                                                 optical_hash=(3, f'{i:040x}'))
+        arrival = self.entries.pop('27')
+        active = None
+
+        async def respond(url, *args, **kwargs):
+            nonlocal active
+            result = await self.response(url, *args, **kwargs)
+            if url.endswith('/rename') and active is None:
+                active = self.org.active_run
+                self.entries[arrival.id] = arrival
+                with self.store.db:
+                    self.org.triggers.enqueue(1, self.parent.path, 'transfer', time.time())
+                active.turns.next_poll = 0
+            return result
+
+        self.cloud.raw.side_effect = respond
+        await self.scan()
+        ids = [str(i) for i in range(16, 28)]
+        self.assertCountEqual([call.args[3].id for call in self.org.identify_candidate.await_args_list], ids)
+        self.assertCountEqual([fid for batch in self.moves for fid in batch], ids)
+        self.assertEqual(self.moves[1], [arrival.id])
+        self.assertFalse(self.store.rows('SELECT 1 FROM organizer_changes'))
+        self.assertEqual(active.index_counts['transfer_turns'], 1)
+        self.assertEqual(active.index_counts['transfer_shared'], 7)
+        self.assertGreater(active.index_counts['transfer_recognition_reuse'], 0)
+        stats = active.status({})['file_progress']
+        self.assertEqual((active.scanned, stats['total'], stats['done'], stats['pending']), (19, 12, 12, 0))
+        # Joining queues still gives each new revision exactly one source detail.
+        self.assertCountEqual([c.args[1]['fileId'] for c in self.cloud.raw.await_args_list
+                               if c.args[0].endswith('/get_file_detail') and c.args[1]['fileId'] in ids], ids)
+        for fid in ids:
+            self.assertEqual(self.entries[fid].path, f'{self.season.path}/目标剧 - S01E{int(fid)-15:02}.mkv')
+
+    async def test_open_root_attestation_only_reused_once_and_never_by_writer(self):
+        view = await NativeDrive.open(self.org.directory_guard, self.org.config())
+        with patch.object(view, 'attest', wraps=view.attest) as attest:
+            await view.children(self.source.path, refresh=True, discovery=True)
+            self.assertEqual(attest.await_count, 0)
+            await view.children(self.source.path, refresh=True, discovery=True)
+            self.assertEqual(attest.await_count, 1)
+        for mode in ('write', 'expired', 'invalidated'):
+            view = await NativeDrive.open(self.org.directory_guard, self.org.config())
+            if mode == 'invalidated':
+                view.invalidate(self.source.path)
+            if mode == 'expired':
+                view.opened_source -= 11
+            with patch.object(view, 'attest', wraps=view.attest) as attest:
+                await view.children(self.source.path, refresh=True, discovery=True, writing=mode == 'write')
+                attest.assert_awaited_once_with(view.source, view.source)
+
+    async def test_timed_out_transfer_continues_its_own_queue_without_rewalking(self):
+        self.same_season()
+        self.org.save(dict(transfer_trigger=True, merge_seconds=0))
+        arrivals = {}
+        for i in range(6, 25):
+            items = self.entries if i <= 14 else arrivals
+            items[str(i + 15)] = replace(self.original, id=str(i + 15), path=f'{self.parent.path}/{i:02}.mkv',
+                                        optical_hash=(3, f'{i:040x}'))
+        active = None
+
+        async def respond(url, *args, **kwargs):
+            nonlocal active
+            result = await self.response(url, *args, **kwargs)
+            if url.endswith('/rename'):
+                active = self.org.active_run
+                if arrivals:
+                    self.entries.update(arrivals)
+                    arrivals.clear()
+                    with self.store.db:
+                        self.org.triggers.enqueue(1, self.parent.path, 'transfer', time.time())
+                active.turns.next_poll = 0
+            return result
+
+        self.cloud.raw.side_effect = respond
+        # Expire just after the first priority move. Make the next slice due
+        # once a full-scan batch has made progress, without sleeping 60s.
+        with patch('app.organizer_local.transfers.SCAN_SLICE_SECONDS', 0), patch(
+                'app.organizer_local.transfers.TransferSlice.remaining',
+                side_effect=lambda: 0 if len(self.moves) == 2 else 30):
+            await self.scan()
+        self.assertEqual(active.index_counts['transfer_yields'], 1)
+        self.assertEqual(active.index_counts['transfer_resumed'], 1)
+        self.assertEqual(active.index_counts['transfer_acknowledged'], 1)
+        self.assertEqual(active.scanned, 14 + 20)
+        self.assertIsNone(active.transfer_resume)
+        self.assertFalse(self.store.rows('SELECT 1 FROM organizer_changes'))
+        ids = [str(i) for i in range(16, 40)]
+        self.assertCountEqual([fid for batch in self.moves for fid in batch], ids)
+        self.assertCountEqual([call.args[3].id for call in self.org.identify_candidate.await_args_list], ids)
+        self.assertEqual(active.status({})['file_progress']['done'], len(ids))
 
     async def test_native_partial_batch_does_not_rename_missing_member(self):
         self.same_season()

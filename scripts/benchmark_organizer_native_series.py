@@ -43,6 +43,14 @@ class Series(NativeArchiveTests):
             fid = str(i + 10000)
             self.entries[fid] = replace(self.original, id=fid, path=f'{self.source.path}/root-{i}.txt')
 
+        arrival = self.options.arrival
+        self.assertLess(arrival, episodes)
+        delayed = {}
+        if arrival:
+            self.org.save(dict(transfer_trigger=True, merge_seconds=0))
+            for fid in list(expected)[-arrival:]:
+                delayed[fid] = self.entries.pop(fid)
+
         base = self.org.identify_candidate.return_value
         first_identified = None
 
@@ -55,12 +63,12 @@ class Series(NativeArchiveTests):
 
         self.org.identify_candidate.side_effect = identify
         starts, times, listings = defaultdict(list), [], Counter()
-        playback = None
+        playback = interrupted_run = None
         detail_ids, endpoint_wait, backoff = Counter(), Counter(), Counter()
         first_move = None
 
         async def simulate(url, data, token):
-            nonlocal playback, first_move
+            nonlocal playback, first_move, interrupted_run
             times.append(time.monotonic())
             starts[url].append(times[-1])
             if self.options.paced and hasattr(self.cloud, '_native_samples'):
@@ -91,7 +99,16 @@ class Series(NativeArchiveTests):
                     await asyncio.sleep(0)
             elif playback:
                 self.assertTrue(playback.done(), 'background request passed a queued player')
-            return await self.response(url, data, token, probe=True, before_send=lambda: None)
+            response = await self.response(url, data, token, probe=True, before_send=lambda: None)
+            if delayed and url.endswith('/rename'):
+                # A confirmed transfer into the SAME directory as the full scan.
+                self.entries.update(delayed)
+                delayed.clear()
+                with self.store.db:
+                    self.org.triggers.enqueue(1, self.parent.path, 'transfer', time.time())
+                interrupted_run = self.org.active_run
+                interrupted_run.turns.next_poll = 0
+            return response
 
         async def send(url, data, token, **opts):
             self.assertTrue(opts['probe'])
@@ -104,6 +121,24 @@ class Series(NativeArchiveTests):
         start = time.monotonic()
         self.org.start(1)
         await self.org.execute_run(self.org.ready_run())
+        scans, followups, first_completed = 0, 0, len(self.renamed)
+        if arrival:
+            progress = json.loads(self.store.rows('SELECT local_progress FROM organizer_trigger_state')[0]['local_progress'])
+            self.assertGreater(progress['index'].get('transfer_turns', 0), 0)
+            scans = progress['scanned']
+            # Include deferred work and its real cooldown. Never compare the cost
+            # of processing only the first pass with a complete 100-episode run.
+            while self.store.rows('SELECT 1 FROM organizer_changes') and followups < 3:
+                due = self.store.rows('SELECT min(retry_at) due FROM organizer_changes')[0]['due']
+                await asyncio.sleep(max(0, due - time.time()))
+                reason, batch = self.org.triggers.due(1, self.org.config(), time.time())
+                self.assertEqual(reason, 'transfer')
+                self.org.start(1, trigger=reason, batch=batch)
+                await self.org.execute_run(self.org.ready_run())
+                stats = self.store.rows('SELECT local_progress FROM organizer_trigger_state')[0]
+                scans += json.loads(stats['local_progress'])['scanned']
+                followups += 1
+            self.assertFalse(self.store.rows('SELECT 1 FROM organizer_changes'))
         elapsed = time.monotonic() - start
         if playback:
             await playback
@@ -121,6 +156,7 @@ class Series(NativeArchiveTests):
         self.org.drive.assert_not_called()
         requests = len(times) - len(starts[DOWNLOAD_API])
         ordinary = [group for group in self.moves if not set(group).intersection(residents.values())]
+        ordinary_details = [detail_ids[fid] for batch in ordinary for fid in batch]
         result = dict(episodes=episodes, padding=padding, wash=bool(self.options.wash or interval),
                       upgrades=len(removed), ordinary_batches=len(ordinary),
                       ordinary_fill=round(100*(episodes-len(removed))/(4*len(ordinary)), 1) if ordinary else None,
@@ -130,7 +166,27 @@ class Series(NativeArchiveTests):
                       root_pages=listings[self.source.id], source_pages=listings[self.parent.id],
                       season_pages=listings[self.season.id],
                       detail_source=detail_ids[self.parent.id], detail_target=detail_ids[self.season.id],
+                      ordinary_detail_histogram=dict(Counter(ordinary_details)),
+                      detail_upgrade=sum(detail_ids[k] for k in residents.values()),
+                      detail_old=sum(detail_ids[k] for k in residents),
                       detail_video=sum(detail_ids[k] for k in expected))
+        if arrival:
+            result.update(arrival=arrival, turns=progress['index']['transfer_turns'],
+                          yields=progress['index'].get('transfer_yields', 0), scans=scans,
+                          resumed=progress['index'].get('transfer_resumed', 0),
+                          recognition_reuse=progress['index'].get('transfer_recognition_reuse', 0),
+                          root_detail_reuse=progress['index'].get('discovery_detail_reuse', 0),
+                          first_completed=first_completed, followups=followups,
+                          shared=progress['index'].get('transfer_shared', 0),
+                          identified=self.org.identify_candidate.await_count,
+                          pending_events=len(self.store.rows('SELECT 1 FROM organizer_changes')))
+            files = interrupted_run.status({}).get('file_progress')
+            if files:
+                result['first_progress'] = files
+                self.assertEqual(files['done'], first_completed)
+                self.assertEqual(files['total'], sum(files[k] for k in ('done', 'retired', 'pending', 'review', 'skipped')))
+                if not followups:
+                    self.assertEqual(files['total'], episodes)
         if self.options.paced:
             self.assertIsNotNone(playback)
             peaks = {}
@@ -162,5 +218,7 @@ if __name__ == '__main__':
     parser.add_argument('--episodes', type=int, choices=range(1, 101), default=100, metavar='1..100')
     parser.add_argument('--padding', type=int, default=314)
     parser.add_argument('--root-padding', type=int, default=0, help='extra non-video files at source root')
+    parser.add_argument('--arrival', type=int, default=0, choices=range(100), metavar='0..99',
+                        help='deposit last N episodes into the source directory during the first rename')
     Series.options = parser.parse_args()
     sys.exit(not unittest.TextTestRunner().run(Series()).wasSuccessful())

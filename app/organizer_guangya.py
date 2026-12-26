@@ -18,6 +18,9 @@ from .organizer_recovery import Attempt, MOVE_LIMIT, RECOVERY_ERRORS, VerifiedVi
 from .organizer_rules import Review
 
 
+ARCHIVE_ERRORS = RECOVERY_ERRORS + (TypeError, KeyError)
+
+
 def account_key(owner):
     return 'native-' + hashlib.sha256(owner.encode()).hexdigest() if owner else ''
 
@@ -60,6 +63,7 @@ class NativeDrive(VerifiedView):
         self.cache = {}
         self.branches = {}
         self.source_receipt = None
+        self.opened_source = None
         self.season_hint = None
         self.root_hints = run.root_hints if run else None
         self.index_counts = run.index_counts if run else Counter()
@@ -91,6 +95,8 @@ class NativeDrive(VerifiedView):
                 require(folder and folder.directory, '找不到配置的光鸭目录')
             self.cache.update(roots)
             await self.attest(folder, folder)
+            if key == 'source':
+                self.opened_source = time.monotonic()
             setattr(self, key, folder)
         if archive_only:
             self.source = None
@@ -165,6 +171,8 @@ class NativeDrive(VerifiedView):
 
     def invalidate(self, *paths):
         for path in paths:
+            if self.source and path == self.source.path:
+                self.opened_source = None
             if self.source_receipt and self.source_receipt.parent.path == path:
                 self.source_receipt = None
             self.cache.pop(path, None)
@@ -190,12 +198,22 @@ class NativeDrive(VerifiedView):
             siblings[path] = folder
         return folder
 
-    async def children(self, path, refresh=False, *, writing=False, on_partial=None):
+    async def children(self, path, refresh=False, *, writing=False, on_partial=None, discovery=False):
         self.check()
         if path == self.mount:
             return await self.listing(Entry(path, '', True, account=self.account))
         if self.source and (path == self.source.path or path.startswith(self.source.path + '/')):
-            folder = await self.source_folder(path, verify=True)
+            # Consume the root detail from open() once for navigation. A
+            # forced writer, an empty-directory check and a receipt always
+            # take independent evidence. Never carry the proof across turns.
+            reuse = False
+            if path == self.source.path:
+                checked, self.opened_source = self.opened_source, None
+                reuse = (discovery and not writing and checked is not None
+                         and time.monotonic() - checked < 10)
+                if reuse:
+                    self.index_counts['discovery_detail_reuse'] += 1
+            folder = await self.source_folder(path, verify=not reuse)
             def hint(page):
                 self.check()
                 # Only expose positively identified folders for descent. Each
@@ -384,7 +402,7 @@ class NativePlanReads(dict):
         super().__init__()
         self.batch, self.ticket = batch, ticket
         self.siblings = []
-        self.proof = self.target_checked_at = None
+        self.proof = None
 
     async def preflight(self, view, entry, parent, source, occupied=()):
         batch = self.batch
@@ -472,7 +490,6 @@ class NativePlanReads(dict):
                 occupied = slots(await drive.children(folder.path))
         source = await view.source_inventory(entry, parent)
         await self.preflight(view, entry, parent, source, occupied)
-        self.target_checked_at = time.monotonic()
         target = await drive.children(folder.path, refresh=True)
         if hint:
             view.season_hint = (folder.id, folder.path, slots(target))
@@ -484,12 +501,61 @@ class NativePlanReads(dict):
         return target
 
 
+class ExpiredLanding(IncompleteDirectory):
+    """A rename waited too long before its intent was reserved."""
+
+
+@dataclass(frozen=True)
+class LandingReceipt:
+    """One complete inventory per phase, scoped to the live directory reservation."""
+    source: SourceReceipt
+    folder: Entry
+    entries: tuple[Entry, ...]
+    checked: float
+
+    @classmethod
+    async def read(cls, first, folder):
+        view = first.view
+        source = first.departure
+        if source and source.usable(first.parent):
+            view.index_counts['source_reuse'] += 1
+        else:
+            await view.attest(first.parent, view.source)
+            entries = await view.listing(first.parent, verified=True)
+            source = SourceReceipt(first.parent, tuple(entries), time.monotonic())
+        checked = time.monotonic()
+        # Attest the exact destination and its ancestor IDs again after each
+        # mutation. A non-empty positive landing always needs all pages.
+        await view.attest(folder, view.archive)
+        entries = await view.listing(folder)
+        return cls(source, folder, tuple(entries), checked)
+
+    def check_fresh(self, attempt):
+        if not self.source.usable(attempt.parent) or time.monotonic() - self.checked >= 10:
+            raise ExpiredLanding('批次核验已过期，需重新核实两端')
+
+    def match(self, attempt):
+        self.check_fresh(attempt)
+        step = attempt.plan['steps'][attempt.cursor]
+        entry = attempt.entry
+        require(attempt.meta['dest_id'] == self.folder.id and dirname(step['destination']) == self.folder.path
+                and not any(e.id == entry.id for e in self.source.entries)
+                and not named(self.source.entries, entry.name), '源端或归档目录回执不符')
+        landed = attempt.view.listed_file(self.entries, replace(entry, path=step['destination']))
+        require(landed.modified and landed.modified == (attempt.landing_modified or entry.modified),
+                '落点时间变化，需核实详情')
+        if step['mode'] == 'move' and len(attempt.plan['steps']) == 2:
+            require(not named(self.entries, basename(attempt.plan['destination'])), '目标名称已存在')
+        return landed
+
+
 class NativeAttempt(Attempt):
     meta_key = 'native_archive'
     completed = '光鸭原生整理 · 已核实归档回执'
     reads = None
     departure = None
-    target_checked_at = None
+    landing_modified = None
+    rename_receipt = None
     peers = ()
 
     async def submit(self, op, payload, *, batch=None, directory=None):
@@ -502,17 +568,6 @@ class NativeAttempt(Attempt):
                 metrics['move_batches'] += 1
                 metrics['move_slots'] += MOVE_LIMIT
                 metrics['move_files'] += len(payload['fileIds'])
-
-    async def verify_landing(self, folder, path, *, before_rename=False):
-        await self.verify_departure()
-        # Only a just-submitted move into this exact, freshly attested folder
-        # can reuse the parent detail. The landed file still proves the whole
-        # lineage, parent ID, size and GCID, followed by a fresh name check.
-        same_move = (before_rename and self.target_checked_at is not None
-                     and self.meta.get('pending', {}).get('task') and self.meta.get('dest_id') == folder.id
-                     and time.monotonic() - self.target_checked_at < 10)
-        return await self.view.file(replace(self.entry, path=path), folder, self.view.archive,
-                                    before_rename=before_rename and not same_move)
 
     async def verify_departure(self):
         # Once the move is confirmed, an immediate rename in the destination
@@ -565,7 +620,6 @@ class NativeAttempt(Attempt):
             source, target = proof
             basis = archive_video_key(target)
             self.check_move(source, target, basis)
-            self.target_checked_at = self.reads.target_checked_at
             can_share = self.reads.ticket and simple_move(self.plan, self.entry, folder.path)
             started = time.monotonic()
             if can_share:
@@ -580,7 +634,6 @@ class NativeAttempt(Attempt):
                     ticket.start_landing(self.entry.path, self.plan['destination'])
                 return
             self.peers = ()
-            self.target_checked_at = None
         # No sharing after a directory creation, slow planning, cancellation
         # or restart. These paths always reacquire both sides.
         await super().move(folder, following, fresh_dirs)
@@ -593,6 +646,8 @@ class NativeAttempt(Attempt):
 
     def check(self):
         super().check()
+        if self.rename_receipt is not None:
+            self.rename_receipt.check_fresh(self)
         config = self.org.config(self.run.profile_id)
         require(config.get('native_account') == self.view.account and config.get('guangya_native')
                 and self.org.current_wash_rule(config, self.plan), '原生整理配置已变化')
@@ -618,53 +673,108 @@ async def archive_handoff(drive, config, row, plan, profile, source, archive, ro
     return replace(verified, account=root.account)
 
 
-async def _execute_one(org, context, row, plan, reads, attempt=None):
-    """Only this entry point may submit normal moves. Persist ambiguity across restarts."""
-    view = context.read_drive
-    receipt = None
+def _defer(org, row, exc):
+    # Never turn a submitted operation into a fresh attempt, even on a lost HTTP reply.
+    message = str(exc) if isinstance(exc, (IncompleteDirectory, Review)) else '请求或回执异常'
+    message = '光鸭原生整理 · ' + message.removeprefix('光鸭限定补录 · ')
+    with org.store.db as db:
+        changed = db.execute("""UPDATE organizer_files SET message=?,updated=?
+            WHERE id=? AND state=? AND cursor=? AND plan=? AND updated=?""",
+            (message, time.time(), row['id'], row['state'], row['cursor'], row['plan'], row['updated']))
+        if changed.rowcount:
+            org.defer_recheck(row, row['state'], time.time())
+
+
+async def _settle_member(attempt, folder, receipt):
+    """Return True only for a newly submitted rename awaiting its final listing."""
+    if receipt is not None:
+        try:
+            landed = receipt.match(attempt)
+            attempt.departure, entries = receipt.source, receipt.entries
+        except IncompleteDirectory:
+            receipt = None
+    if receipt is None:
+        # Re-read both sides for this member only. A confirmed change in
+        # ctime can rejoin the final listing without changing the source.
+        attempt.view.index_counts['landing_fallback'] += 1
+        attempt.departure = None
+        step = attempt.plan['steps'][attempt.cursor]
+        landed, entries = await attempt.verify_landing(
+            folder, step['destination'], before_rename=attempt.cursor + 1 < len(attempt.plan['steps']))
+    attempt.check()
+    attempt.advance(folder, landed)
+    if attempt.cursor == len(attempt.plan['steps']):
+        attempt.complete(landed)
+        return False
+    # The send clock may yield to playback. Expiry is checked again
+    # inside reserve(), before persisting or sending the rename.
+    attempt.landing_modified = landed.modified
+    attempt.rename_receipt = receipt
     try:
-        if attempt is None:
-            meta = plan['native_archive']
-            member = dict(jid=row['id'], entry=plan['incoming'], parent_id=meta['parent_id'])
-            attempt = NativeAttempt(org, context, view, member, row)
-            if isinstance(reads, NativePlanReads):
-                attempt.reads = reads
-        await attempt.execute()
-        receipt = attempt.departure
-    except (RECOVERY_ERRORS + (TypeError, KeyError)) as exc:
-        # Never turn a submitted operation into a fresh attempt, even on a lost HTTP reply.
-        message = str(exc) if isinstance(exc, (IncompleteDirectory, Review)) else '请求或回执异常'
-        message = '光鸭原生整理 · ' + message.removeprefix('光鸭限定补录 · ')
-        with org.store.db as db:
-            changed = db.execute("""UPDATE organizer_files SET message=?,updated=?
-                WHERE id=? AND state=? AND cursor=? AND plan=? AND updated=?""",
-                (message, time.time(), row['id'], row['state'], row['cursor'], row['plan'], row['updated']))
-            if changed.rowcount:
-                org.defer_recheck(row, row['state'], time.time())
+        await attempt.rename(landed, entries)
+        return True
+    except ExpiredLanding:
+        attempt.view.index_counts['landing_fallback'] += 1
+        attempt.departure = None
     finally:
-        context.write_drive._invalidate(dirname(row['source']), dirname(plan['destination']),
-                                        row['source'], plan['destination'])
-        if receipt:
-            view.source_receipt = receipt
-    return attempt, receipt
+        attempt.rename_receipt = None
+    await attempt.finish(folder)
+    return False
+
+
+async def _settle_batch(group, folder):
+    """A single confirmed move task, followed by at most one rename per member."""
+    await group[0].poll_move()
+    while group:
+        try:
+            receipt = await LandingReceipt.read(group[0], folder)
+        except IncompleteDirectory:
+            receipt = None
+        renames = []
+        for attempt in group:
+            try:
+                if await _settle_member(attempt, folder, receipt):
+                    renames.append(attempt)
+            except ARCHIVE_ERRORS as exc:
+                _defer(attempt.org, attempt.row, exc)
+        group = renames
 
 
 async def execute_archive(org, context, row, plan, reads):
     """Only committed members leave the queue. Each must prove its own landing."""
-    first, receipt = await _execute_one(org, context, row, plan, reads)
-    results = [(row, plan)]
-    if not first:
-        return receipt, results, None
-    peers = [(move, peer) for move, peer in first.peers if peer.row['state'] == 'uncertain']
-    for move, peer in peers:
-        peer.departure = receipt
-        peer.target_checked_at = first.target_checked_at
-        if peer.meta['pending'].get('task'):
-            _, verified = await _execute_one(org, context, peer.row, peer.plan, None, peer)
-            receipt = verified or receipt
+    view = context.read_drive
+    first = None
+    peers = []
+    try:
+        meta = plan['native_archive']
+        member = dict(jid=row['id'], entry=plan['incoming'], parent_id=meta['parent_id'])
+        first = NativeAttempt(org, context, view, member, row)
+        if isinstance(reads, NativePlanReads):
+            first.reads = reads
+        fresh = not first.cursor and not first.meta.get('pending')
+        folder = await first.start()
+        peers = first.peers
+        if fresh and simple_move(first.plan, first.entry, folder.path):
+            await _settle_batch([first, *(p for _, p in peers)], folder)
         else:
-            # A lost response is reconciled on the normal receipt pass.
-            org.defer_recheck(peer.row, 'uncertain', time.time())
-        results.append((peer.row, peer.plan))
+            await first.finish(folder)
+    except ARCHIVE_ERRORS as exc:
+        # A failed intent transaction leaves the suffix untouched. A lost
+        # reply or task failure retains every committed member for recheck.
+        _defer(org, row, exc)
+        if first:
+            peers = [(m, p) for m, p in first.peers if p.row['state'] == 'uncertain']
+            for _, peer in peers:
+                _defer(org, peer.row, exc)
+    finally:
+        results = [(row, plan), *((peer.row, peer.plan) for _, peer in peers)]
+        for record, decision in results:
+            context.write_drive._invalidate(dirname(record['source']), dirname(decision['destination']),
+                                            record['source'], decision['destination'])
+    attempts = [first, *(peer for _, peer in peers)]
+    receipt = max((a.departure for a in attempts if a and a.row['state'] == 'done' and a.departure),
+                  key=lambda r: r.received, default=None)
+    if receipt:
+        view.source_receipt = receipt
     batch = NativeBatch((reads.batch.first, *(m for m, _ in peers))) if peers else None
     return receipt, results, batch

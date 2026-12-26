@@ -1,7 +1,9 @@
 """Bounded handoff from a Guangya full scan to the ordinary transfer worker."""
 import asyncio
 import time
+from dataclasses import asdict
 
+from ..organizer_discovery import ScanCursor, checkpoint_entry, conflict_key, video
 from ..organizer_triggers import inside
 
 
@@ -15,15 +17,95 @@ class TransferPending(Exception):
     """Let ready_run wait for the worker without keeping the scan lock."""
 
 
+class PendingRecognition:
+    """Only confirmed titles from the interrupted full queue, never a write plan."""
+
+    def __init__(self):
+        self.context = None
+        self.items = {}
+
+    def bind(self, rules, digest, pending):
+        if self.context != (rules, digest):
+            self.items.clear()
+            self.context = rules, digest
+        self.items = {path: value for path, value in self.items.items() if path in pending}
+
+    def remember(self, entry, row, identified):
+        if (entry.id and entry.modified and entry.optical_hash and not entry.read_only
+                and not row['review_action'] and not row.get('depends_on_id')
+                and not identified.local_winner and not identified.refresh_identity
+                and not identified.duplicate_paths and identified.clues.tmdb and not identified.clues.uncertain):
+            self.items[entry.path] = (entry, row['id'], row['updated'], identified)
+
+    def take(self, entry, row):
+        hint = self.items.pop(entry.path, None)
+        if (hint and hint[:3] == (entry, row['id'], row['updated']) and not row['review_action']
+                and not row.get('depends_on_id') and not row['plan']):
+            return hint[3]
+        return None
+
+    def discard(self, entry):
+        self.items.pop(entry.path, None)
+
+
 class TransferSlice:
     """Bound admission, never cancel a write or acknowledge a partial subtree."""
 
-    def __init__(self):
+    def __init__(self, parent_pending=None, cursor=None):
         self.deadline = time.monotonic() + TRANSFER_SLICE_SECONDS
         self.yielded = False
+        # The full writer has drained and the parent checkpoint is durable.
+        # Its queue is immutable for the lifetime of this priority slice.
+        self.parent_pending = dict(parent_pending or {})
+        # A large directory can extend far beyond both in-memory queues.
+        # These not-yet-admitted entries also have a durable full-scan owner.
+        if cursor:
+            for i in range(cursor.offset, len(cursor.entries)):
+                entry = cursor.entries[i]
+                if video(entry) and conflict_key(entry) not in cursor.ambiguous:
+                    self.parent_pending.setdefault(entry.path, entry)
+
+    def covered(self, entry):
+        return bool(entry.id and entry.modified and entry.account and entry.optical_hash and not entry.read_only
+                    and self.parent_pending.get(entry.path) == entry)
 
     def remaining(self):
         return max(0, self.deadline - time.monotonic())
+
+
+def revisions(batch):
+    return sorted([item['path'], item['revision']] for item in batch)
+
+
+def save_slice(child):
+    """One bounded continuation. The change journal remains the owner of every event."""
+    if not child.cursor or child.missing_hints or child.deferred_entries:
+        return None
+    return dict(revisions=revisions(child.batch), walk=child.cursor.snapshot(),
+                pending=[asdict(e) for e in child.pending_entries.values()],
+                empty=child.pending_empty_folders, stable=child.stability_due,
+                touched=sorted(child.touched_folders),
+                ai=[(key, asdict(e)) for key, e in child.ai_timeouts.items()])
+
+
+def resume_slice(child, saved):
+    # A changed revision, missing hint, or newly grouped set of paths needs
+    # fresh resolution. Cursor entries are hints, never authority to write.
+    if not saved or saved['revisions'] != revisions(child.batch):
+        return False
+    child.cursor = ScanCursor.restore(saved['walk'])
+    for data in saved['pending']:
+        entry = checkpoint_entry(data)
+        if child.transfer_slice.covered(entry):
+            child.index_counts['transfer_shared'] += 1
+        else:
+            child.pending_entries[entry.path] = entry
+    child.pending_empty_folders = dict(saved['empty'])
+    child.stability_due = dict(saved['stable'])
+    child.touched_folders = set(saved['touched'])
+    child.ai_timeouts = {key: checkpoint_entry(e) for key, e in saved['ai']}
+    child.index_counts['transfer_resumed'] += 1
+    return True
 
 
 class TransferTurns:
@@ -102,8 +184,21 @@ class TransferTurns:
         return (jid is not None and self.permitted == jid and self.job['target_name'] == target
                 and self.job['target_id'] == target_id and self.enabled())
 
+    def pending_versions(self):
+        """Do not re-admit a live slice's waiting rows through the backlog sweep."""
+        saved = self.run.transfer_resume
+        if not saved or not saved['pending'] or not self.enabled():
+            return {}
+        db = self.org.store.db
+        for path, revision in saved['revisions']:
+            if not db.execute("""SELECT 1 FROM organizer_changes WHERE profile_id=? AND path=?
+                    AND revision=? AND reason='transfer' AND attempts=0""",
+                              (self.run.profile_id, path, revision)).fetchone():
+                return {}
+        return {e['path']: (e['id'], e['size'], e['modified']) for e in saved['pending'] if e['id']}
+
     def defer(self, child, now):
-        # Keep the exact revisions for a fresh targeted walk. A newer enqueue
+        # Keep the exact revisions for the next turn. A newer enqueue
         # resets retry_at and must not inherit an earlier slice's delay.
         due = now + SCAN_SLICE_SECONDS * 2
         db = self.org.store.db

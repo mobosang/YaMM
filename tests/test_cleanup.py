@@ -570,9 +570,10 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
             first.cancel()
             await asyncio.gather(first, signing, return_exceptions=True)
             self.assertEqual(await asyncio.wait_for(last, 2), 'ok')
+            # Check the synthetic deadline against the same clock, even on a newly booted host.
+            self.assertFalse(self.cloud.busy())
         self.cloud._raw.assert_awaited_once_with('next', {}, '')
         self.assertEqual(sleeps, [60, 60, 60])
-        self.assertFalse(self.cloud.busy())
         self.assertFalse(self.cloud.request_lock.locked())
 
     async def test_rate_limit_only_cools_the_affected_endpoint_without_retry(self):

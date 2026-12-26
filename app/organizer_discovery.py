@@ -47,8 +47,8 @@ class ScanCursor:
         ambiguous = frozenset(key for key in saved if '/' in key)
         if len(ambiguous) != len(saved):
             ambiguous |= frozenset(conflict_key(e) for e in entries if e.name.casefold() in saved)
-        return cls(data['pending'], set(data['visited']), entries, counted=data['counted'],
-                   pending_directory_ids=data.get('pending_directory_ids', {}),
+        return cls(list(data['pending']), set(data['visited']), entries, counted=data['counted'],
+                   pending_directory_ids=dict(data.get('pending_directory_ids', {})),
                    ambiguous=ambiguous)
 
 
@@ -86,16 +86,21 @@ EARLY_FOLDERS = 10
 class DirectoryReads:
     """Share only overlapping reads of the same directory in one scan."""
 
-    def __init__(self, drive, *, progressive=False):
+    def __init__(self, drive, *, progressive=False, native=False):
         self.drive = drive
         self.progressive = progressive
+        self.native = native
         self.pending = {}
 
     async def children(self, path, refresh=False, *, on_partial=None):
-        key = (path, refresh)
+        # Native discovery always lists the live source, even without refresh.
+        # CD2 retains separate cache and force-refresh semantics.
+        key = (path, self.native or refresh)
         listing = self.pending.get(key)
         if listing is None or listing.task.done():
             options = {'on_partial': on_partial} if on_partial else {}
+            if self.native:
+                options['discovery'] = True
             listing = _Listing(asyncio.create_task(self.drive.children(path, refresh=refresh, **options)))
             self.pending[key] = listing
         listing.readers += 1

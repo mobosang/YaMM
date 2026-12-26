@@ -105,7 +105,7 @@ function RunStats({ data }: { data: Plan }) {
         <span className="ml-auto">本轮请求 {t.requests} 次</span>
       </div>
       <dl className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-        {([["已发现视频", p.scanned], ["本轮入库", p.archived], ["入库 / 分钟", p.per_minute],
+        {([["视频扫描次数", p.scanned], ["本轮入库", p.archived], ["入库 / 分钟", p.per_minute],
           ["请求数 / 百个文件", t.per_hundred ?? "—"]] as const).map(([label, value]) =>
           <div key={label} className="rounded-lg bg-secondary/50 px-3 py-2">
             <dt className="text-xs text-muted-foreground">{label}</dt>

@@ -575,8 +575,13 @@ test('STRM and Organizer pages poll live progress without reloading settings', (
   assert.match(strm, /useLiveStatus.*\/api\/strm\/live/);
   assert.match(strm, /progress\.data\?\.resource/);
   assert.match(organizer, /useLiveStatus.*\/api\/organizer\/live/);
-  assert.match(organizer, /已发现视频", liveRunning\.scanned/);
-  assert.match(organizer, /已整理入库", liveRunning\.counts\.done/);
+  assert.match(organizer, /本轮视频（去重）", files\.total/);
+  assert.match(organizer, /已整理入库", files\.done/);
+  assert.match(organizer, /已跳过", files\.skipped/);
+  assert.match(organizer, /处理中", files\.pending/);
+  assert.match(organizer, /历史冻结回执/);
+  assert.match(organizer, /resolved \/ files\.total/);
+  assert.doesNotMatch(organizer, /\/ liveRunning\.scanned/);
   assert.match(organizer, /liveRunning\.current_action/);
   assert.match(polling, /window\.setTimeout\(tick, intervalMs\)/);
   assert.match(polling, /requestRef\.current\?\.abort\(\)/);

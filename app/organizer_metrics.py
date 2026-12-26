@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 _active = ContextVar('organizer_requests', default=None)
+_details = ContextVar('organizer_file_details', default=None)
 
 
 @contextmanager
@@ -18,3 +19,19 @@ def sent(kind):
     counts = _active.get()
     if counts is not None:
         counts[kind] += 1
+
+
+@contextmanager
+def measuring_details(counts):
+    """Link native request starts to one planning/write turn, never to playback."""
+    token = _details.set(counts)
+    try:
+        yield
+    finally:
+        _details.reset(token)
+
+
+def detail_started(file_id):
+    counts = _details.get()
+    if counts is not None and file_id:
+        counts[str(file_id)] += 1

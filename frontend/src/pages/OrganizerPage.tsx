@@ -511,6 +511,8 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
   const live: OrganizerLive = progress.data ?? data.live
   const activity = profileActivity(live, profileId)
   const { running: liveRunning, queuePosition, checkpoint } = activity
+  const files = liveRunning?.file_progress
+  const resolved = files ? files.done + files.retired + files.skipped : 0
   const index = data.profile?.organizer_strategy === "local_index" ? liveRunning?.directory_index : undefined
   const pipeline = liveRunning?.pipeline
   const totalQps = pipeline?.qps && !progress.failed
@@ -645,15 +647,15 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
         <span className="hidden sm:inline h-3.5 w-px bg-border" />
 
         <div className="flex items-center gap-2.5 min-w-[180px] flex-1 max-w-xs">
-          <span className="shrink-0 text-muted-foreground">归档目标</span>
-          {liveRunning && liveRunning.scanned > 0 ? (
+          <span className="shrink-0 text-muted-foreground">{files?.total ? "已办结" : "归档目标"}</span>
+          {files && files.total > 0 ? (
             <>
               <Progress
-                value={Math.min(100, ((liveRunning.counts.done + liveRunning.counts.retired + liveRunning.counts.review) / liveRunning.scanned) * 100)}
+                value={(resolved / files.total) * 100}
                 className="flex-1"
               />
               <span className="font-mono tabular-nums text-foreground">
-                {liveRunning.counts.done}/{liveRunning.scanned}
+                {resolved}/{files.total}
               </span>
             </>
           ) : (
@@ -683,7 +685,7 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
             href={`#organizer/${profileId}/review`}
             className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/10 px-2.5 py-0.5 font-mono text-amber-700 dark:text-amber-200 hover:bg-amber-500/20 transition-colors"
           >
-            待审核 {liveRunning?.counts?.review ?? 0}
+            方案待确认 {data.profile?.pending_count ?? 0}
           </a>
         </div>
       </div>
@@ -715,19 +717,34 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
         {progress.failed && <p role="status" className="text-xs text-muted-foreground">进度刷新失败，稍后自动重试。</p>}
         {liveRunning && (
           <>
-            <dl className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-              {[
-                ["已发现视频", liveRunning.scanned],
+            <dl className={files ? "grid grid-cols-2 gap-2.5 sm:grid-cols-3" : "grid grid-cols-2 gap-2.5 sm:grid-cols-4"}>
+              {(files ? [
+                ["本轮视频（去重）", files.total],
+                ["已整理入库", files.done],
+                ["处理中", files.pending],
+                ["待核对", files.review],
+                ["已淘汰", files.retired],
+                ["已跳过", files.skipped],
+              ] : [
+                ["视频扫描次数", liveRunning.scanned],
                 ["已整理入库", liveRunning.counts.done],
                 ["待核对", liveRunning.counts.review],
                 ["已淘汰", liveRunning.counts.retired],
-              ].map(([label, value]) => (
+              ]).map(([label, value]) => (
                 <div key={label} className="rounded-md border border-border p-2.5">
                   <dt className="text-xs text-muted-foreground">{label}</dt>
                   <dd className="mt-1 text-xl font-semibold tabular-nums">{value}</dd>
                 </div>
               ))}
             </dl>
+            {files && (
+              <p className="text-xs tabular-nums text-muted-foreground">
+                视频扫描 {liveRunning.scanned} 次 · 已办结含入库、淘汰和跳过 · 处理中含排队和等待重试
+                {!!files.receipts && ` · 待核对含回执未明 ${files.receipts} 个`}
+                {!!files.frozen && ` · 另有历史冻结回执 ${files.frozen} 条`}
+                {files.partial && <span className="block">已从旧断点续跑，去重统计仅含可恢复记录和续跑后发现的视频。</span>}
+              </p>
+            )}
             {!progress.failed && pipeline?.native_rates && (
               <section className="space-y-1.5 text-xs tabular-nums" aria-label="光鸭原生接口限速">
                 <div className="flex flex-wrap justify-between gap-x-3 gap-y-1 text-muted-foreground">
@@ -764,6 +781,10 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
                     ? ` · 复用原生源目录快照 ${index.source_reuse ?? 0} 次`
                     : ` · 等待 CD2 身份核验 ${index.identity_pending ?? 0} 个`}
                   {!!index.transfer_yields && ` · 插队到时恢复全量扫描 ${index.transfer_yields} 次`}
+                  {!!index.transfer_resumed && ` · 插队续扫 ${index.transfer_resumed} 次`}
+                  {!!index.transfer_shared && ` · 插队跳过已排队视频 ${index.transfer_shared} 次`}
+                  {!!index.transfer_recognition_reuse && ` · 复用识别结果 ${index.transfer_recognition_reuse} 次`}
+                  {!!index.discovery_detail_reuse && ` · 扫描复用目录详情 ${index.discovery_detail_reuse} 次`}
                 </span>
                 {!!(index.identity_pending || index.deferred_directories || index.queued_children || index.cooling_directories) && (
                   <span className="mb-1 block">
@@ -805,7 +826,7 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
                 <div className="min-w-0 rounded-md bg-secondary/50 px-2.5 py-2">
                   <dt className="flex items-start justify-between gap-2 font-medium">
                     <span>
-                      核对与识别 <span className="text-muted-foreground">· 待核对 {pipeline.waiting_check}{pipeline.check_capacity ? `/${pipeline.check_capacity}` : ""}</span>
+                      核对与识别 <span className="text-muted-foreground">· 排队 {pipeline.waiting_check}{pipeline.check_capacity ? `/${pipeline.check_capacity}` : ""}</span>
                     </span>
                     <StageQps value={progress.failed ? undefined : pipeline.qps?.checking} />
                   </dt>
@@ -888,7 +909,7 @@ function OrganizerDetail({ profileId, openSettings }: { profileId: number; openS
           <p className="text-xs text-muted-foreground">等待整理，当前排队第 {queuePosition} 位</p>
         )}
         {checkpoint && !isRunning && (
-          <p className="text-sm">已保存扫描断点 · 已发现 {checkpoint.scanned} 个视频 · 已处理 {checkpoint.processed} 个。</p>
+          <p className="text-sm">已保存扫描断点 · 视频扫描 {checkpoint.scanned} 次 · 已处理 {checkpoint.processed} 个。</p>
         )}
         {!isRunning && !checkpoint && !progress.failed && (
           <p className="text-sm text-muted-foreground">{progress.data ? "暂无正在入库的任务" : "正在读取入库状态…"}</p>

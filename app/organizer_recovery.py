@@ -215,11 +215,16 @@ class VerifiedView:
         return replace(current, read_only=False)
 
     async def file(self, entry, parent, root, *, before_rename=False):
-        await self.file_detail(entry, parent, root)
+        modified = await self.file_detail(entry, parent, root)
         if before_rename:
             await self.attest(parent, root)
         items = await self.listing(parent)
-        return self.listed_file(items, entry), items
+        current = self.listed_file(items, entry)
+        # Only the native view returns a revision. A changed ctime needs
+        # positive detail confirmation, even when the ID and GCID still match.
+        if modified is not None:
+            require(current.modified and current.modified == (modified or entry.modified), '文件详情与清单的时间不一致')
+        return current, items
 
 
 class Attempt:
@@ -505,37 +510,58 @@ class Attempt:
                 break
         await self.submit('move_file', dict(fileIds=[a.entry.id for a in group], parentId=folder.id), batch=group)
 
-    async def execute(self, following=()):
+    async def start(self, following=()):
         fresh_dirs = {}
         await self.prepare(fresh_dirs)
         folder = await self.target()
+        if not self.cursor and not self.meta.get('pending'):
+            await self.move(folder, following, fresh_dirs)
+        return folder
+
+    async def execute(self, following=()):
+        folder = await self.start(following)
+        await self.finish(folder)
+
+    async def rename(self, landed, entries):
+        step = self.plan['steps'][self.cursor]
+        name = basename(self.plan['destination'])
+        require(step['mode'] == 'rename' and landed.path == step['source']
+                and not named(entries, name), '目标名称已存在')
+        await self.submit('rename', dict(fileId=self.entry.id, newName=name))
+
+    def advance(self, folder, landed):
+        step = self.plan['steps'][self.cursor]
+        op = 'move_file' if step['mode'] == 'move' else 'rename'
+        require(self.meta['pending']['op'] == op and landed.path == step['destination'], '在途操作与计划不符')
+        self.view.cache.pop(folder.path, None)
+        self.cursor += 1
+        self.meta.pop('pending')
+        self.save('planned', '光鸭已核实归档步骤')
+
+    async def finish(self, folder):
+        """Strict per-file settlement, also used for restarts and ambiguous listings."""
         final = self.plan['destination']
         landed = entries = None
         while self.cursor < len(self.plan['steps']):
             step = self.plan['steps'][self.cursor]
             op = 'move_file' if step['mode'] == 'move' else 'rename'
             if not self.meta.get('pending'):
-                if op == 'move_file':
-                    await self.move(folder, following, fresh_dirs)
-                else:
-                    # Only the immediately preceding landing proof is valid.
-                    # A resumed rename always reads both sides again.
-                    if entries is None:
-                        landed, entries = await self.verify_landing(folder, step['source'], before_rename=True)
-                    require(landed.path == step['source'] and not named(entries, basename(final)), '目标名称已存在')
-                    await self.submit(op, dict(fileId=self.entry.id, newName=basename(final)))
+                # A resumed rename always reads both sides again.
+                if entries is None:
+                    landed, entries = await self.verify_landing(folder, step['source'], before_rename=True)
+                await self.rename(landed, entries)
             require(self.meta['pending']['op'] == op, '在途操作与计划不符')
             if op == 'move_file':
                 await self.poll_move()
             landed, entries = await self.verify_landing(folder, step['destination'],
                                                        before_rename=self.cursor + 1 < len(self.plan['steps']))
-            self.view.cache.pop(folder.path, None)
-            self.cursor += 1
-            self.meta.pop('pending')
-            self.save('planned', '光鸭已核实归档步骤')
+            self.advance(folder, landed)
         if not landed:
             landed, _ = await self.verify_landing(folder, final)
-        require(landed.path == final, '最终路径不符合计划')
+        self.complete(landed)
+
+    def complete(self, landed):
+        require(landed.path == self.plan['destination'], '最终路径不符合计划')
         # A pre-fix, in-flight rename may have landed in a regular slot. Do
         # not publish that association to OM or STRM when resuming the run.
         check_special(splitext(self.entry.name)[0])
